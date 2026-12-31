@@ -159,6 +159,23 @@ priv fn tab_of(a: App, board: str) -> Option<u64> needs { std.sys.Env } {
     found
 }
 
+/// A board has one tab: when the start page of tab `at` opened a board that
+/// another tab shows, that tab comes up and `at` stays a start page.
+priv fn one_tab(mut a: App, at: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let board = window_board(a.views[at])
+    if board.is_empty() {
+        return
+    }
+    for i in 0..a.views.len() {
+        if i != at && window_board(a.views[i]) == board {
+            let width = a.views[at].width
+            a.views[at] = blank_view(width)
+            go_tab(mut a, i)
+            return
+        }
+    }
+}
+
 /// Show the board that `veins open` named: its tab, the empty tab, or a new one.
 pub fn open_board(mut a: App, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let board: str = if is_directory(path) { newest_board(path) } else { path.clone() }
@@ -373,7 +390,12 @@ pub fn app_msg(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sy
                 }
             }
             let at = a.active
+            // A start page has no board; did this message give it one?
+            let free = window_board(a.views[at]).is_empty()
             on_msg(mut a.views[at], move msg, mut cmds)
+            if free {
+                one_tab(mut a, at)
+            }
         }
     }
     if tick {

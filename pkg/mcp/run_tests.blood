@@ -65,6 +65,25 @@ test "a run writes the routed files, and status and picture follow the board" {
     }
 }
 
+test "a board with more parts than the clock limit covers connects its pins the same twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch_dir("large")?
+        let path = "${dir}/large.board.json"
+        let f = new_file("large", 200.0, 120.0)
+        for i: u64 in 0..121 {
+            f.parts.push(Part { ref: "R${i + 1}", kind: "R-7.62", x: 10.0 + (i % 11).to_f64() * 17.0, y: 6.0 + (i / 11).to_f64() * 10.0, rotation: 0.0, side: "both" })
+        }
+        f.nets.push(Net { name: "A", pins: ["R1.1", "R2.1"].to_vec() })
+        f.nets.push(Net { name: "B", pins: ["R13.2", "R25.1"].to_vec() })
+        save(path, f)?
+        assert run_worker(path, "fast") == 0
+        let first = std.sys.Fs.read_text("${dir}/large.routed.json")?
+        assert open_total(measure("", 0.0, with_copper(f, board.parse(first)?)).missing) == 0
+        assert run_worker(path, "fast") == 0
+        assert std.sys.Fs.read_text("${dir}/large.routed.json")? == first
+    }
+}
+
 test "a board with errors does not start a run" {
     provide { std.sys.Host } {
         let dir = scratch_dir("errors")?

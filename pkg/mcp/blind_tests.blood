@@ -1,0 +1,39 @@
+namespace mcp
+
+const BLIND_BOARD: str = "{\"name\":\"t\",\"width\":40,\"height\":30,\"parts\":[{\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\",\"x\":6,\"y\":8},{\"ref\":\"D1\",\"type\":\"D-7.62\",\"x\":20,\"y\":8},{\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"1k\",\"x\":20,\"y\":20}],\"nets\":[{\"name\":\"VIN\",\"pins\":[\"J1.1\",\"D1.2\"]},{\"name\":\"+5V\",\"pins\":[\"D1.1\",\"R1.1\"]},{\"name\":\"GND\",\"pins\":[\"J1.2\",\"R1.2\"]}]}"
+
+test "a note with parts by name is written and unknown keys are named" {
+    provide { std.sys.Host } {
+    let path = "blind-note-test.board.json"
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(BLIND_BOARD).view_of())?
+        let args = std.json.Value.parse("{\"file\":\"${path}\",\"parts\":{\"R1\":{\"text\":\"one\",\"colour\":\"x\"},\"J1\":{\"buy\":\"two\"}},\"speed\":1}")?
+        let out = manual_note(args)
+        assert !out.is_error && out.text.contains("parts.R1.colour") && out.text.contains("speed")
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("one") && text.contains("two")
+    } catch {
+        _ => assert false,
+    }
+    let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+test "a supply net behind a diode is not promised at its full voltage" {
+    provide { std.sys.Host } {
+    try {
+        let f = resolved(parse(BLIND_BOARD)?)
+        let items = items_of(f)
+        assert behind_diode(f, items, "+5V") && !behind_diode(f, items, "VIN")
+    } catch {
+        _ => assert false,
+    }
+    }
+}
+
+test "a word that says its pole gets no second sign" {
+    for word in ["GND", "+5V", "VCC", "3V3", "VIN", "+", "-", "5V IN"] {
+        assert says_pole(word)
+    }
+    assert !says_pole("sonda") && !says_pole("valve")
+}

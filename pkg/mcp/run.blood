@@ -31,6 +31,13 @@ const STAGE_MS: u64 = 60000
 /// the best state so far.
 const ROUTE_MS: u64 = 45000
 const LIMIT_PARTS: u64 = 120
+/// A larger board has a limit of counted work instead: the search nodes of each
+/// job of the router (the same input gives the same board) ...
+const BIG_WORK: u64 = 8000000
+/// ... and open connections are linked afterwards only when there are this few:
+/// on a full board one link takes a minute or more. No part is moved for an open
+/// net: each try is a whole routing.
+const BIG_LINKS: u64 = 4
 /// Past that time the open nets are still joined one by one, as long as each
 /// pass helps: no new step starts later than this after the limit.
 const MORE_MS: u64 = 45000
@@ -418,11 +425,11 @@ pub fn measure(stage: str, seconds: f64, b: board.Board) -> StageResult {
 /// the tracks cut the plane too much; the track way is taken.
 const PLANE_PIECES: u64 = 10
 
-fn plane_stage(stage: str, b: board.Board, auto: bool, last: bool, count: str, bend_ms: u64 = 0, thinned: Vec<board.Via> = Vec.new<board.Via>()) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn plane_stage(stage: str, b: board.Board, auto: bool, last: bool, count: str, bend_ms: u64 = 0, thinned: Vec<board.Via> = Vec.new<board.Via>(), most: u64 = 0) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let from = b.clone()
     if stage == "route" { from = plane.stitch(b) }
     let hidden = plane.hide(from)
-    let done = run_stage(stage, mut hidden, count, bend_ms)
+    let done = run_stage(stage, mut hidden, count, bend_ms, most)
     let shown = plane.show(done, from)
     // Bending keeps the plane pieces as they were.
     if stage == "flow" { shown = plane.keep_pieces(from, shown) }
@@ -467,17 +474,18 @@ fn plane_stage(stage: str, b: board.Board, auto: bool, last: bool, count: str, b
         // With a time limit the caller has the GND tracks already and takes
         // the better of the two.
         if bend_ms > 0 { return out }
-        return run_stage(stage, mut b.clone(), count, bend_ms)
+        return run_stage(stage, mut b.clone(), count, bend_ms, most)
     }
     out
 }
 
-/// `bend_ms`: the time that flow may take; 0: its own limit.
-fn run_stage(stage: str, mut b: board.Board, count: str, bend_ms: u64 = 0) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+/// `bend_ms`: the time that flow may take; 0: its own limit. `most`: the search
+/// nodes of each job of the route stage; 0: the limits of the router.
+fn run_stage(stage: str, mut b: board.Board, count: str, bend_ms: u64 = 0, most: u64 = 0) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     if stage == "route" {
         // For this stage `bend_ms` is the end of its time.
         provide { RunTimer(count.clone(), bend_ms) } {
-            router.route_parallel(b, "")
+            if most == 0 { router.route_parallel(b, "") } else { router.route_parallel_work(b, "", most) }
         }
     } else if stage == "devia" {
         // A big SMD board would take minutes: stop on time, what is kept is complete.
@@ -885,6 +893,7 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
     // The vias of a bending run come from a board that was thinned already.
     let thinned = if kind == "bend" { b.vias.clone() } else { Vec.new<board.Via>() }
     let route_until: u64 = if f.parts.len() <= LIMIT_PARTS { now_ms() + ROUTE_MS } else { 0 }
+    let most: u64 = if f.parts.len() <= LIMIT_PARTS { 0 } else { BIG_WORK }
     for stage in status.stages.clone() {
         if gone(path) { return }
         status.stage = stage.clone()
@@ -954,22 +963,22 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
                 fewer_open(f, plane_stage(stage, b, f.ground_plane != "yes", last, "${base}.progress", route_until, thinned.clone()), tracks)
             }
         } else if !planar {
-            run_stage(stage, mut b, "${base}.progress", if stage == "route" { route_until } else { bend_left(end_ms) })
+            run_stage(stage, mut b, "${base}.progress", if stage == "route" { route_until } else { bend_left(end_ms) }, most)
         } else if stage == "devia" && router.many_smd(b) {
             // On a big plane board devia cuts the plane and is rejected: 45 s lost.
             b.clone()
         } else {
-            plane_stage(stage, b, f.ground_plane != "yes", last, "${base}.progress", if stage == "route" { route_until } else { bend_left(end_ms) }, thinned.clone())
+            plane_stage(stage, b, f.ground_plane != "yes", last, "${base}.progress", if stage == "route" { route_until } else { bend_left(end_ms) }, thinned.clone(), most)
         }
         // Lift the tracks around an open pad before any part is moved.
         if stage == "route" {
-            b = if route_until == 0 { linked_open(f, b) } else { more_steps(path, f, b, status.hash.clone(), route_until + MORE_MS) }
+            b = if route_until == 0 { if most == 0 || optimize.quick_price(with_copper(f, b)).open <= BIG_LINKS { linked_open(f, b) } else { b.clone() } } else { more_steps(path, f, b, status.hash.clone(), route_until + MORE_MS) }
         }
         // An open net after the route: a part that the program placed may
         // stand in its lane. Move one and route all again.
         // Open GND alone is no reason: the next stages join it, and a part
         // move costs a whole routing.
-        if stage == "route" && signal_open(f, b) {
+        if stage == "route" && most == 0 && signal_open(f, b) {
             let until = now_ms() + RESCUE_MS
             for place in rescue_places(f, b) {
                 if now_ms() >= until || route_until > 0 && now_ms() >= route_until || gone(path) { break }

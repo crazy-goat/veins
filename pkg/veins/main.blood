@@ -31,7 +31,7 @@ design to a project: write the JSON into that path, then veins check <id>.
                                       make a finished board better
   export <board> [--out dir] [--rules jlcpcb] [--json]   factory files
   manual <board> [--lang en|pl] [--out file] [--open]   assembly manual (HTML)
-  note <board> <json> [<json> ...]    add texts to the manual (also a list): {"ref","text","buy"} or first_power, also_buy, program
+  note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy, first_power, program; a page: title, text, parts, after. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
   lock <board> <net> | <pin> <pin>    keep these tracks: no command moves or changes them [--json]
   unlock <board> <net> | <pin> <pin>  the tracks may move again [--json]
   clear <board>                       take the tracks away; locked tracks stay [--json]
@@ -976,14 +976,23 @@ fn note_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, st
         }
     }
     let done: u64 = 0
+    let lost = Vec.new<str>()
     for body in notes {
         let answer = tool("manual_note", "\"file\":${std.json.encode(args[0])},${body[1..body.len() - 1]}")
         if answer.1 {
             return refused(args[0], "note ${done + 1} of ${notes.len()}: ${answer.0}")
         }
         done += 1
+        let said: Option<std.json.Value> = try { .Some(std.json.Value.parse(answer.0)?) } catch { std.json.Bad { .. } => .None }
+        if said is .Some(v) {
+            let words = mcp.text_or(v, "dropped", "")
+            if !words.is_empty() { lost.push("note ${done}: ${words}") }
+        }
     }
     say("noted ${done} in ${args[0]}")
+    for words in lost {
+        say(words)
+    }
     0
 }
 
@@ -1216,6 +1225,10 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
                 return start_of(project)
             }
             std.sys.Stdio.eprintln("${mcp.unknown_project(word)}\nHelp topics: see veins help.")
+            return 2
+        }
+        if (word == "json" || word == "lua") && mcp.howto(word) is .Some(index) {
+            std.sys.Stdio.eprintln("there is no chapter '${topic}'\n${index}")
             return 2
         }
         return help_for(word)

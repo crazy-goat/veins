@@ -1,0 +1,124 @@
+namespace desktop
+
+// Small faults that a tester found in the window: each target reacts on its
+// whole area, one board has one tab, the list takes the keys.
+
+priv fn win_draw(s: Viewer, mut v: ui.View<Msg>) {
+    draw(ui.app.Main {}, s, mut v)
+}
+
+/// Notes the messages of clicks, and does nothing else.
+priv fn win_note(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Gnd { at } {
+        if at == 0 { s.seen_blocks.push("card") }
+    }
+    if msg is .TabGo { at } {
+        if at == 1 { s.seen_blocks.push("tab") }
+    }
+    cmds
+}
+
+priv fn win_clicks(mut s: Viewer, x0: f32, y0: f32, dx: f32, dy: f32, n: u64) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(8192u64, 1200.0, 800.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, host, win_draw)
+    for i in 0..n {
+        let x = x0 + dx * i.to_f32()
+        let y = y0 + dy * i.to_f32()
+        let _ = w.input_with(mut s, ui.Input.Down { x: x, y: y }, win_draw, win_note)
+        let _ = w.input_with(mut s, ui.Input.Up { x: x, y: y }, win_draw, win_note)
+    }
+    s.seen_blocks.len()
+}
+
+test "a tab reacts beside its name and on its sign" {
+    provide { std.sys.Host } {
+        let s = viewer("")
+        s.width = 1200.0
+        start_page(mut s)
+        s.row = [TabLabel { name: "a", state: TAB_QUIET }, TabLabel { name: "b", state: TAB_QUIET }].to_vec()
+        // Every 10 points over the second tab: it is 180 wide.
+        let x = 72.0f32 + 180.0 + 4.0 + 4.0
+        assert win_clicks(mut s, x, 14.0, 10.0, 0.0, 17) >= 16
+    }
+}
+
+test "a card of the ground reacts on its picture and its name" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/card-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/g.board.json"
+        let f = mcp.new_file("g", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+        f.parts.push(mcp.Part { ref: "R2", kind: "R-7.62", x: 10.0, y: 30.0 })
+        f.nc = ["R1.1", "R2.1"].to_vec()
+        f.nets.push(mcp.Net { name: "A", pins: ["R1.2", "R2.2"].to_vec() })
+        mcp.save(path, f)?
+        let s = viewer(path)
+        s.width = 1200.0
+        look(mut s)
+        on_board(mut s)
+        s.track_opts = true
+        // A line down through the first card: more than the last line of it.
+        assert win_clicks(mut s, 380.0, 200.0, 0.0, 5.0, 80) >= 18
+    }
+}
+
+test "a start page card of a board that has a tab goes to that tab" {
+    provide { std.sys.Host } {
+        // A copy: registering writes a file into the folder of the board.
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/tab-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/t.board.json"
+        mcp.save(path, mcp.new_file("t", 40.0, 40.0))?
+        let a = app_of(viewer(""), false)
+        open_board(mut a, path)
+        new_tab(mut a)
+        let now = a.active
+        let _ = mcp.register_project("one-tab", path, "")
+        a.views[now].page.projects = mcp.projects()
+        let at: u64 = 0
+        for i in 0..a.views[now].page.projects.len() {
+            if a.views[now].page.projects[i].name == "one-tab" { at = i }
+        }
+        let had = a.views.len()
+        let cmds = ui.Cmds.new<Msg>()
+        app_msg(mut a, Msg.Page { act: "p$at" }, mut cmds)
+        assert a.views.len() == had && a.active + 1 != had && window_board(a.views[now]).is_empty()
+    }
+}
+
+test "an old router file is not an empty project, and the vias fit their column" {
+    provide { std.sys.Host } {
+        assert !empty_board("examples/spark.board.json")
+        assert long_and_took("vias 100 → 74 · 3 s").0 == "100 → 74"
+        assert long_and_took("vias 74 · 3 s").0 == "74 vias"
+    }
+}
+
+test "the list of projects has its search field where the window puts the keys" {
+    provide { std.sys.Host } {
+        let s = viewer("")
+        s.width = 1200.0
+        start_page(mut s)
+        s.page.list_open = true
+        let host = ui.OutlineText {}
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(8192u64, 1200.0, 800.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, host, win_draw)
+        let _ = w.input_with(mut s, ui.Input.Focus { id: list_find_id() }, win_draw, win_type)
+        let _ = w.step_with(s, mut sh, host, win_draw)
+        let _ = w.input_with(mut s, ui.Input.Commit { text: "qu" }, win_draw, win_type)
+        assert s.page.query.value == "qu"
+    }
+}
+
+priv fn win_type(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .ProjectFind { change } {
+        let _ = ui.TextField.apply_change(mut s.page.query, change)
+    }
+    cmds
+}

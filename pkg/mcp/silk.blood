@@ -318,6 +318,12 @@ fn supply_sign(f: BoardFile, p: Part, t: PartType, pin: str) -> str {
     if is_ground(net_of(f, "${p.ref}.${pin}")) { "-" } else { "+" }
 }
 
+/// True for a printed word that says the pole already: no second sign.
+fn says_pole(text: str) -> bool {
+    let first = text.upper().split(" ")[0].clone()
+    says_ground(text) || first.starts_with("+") || first.starts_with("-") || ["VCC", "VDD", "VIN", "VBAT", "VBUS", "V+", "V-"].to_vec().contains(first) || !first.is_empty() && first.byte(0) >= '0' && first.byte(0) <= '9' && is_supply(first)
+}
+
 /// The word that the file gives for this pin of this plug, or "".
 fn plug_word(f: BoardFile, t: PartType, ref: str, pin: str) -> str {
     let seen = Vec.new<str>()
@@ -560,8 +566,8 @@ fn words_in_a_row(mut s: Silk, f: BoardFile, p: Part, t: PartType, body: Keep, s
                     }
                     let symbol = text.is_empty()
                     let sign = if signs && !letter { supply_sign(f, p, t, pad.pin) } else { "" }
-                    // A word "-" or "+" is the sign already.
-                    if !sign.is_empty() && text != sign {
+                    // "GND", "+5V" or "-" say the pole already.
+                    if !sign.is_empty() && !says_pole(text) {
                         text = "${sign} ${text}"
                     }
                     wanted += 1
@@ -678,7 +684,7 @@ fn pin_labels(mut s: Silk, f: BoardFile, p: Part, body: Keep, sizes: Vec<f64>, m
         let done = false
         // A supply pair gets + or - before the name, when there is room.
         let sign = supply_sign(f, p, t, pad.pin)
-        let words = if sign.is_empty() { [text.clone()].to_vec() } else { ["${sign} ${text}", text.clone()].to_vec() }
+        let words = if sign.is_empty() || says_pole(text) { [text.clone()].to_vec() } else { ["${sign} ${text}", text.clone()].to_vec() }
         for text in words {
         // Across the row first; along it when that does not fit.
         for turn in [upright, !upright] {

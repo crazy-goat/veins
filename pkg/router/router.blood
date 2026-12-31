@@ -2060,12 +2060,30 @@ const NECK_MM: f64 = 3.0
 /// So short a piece cools into the pad and into the wide track.
 pub const SHORT_NECK_SHARE: f64 = 0.6
 const SHORT_NECK_MM: f64 = 1.0
+/// The narrowest neck between close pads, and the least width of a neck of a
+/// net without a width of its own (above each factory minimum).
+const FINE_NECK: f64 = 0.16
+
+/// The widest track that can leave the point between the pads of other nets:
+/// at a fine pitch this is narrower than the pad itself.
+fn neck_room(b: board.Board, net: str, at: geom.Pt, layer: str) -> f64 {
+    let room = 1000.0
+    for list in [b.pads.view_of(), b.nonet_pads.view_of()] {
+        for p in list {
+            if p.net == net || (layer != "both" && p.side != "both" && p.side != layer) { continue }
+            let dx = std.f64.max(0.0, std.f64.abs(p.x - at.x) - p.w / 2.0)
+            let dy = std.f64.max(0.0, std.f64.abs(p.y - at.y) - p.h / 2.0)
+            room = std.f64.min(room, 2.0 * (std.f64.sqrt(dx * dx + dy * dy) - b.clearance))
+        }
+    }
+    std.f64.floor(room * 100.0 + 0.000001) / 100.0
+}
 
 fn neck_of(b: board.Board, net: str) -> Option<f64> {
     for n in b.net_rules {
         if n.net == net { return n.neck }
     }
-    .None
+    .Some(FINE_NECK)
 }
 
 /// A second try for the connections that stay open: a short narrow stub leads
@@ -2118,9 +2136,14 @@ fn neck_pad(work: board.Board, order: [str], net: str, i: u64, least: f64, only_
     }
     if labels.terms[i] == main { return .None }
     let width = board.net_width(work, net)
-    let w = std.f64.min(width, 2.0 * std.f64.min(terms[i].hw, terms[i].hh))
+    let pad = std.f64.min(width, 2.0 * std.f64.min(terms[i].hw, terms[i].hh))
+    let room = neck_room(work, net, terms[i].pt, side_layer(terms[i].side))
+    let w = std.f64.min(pad, room)
     if w < SHORT_NECK_SHARE * least - EPS || w >= width - EPS { return .None }
-    let short = w < least - EPS
+    let fine = room < pad - EPS
+    if fine && w < FINE_NECK - EPS { return .None }
+    // Between close pads the neck is as short as at a pad under the current.
+    let short = fine || w < least - EPS
     let others = [""].to_vec()
     others.clear()
     for bl in find_blockers(work, net, order, []) {
