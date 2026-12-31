@@ -298,7 +298,7 @@ Exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file.
 | Some parts have no height. This changes only the 3D picture. | Read the height in the data sheet before you select a case. |
 | USB-C is always a flat part (SMD). | Solder it with care, or ask the factory to solder it. |
 | Veins makes no program for a chip. | Write the program with other tools. |
-| No real order proved the factory files yet. A KiCad rule check was done on some example boards only. | Look at the Gerber files in a second viewer. Order a small quantity first. |
+| No real order proved the factory files yet. Six example boards were checked with other programs (gerbv and the rule check of KiCad 9): outline, copper, mask, print, paste and holes agree, with no errors. | Order a small quantity first. |
 | Two copper layers only. | Make the board larger if the tracks do not fit. |
 | More than 120 parts: **Connect pins** stops after a fixed quantity of work, so pins can stay open. With a ground plane or many flat (SMD) parts it has no limit (not measured). | Give the parts more room. Stop a run that is too long. |
 | There is no simulation. Veins does not calculate what the circuit does. | Test the circuit on a breadboard, or ask a person who knows electronics. |
