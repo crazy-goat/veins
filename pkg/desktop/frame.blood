@@ -26,12 +26,29 @@ pub fn wants_x11(session: str, wayland: str, x11: str) -> bool {
 }
 
 /// Call this before the window opens. The library takes X11 when it finds no
-/// Wayland display.
-pub fn ask_for_title_bar() needs { EnvSet, std.sys.Env } {
+/// Wayland display. Returns the display for `give_back`, "" for no change.
+pub fn ask_for_title_bar() -> str needs { EnvSet, std.sys.Env } {
     if !std.os.linux() {
-        return
+        return ""
     }
-    if wants_x11(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "", std.sys.Env.var(WAYLAND) ?? "", std.sys.Env.var("DISPLAY") ?? "") {
+    let display: str = std.sys.Env.var(WAYLAND) ?? ""
+    if wants_x11(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "", display, std.sys.Env.var("DISPLAY") ?? "") {
         let _ = EnvSet.set(c"WAYLAND_DISPLAY", c"", 1)
+        return display
+    }
+    ""
+}
+
+/// The window is open: the programs that it starts (browser, file dialog) get
+/// the Wayland display again.
+pub fn give_back(display: str) needs { EnvSet } {
+    if !display.is_empty() {
+        provide { std.mem.Arena } {
+            try {
+                let _ = EnvSet.set(c"WAYLAND_DISPLAY", std.ffi.CStr.from_str(display)?, 1)
+            } catch {
+                std.Malformed { .. } => (),
+            }
+        }
     }
 }

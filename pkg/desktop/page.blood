@@ -256,7 +256,7 @@ pub fn make_example() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, s
     if done && mcp.register_project(p.free, board, "The finished example.") is .Some(_) { board } else { "" }
 }
 
-priv fn run_detached(script: str, args: Vec<str>) needs { std.sys.Process } {
+pub fn run_detached(script: str, args: Vec<str>) needs { std.sys.Process } {
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, script)
@@ -294,10 +294,22 @@ pub fn repair_command(dir: str, home: str, shell: str) -> str {
     "echo 'export PATH=\"${at}:$$PATH\"' >> ${file}"
 }
 
-/// A file dialog of macOS, after a click of the person.
+/// The file dialog of a Linux desktop: $2 is "folder" or "file", $3 the title.
+const ASK_LINUX: str = r#"if command -v zenity >/dev/null; then
+    if [ "$2" = folder ]; then zenity --file-selection --directory --title="$3"; else zenity --file-selection --title="$3" --file-filter='*.board.json'; fi
+elif [ "$2" = folder ]; then kdialog --title "$3" --getexistingdirectory "$HOME"
+else kdialog --title "$3" --getopenfilename "$HOME" '*.board.json'
+fi >"$1.tmp" 2>/dev/null; mv "$1.tmp" "$1""#
+
+/// A file dialog of the system, after a click of the person.
 pub fn ask_file(mut p: Page, what: u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     p.asking = what
     let _ = try std.sys.Fs.make_dir_all(mcp.state_dir())
+    if !std.os.macos() {
+        let (kind, title) = if what == 1 { ("folder", "Folder for your projects") } else { ("file", "Open a board (name.board.json)") }
+        run_detached(ASK_LINUX, [answer_file("ask"), kind, title].to_vec())
+        return
+    }
     let choose: str = if what == 1 { "choose folder with prompt \"Folder for your projects\"" } else { "choose file with prompt \"Open a board (name.board.json)\"" }
     run_detached(r#"/usr/bin/osascript -e "POSIX path of ($2)" >"$1.tmp" 2>/dev/null; mv "$1.tmp" "$1""#, [answer_file("ask"), choose].to_vec())
 }
@@ -378,7 +390,7 @@ pub fn on_page(mut s: Viewer, act: str) needs { std.sys.Env, std.sys.Fs, std.sys
             s.page.undo = 0
         }
     } else if act == "show-folder" {
-        run_detached(r#"/usr/bin/open "$1""#, [folder_of(s)].to_vec())
+        open_link(folder_of(s))
         s.menu = ""
     } else if act == "copy-folder" {
         s.clip = .Some(folder_of(s))
