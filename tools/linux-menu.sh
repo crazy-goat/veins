@@ -9,6 +9,12 @@ program="$HOME/.local/bin/veins-desktop"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"
 cp assets/icon.svg "$data/icons/hicolor/scalable/apps/veins-desktop.svg"
+# An old cache hides a new icon. Without the tool, the new time of the
+# directory makes the cache invalid.
+if [ -f "$data/icons/hicolor/icon-theme.cache" ] && command -v gtk-update-icon-cache >/dev/null; then
+    gtk-update-icon-cache -q -f -t "$data/icons/hicolor" || true
+fi
+touch "$data/icons/hicolor"
 # The file name and StartupWMClass are the class of the window.
 cat > "$data/applications/veins-desktop.desktop" <<D
 [Desktop Entry]
