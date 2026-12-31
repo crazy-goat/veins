@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- `veins check` and `veins route` work without the part library: they no longer stop at the message about it.
 - The window starts on Linux when you build it from the source: it no longer calls macOS functions there.
 - The window has a title bar on GNOME: you can move it, maximize it and change its size.
 - The button "Find a part" shows its pictogram on Linux.
