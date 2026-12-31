@@ -434,7 +434,17 @@ fn write_index(dir: str, stores: Vec<str>, lines: Vec<str>) needs { std.sys.Fs }
 pub fn migrate(dir: str) -> Imported needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LibraryError } {
     let lock = wait_lock(dir)?
     defer std.sys.Fs.Lock.release(move lock)
-    migrate_held(dir)?
+    let mark = "${collection_dir(dir)}/format"
+    let index = "${collection_dir(dir)}/index.tsv"
+    // An old collection with only some libraries converted anew stays unmarked,
+    // so that refresh still converts all of it.
+    let current = read_opt(index) is .None || (read_opt(mark) ?? "") == "${CONVERTER}"
+    let out = migrate_held(dir)?
+    // Without the mark the next use would convert the same archives again.
+    if current && read_opt(index) is .Some(_) {
+        put(mark, "${CONVERTER}")?
+    }
+    out
 }
 
 /// migrate, with the lock held.
