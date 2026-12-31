@@ -24,8 +24,11 @@ const CIRCLE_KEYS: [str; 18] = ["have", "why", "take_care", "module", "radius", 
 const NET_KEYS: [str; 3] = ["track", "width", "priority"]
 const CHAIN_KEYS: [str; 1] = ["net"]
 const TEXT_KEYS: [str; 7] = ["text", "x", "y", "size", "side", "r", "of"]
+const ALSO_KEYS: [str; 5] = ["text", "qty", "what_for", "for", "have"]
 const NEAR_KEYS: [str; 2] = ["pin", "max"]
 const RULE_KEYS: [str; 16] = ["why", "part", "parts", "edge", "area", "not_area", "near", "far", "max", "min", "free", "depth", "height", "order", "pitch", "hard"]
+
+const ALSO_FORM: str = "also_buy: write also_buy{\"soil sensor\", {text=\"USB charger 5 V\", qty=1, what_for=\"power\", have=true}}"
 
 /// The number of letter changes from one word to another.
 pub fn edit_distance(a: str, b: str) -> u64 {
@@ -192,6 +195,44 @@ fn call_refs(call: ScriptCall) -> Vec<str> {
         }
     }
     out
+}
+
+/// The things of also_buy{...}: texts and tables, or one table alone. "for" is
+/// a word of Lua, so a script says what_for; the board file has "for".
+fn script_also(a: std.json.Value) -> (Vec<AlsoBuy>, Vec<str>) {
+    let out = Vec.new<AlsoBuy>()
+    let faults = Vec.new<str>()
+    let given = list_of(a, "items")
+    let whole = object_at(a, "items")
+    if given.is_empty() && whole.get_view("text") is .Some(_) { given.push(whole) }
+    if given.is_empty() {
+        faults.push(ALSO_FORM.clone())
+    }
+    for one in given {
+        if one.as_str() is .Some(text) {
+            if text.trim().is_empty() { faults.push(ALSO_FORM.clone()) } else { out.push(AlsoBuy { text: text.clone() }) }
+            continue
+        }
+        let text = text_or(one, "text", "")
+        if text.trim().is_empty() {
+            faults.push(ALSO_FORM.clone())
+            continue
+        }
+        for x in odd_keys("also_buy", one, ALSO_KEYS.to_vec()) {
+            faults.push(x.clone())
+        }
+        let qty = num_or(one, "qty", 1.0)
+        if qty < 1.0 || qty > 1000000.0 || std.f64.floor(qty) != qty {
+            faults.push("also_buy '${text}': qty is a whole number, 1 or more")
+            continue
+        }
+        let .Some(have) = have_of(one) else {
+            faults.push("also_buy '${text}': have is true (the person has it) or a whole number, 0 or more (how many the person has)")
+            continue
+        }
+        out.push(AlsoBuy { text: text, qty: num_or(one, "qty", 0.0).to_u64(), what_for: text_or(one, "what_for", text_or(one, "for", "")), have: have })
+    }
+    (out, faults)
 }
 
 /// Join pins to a net as net_add does; each fault is returned.
@@ -384,6 +425,12 @@ pub fn script_write(path: str, calls: Vec<ScriptCall>) -> Vec<(u64, str)> needs 
             } else {
                 f.manual_parts.push(ManualPart { ref: ref, buy: what })
             }
+        } else if c.kind == "also_buy" {
+            let got = script_also(a)
+            found = got.1
+            for x in got.0 {
+                f.manual_buy.push(x.clone())
+            }
         } else if c.kind == "zone" {
             let name = text_or(a, "name", "")
             let of = text_or(a, "of", "")
@@ -500,7 +547,7 @@ pub fn script_keep(old_path: str, path: str) -> u64 needs { std.sys.Fs, std.sys.
             }
         }
         f.manual_pages = old.manual_pages.clone()
-        f.manual_buy = old.manual_buy.clone()
+        if f.manual_buy.is_empty() { f.manual_buy = old.manual_buy.clone() }
         f.manual_first_power = old.manual_first_power.clone()
         f.manual_program = old.manual_program.clone()
         save(path, f)?

@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Assembly manual in English and Polish.
 - Parts from the KiCad libraries, on request.
 - Window for Linux (x86_64) in the Linux archive: tried under a virtual display only.
+- Lua scripts: `also_buy{...}` adds things to the shopping list that are not on the board, as in the board JSON.
 
 ### Fixed
 

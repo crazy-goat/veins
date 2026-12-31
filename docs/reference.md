@@ -16,7 +16,7 @@ One call with `board_set` sets this: `{"parts_side": "back", "front": "H*,M*"}`.
 
 `veins help json` shows the index; `veins help json start` is the first chapter. The MCP tool `help` gives the same text with the topic `json <chapter>`. Read the chapters to write a board file. This page is the full list of commands and fields.
 
-`veins build script.lua [--out name.board.json]` makes a board file with a Lua 5.1 script. The default file is the script name with `.board.json`. `veins help lua` shows the chapters: start, functions, repeat, traps, errors.
+`veins build script.lua [--out name.board.json]` makes a board file with a Lua 5.1 script. The default file is the script name with `.board.json`. `veins help lua` shows the chapters: start, functions, repeat, traps, errors. The calls `buy` and `also_buy` and the option `have` fill the shopping list; in a script, the field `for` of `also_buy` is named `what_for`, because `for` is a word of Lua.
 
 - The script has no files, network, `os`, `io` or `require`. The limits are 10 million steps, 64 MB and 2000 board calls.
 - Each refused call and each error names the script line. Nothing is written while there is an error.
