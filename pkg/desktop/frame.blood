@@ -1,0 +1,37 @@
+namespace desktop
+
+// The title bar on Linux. GNOME draws no title bar for a Wayland window, and
+// the window library draws none: such a window cannot move or change its size.
+// GNOME gives an X11 window its normal title bar. Thus the window opens over
+// X11 there. Other desktops (KDE, Sway) draw the title bar for Wayland too.
+
+const WAYLAND: str = "WAYLAND_DISPLAY"
+
+extern service EnvSet {
+    fn set(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+}
+
+/// True when the window must use X11 to get a title bar. `session` is
+/// XDG_CURRENT_DESKTOP, for example "ubuntu:GNOME".
+pub fn wants_x11(session: str, wayland: str, x11: str) -> bool {
+    if wayland.is_empty() || x11.is_empty() {
+        return false
+    }
+    for name in session.split(":") {
+        if name == "GNOME" {
+            return true
+        }
+    }
+    false
+}
+
+/// Call this before the window opens. The library takes X11 when it finds no
+/// Wayland display.
+pub fn ask_for_title_bar() needs { EnvSet, std.sys.Env } {
+    if !std.os.linux() {
+        return
+    }
+    if wants_x11(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "", std.sys.Env.var(WAYLAND) ?? "", std.sys.Env.var("DISPLAY") ?? "") {
+        let _ = EnvSet.set(c"WAYLAND_DISPLAY", c"", 1)
+    }
+}

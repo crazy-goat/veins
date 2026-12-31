@@ -12,3 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Factory files (Gerber, drill, parts list, order text) and limits of ten PCB factories.
 - Assembly manual in English and Polish.
 - Parts from the KiCad libraries, on request.
+
+### Fixed
+
+- The window starts on Linux when you build it from the source: it no longer calls macOS functions there.
+- The window has a title bar on GNOME: you can move it, maximize it and change its size.
+- The button "Find a part" shows its pictogram on Linux.
+- `tools/linux-menu.sh` puts Veins with its icon into the menu of a Linux desktop.
