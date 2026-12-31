@@ -1,0 +1,111 @@
+namespace desktop
+
+priv fn text_viewer(name: str) -> (Viewer, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, mcp.FileError } {
+    let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/${name}-${std.sys.Process.pid()}"
+    // A number of an earlier process: its files are not of this test.
+    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/x.board.json"
+    let f = mcp.new_file("x", 40.0, 40.0)
+    f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 8.0 })
+    f.nc = ["R1.1", "R1.2"].to_vec()
+    mcp.save(path, f)?
+    let s = viewer(path)
+    look(mut s)
+    (s, dir)
+}
+
+test "a text is added, changed, moved, turned, flipped and removed in the window" {
+    provide { std.sys.Host } {
+        let (s, dir) = text_viewer("words")?
+        let path: str = s.file.clone()
+        let hash = mcp.input_hash(mcp.load(path)?)
+        // Not while the switch is off.
+        text_add(mut s)
+        assert mcp.written_texts(path).is_empty()
+        edit_switch(mut s)
+        text_add(mut s)
+        assert s.edit.word == .Some(0u64) && s.edit.words.value == "TEXT" && s.notice.is_empty()
+        ui.TextField.set(mut s.edit.words, "12 V only")
+        ui.TextField.set(mut s.edit.high, "1,5")
+        text_save(mut s)
+        let t = mcp.written_texts(path)[0].clone()
+        assert t.text == "12 V only" && t.size == 1.5 && t.x == 20.0 && t.y == 20.0
+        // The mouse takes it at a letter and drops it 4 mm lower.
+        let .Some(m) = s.good else { assert false; return }
+        let at = m.words[0].a
+        assert edit_press(mut s, at.x, at.y, 100.0, 100.0, 10.0) && s.edit.word_drag is .Some(_)
+        edit_move(mut s, at.x, at.y + 4.0, 100.0, 140.0, 10.0, false, false)
+        edit_drop(mut s)
+        assert mcp.written_texts(path)[0].y == 24.0 && mcp.written_texts(path)[0].x == 20.0
+        nudge(mut s, 0.5, 0.0, 0.0)
+        edit_turn(mut s)
+        edit_flip(mut s)
+        t = mcp.written_texts(path)[0].clone()
+        assert t.x == 20.5 && t.turn == 90.0 && t.side == "back"
+        // No part moved and the tracks stay right.
+        assert s.edit.moved.is_empty() && mcp.input_hash(mcp.load(path)?) == hash
+        let _ = text_step(mut s, .Remove)
+        assert mcp.written_texts(path).is_empty() && s.edit.word is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "undo takes back one step of a text" {
+    provide { std.sys.Host } {
+        let (s, dir) = text_viewer("words-undo")?
+        let path: str = s.file.clone()
+        // The window reads the history when it opens a board.
+        record(path, "person")
+        sync_undo(mut s, mcp.history(path))
+        edit_switch(mut s)
+        text_add(mut s)
+        edit_turn(mut s)
+        assert mcp.written_texts(path)[0].turn == 90.0
+        let cmds = ui.Cmds.new<Msg>()
+        on_msg(mut s, Msg.Undo { forward: false }, mut cmds)
+        assert mcp.written_texts(path)[0].turn == 0.0 && s.edit.word is .None
+        on_msg(mut s, Msg.Undo { forward: false }, mut cmds)
+        assert mcp.written_texts(path).is_empty()
+        on_msg(mut s, Msg.Undo { forward: true }, mut cmds)
+        assert mcp.written_texts(path).len() == 1
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "wrong words of a text stay in the field, and typed words are not lost" {
+    provide { std.sys.Host } {
+        let (s, dir) = text_viewer("words-bad")?
+        let path: str = s.file.clone()
+        edit_switch(mut s)
+        text_add(mut s)
+        for bad in [("", "2"), ("źle", "2"), ("OK", "0.5"), ("OK", "high")] {
+            ui.TextField.set(mut s.edit.words, bad.0)
+            ui.TextField.set(mut s.edit.high, bad.1)
+            text_save(mut s)
+            assert !s.notice.is_empty() && mcp.written_texts(path)[0].text == "TEXT"
+        }
+        // A press beside the text saves what was typed.
+        ui.TextField.set(mut s.edit.words, "KEPT")
+        ui.TextField.set(mut s.edit.high, "2")
+        s.edit.unsaved = true
+        assert !edit_press(mut s, 2.0, 38.0, 0.0, 0.0, 10.0)
+        assert mcp.written_texts(path)[0].text == "KEPT" && s.edit.word is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a text of a side that is not shown is not taken" {
+    provide { std.sys.Host } {
+        let (s, dir) = text_viewer("words-side")?
+        edit_switch(mut s)
+        text_add(mut s)
+        edit_flip(mut s)
+        let .Some(m) = s.good else { assert false; return }
+        let at = m.words[0].a
+        assert text_under(s, m, at.x, at.y, 10.0) == .Some(0u64)
+        s.back = false
+        assert text_under(s, m, at.x, at.y, 10.0) is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

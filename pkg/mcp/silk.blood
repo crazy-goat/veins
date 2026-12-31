@@ -1073,14 +1073,21 @@ fn nudged(t: SilkText, x: f64, y: f64, along: f64, across: f64) -> (f64, f64) {
     (t.x + (ux * c - uy * n) * (len + across), t.y + (uy * c + ux * n) * (len + across))
 }
 
+/// The comment tells the window which text the next strokes are, and its
+/// centre as the file gives it.
+fn text_mark(mut s: Silk, number: u64, x: f64, y: f64) {
+    s.body.push("G04 text ${number} ${num(if s.turn { s.width - x } else { x })} ${num(y)}*\n")
+}
+
 /// The words of one text keep one size and one circle. First the radius of
 /// all moves, then all get smaller; a word alone moves a little along the
 /// circle. Only a word that fits nowhere so is made smaller alone, or left out.
-fn group_text(mut s: Silk, t: SilkText, size: f64, least: f64, printed: Vec<(Part, Keep)>, mut none: Vec<str>) {
+fn group_text(mut s: Silk, number: u64, t: SilkText, size: f64, least: f64, printed: Vec<(Part, Keep)>, mut none: Vec<str>) {
     if !(t.r > 0.0) {
-        own_text(mut s, t, size, least, printed, mut none)
+        own_text(mut s, number, t, size, least, printed, mut none)
         return
     }
+    text_mark(mut s, number, t.x, t.y)
     let marks = marks_of(t)
     let sizes = [size, std.f64.max(size * 0.8, least), std.f64.max(size * 0.65, least)]
     let shifts: [f64; 17] = [0.0, 0.8, -0.8, 1.6, -1.6, 2.4, -2.4, 3.2, -3.2, 4.0, -4.0, 4.8, -4.8, 5.6, -5.6, 6.4, -6.4]
@@ -1135,11 +1142,12 @@ fn group_text(mut s: Silk, t: SilkText, size: f64, least: f64, printed: Vec<(Par
 /// A text of the person keeps its size. Where pads, holes or parts would cut
 /// it, it goes to the nearest free place; it gets smaller only where no
 /// place holds it, and then stays where it was asked. Both are said.
-fn own_text(mut s: Silk, t: SilkText, h: f64, least: f64, printed: Vec<(Part, Keep)>, mut none: Vec<str>) {
+fn own_text(mut s: Silk, number: u64, t: SilkText, h: f64, least: f64, printed: Vec<(Part, Keep)>, mut none: Vec<str>) {
     // The back is drawn turned over; the words name the places of the file.
     let shown = if s.turn { s.width - t.x } else { t.x }
     let asked = "x ${num(shown)}, y ${num(t.y)}"
     if mark_box(s, printed, t.text, t.x, t.y, h, t.turn) is .Some(a) {
+        text_mark(mut s, number, t.x, t.y)
         write_turned(mut s, t.text, t.x, t.y, h, t.turn)
         s.texts.push(a)
         return
@@ -1163,6 +1171,7 @@ fn own_text(mut s: Silk, t: SilkText, h: f64, least: f64, printed: Vec<(Part, Ke
     }
     if best is .Some(b) {
         if mark_box(s, printed, t.text, b.1, b.2, h, t.turn) is .Some(a) {
+            text_mark(mut s, number, b.1, b.2)
             write_turned(mut s, t.text, b.1, b.2, h, t.turn)
             s.texts.push(a)
             let at = if s.turn { s.width - b.1 } else { b.1 }
@@ -1176,7 +1185,8 @@ fn own_text(mut s: Silk, t: SilkText, h: f64, least: f64, printed: Vec<(Part, Ke
             break
         }
         if mark_box(s, printed, t.text, t.x, t.y, size, t.turn) is .Some(a) {
-            write_turned(mut s, t.text, t.x, t.y, size, t.turn)
+            text_mark(mut s, number, t.x, t.y)
+        write_turned(mut s, t.text, t.x, t.y, size, t.turn)
             s.texts.push(a)
             none.push("text ${t.text}: asked ${num(h)} mm, only ${num(std.f64.floor(size * 10.0) / 10.0)} mm fits at ${asked}; no free place for ${num(h)} mm on this side")
             return
@@ -1486,9 +1496,10 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
     let none = Vec.new<str>()
     // The marks let the picture show these strokes alone.
     s.body.push("G04 own texts*\n")
-    for t in f.silk_texts {
+    for i in 0..f.silk_texts.len() {
+        let t = f.silk_texts[i].clone()
         if (t.side == "back") != turn { continue }
-        group_text(mut s, t, std.f64.max(t.size, std.f64.max(0.8, min_height)), std.f64.max(0.8, min_height), printed, mut none)
+        group_text(mut s, i, t, std.f64.max(t.size, std.f64.max(0.8, min_height)), std.f64.max(0.8, min_height), printed, mut none)
     }
     s.body.push("G04 end of own texts*\n")
     // All outlines first: then each text goes where nothing is.

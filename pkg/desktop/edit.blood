@@ -51,6 +51,14 @@ pub struct EditState {
     /// The chosen part.
     sel: str = ""
     drag: Option<Drag> = .None
+    /// The chosen text of the person, the one in the hand, and its fields.
+    word: Option<u64> = .None
+    hover_word: Option<u64> = .None
+    word_drag: Option<WordDrag> = .None
+    words: ui.TextField = ui.TextField {}
+    high: ui.TextField = ui.TextField {}
+    /// The words or the height were changed and are not in the file yet.
+    unsaved: bool = false
     /// What to go back to and forward to, per part.
     undo: Vec<(str, EditStep)> = []
     redo: Vec<(str, EditStep)> = []
@@ -76,6 +84,7 @@ pub fn edit_shut(s: Viewer) -> str {
 
 pub fn edit_switch(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if s.edit.on {
+        text_leave(mut s)
         s.edit.on = false
         s.edit.drag = .None
         s.edit.sel = ""
@@ -169,13 +178,14 @@ fn grid(v: f64, step: f64) -> f64 {
 
 /// Take the part under the pointer; true when there is one.
 pub fn edit_press(mut s: Viewer, mx: f64, my: f64, px: f64, py: f64, scale: f64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    text_leave(mut s)
     let .Some(m) = s.good else {
         return false
     }
     let .Some(hit) = part_under(m, mx, my, scale) else {
         s.edit.sel = ""
         s.picked = ""
-        return false
+        return text_press(mut s, mx, my, px, py, scale)
     }
     s.edit.sel = hit.clone()
     s.picked = hit.clone()
@@ -210,6 +220,10 @@ pub fn edit_press(mut s: Viewer, mx: f64, my: f64, px: f64, py: f64, scale: f64)
 /// The pointer moved with the part. `scale` is points per mm: a near view
 /// takes finer steps. Shift moves a fifth as far, Alt leaves grid and guides.
 pub fn edit_move(mut s: Viewer, mx: f64, my: f64, px: f64, py: f64, scale: f64, shift: bool, alt: bool) {
+    if s.edit.word_drag is .Some(_) {
+        text_drag(mut s, mx, my, px, py, scale, shift, alt)
+        return
+    }
     let .Some(d) = s.edit.drag else {
         return
     }
@@ -247,6 +261,10 @@ pub fn edit_move(mut s: Viewer, mx: f64, my: f64, px: f64, py: f64, scale: f64, 
 
 /// The drop: write the place, or go back and say why.
 pub fn edit_drop(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.edit.word_drag is .Some(_) {
+        text_drop(mut s)
+        return
+    }
     let .Some(d) = s.edit.drag else {
         return
     }
@@ -307,6 +325,10 @@ fn after_write(mut s: Viewer, ref: str) needs { std.sys.Env, std.sys.Fs, std.sys
 
 /// F: the chosen part to the other side.
 pub fn edit_flip(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.edit.word is .Some(_) {
+        let _ = text_step(mut s, .Flip)
+        return
+    }
     let ref = s.edit.sel.clone()
     if !s.edit.on || ref.is_empty() || !edit_shut(s).is_empty() {
         return
@@ -336,11 +358,20 @@ pub fn edit_turn(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process
         s.edit.drag = .Some(n)
         return
     }
+    if s.edit.word is .Some(_) {
+        // Not while it is in the hand.
+        if s.edit.word_drag is .None { let _ = text_step(mut s, .Turn) }
+        return
+    }
     nudge(mut s, 0.0, 0.0, 90.0)
 }
 
 /// An arrow key: move or turn the chosen part.
 pub fn nudge(mut s: Viewer, dx: f64, dy: f64, turn: f64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.edit.word is .Some(_) {
+        text_by(mut s, dx, dy)
+        return
+    }
     if !s.edit.on || s.edit.sel.is_empty() || !edit_shut(s).is_empty() {
         return
     }
@@ -414,7 +445,11 @@ pub fn edit_undo(mut s: Viewer, forward: bool) needs { std.sys.Env, std.sys.Fs, 
 
 /// Escape: the part in the hand goes back; else the choice ends.
 pub fn edit_escape(mut s: Viewer) {
-    if s.edit.drag is .Some(_) {
+    if s.edit.word_drag is .Some(_) {
+        s.edit.word_drag = .None
+    } else if s.edit.word is .Some(_) {
+        text_drop_choice(mut s)
+    } else if s.edit.drag is .Some(_) {
         s.edit.drag = .None
     } else {
         s.edit.sel = ""

@@ -143,6 +143,11 @@ pub enum Msg {
     LockNet { net: str, off: bool }
     FlipPart
     PlaceAt
+    /// The texts of the person: a new one, one away, the fields.
+    TextAdd
+    TextRemove
+    TextSave
+    TextField { at: u8, change: ui.FieldChange }
     Field { at: u8, change: ui.FieldChange }
     /// A check box of Optimize: 0 vias, 1 length, 2 parts.
     OptMove { at: u64 }
@@ -1830,7 +1835,10 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         }
         Msg.Gnd { at } => choose_fill(mut s, at),
         Msg.GndBack => gnd_back(mut s),
-        Msg.Undo { forward } => step_history(mut s, forward),
+        Msg.Undo { forward } => {
+            text_drop_choice(mut s)
+            step_history(mut s, forward)
+        }
         Msg.CopyPicture => s.want_picture = true,
         Msg.ShowSelected { x, y } => show_selected(mut s, x, y),
         Msg.OptMove { at } => tick_move(mut s, at),
@@ -1882,12 +1890,13 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
                 press(mut s.camera, x, y)
             }
         }
-        Msg.EditMove { x, y, mx, my, scale, shift, alt } => if s.edit.drag is .Some(_) {
+        Msg.EditMove { x, y, mx, my, scale, shift, alt } => if s.edit.drag is .Some(_) || s.edit.word_drag is .Some(_) {
             edit_move(mut s, mx, my, x, y, scale, shift, alt)
         } else if s.camera.dragging {
             drag_to(mut s.camera, x, y)
         } else if s.good is .Some(m) {
             s.edit.hover = part_under(m, mx, my, scale) ?? ""
+            s.edit.hover_word = if s.edit.hover.is_empty() { text_under(s, m, mx, my, scale) } else { .None }
             s.camera.hand_x = x
             s.camera.hand_y = y
         },
@@ -1985,6 +1994,16 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         },
         Msg.FlipPart => edit_flip(mut s),
         Msg.PlaceAt => place_at(mut s),
+        Msg.TextAdd => text_add(mut s),
+        Msg.TextRemove => {
+            let _ = text_step(mut s, .Remove)
+        }
+        Msg.TextSave => text_save(mut s),
+        Msg.TextField { at, change } => {
+            s.edit.typing = true
+            s.edit.unsaved = true
+            let _ = if at == 0 { ui.TextField.apply_change(mut s.edit.words, change) } else { ui.TextField.apply_change(mut s.edit.high, change) }
+        },
         Msg.Field { at, change } => {
             s.edit.typing = true
             let _ = if at == 0 { ui.TextField.apply_change(mut s.edit.fx, change) } else if at == 1 { ui.TextField.apply_change(mut s.edit.fy, change) } else { ui.TextField.apply_change(mut s.edit.fr, change) }
