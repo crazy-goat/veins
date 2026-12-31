@@ -56,7 +56,7 @@ test "open copper, the other side without a via, and a ground area" {
     let b = probe_board(Vec.new<board.Route>(), Vec.new<board.Via>())
     b.fills = [board.Fill { net: "A", side: "bottom", outline: [geom.Pt { x: 5.0, y: 5.0 }, geom.Pt { x: 55.0, y: 5.0 }, geom.Pt { x: 55.0, y: 20.0 }, geom.Pt { x: 5.0, y: 20.0 }].to_vec() }].to_vec()
     let p = probe(b, 0, 1)
-    assert p.joined && p.area && p.ohms.is_none()
+    assert p.joined && p.area && milli(p) > 0.5 && milli(p) < 5.0
 }
 
 test "copper of two nets that touches is a short" {
@@ -64,4 +64,53 @@ test "copper of two nets that touches is a short" {
     assert !nets_touch(probe_board(own, Vec.new<board.Via>()), "A", "B")
     own.push(probe_track("B", "top", 0.5, 30.0, 40.0, 30.0, 10.0))
     assert nets_touch(probe_board(own, Vec.new<board.Via>()), "A", "B")
+}
+
+fn plate(side: str, x0: f64, y0: f64, x1: f64, y1: f64) -> board.Fill {
+    board.Fill { net: "A", side: side.clone(), outline: [geom.Pt { x: x0, y: y0 }, geom.Pt { x: x1, y: y0 }, geom.Pt { x: x1, y: y1 }, geom.Pt { x: x0, y: y1 }].to_vec() }
+}
+
+fn bar_pad(id: str, x: f64) -> board.Pad {
+    board.Pad { id: id.clone(), x: x, y: 20.0, w: 1.0, h: 10.0, shape: "rect", side: "top", net: "A" }
+}
+
+fn within(got: f64, want: f64, part: f64) -> bool {
+    std.f64.abs(got - want) <= want * part
+}
+
+test "a rectangle of copper: length by width, as by hand" {
+    // Bars over the full width; 40 mm of copper between them, 10 mm wide:
+    // 1.724e-5 * 40 / (10 * 0.035) ohm = 1.9703 mOhm
+    let b = board.Board { name: "p", width: 80.0, height: 60.0, nets: ["A"].to_vec(), pads: [bar_pad("J1.1", 10.0), bar_pad("J1.2", 51.0)].to_vec(), routes: Vec.new<board.Route>() }
+    b.fills = [plate("top", 9.93, 15.0, 51.07, 25.0)].to_vec()
+    let one = milli(probe(b, 0, 1))
+    assert within(one, 1.9703, 0.01)
+    // A track inside the area is the same copper: nothing changes.
+    b.routes = [probe_track("A", "top", 2.0, 10.0, 20.0, 51.0, 20.0)].to_vec()
+    assert within(milli(probe(b, 0, 1)), one, 0.01)
+    // A track beside the area, joined at the bars only: both share the current.
+    // The track: 1.724e-5 * 40 / (1 * 0.035) = 19.703, on the other side with
+    // vias of 1.626 at each end: 22.955; beside 1.9703 that is 1.8145.
+    b.routes = [probe_track("A", "bottom", 1.0, 10.5, 20.0, 50.5, 20.0)].to_vec()
+    b.vias = [board.Via { net: "A", x: 10.4, y: 20.0, d: 0.2 }, board.Via { net: "A", x: 50.6, y: 20.0, d: 0.2 }].to_vec()
+    assert within(milli(probe(b, 0, 1)), 1.8145, 0.02)
+}
+
+test "two round pads in a wide area, and a hole in the way" {
+    // Two discs of radius r at distance d in a large sheet: rho / (pi t) * acosh(d / 2r).
+    // r 0.8, d 10: 1.724e-5 / (pi * 0.035) * acosh(6.25) = 0.3950 mOhm
+    let b = board.Board { name: "p", width: 100.0, height: 100.0, nets: ["A"].to_vec(), pads: [probe_pad("J1.1", 45.0, 50.0, "A"), probe_pad("J1.2", 55.0, 50.0, "A")].to_vec(), routes: Vec.new<board.Route>() }
+    b.fills = [plate("top", 1.0, 1.0, 99.0, 99.0)].to_vec()
+    let free = milli(probe(b, 0, 1))
+    assert within(free, 0.395, 0.05)
+    b.fills[0].holes = [[geom.Pt { x: 49.0, y: 40.0 }, geom.Pt { x: 51.0, y: 40.0 }, geom.Pt { x: 51.0, y: 60.0 }, geom.Pt { x: 49.0, y: 60.0 }].to_vec()].to_vec()
+    assert milli(probe(b, 0, 1)) > free * 1.2
+}
+
+test "the grid gives thin tracks at any angle their resistance" {
+    let pads = [probe_pad("J1.1", 10.0, 10.0, "A"), probe_pad("J1.2", 50.0, 30.0, "A")]
+    let b = board.Board { name: "p", width: 80.0, height: 60.0, nets: ["A"].to_vec(), pads: pads.to_vec(), routes: [probe_track("A", "top", 0.4, 10.0, 10.0, 25.0, 25.0), probe_track("A", "top", 0.4, 25.0, 25.0, 50.0, 30.0)].to_vec() }
+    // 46.708 mm of track, less the 2 * 0.8 mm inside the pads: 1.724e-5 * 45.108 / (0.4 * 0.035)
+    let got = (area_ohms(b, "A", pads, 0, 1) ?? 0.0) * 1000.0
+    assert within(got, 55.548, 0.05)
 }

@@ -30,6 +30,69 @@ priv fn is_one(key: str, starts: [str]) -> bool {
     false
 }
 
+/// A green block with a screw head over each pin and an opening for each wire
+/// on the cable side.
+priv fn screw_terminal(t: PartType) -> Vec<parts.Solid> {
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for p in t.pads {
+        xs.push(p.x)
+        ys.push(p.y)
+    }
+    let row = t.pads.len() < 2 || std.f64.abs(xs[xs.len() - 1] - xs[0]) >= std.f64.abs(ys[ys.len() - 1] - ys[0])
+    // The wire comes where the cable is said, else to the deeper side.
+    let far: bool = if t.cable == "down" || t.cable == "right" {
+        true
+    } else if t.cable == "up" || t.cable == "left" {
+        false
+    } else if row {
+        t.y1 - ys[0] >= ys[0] - t.y0
+    } else {
+        t.x1 - xs[0] >= xs[0] - t.x0
+    }
+    let out = Vec.new<parts.Solid>()
+    out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 10.0, "#2e7d32"))
+    for i in 0..t.pads.len() {
+        let x = xs[i]
+        let y = ys[i]
+        out.push(shape_can(x, y, 2.6, 10.0, 10.3, METAL))
+        out.push(shape_box(x - 1.0, y - 0.25, x + 1.0, y + 0.25, 10.3, 10.35, BLACK))
+        if row {
+            let face = if far { t.y1 } else { t.y0 }
+            out.push(shape_box(x - 1.1, face - 0.1, x + 1.1, face + 0.1, 1.5, 4.5, BLACK))
+        } else {
+            let face = if far { t.x1 } else { t.x0 }
+            out.push(shape_box(face - 0.1, y - 1.1, face + 0.1, y + 1.1, 1.5, 4.5, BLACK))
+        }
+    }
+    out
+}
+
+/// A standing LED: a rim at the foot and a dome, as slanted rings (a "cone" has
+/// the size [diameter, height, diameter at the top]), so it shows no steps.
+priv fn domed(made: Vec<parts.Solid>) -> Vec<parts.Solid> {
+    let out = Vec.new<parts.Solid>()
+    for s in made {
+        if !(s.shape == "cylinder" && s.rotation_x == 0.0 && s.size.len() == 2 && s.size[0] >= 2.5 && s.size[1] > s.size[0] / 2.0) {
+            out.push(s.clone())
+            continue
+        }
+        let r = s.size[0] / 2.0
+        let neck = s.z + s.size[1] - r
+        out.push(shape_can(s.x, s.y, 2.0 * r + 0.7, s.z, s.z + 1.0, s.colour))
+        out.push(shape_can(s.x, s.y, 2.0 * r, s.z + 1.0, neck, s.colour))
+        for i in 0..8u64 {
+            let low = std.f64.PI * i.to_f64() / 16.0
+            let high = std.f64.PI * (i.to_f64() + 1.0) / 16.0
+            let ring = shape_can(s.x, s.y, 2.0 * r * std.f64.cos(low), neck + r * std.f64.sin(low), neck + r * std.f64.sin(high), s.colour)
+            ring.shape = "cone"
+            ring.size.push(std.f64.max(2.0 * r * std.f64.cos(high), 0.1))
+            out.push(ring)
+        }
+    }
+    out
+}
+
 /// The shapes of a family that Veins knows, or None.
 priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
     let key: str = if t.element.is_empty() { t.name.clone() } else { t.element.clone() }
@@ -108,10 +171,7 @@ priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
             }
         }
     } else if is_one(key, ["TerminalBlock"]) {
-        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 10.0, "#2e7d32"))
-        for p in t.pads {
-            out.push(shape_can(p.x, p.y, 2.5, 10.0, 10.1, METAL))
-        }
+        return .Some(screw_terminal(t))
     } else if is_one(key, ["Relay"]) {
         out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 15.5, "#2a62d6"))
     } else if is_one(key, ["Buzzer"]) {
@@ -175,6 +235,16 @@ priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
 
 /// The shapes of a part in the picture. The built-in types have their own.
 fn picture_shapes(t: PartType) -> Vec<parts.Solid> {
+    if t.model.is_empty() && t.name.starts_with("Terminal-") && !t.pads.is_empty() {
+        return screw_terminal(t)
+    }
+    if t.name.starts_with("LED") {
+        return domed(plain_shapes(t))
+    }
+    plain_shapes(t)
+}
+
+fn plain_shapes(t: PartType) -> Vec<parts.Solid> {
     // The library gives each part on two legs the model of a resistor. A diode
     // must not look like one.
     let key: str = if t.element.is_empty() { t.name.clone() } else { t.element.clone() }

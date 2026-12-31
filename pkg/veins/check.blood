@@ -309,7 +309,7 @@ fn tracks(mut r: Report, rules: str) needs { std.sys.Fs, std.sys.Process } {
             if rules.is_empty() && text(x, "level") != "error" {
                 continue
             }
-            add(mut r, line_of(r, text(x, "item")), text(x, "level"), "factory-${text(x, "rule")}", "${text(x, "item")}: ${mcp.num(mcp.num_or(x, "value", 0.0))} mm, limit ${mcp.num(mcp.num_or(x, "limit", 0.0))} mm, at x ${mcp.num(mcp.num_or(x, "x", 0.0))}, y ${mcp.num(mcp.num_or(x, "y", 0.0))}", "Change the tracks or the parts.", 3)
+            add(mut r, line_of(r, text(x, "item")), text(x, "level"), "factory-${text(x, "rule")}", "${text(x, "item")}: ${mcp.num(mcp.num_or(x, "value", 0.0))} mm, limit ${mcp.num(mcp.num_or(x, "limit", 0.0))} mm, at x ${mcp.num(mcp.num_or(x, "x", 0.0))}, y ${mcp.num(mcp.num_or(x, "y", 0.0))}", if text(x, "rule") == "min_slot_width" { "Choose another factory (--factory, export --rules) or another socket (veins parts find)." } else { "Change the tracks or the parts." }, 3)
         }
     } catch {
         std.json.Bad { .. } => add(mut r, 1, "error", "factory", "the factory findings cannot be read", "", 3),
@@ -410,15 +410,26 @@ fn names_printed(mut r: Report) needs { std.sys.Fs } {
                 front.push(line.clone())
             }
         }
-        // One line for all: each warning names its part before the colon.
+        // One line for all: each line names its part before the colon.
         let refs = Vec.new<str>()
         let other = Vec.new<str>()
         let unnamed = Vec.new<str>()
+        // What the manual gives all the same: the person loses nothing.
+        let told = Vec.new<str>()
+        let unplaced = Vec.new<str>()
         for line in front {
             let ref: str = line.split(":")[0].clone()
             if line.contains("' of pin ") {
-                if !unnamed.contains(ref) {
-                    unnamed.push(ref)
+                let parts = line.split("' of pin ")
+                let pin = "${ref} pin ${parts[parts.len() - 1].split(" ")[0]}"
+                if !unnamed.contains(pin) {
+                    unnamed.push(pin)
+                }
+            } else if ref == "GND mark" {
+                told.push(line.clone())
+            } else if line.contains(": no place for its name on the board") {
+                if !unplaced.contains(ref) {
+                    unplaced.push(ref)
                 }
             } else if ref.contains(" ") || ref == "panel" {
                 other.push(line.clone())
@@ -426,11 +437,17 @@ fn names_printed(mut r: Report) needs { std.sys.Fs } {
                 refs.push(ref)
             }
         }
-        if !refs.is_empty() {
-            other.push("the print cannot hold the names of ${std.text.join(refs, ", ")} well; the manual shows where each part goes")
+        if !unplaced.is_empty() {
+            told.push("the print cannot hold the names of ${std.text.join(unplaced, ", ")}; the manual shows where each part goes")
         }
         if !unnamed.is_empty() {
-            other.push("no room beside the pins for some pin names of ${std.text.join(unnamed, ", ")}; the Connect page of the manual gives them")
+            told.push("no room beside the pins for the names of ${std.text.join(unnamed, ", ")}; the Connect page of the manual gives them")
+        }
+        if !told.is_empty() {
+            r.hints.push((1, std.text.join(told, "; "), "printed-name"))
+        }
+        if !refs.is_empty() {
+            other.push("the print cannot hold the names of ${std.text.join(refs, ", ")} well; the manual shows where each part goes")
         }
         if !other.is_empty() {
             add(mut r, 1, "warning", "printed-name", std.text.join(other, "; "), "Give the parts more room, or accept it and use the manual.", 2)

@@ -640,8 +640,109 @@ fn count_texts(f: BoardFile, t: PartType, p: Part) -> u64 {
     n
 }
 
+/// The name of a pin of a plug that found no place beside it at first.
+struct Late {
+    part: Part
+    body: Keep
+    pin: str
+    words: Vec<str>
+}
+
+/// How much nearer to its own pad than to any other a late word stands, in mm.
+const LATE_CLEAR: f64 = 1.2
+
+/// True when the pad at `at` is clearly the nearest pad to the box `a`: else
+/// the word reads as the name of another pad.
+fn nearest_is(pads: Vec<board.Pad>, a: Keep, at: geom.Pt) -> bool {
+    let own = 1000000.0
+    let other = 1000000.0
+    for p in pads {
+        let gap = gap_of(a, Keep { x0: p.x - p.w / 2.0, y0: p.y - p.h / 2.0, x1: p.x + p.w / 2.0, y1: p.y + p.h / 2.0 })
+        if std.f64.abs(p.x - at.x) < 0.01 && std.f64.abs(p.y - at.y) < 0.01 {
+            own = std.f64.min(own, gap)
+        } else {
+            other = std.f64.min(other, gap)
+        }
+    }
+    own + LATE_CLEAR <= other
+}
+
+/// The far search for such a name, after all other print: on both sides of
+/// the row and past its ends, further out and a little along the row. The
+/// word stands nearer to its pin than to any other pad of the board and never
+/// runs beside another pin of the plug. False: there is no place.
+fn late_label(mut s: Silk, f: BoardFile, l: Late, sizes: Vec<f64>, pads: Vec<board.Pad>) -> bool {
+    let .Some(t) = type_of(l.part) else {
+        return false
+    }
+    let first = place(l.part, t.pads[0].x, t.pads[0].y)
+    let second = place(l.part, t.pads[1].x, t.pads[1].y)
+    let upright = std.f64.abs(second.x - first.x) > std.f64.abs(second.y - first.y)
+    let at = geom.Pt { x: 0.0, y: 0.0 }
+    let others = Vec.new<geom.Pt>()
+    for q in t.pads {
+        if q.pin == l.pin {
+            at = place(l.part, q.x, q.y)
+        } else {
+            others.push(place(l.part, q.x, q.y))
+        }
+    }
+    let body = l.body
+    for text in l.words {
+        // (cost, centre, turned, size)
+        let best: Option<(f64, f64, f64, bool, f64)> = .None
+        for h in sizes {
+            for turn in [upright, !upright] {
+                let long = text.len().to_f64() * h * 0.75 - h * 0.25
+                let bw = if turn { h } else { long }
+                let bh = if turn { long } else { h }
+                let gap = s.line + 0.15
+                for i in 0..6u64 {
+                    let out = gap + i.to_f64() * 0.4
+                    for j in 0..17u64 {
+                        let slide = (j.to_f64() - 8.0) * 0.4
+                        let places: [(f64, f64); 4] = if upright {
+                            [(at.x + slide, body.y0 - bh / 2.0 - out), (at.x + slide, body.y1 + bh / 2.0 + out), (body.x0 - bw / 2.0 - out, at.y + slide), (body.x1 + bw / 2.0 + out, at.y + slide)]
+                        } else {
+                            [(body.x0 - bw / 2.0 - out, at.y + slide), (body.x1 + bw / 2.0 + out, at.y + slide), (at.x + slide, body.y0 - bh / 2.0 - out), (at.x + slide, body.y1 + bh / 2.0 + out)]
+                        }
+                        let cost = out + std.f64.abs(slide) + if turn == upright { 0.0 } else { 0.5 }
+                        for c in places {
+                            if best is .Some(b) && b.0 <= cost {
+                                continue
+                            }
+                            let a = Keep { x0: c.0 - bw / 2.0 - s.line, y0: c.1 - bh / 2.0 - s.line, x1: c.0 + bw / 2.0 + s.line, y1: c.1 + bh / 2.0 + s.line }
+                            let free = true
+                            for o in others {
+                                let along = if upright { o.x > a.x0 && o.x < a.x1 } else { o.y > a.y0 && o.y < a.y1 }
+                                let mid = geom.Pt { x: c.0, y: c.1 }
+                                free = free && !along && geom.dist(mid, at) < geom.dist(mid, o)
+                            }
+                            if free && name_free(s, a, l.part.ref) && nearest_is(pads, a, at) {
+                                best = .Some((cost, c.0, c.1, turn, h))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if best is .Some(b) {
+            let long = text.len().to_f64() * b.4 * 0.75 - b.4 * 0.25
+            let bw = if b.3 { b.4 } else { long }
+            let bh = if b.3 { long } else { b.4 }
+            let a = Keep { x0: b.1 - bw / 2.0 - s.line, y0: b.2 - bh / 2.0 - s.line, x1: b.1 + bw / 2.0 + s.line, y1: b.2 + bh / 2.0 + s.line }
+            s.texts.push(a)
+            s.names.push((l.part.ref.clone(), a))
+            let ground = says_ground(text) && is_ground(net_of(f, "${l.part.ref}.${l.pin}"))
+            write_word(mut s, text.clone(), b.1, b.2, b.4, b.3, ground)
+            return true
+        }
+    }
+    false
+}
+
 /// The net name, or the pin name, beside each pin of a connector.
-fn pin_labels(mut s: Silk, f: BoardFile, p: Part, body: Keep, sizes: Vec<f64>, mut none: Vec<str>) {
+fn pin_labels(mut s: Silk, f: BoardFile, p: Part, body: Keep, sizes: Vec<f64>, mut none: Vec<str>, mut late: Vec<Late>) {
     let .Some(t) = type_of(p) else {
         return
     }
@@ -685,6 +786,7 @@ fn pin_labels(mut s: Silk, f: BoardFile, p: Part, body: Keep, sizes: Vec<f64>, m
         // A supply pair gets + or - before the name, when there is room.
         let sign = supply_sign(f, p, t, pad.pin)
         let words = if sign.is_empty() || says_pole(text) { [text.clone()].to_vec() } else { ["${sign} ${text}", text.clone()].to_vec() }
+        let kept = words.clone()
         for text in words {
         // Across the row first; along it when that does not fit.
         for turn in [upright, !upright] {
@@ -725,7 +827,7 @@ fn pin_labels(mut s: Silk, f: BoardFile, p: Part, body: Keep, sizes: Vec<f64>, m
         }
         }
         if !done {
-            none.push("${p.ref}: no place for the name '${text}' of pin ${pad.pin}")
+            late.push(Late { part: p.clone(), body: body, pin: pad.pin.clone(), words: kept })
         }
     }
 }
@@ -1018,6 +1120,7 @@ fn ground_marks(mut s: Silk, f: BoardFile, pads: Vec<board.Pad>, printed: Vec<(P
                         }
                         ground_symbol(mut s, mx, my, d)
                         s.texts.push(a)
+                        s.worded.push(g.2.clone())
                         done = true
                     }
                 }
@@ -1229,9 +1332,10 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
     // Pin names first, then the connectors, then all other parts. A text is
     // made smaller, down to the factory limit, before it is cut.
     let sizes = [h, std.f64.max(0.8, min_height)].to_vec()
+    let late = Vec.new<Late>()
     for x in printed {
         if connector_kind(x.0.kind) {
-            pin_labels(mut s, f, x.0, x.1, sizes, mut none)
+            pin_labels(mut s, f, x.0, x.1, sizes, mut none, mut late)
         }
     }
     for first in [true, false] {
@@ -1269,14 +1373,24 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
             }
         }
     }
+    let flat = b.pads.clone()
+    for p in b.nonet_pads.clone() {
+        flat.push(p.clone())
+    }
     if !f.no_gnd_marks {
-        let flat = b.pads.clone()
-        for p in b.nonet_pads.clone() {
-            flat.push(p.clone())
-        }
-        ground_marks(mut s, f, flat, printed, mut none)
+        ground_marks(mut s, f, flat.clone(), printed, mut none)
     }
     big_signs(mut s)
+    // Last, so that no other print moves for these words.
+    for l in late {
+        // A ground symbol at the pin says its name already.
+        if s.worded.contains("${l.part.ref}.${l.pin}") {
+            continue
+        }
+        if !late_label(mut s, f, l, sizes, flat) {
+            none.push("${l.part.ref}: no place for the name '${l.words[l.words.len() - 1]}' of pin ${l.pin}")
+        }
+    }
     // The last look: a name in the outline of another part is a wrong print.
     for n in s.names {
         for b in s.bodies {

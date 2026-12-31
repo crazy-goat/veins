@@ -322,45 +322,18 @@ pub fn start_fetch(mut l: Libs) needs { std.sys.Fs, std.sys.Process } {
     }
     let _ = try std.sys.Fs.remove("${l.dir}/.window-fetch")
     let _ = try std.sys.Fs.remove("${l.dir}/.window-cancel")
-    l.pid = spawn_fetch(l.dir, std.text.join(names, ","))
+    l.pid = start_self([FETCH_ARG, l.dir.clone(), std.text.join(names, ",")].to_vec().view_of())
     l.failed = l.pid == 0
     l.said = if l.pid == 0 { "cannot start the fetch" } else { "fetching" }
-}
-
-priv fn spawn_fetch(dir: str, names: str) -> u64 needs { std.sys.Process } {
-    try {
-        let cmd = std.sys.command(std.sys.Process.self_path()?)
-        std.sys.arg(mut cmd, FETCH_ARG)
-        std.sys.arg(mut cmd, dir)
-        std.sys.arg(mut cmd, names)
-        let options = std.sys.SpawnOptions {
-            stdin: std.sys.StdinMode.Null,
-            stdout: std.sys.Stream.Null,
-            stderr: std.sys.Stream.Null,
-            own_group: true,
-            reset_sigpipe: true,
-            detached: true,
-        }
-        let child = std.sys.spawn_io(cmd, options)?
-        match move std.sys.IoChild.detach(move child) {
-            .Ok(pid) => pid.to_u64(),
-            .Err(std.sys.IoDetachError { child: left, .. }) => {
-                std.sys.IoChild.abort(move left)
-                0
-            }
-        }
-    } catch {
-        std.sys.IoError { .. } => 0,
-    }
 }
 
 /// Take the state that the second process wrote.
 priv fn follow_fetch(mut l: Libs) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     // Ask for the process first: it writes the result before it ends.
-    let alive = try std.sys.Process.kill(l.pid, 0)
+    let lives = alive(l.pid)
     let text = text_of_file("${l.dir}/.window-fetch") ?? ""
     let over = text.starts_with("done") || text.starts_with("error")
-    if !over && alive.is_ok() {
+    if !over && lives {
         if !text.is_empty() {
             l.said = text
         }

@@ -1,0 +1,56 @@
+namespace mcp
+
+fn words_have(said: str, any: [str]) -> bool {
+    for w in any {
+        if said.contains(w) { return true }
+    }
+    false
+}
+
+test "each ready block has a text for the person that names its lights and controls" {
+    let bad = Vec.new<str>()
+    for row in BLOCK_WORDS {
+        let name: str = row.0.clone()
+        let said: str = row.1.clone()
+        let low = said.lower()
+        let help = howto("json circuits ${name}") ?? ""
+        if !help.contains("\n}\n") || !help.ends_with(said) { bad.push("${name}: the text is not the end of the help") }
+        if !(howto("lua circuits ${name}") ?? "").ends_with(said) { bad.push("${name}: the text is not in the Lua help") }
+        for text in [said.clone(), "${row.2}"] {
+            if text.split(". ").len() > 4 || !text.ends_with(".") { bad.push("${name}: more than four sentences, or no end") }
+        }
+        for p in block_parts(name) {
+            let what: str = p.1.clone()
+            if what.starts_with("LED-") {
+                for colour in ["red", "green", "yellow", "blue", "white"] {
+                    if what.contains(colour) && !low.contains(colour) { bad.push("${name}: ${p.0}: no word about ${colour}") }
+                }
+            }
+            if what.starts_with("Button") && !words_have(low, ["button"]) { bad.push("${name}: ${p.0}: no button") }
+            if p.0.starts_with("SW") && !words_have(low, ["switch", "button"]) { bad.push("${name}: ${p.0}: no switch") }
+            if what.contains("otentiometer") && !words_have(low, ["knob", "screw"]) { bad.push("${name}: ${p.0}: no knob") }
+            // No name of a part or a pin: the person does not know them.
+            for word in said.replace(".", " ").replace(",", " ").replace(":", " ").split(" ") {
+                if word == p.0 { bad.push("${name}: names the part ${p.0}") }
+            }
+        }
+    }
+    for name in BLOCK_NAMES {
+        if block_words("${name}").is_empty() { bad.push("${name}: no text") }
+    }
+    for x in ["quiz", "plant-watch", "greenhouse"] {
+        if block_words(x).is_empty() { bad.push("${x}: no text") }
+    }
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "the manual shows the ready text in both languages, and the words of the person as they are" {
+    let f = new_file("t", 40.0, 30.0)
+    f.manual_first_power = "Connect 5 V. ${block_words("ring")}\nMy own line."
+    let none = Vec.new<Item>()
+    let en = after_pages(f, "en", none)
+    let pl = after_pages(f, "pl", none)
+    assert en.contains("Press the door button") && en.contains("My own line.")
+    assert pl.contains("Po naciśnięciu przycisku przy drzwiach") && !pl.contains("Press the door button")
+    assert pl.contains("Connect 5 V.") && pl.contains("My own line.")
+}

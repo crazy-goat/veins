@@ -38,8 +38,10 @@ namespace verify
     board_max_short: f64
     board_max_recommended_long: f64
     board_max_recommended_short: f64
-    /// The narrowest slot that the factory mills. None: not given.
+    /// The narrowest slot that the factory makes. None: not given.
     min_slot_width: Option<Limit> = .None
+    /// The same for a slot or cutout without copper. None: min_slot_width.
+    min_npth_slot_width: Option<Limit> = .None
 }
 
 @derive(std.Json) pub struct Finding {
@@ -465,13 +467,15 @@ pub fn factory_check(b: board.Board, f: FactoryRules) -> FactoryReport {
     }
 
     // Drill sizes.
+    let npth_slot = if f.min_npth_slot_width is .Some(_) { f.min_npth_slot_width } else { f.min_slot_width }
     for d in drills {
         let at = geom.Pt { x: d.x, y: d.y }
         let lim = if d.kind == 0 { f.via_drill } else if d.kind == 1 { f.pad_drill } else { f.npth_drill }
         // A slot is made by its width. The own slot limit of the factory, if it gives one.
         if d.d > d.width {
-            let rule = if f.min_slot_width is .Some(_) { "min_slot_width" } else { "min_drill" }
-            judge(mut out, rule, d.width, 0.0, f.min_slot_width ?? lim, at, d.name)
+            let slot = if d.kind == 2 { npth_slot } else { f.min_slot_width }
+            let rule = if slot is .Some(_) { "min_slot_width" } else { "min_drill" }
+            judge(mut out, rule, d.width, 0.0, slot ?? lim, at, d.name)
         } else {
             judge(mut out, "min_drill", d.d, 0.0, lim, at, d.name)
         }
@@ -525,7 +529,7 @@ pub fn factory_check(b: board.Board, f: FactoryRules) -> FactoryReport {
     }
 
     // A cutout is milled: it must be as wide as the tool.
-    if f.min_slot_width is .Some(lim) {
+    if npth_slot is .Some(lim) {
         for i in 1..b.edges.len() {
             judge(mut out, "min_slot_width", std.f64.min(narrowest(b.edges[i].view_of()), narrowest_across(b.edges[i].view_of())), 0.001, lim, b.edges[i][0], "cutout ${i}")
         }
