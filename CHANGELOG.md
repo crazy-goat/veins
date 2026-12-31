@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - The printed name of a part: `printed_name` sets its place beside the part, its turn and its side of the board, or switches it off. In the board JSON, in Lua and in `part_set`.
 - Window: "Finish and optimize" is a step of its own after "Tracks". It holds the four steps that make quick tracks better, and the yellow button with the same name runs them. The longer search is now "Optimize more".
 - Printed letters are smooth, and small letters exist: "red" is no longer printed as "RED". The window draws them with round ends, as the factory does, so the corners have no gaps.
+- The height of the printed part names: `name_size` for the board, and `size` in `printed_name` for one part. A set height is never made smaller; a name that does not fit is an error.
 
 ### Fixed
 
