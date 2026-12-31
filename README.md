@@ -283,7 +283,7 @@ Exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file.
 |---|---|
 | The checks do not find a voltage regulator with IN and OUT swapped. | Compare the regulator pins with its data sheet. |
 | A board with no findings can still be wrong. The checks know a list of parts only. | Read the data sheets. Ask a person who knows electronics. |
-| A very full board can end with an open connection. The program names it. | Move a part, or make the board larger. Then route again. You can also use `veins try` or **Optimize**. |
+| A very full board can end with an open connection. The program names it. | Move a part, or make the board larger. Then route again. You can also use `veins try` or **Optimize more**. |
 | Narrow pads (fine pitch chips) are hard. A track can stay missing or break a rule. | Run `veins check`. Select a part with legs if you can. |
 | Some parts have no height. This changes only the 3D picture. | Read the height in the data sheet before you select a case. |
 | USB-C is always a flat part (SMD). | Solder it with care, or ask the factory to solder it. |
