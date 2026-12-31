@@ -1,0 +1,67 @@
+namespace verify
+
+fn probe_pad(id: str, x: f64, y: f64, net: str) -> board.Pad {
+    board.Pad { id: id.clone(), x: x, y: y, w: 1.6, h: 1.6, shape: "round", side: "through", net: net.clone(), hole: 0.8 }
+}
+
+fn probe_track(net: str, layer: str, width: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> board.Route {
+    board.Route { net: net.clone(), width: width, layer: layer.clone(), pieces: [board.Piece { kind: "line", x0: x0, y0: y0, x1: x1, y1: y1 }].to_vec() }
+}
+
+fn probe_board(routes: Vec<board.Route>, vias: Vec<board.Via>) -> board.Board {
+    board.Board { name: "p", width: 80.0, height: 60.0, nets: ["A", "B"].to_vec(), pads: [probe_pad("J1.1", 10.0, 10.0, "A"), probe_pad("J1.2", 50.0, 10.0, "A"), probe_pad("J2.1", 10.0, 40.0, "B"), probe_pad("J2.2", 50.0, 40.0, "B")].to_vec(), routes: routes.clone(), vias: vias.clone() }
+}
+
+fn milli(p: Probe) -> f64 {
+    (p.ohms ?? -1.0) * 1000.0
+}
+
+fn close_to(got: f64, want: f64) -> bool {
+    std.f64.abs(got - want) <= want * 0.001
+}
+
+test "one straight track: resistance as by hand" {
+    // 1.724e-5 * 40 / (0.5 * 0.035) ohm
+    let p = probe(probe_board([probe_track("A", "top", 0.5, 10.0, 10.0, 50.0, 10.0)].to_vec(), Vec.new<board.Via>()), 0, 1)
+    assert p.joined && !p.area && close_to(milli(p), 39.406)
+}
+
+test "a track with two vias: the walls of the vias count" {
+    // Tracks 39.406; one wall 1.724e-5 * 1.6 / (pi * 0.3 * 0.018) = 1.626
+    let routes = [probe_track("A", "top", 0.5, 10.0, 10.0, 20.0, 10.0), probe_track("A", "bottom", 0.5, 20.0, 10.0, 40.0, 10.0), probe_track("A", "top", 0.5, 40.0, 10.0, 50.0, 10.0)].to_vec()
+    let vias = [board.Via { net: "A", x: 20.0, y: 10.0 }, board.Via { net: "A", x: 40.0, y: 10.0 }].to_vec()
+    let p = probe(probe_board(routes, vias), 0, 1)
+    assert close_to(milli(p), 39.406 + 2.0 * 1.626)
+    let .Some(w) = p.worst else { assert false; return }
+    assert w.layer == "bottom" && close_to(w.ohms * 1000.0, 19.703)
+}
+
+test "two ways side by side, a T and a dead end" {
+    // Two equal ways of 40 + 2 * 5 mm share the current: half of 50 mm.
+    let up = probe_track("A", "top", 0.5, 10.0, 10.0, 50.0, 10.0)
+    up.pieces = [board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 10.0, y1: 5.0 }, board.Piece { kind: "line", x0: 10.0, y0: 5.0, x1: 50.0, y1: 5.0 }, board.Piece { kind: "line", x0: 50.0, y0: 5.0, x1: 50.0, y1: 10.0 }].to_vec()
+    let down = probe_track("A", "bottom", 0.5, 10.0, 10.0, 50.0, 10.0)
+    down.pieces = [board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 10.0, y1: 15.0 }, board.Piece { kind: "line", x0: 10.0, y0: 15.0, x1: 50.0, y1: 15.0 }, board.Piece { kind: "line", x0: 50.0, y0: 15.0, x1: 50.0, y1: 10.0 }].to_vec()
+    assert close_to(milli(probe(probe_board([up, down].to_vec(), Vec.new<board.Via>()), 0, 1)), 24.629)
+    // The second track ends in the middle of the first one; the third leads nowhere.
+    let tee = [probe_track("A", "top", 0.5, 10.0, 10.0, 60.0, 10.0), probe_track("A", "top", 0.5, 30.0, 10.0, 30.0, 25.0)].to_vec()
+    assert close_to(milli(probe(probe_board(tee, Vec.new<board.Via>()), 0, 1)), 39.406)
+}
+
+test "open copper, the other side without a via, and a ground area" {
+    let gap = [probe_track("A", "top", 0.5, 10.0, 10.0, 28.0, 10.0), probe_track("A", "top", 0.5, 32.0, 10.0, 50.0, 10.0)].to_vec()
+    assert !probe(probe_board(gap, Vec.new<board.Via>()), 0, 1).joined
+    let sides = [probe_track("A", "top", 0.5, 10.0, 10.0, 30.0, 10.0), probe_track("A", "bottom", 0.5, 30.0, 10.0, 50.0, 10.0)].to_vec()
+    assert !probe(probe_board(sides, Vec.new<board.Via>()), 0, 1).joined
+    let b = probe_board(Vec.new<board.Route>(), Vec.new<board.Via>())
+    b.fills = [board.Fill { net: "A", side: "bottom", outline: [geom.Pt { x: 5.0, y: 5.0 }, geom.Pt { x: 55.0, y: 5.0 }, geom.Pt { x: 55.0, y: 20.0 }, geom.Pt { x: 5.0, y: 20.0 }].to_vec() }].to_vec()
+    let p = probe(b, 0, 1)
+    assert p.joined && p.area && p.ohms.is_none()
+}
+
+test "copper of two nets that touches is a short" {
+    let own = [probe_track("A", "top", 0.5, 10.0, 10.0, 50.0, 10.0), probe_track("B", "top", 0.5, 10.0, 40.0, 50.0, 40.0)].to_vec()
+    assert !nets_touch(probe_board(own, Vec.new<board.Via>()), "A", "B")
+    own.push(probe_track("B", "top", 0.5, 30.0, 40.0, 30.0, 10.0))
+    assert nets_touch(probe_board(own, Vec.new<board.Via>()), "A", "B")
+}

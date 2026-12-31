@@ -1,0 +1,127 @@
+namespace mcp
+
+// Two probes on the copper of the board, as with a multimeter: connected or
+// not, the resistance of the tracks and vias, and the voltage that they lose.
+
+/// One end of a measurement: a pad of the board, or a whole net.
+struct ProbeEnd {
+    /// The place in the pads of the board; empty for a net.
+    pad: Option<u64>
+    net: str
+    /// The name as it is said back: J2.1.
+    name: str
+}
+
+/// "U1.7", "U1.VCC" or "net GND". An Err is the reason.
+fn probe_end(f: BoardFile, b: board.Board, word: str) -> Result<ProbeEnd, str> {
+    if word.starts_with("net ") {
+        let net: str = word[4..word.len()].trim().clone()
+        for n in f.nets {
+            if n.name == net { return .Ok(ProbeEnd { pad: .None, net: net, name: word.clone() }) }
+        }
+        return .Err("there is no net ${net}")
+    }
+    let id: str = word.split("#")[0].clone()
+    let pin = numbered(f, id)[0].clone()
+    if !pin_exists(f, pin) { return .Err(missing_pin(f, id)) }
+    let want: str = if word.contains("#") { "${pin}#${word.split("#")[1]}" } else { pin.clone() }
+    for i in 0..b.pads.len() {
+        if b.pads[i].id == want { return .Ok(ProbeEnd { pad: .Some(i), net: b.pads[i].net.clone(), name: want }) }
+    }
+    .Ok(ProbeEnd { pad: .None, net: net_of(f, pin), name: want })
+}
+
+/// A number with two digits after the point.
+fn two(v: f64) -> str {
+    num(std.f64.round(v * 100.0) / 100.0)
+}
+
+fn probe_answer(result: str, text: str, more: str) -> str {
+    "{\"result\": ${std.json.encode(result)}${more}, \"text\": ${std.json.encode(text)}}"
+}
+
+fn cannot(pair: str, why: str) -> str {
+    probe_answer("not_calculated", "${pair}  NOT CALCULATED: ${why}", "")
+}
+
+/// The answer as JSON. Its field "text" is the answer in words.
+fn probe_said(f: BoardFile, path: str, from: str, to: str, amps: f64) -> str needs { std.sys.Fs } {
+    let pair = "${from} -> ${to}"
+    let base = run_base(path)
+    if run_active(base) { return cannot(pair, "a run draws the tracks now. Wait for its end: route_status") }
+    let .Some(r) = read_routed("${base}.routed.json") else { return cannot(pair, "there are no tracks yet. First: board_route") }
+    if r.1 != input_hash(f) { return cannot(pair, "the tracks are old, the board changed after them. First: board_route") }
+    let b = with_copper(f, r.0)
+    let a = match probe_end(f, b, from) {
+        .Ok(x) => x,
+        .Err(why) => return cannot(pair, why),
+    }
+    let z = match probe_end(f, b, to) {
+        .Ok(x) => x,
+        .Err(why) => return cannot(pair, why),
+    }
+    let head = "${a.name} -> ${z.name}"
+    if a.net.is_empty() || z.net.is_empty() {
+        let free: str = if a.net.is_empty() { a.name.clone() } else { z.name.clone() }
+        return probe_answer("not_connected", "${head}  NOT CONNECTED (${free} is in no net)", "")
+    }
+    if a.net != z.net {
+        if verify.nets_touch(b, a.net, z.net) {
+            return probe_answer("short", "${head}  SHORT: copper of the nets ${a.net} and ${z.net} touches\nsee: board_check", "")
+        }
+        return probe_answer("not_connected", "${head}  NOT CONNECTED (nets ${a.net} and ${z.net} are different)\nthis is about copper only; the parts between them are not looked at", "")
+    }
+    let .Some(i) = a.pad else { return cannot(pair, "net ${a.net} is not one point. Name two pins") }
+    let .Some(k) = z.pad else { return cannot(pair, "net ${z.net} is not one point. Name two pins") }
+    if i == k { return cannot(pair, "both probes are on the same pad") }
+    let p = verify.probe(b, i, k)
+    let net = ", \"net\": ${std.json.encode(a.net)}"
+    if !p.joined {
+        return probe_answer("open", "${head}  net ${a.net}  OPEN: no copper path\ndo: board_route", net)
+    }
+    let .Some(ohms) = p.ohms else {
+        return probe_answer("connected", "${head}  net ${a.net}  connected\nresistance  NOT CALCULATED: the only way goes through the ground area", net)
+    }
+    let milli = ohms * 1000.0
+    let text = "${head}  net ${a.net}  connected\nresistance  ${two(milli)} mOhm (tracks and vias only, copper 35 um assumed; a multimeter shows about 0)"
+    let more = "${net}, \"milliohm\": ${two(milli)}"
+    if amps > 0.0 {
+        text.push("\ndrop        ${two(milli * amps)} mV at ${num(amps)} A")
+        more.push(", \"amps\": ${num(amps)}, \"drop_mv\": ${two(milli * amps)}")
+    }
+    if p.worst is .Some(w) {
+        let side = if w.layer == "bottom" { "back" } else { "front" }
+        text.push("\nmost of it  ${two(w.ohms * 1000.0)} mOhm in ${if w.width == 0.0 { "the via at (${tenth(w.x0)}, ${tenth(w.y0)})" } else { "the track from (${tenth(w.x0)}, ${tenth(w.y0)}) to (${tenth(w.x1)}, ${tenth(w.y1)}), width ${num(w.width)} mm, ${side}" }}")
+        more.push(", \"most\": {\"milliohm\": ${two(w.ohms * 1000.0)}, \"from\": [${tenth(w.x0)}, ${tenth(w.y0)}], \"to\": [${tenth(w.x1)}, ${tenth(w.y1)}], \"width\": ${num(w.width)}, \"kind\": \"${if w.width == 0.0 { "via" } else { "track" }}\"}")
+    }
+    // The factory files get the GND fill later (board_export).
+    if p.area || a.net == "GND" {
+        text.push("\nupper limit: the ground area is not counted, it makes the value lower")
+        more.push(", \"upper_limit\": true")
+    }
+    probe_answer("connected", text, more)
+}
+
+/// The tool board_probe: text, or JSON with format "json".
+pub fn board_probe(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let from: str = (arg_text(args, "from") ?? "").trim().clone()
+    let to: str = (arg_text(args, "to") ?? "").trim().clone()
+    if from.is_empty() || to.is_empty() {
+        return tool_error("give from and to: two pins, for example J1.1 and U1.VCC, or \"net GND\" and \"net V5\"")
+    }
+    let amps = num_or(args, "amps", 0.0)
+    if amps < 0.0 || amps > 1000.0 {
+        return tool_error("amps is the current in A, above 0")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let said = probe_said(f, path, from, to, amps)
+    ToolOut { text: if text_or(args, "format", "") == "json" { said } else { text_or(json_value(said), "text", "") }, is_error: false, image: "" }
+}
