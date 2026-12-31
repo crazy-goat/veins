@@ -1,0 +1,258 @@
+namespace mcp
+
+// The current, power, package and part number of a need must agree with the
+// part. What does not agree comes last, without a value, and says what differs.
+
+/// "3A", "500mA", "1/4W", "2 W": the number in amps or watts.
+fn rated(word: str, unit: str) -> Option<f64> {
+    let w = lower(word)
+    let scale: f64 = 1.0
+    if !w.ends_with(unit) || w.len() <= unit.len() {
+        return .None
+    }
+    let head: str = w[0..w.len() - unit.len()].clone()
+    if head.ends_with("m") {
+        scale = 0.001
+        head = head[0..head.len() - 1].clone()
+    }
+    let halves = head.split("/")
+    if halves.len() == 2 {
+        let a = std.num.parse_f64(halves[0]) ?? -1.0
+        let b = std.num.parse_f64(halves[1]) ?? 0.0
+        return if a > 0.0 && b > 0.0 { .Some(a / b * scale) } else { .None }
+    }
+    let n = std.num.parse_f64(head) ?? -1.0
+    if n > 0.0 { .Some(n * scale) } else { .None }
+}
+
+/// The first current or power that a text names.
+fn first_rating(text: str, unit: str) -> Option<f64> {
+    let joined = text.clone()
+    for c in [",", ";", "(", ")"] {
+        joined = std.text.replace(joined, c, " ")
+    }
+    let words = joined.split(" ")
+    for i in 0..words.len() {
+        if rated(words[i], unit) is .Some(v) {
+            return .Some(v)
+        }
+        // "3 A": the unit stands alone.
+        if i > 0 && lower(words[i]) == unit && rated("${words[i - 1]}${unit}", unit) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+const PACKAGES: [str; 9] = ["do-201", "do-41", "do-35", "to-220", "to-92", "to-126", "to-247", "to-39", "dip-"]
+
+/// The description of a library part; "" for a built-in one.
+fn described(from: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !from.contains(":") {
+        return ""
+    }
+    match element_of(from) {
+        .Some(c) => c.description.clone(),
+        .None => "",
+    }
+}
+
+/// Amps that the part takes; .None: not known.
+fn part_amps(from: str, about: str) -> Option<f64> {
+    for (word, amps) in [("D-7.62", 1.0f64), ("Relay-SRD", 10.0f64), ("Terminal-3.5", 8.0f64), ("lib:BC547", 0.1f64), ("lib:BC557", 0.1f64), ("lib:2N3904", 0.2f64), ("lib:2N3906", 0.2f64), ("lib:1N5817", 1.0f64), ("lib:1N5819", 1.0f64), ("0ZRE0055", 0.55f64), ("MF-RG300", 3.0f64), ("bornier-2", 16.0f64)] {
+        if from.contains(word) {
+            return .Some(amps)
+        }
+    }
+    first_rating(about, "a")
+}
+
+/// Watts that the part takes; .None: not known.
+fn part_watts(from: str, about: str) -> Option<f64> {
+    for (word, watts) in [("R-7.62", 0.25f64), ("R-0805", 0.125f64), ("DIN0309", 0.5f64), ("DIN0411", 1.0f64), ("DIN0414", 2.0f64), ("R_Axial_Power_L25", 5.0f64), ("lib:1N47", 1.3f64)] {
+        if from.contains(word) {
+            return .Some(watts)
+        }
+    }
+    first_rating(about, "w")
+}
+
+/// The package that the need names, "do-201" for "DO-201AD"; "": none.
+fn asked_package(need: str) -> str {
+    for word in lower(need).split(" ") {
+        for p in PACKAGES {
+            let plain = std.text.replace(p, "-", "")
+            if word.starts_with(p) || word.starts_with(plain) && word.len() > plain.len() {
+                return if p == "dip-" { "dip-${std.text.replace(word, "-", "")[3..std.text.replace(word, "-", "").len()]}" } else { p.clone() }
+            }
+        }
+    }
+    ""
+}
+
+/// Plain words for what differs between the need and the part; "": nothing.
+fn differs(need: str, h: FindHit) -> str needs { std.sys.Fs, std.sys.Env } {
+    let low = lower(need)
+    let about = described(h.from)
+    let out = Vec.new<str>()
+    if first_rating(low, "a") is .Some(asked) && part_amps(h.from, about) is .Some(has) {
+        // A fuse must blow at the asked current, not later.
+        if has < asked * 0.999 || low.contains("fuse") && has > asked * 1.001 {
+            out.push("you asked ${num(asked)} A, this part is for ${num(has)} A")
+        }
+    }
+    if first_rating(low, "w") is .Some(asked) && part_watts(h.from, about) is .Some(has) && has < asked * 0.999 {
+        out.push("you asked ${num(asked)} W, this part takes ${num(has)} W")
+    }
+    let package = asked_package(low)
+    if package.starts_with("dip-") {
+        if package != "dip-${h.count}" {
+            out.push("you asked ${package.upper()}, this part has ${h.count} pins")
+        }
+    } else if !package.is_empty() {
+        let named = lower(if h.from == "D-7.62" { "DO-41 DO-35" } else { "${h.from} ${about}" })
+        let known = false
+        for p in PACKAGES {
+            known = known || named.contains(p) || named.contains(std.text.replace(p, "-", ""))
+        }
+        if known && !named.contains(package) && !named.contains(std.text.replace(package, "-", "")) {
+            out.push("you asked ${package.upper()}, this part has another package")
+        }
+    }
+    if low.contains("5.08") && h.from.starts_with("Terminal-3.5") {
+        out.push("you asked 5.08 mm between the pins, this terminal has 3.5 mm")
+    }
+    // A big electrolytic capacitor of a named voltage is wider than 6.3 mm.
+    if h.from == "CP-6.3" || h.from == "C-5.0" && !low.contains("ceramic") {
+        if first_rating(low, "v") is .Some(_) && (microfarads(h.value) ?? 0.0) >= 470.0 {
+            out.push("a part of ${h.value} at this voltage is 10 mm wide or more")
+        }
+    }
+    std.text.join(out, "; ")
+}
+
+/// Other parts to try when no offered part agrees: (from, value, why).
+fn others(need: str) -> Vec<(str, str, str)> {
+    let low = " ${lower(need)} "
+    let out = Vec.new<(str, str, str)>()
+    let amps = first_rating(low, "a") ?? 0.0
+    let watts = first_rating(low, "w") ?? 0.0
+    let package = asked_package(low)
+    if low.contains("resistor") {
+        let value = value_in(need, "R-7.62")
+        for (most, name) in [(0.5f64, "R_Axial_DIN0309_L9.0mm_D3.2mm_P12.70mm_Horizontal"), (1.0f64, "R_Axial_DIN0411_L9.9mm_D3.6mm_P15.24mm_Horizontal"), (2.0f64, "R_Axial_DIN0414_L11.9mm_D4.5mm_P15.24mm_Horizontal"), (5.0f64, "R_Axial_Power_L25.0mm_W9.0mm_P30.48mm")] {
+            if out.is_empty() && watts > 0.25 && watts <= most {
+                out.push(("kicad:Resistor_THT:${name}", value.clone(), "resistor of ${num(most)} W with legs"))
+            }
+        }
+    } else if low.contains("diode") && !low.contains("zener") && (amps <= 3.0) && (amps > 1.0 || package == "do-201") {
+        if low.contains("schottky") {
+            out.push(("lib:1N5822", "", "Schottky diode, 40 V 3 A, DO-201AD"))
+        } else {
+            out.push(("lib:1N5408", "", "rectifier diode, 1000 V 3 A, DO-201AD"))
+        }
+    } else if low.contains("schottky") && amps <= 3.0 && amps > 1.0 {
+        out.push(("lib:1N5822", "", "Schottky diode, 40 V 3 A, DO-201AD"))
+    } else if low.contains("transistor") && amps > 0.2 && amps <= 5.0 {
+        out.push((if amps <= 1.0 { "lib:PN2222A" } else { "lib:TIP120" }, "", if amps <= 1.0 { "NPN transistor, 1 A, TO-92" } else { "NPN Darlington transistor, 5 A, TO-220" }))
+    } else if low.contains("regulator") && amps > 1.5 && amps <= 3.0 {
+        for (volts, name) in [("5v", "LM2596T-5"), ("12v", "LM2596T-12"), ("3.3v", "LM2596T-3.3")] {
+            if low.contains(" ${volts} ") {
+                out.push(("lib:${name}", "", "3 A step-down regulator; it needs a coil, a diode and two capacitors (see its data sheet)"))
+            }
+        }
+    } else if low.contains("fuse") && amps > 0.0 {
+        out.push(("kicad:Fuse:Fuseholder_Clip-5x20mm_Littelfuse_111_Inline_P20.00x5.00mm_D1.05mm_Horizontal", "", "two clips for a glass fuse 5x20 mm: buy a ${num(amps)} A fuse"))
+    } else if (low.contains("terminal")) && (low.contains("5.08") || amps > 8.0 && amps <= 16.0) {
+        out.push(("kicad:TerminalBlock:TerminalBlock_bornier-2_P5.08mm", "", "screw terminal with 5.08 mm between 2 pins"))
+    } else if low.contains("capacitor") && !low.contains("ceramic") {
+        if first_rating(low, "v") is .Some(volts) && (microfarads(value_in(need, "CP-6.3")) ?? 0.0) >= 470.0 {
+            let value = value_in(need, "CP-6.3")
+            let wide = if (microfarads(value) ?? 0.0) >= 1000.0 && volts > 16.0 { "12.5" } else { "10.0" }
+            out.push(("kicad:Capacitor_THT:CP_Radial_D${wide}mm_P5.00mm", value, "electrolytic capacitor, ${wide} mm wide; pin 1 is plus"))
+        }
+    }
+    out
+}
+
+/// A word that is a part number, for example "1N5408" or "IRLZ44N": the name
+/// in the library, or "".
+fn library_number(need: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for word in need.split(" ") {
+        let w: str = lower(word)
+        let letters = false
+        let digits: u64 = 0
+        for i in 0..w.len() {
+            letters = letters || w.byte(i) >= 97 && w.byte(i) <= 122
+            if w.byte(i) >= 48 && w.byte(i) <= 57 {
+                digits += 1
+            }
+        }
+        if !letters || digits < 2 || w.len() < 4 || rated(w, "a") is .Some(_) || rated(w, "v") is .Some(_) || rated(w, "w") is .Some(_) || small_diode(w) {
+            continue
+        }
+        if w == "2n2222" {
+            w = "pn2222a"
+        }
+        for e in parts.search_index(parts.default_dir(), [w.clone()].to_vec(), 3) {
+            if lower(e.name) == w {
+                return e.name.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// The diodes of the size of the built-in D-7.62.
+fn small_diode(name: str) -> bool {
+    let w = lower(name)
+    w.starts_with("1n400") || w == "1n4148" || w == "1n4448" || w == "1n914"
+}
+
+/// The hits of a need, checked against what the need says.
+fn honest(need: str, hits: Vec<FindHit>) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
+    let all = Vec.new<FindHit>()
+    let number = library_number(need)
+    if !number.is_empty() {
+        if hit_of("lib:${number}", "", shortened(described("lib:${number}"), 60)) is .Some(h) {
+            all.push(h)
+        }
+    }
+    for h in hits {
+        if all.is_empty() || all[0].from != h.from && !(h.from == "D-7.62" && lower(h.value) == lower(number)) {
+            all.push(h.clone())
+        }
+    }
+    let right = Vec.new<FindHit>()
+    let wrong = Vec.new<FindHit>()
+    for h in all {
+        let what = differs(need, h)
+        if what.is_empty() {
+            right.push(h.clone())
+        } else {
+            let o = h.clone()
+            o.why = "DIFFERENT (${what}); ${h.why}"
+            o.value = ""
+            wrong.push(o)
+        }
+    }
+    if right.is_empty() || !wrong.is_empty() && right[0].from != all[0].from {
+        for (from, value, why) in others(need) {
+            if hit_of(from, value, why) is .Some(h) {
+                if differs(need, h).is_empty() {
+                    let kept = [h].to_vec()
+                    for r in right {
+                        if r.from != from {
+                            kept.push(r.clone())
+                        }
+                    }
+                    right = kept
+                }
+            }
+        }
+    }
+    for h in wrong {
+        right.push(h.clone())
+    }
+    right.slice(0, std.num.min(right.len(), FIND_HITS))
+}

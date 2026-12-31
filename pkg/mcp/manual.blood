@@ -152,6 +152,7 @@ fn manual_kind(p: Part, t: PartType, family: str) -> str {
     // A screw trimmer, else a potentiometer with a shaft for a knob.
     if named.contains("trim") && (named.contains("potentiometer") || named.contains("trimpot")) { return "POT" }
     if named.contains("potentiometer") { return "KNOB" }
+    if named.contains("relay") && !named.contains("driver") && numbers.len() >= 4 { return "REL" }
     if named.contains("switch") && !named.contains("button") { return "SW" }
     if p.ref.starts_with("J") || p.ref.starts_with("P") && !p.ref.starts_with("PC") { return "CONN" }
     if names.len() == 3 && (names.contains("G") && names.contains("D") && names.contains("S") || names.contains("B") && names.contains("C") && names.contains("E")) {
@@ -1979,9 +1980,39 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
                 return tool_error("not done: also_buy '${text_or(x, "text", "")}': ${HAVE_FORM}")
             }
         }
-        let split = not_on_board(f, also_of(args))
-        f.manual_buy = split.0
+        // It adds: an entry of the same text is replaced, "remove" takes one out.
+        let gone = Vec.new<str>()
+        for x in list_of(args, "also_buy") {
+            if flag(x, "remove") {
+                gone.push(text_or(x, "text", "").lower())
+            }
+        }
+        let wanted = Vec.new<AlsoBuy>()
+        for x in also_of(args) {
+            if !gone.contains(x.text.lower()) {
+                wanted.push(x.clone())
+            }
+        }
+        let split = not_on_board(f, wanted)
         left_out = split.1
+        let named = Vec.new<str>()
+        for x in split.0 {
+            named.push(x.text.lower())
+        }
+        let kept = Vec.new<AlsoBuy>()
+        for x in f.manual_buy {
+            let low = x.text.lower()
+            if !named.contains(low) && !gone.contains(low) && !(low == "nothing" && !named.is_empty()) {
+                kept.push(x.clone())
+            }
+        }
+        for x in split.0 {
+            if x.text.lower() == "nothing" {
+                kept = Vec.new<AlsoBuy>()
+            }
+            kept.push(x.clone())
+        }
+        f.manual_buy = kept
         if f.manual_buy.is_empty() && !left_out.is_empty() {
             f.manual_buy = [AlsoBuy { text: "nothing" }].to_vec()
         }
@@ -1996,10 +2027,17 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         if !known {
             return tool_error("the board has no part ${ref}")
         }
-        let own = match args.get_view("own_page") {
-            .Some(v) => v.as_bool() ?? false,
-            .None => false,
+        for i in 0..f.parts.len() {
+            if f.parts[i].ref == ref {
+                if why is .Some(t) { f.parts[i].why = t.clone() }
+                if care is .Some(t) { f.parts[i].take_care = t.clone() }
+            }
         }
+        let asked_own: Option<bool> = match args.get_view("own_page") {
+            .Some(v) => .Some(v.as_bool() ?? false),
+            .None => .None,
+        }
+        let own = asked_own ?? false
         let keep = Vec.new<ManualPart>()
         let buy = arg_text(args, "buy")
         let words: str = text.clone()
@@ -2010,10 +2048,8 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
             } else {
                 // A call with only one of the two keeps the other.
                 if buy is .None { shop = m.buy.clone() }
-                if args.get_view("text") is .None && buy is .Some(_) {
-                    words = m.text.clone()
-                    own = own || m.own_page
-                }
+                if args.get_view("text") is .None { words = m.text.clone() }
+                if asked_own is .None { own = m.own_page }
             }
         }
         removed = words.is_empty() && shop.is_empty() && !own
@@ -2042,7 +2078,27 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         FileError { message } => return tool_error(message),
     }
     let dropped = if left_out.is_empty() { "" } else { ", \"left_out\": ${std.json.encode("already in the buy list from the board, not repeated: ${std.text.join(left_out, "; ")}. If the person has one of these, write \"have\" on the part (part_set).")}" }
-    with_dropped(move ToolOut { text: "{\"written\": true, \"removed\": ${if removed { "true" } else { "false" }}${dropped}}", is_error: false, image: "" }, unknown)
+    let said = dropped.clone()
+    if also {
+        let now = Vec.new<str>()
+        for x in f.manual_buy {
+            now.push(x.text.clone())
+        }
+        let list: str = if now.is_empty() { "nothing" } else { std.text.join(now, "; ") }
+        said.push(", \"also_buy\": ${std.json.encode("in the list now: ${list}. To take one out: {\"also_buy\":[{\"text\":\"...\",\"remove\":true}]}")}")
+    }
+    if arg_text(args, "buy") is .Some(_) {
+        let plugs = Vec.new<str>()
+        for p in f.parts {
+            if refs.contains(p.ref) && (p.kind.starts_with("Terminal") || p.kind.starts_with("PinHeader") || p.kind.starts_with("PinSocket") || p.kind.contains("Barrel_Jack") || p.kind.contains("USB")) {
+                plugs.push(p.ref.clone())
+            }
+        }
+        if !plugs.is_empty() {
+            said.push(", \"buy_means\": ${std.json.encode("${std.text.join(plugs, ", ")}: a plug or terminal, so \"buy\" is what the person connects there (listed under Connect to the board), not what to buy for the part itself; do not repeat it in also_buy.")}")
+        }
+    }
+    with_dropped(move ToolOut { text: "{\"written\": true, \"removed\": ${if removed { "true" } else { "false" }}${said}}", is_error: false, image: "" }, unknown)
 }
 
 /// One part on the picture of a step: its box in board millimetres.

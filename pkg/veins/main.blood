@@ -35,7 +35,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
   export <board> [--out dir] [--rules jlcpcb] [--json]   factory files
   export <board> --kicad [--out dir]   extra: a KiCad board file, to check the board in KiCad
   manual <board> [--lang en|pl] [--out file] [--open]   assembly manual (HTML)
-  note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy, first_power, program; a page: title, text, parts, after. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
+  note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy (adds; {"text","remove":true} takes one out), first_power, program; a page: title, text, parts, after. "buy" of a plug or terminal: what the person connects there. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
   lock <board> <net> | <pin> <pin>    keep these tracks: no command moves or changes them [--json]
   unlock <board> <net> | <pin> <pin>  the tracks may move again [--json]
   stop <board>                        end the run of this board, as Ctrl+C or the button Stop [--json]
@@ -237,6 +237,8 @@ struct Given {
     tune: str
     /// open: the window does not come to the front.
     no_focus: bool
+    /// --verbose: the internal names of the steps.
+    verbose: bool = false
 }
 
 fn given(args: Vec<str>) -> Option<Given> {
@@ -291,6 +293,8 @@ fn given(args: Vec<str>) -> Option<Given> {
             g.open = true
         } else if a == "--no-focus" {
             g.no_focus = true
+        } else if a == "--verbose" {
+            g.verbose = true
         } else if a == "--lang" && (value == "pl" || value == "en") {
             g.lang = value
             i += 1
@@ -480,13 +484,13 @@ fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8
             }
             let stage = text(v, "stage")
             if stage != shown && !stage.is_empty() {
-                std.sys.Stdio.eprintln("  stage ${stage}")
+                std.sys.Stdio.eprintln("  ${if g.verbose { "stage ${stage}" } else { step_words(stage) }}")
                 shown = stage
             }
             continue
         }
         if state != "done" {
-            return refused(path, "the run ${state}: ${text(v, "reason")}")
+            return refused(path, "the run ${state}: ${if g.verbose { text(v, "reason") } else { step_words(text(v, "reason")) }}")
         }
         let open = false
         let unjoined = Vec.new<str>()
@@ -500,7 +504,8 @@ fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8
                 unjoined.push("${text(m, "net")}: ${text(m, "pins")}")
             }
             if !g.json {
-                say("${text(r, "stage")}: ${field(r, "vias")} vias, ${field(r, "copper_mm")} mm copper, ${missing.len()} nets with missing connections, ${wrong.len()} rule errors")
+                let step: str = if g.verbose { text(r, "stage") } else { step_words(text(r, "stage")) }
+                say("${step}: ${field(r, "vias")} vias, ${field(r, "copper_mm")} mm copper, ${missing.len()} nets with missing connections, ${wrong.len()} rule errors")
             }
         }
         if !g.json && !mcp.clean_line(path).is_empty() {
@@ -538,6 +543,30 @@ fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8
         }
         return if open { 1 } else { 0 }
     }
+}
+
+/// The internal names of the router steps as the names of the window.
+fn step_words(said: str) -> str {
+    let out = said.clone()
+    for (inside, name) in [("devia", "Remove vias"), ("relay", "Shorten tracks"), ("flow", "Round tracks"), ("drops", "Round pads")] {
+        if out == inside {
+            return name.clone()
+        }
+        for tail in [",", " rejected", " stopped"] {
+            if out.starts_with("${inside}${tail}") {
+                out = "${name}${out[inside.len()..out.len()]}"
+            }
+        }
+        out = std.text.replace(out, "stage ${inside}", "step ${name}")
+        out = std.text.replace(out, "(${inside})", "(${name})")
+    }
+    if out == "route" {
+        return "Connect pins"
+    }
+    if out == "move" {
+        return "Move and turn parts"
+    }
+    out
 }
 
 /// The answer of export --kicad as one sentence for a person.
@@ -833,6 +862,8 @@ fn misuse(why: str) -> u8 needs { std.sys.Stdio } {
 /// The options of a command: those that its lines of HELP name, and --json.
 fn options_of(name: str) -> Vec<str> {
     let out = ["--json"].to_vec()
+    // These read their own arguments.
+    if !["check", "build", "component", "probe"].to_vec().contains(name) { out.push("--verbose") }
     for l in HELP.split("\n") {
         if !l.starts_with("  ${name} ") { continue }
         for w in l.split(" ") {
@@ -889,7 +920,7 @@ fn bad_option(args: Vec<str>) -> str {
             if i + 1 >= args.len() {
                 return "${a} needs a value"
             }
-        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" && a != "--kicad" {
+        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" && a != "--kicad" && a != "--verbose" {
             return "unknown option ${a}"
         }
     }
@@ -1083,6 +1114,10 @@ fn note_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, st
         if said is .Some(v) {
             let words = mcp.text_or(v, "dropped", "")
             if !words.is_empty() { lost.push("note ${done}: ${words}") }
+            for key in ["also_buy", "buy_means"] {
+                let more = mcp.text_or(v, key, "")
+                if !more.is_empty() { lost.push("${key}: ${cli_words(args[0], more)}") }
+            }
         }
     }
     say("noted ${done} in ${args[0]}")
@@ -1414,7 +1449,7 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
             list.push(std.json.encode(w))
         }
         let call = if needs_list.len() == 1 { "\"words\":${list[0]}" } else { "\"needs\":[${std.text.join(list, ",")}]" }
-        let answer = tool("part_search", if all { "\"words\":${std.json.encode(std.text.join(needs_list, " "))},\"all\":true" } else { call })
+        let answer = tool("part_search", if all { "\"needs\":[${std.text.join(list, ",")}],\"all\":true" } else { call })
         if g.json && !all {
             say(mcp.find_json(needs_list))
         } else {
