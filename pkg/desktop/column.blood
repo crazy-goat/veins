@@ -296,28 +296,49 @@ fn open_wires(m: Model) -> u64 {
 
 /// One row beside the branches: the trunk down to `to`, and a branch that
 /// ends with its ring at the left edge of the button (`made` false: grey).
-priv fn branch_canvas(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Geo, h: f64, trunk: bool, branch: bool, made: bool, on: bool) {
+priv fn branch_canvas(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Geo, h: f64, trunk: bool, branch: bool, made: bool, on: bool, top: f64 = 0.0) {
     let light = s.light
     let copper = tones_of(light).copper
     let grey = k.off_text
+    let pad = tones_of(light).pad
     let back = k.column
-    v.canvas_static("branch-$light-$h-$trunk-$branch-$made-$on-${g.tx}", ui.Size { w: g.name.to_f32(), h: h.to_f32() }, { ctx =>
-        let line = if on { stroke_of(4.0, copper) } else { stroke_of(1.5, grey) }
+    v.canvas_static("branch-$light-$h-$trunk-$branch-$made-$on-$top-${g.tx}", ui.Size { w: g.name.to_f32(), h: h.to_f32() }, { ctx =>
+        let line = if on { stroke_of(5.0, copper) } else { stroke_of(2.0, grey) }
         let x = g.tx
-        let mid = h / 2.0
+        let mid = top + (h - top) / 2.0
         if trunk {
             ctx.line(point(x, 0.0), point(x, h), line)
         }
         if branch {
-            let own = if made { stroke_of(4.0, copper) } else { stroke_of(1.5, grey) }
+            // The form of the branches to the steps: a soft curve, thick where
+            // it leaves the trunk and thinner to the ring.
+            let color = if made { copper } else { grey }
+            let base = if made { 7.0 } else { 4.2 }
+            let thin = if made { 3.0 } else { 1.4 }
+            let r = if made { 6.0 } else { 4.6 }
             let end = g.name - 7.0
-            ctx.line(point(x, 0.0), point(x, std.f64.max(mid - 14.0, 0.0)), own)
-            ctx.cubic_bezier(point(x, std.f64.max(mid - 14.0, 0.0)), point(x, mid - 2.0), point(x + 6.0, mid), point(end, mid), own)
+            // The same curve as `branch`: 30 high, out of the trunk.
+            let start = mid - std.f64.min(30.0, mid)
+            let d = mid - start
+            let (bx, by) = (x, start + 0.72 * d)
+            let (cx, cy) = (x + 0.3 * (end - x), mid)
+            let (px, py) = (x, start)
+            for j in 1..31u64 {
+                let u = j.to_f64() / 30.0
+                let qx = bend(u, x, bx, cx, end)
+                let qy = bend(u, start, by, cy, mid)
+                let away = std.f64.sqrt((end - qx) * (end - qx) + (mid - qy) * (mid - qy))
+                let wide = drop(away, r, 3.4 * r, base - (base - thin) * u)
+                ctx.line(point(px, py), point(qx, qy), stroke_of(wide, color))
+                px = qx
+                py = qy
+            }
             if made {
-                stroke_circle(mut ctx, end, mid, 3.5, 4.0, copper)
-                stroke_circle(mut ctx, end, mid, 1.0, 2.0, back)
+                disc(mut ctx, end, mid, 5.6, pad)
+                disc(mut ctx, end, mid, 2.2, back)
             } else {
-                stroke_circle(mut ctx, end, mid, 4.0, 1.5, grey)
+                disc(mut ctx, end, mid, 4.0, back)
+                stroke_circle(mut ctx, end, mid, 4.0, 1.7, grey)
             }
         }
     })
@@ -337,23 +358,27 @@ priv fn draw_branches(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Geo, st: Sta
                 v.text("t", text[i].clone(), words)
             }
         }
-        v.row("air", ui.Box { h: ui.Sizing.fixed(10.0) }) { mut v => branch_canvas(mut v, s, k, g, 10.0, true, false, false, files || manual) }
         let high = g.yellow
         // The first branch leaves the trunk, which goes on to the second.
-        v.row("first", ui.Box { h: ui.Sizing.fixed(high.to_f32()) }) { mut v =>
-            v.stack("v", ui.Box { w: ui.Sizing.fixed(g.name.to_f32()), h: ui.Sizing.fixed(high.to_f32()) }) { mut v =>
+        let tall = high + 10.0
+        v.row("first", ui.Box { h: ui.Sizing.fixed(tall.to_f32()) }) { mut v =>
+            v.stack("v", ui.Box { w: ui.Sizing.fixed(g.name.to_f32()), h: ui.Sizing.fixed(tall.to_f32()) }) { mut v =>
                 if !st.other.is_empty() {
-                    branch_canvas(mut v, s, k, g, high, true, false, false, manual)
+                    branch_canvas(mut v, s, k, g, tall, true, false, false, manual)
                 }
-                branch_canvas(mut v, s, k, g, high, false, true, files, files)
+                branch_canvas(mut v, s, k, g, tall, false, true, files, files, 10.0)
             }
-            v.button_box("next", st.next, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.fixed(high.to_f32()), pri, act_msg(st.act))
+            v.col("b", ui.Box { pad: ui.Insets { top: 10.0 } }) { mut v =>
+                v.button_box("next", st.next, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.fixed(high.to_f32()), pri, act_msg(st.act))
+            }
         }
         if !st.other.is_empty() {
-            v.row("gap", ui.Box { h: ui.Sizing.fixed(8.0) }) { mut v => branch_canvas(mut v, s, k, g, 8.0, true, false, false, manual) }
-            v.row("second", ui.Box { h: ui.Sizing.fixed(g.stop.to_f32()) }) { mut v =>
-                branch_canvas(mut v, s, k, g, g.stop, false, true, manual, manual)
-                v.button_box("other", st.other, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.fixed(g.stop.to_f32()), sec, act_msg(st.other_act))
+            let second = g.stop + 8.0
+            v.row("second", ui.Box { h: ui.Sizing.fixed(second.to_f32()) }) { mut v =>
+                branch_canvas(mut v, s, k, g, second, false, true, manual, manual, 8.0)
+                v.col("b", ui.Box { pad: ui.Insets { top: 8.0 } }) { mut v =>
+                    v.button_box("other", st.other, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.fixed(g.stop.to_f32()), sec, act_msg(st.other_act))
+                }
             }
         }
     }
