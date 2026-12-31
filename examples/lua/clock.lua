@@ -74,3 +74,9 @@ net("ISP_MISO", {"J2.1", "U1.18"})
 net("ISP_SCK", {"J2.3", "U1.19"})
 net("ISP_MOSI", {"J2.4", "U1.17"})
 nc{"U1.21", "U2.1", "U2.3", "U2.4", "M60.1"}
+
+-- What the copper must do: veins test
+test{id="no-short-power", kind="open", a="net VCC", b="net GND", when="before_power",
+  why="A short at the USB plug overloads the charger", if_wrong="Look for solder between the pins of J1"}
+test{id="usb-to-light", kind="connected", a="J1.VBUS", b="M1.VDD", when="before_power",
+  why="The power reaches the first light", if_wrong="Solder J1 again"}

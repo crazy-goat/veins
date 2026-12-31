@@ -3,7 +3,7 @@ namespace veins
 // The one command of Veins. Each subcommand calls the same tool that MCP and
 // the window call; there is no second logic here.
 
-const NAMES: [str; 30] = ["probe", "update", "clear", "stop", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects"]
+const NAMES: [str; 31] = ["test", "probe", "update", "clear", "stop", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects"]
 
 const HELP: str = """
 usage: veins <command> [arguments]      veins <board file>   route with the live view
@@ -22,6 +22,7 @@ design to a project: write the JSON into that path, then veins check <id>.
   parts pins NAME ...   the pins of parts by name, many in one call
   check <board> [--json] [--no-hints] [--stage S] [--factory rules.json]   errors, warnings, hints
   review <board>        the circuit in words and questions to answer (no judgement)
+  test <board> [--json]               run the tests of the board (field "tests"): passed, failed or not checked
   probe <board> <pin> <pin> [--amps 2] [--json]   the copper between two pins (J1.1, U1.VCC): connected, resistance, lost voltage; "net A" "net B": a short?
   build <script.lua> [--out name.board.json]   make a board file with a Lua script
   place <board> [--all] [--size 90x55] [--smallest] [--restore] [--json]   place the parts (--all: start new; only places that you wrote stay; --restore: bring back places that a new write of the file dropped)
@@ -1235,6 +1236,18 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
         say(if json { answer.0.clone() } else if back { "back to change ${args[2]}; see: veins history ${args[0]}" } else { history_words(answer.0) })
         return 0
     }
+    if name == "test" {
+        if args.is_empty() || args.len() > 2 || args[0].starts_with("-") || args.len() == 2 && args[1] != "--json" {
+            return misuse("veins test <board> [--json]")
+        }
+        let answer = tool("board_test", "\"file\":${std.json.encode(args[0])},\"format\":\"json\"")
+        if answer.1 {
+            std.sys.Stdio.eprintln("veins test: ${answer.0}")
+            return 1
+        }
+        say(if json { answer.0.clone() } else { field_words(answer.0, "text") })
+        return if answer.0.contains("\"all_passed\": true") { 0 } else { 1 }
+    }
     if name == "probe" {
         return probe_command(args)
     }
@@ -1612,7 +1625,7 @@ fn probe_command(args: std.Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
 }
 
 fn takes_board(name: str) -> bool {
-    ["probe", "clear", "stop", "history", "finish", "lock", "unlock", "check", "review", "place", "route", "bend", "optimize", "export", "manual", "note", "show", "try", "open", "new"].to_vec().contains(name)
+    ["test", "probe", "clear", "stop", "history", "finish", "lock", "unlock", "check", "review", "place", "route", "bend", "optimize", "export", "manual", "note", "show", "try", "open", "new"].to_vec().contains(name)
 }
 
 /// A word that means no file and no project.

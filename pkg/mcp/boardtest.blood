@@ -1,0 +1,261 @@
+namespace mcp
+
+// Tests that the board must pass: the field "tests" of the board file. The
+// copper tests are measured with the probe. A result is passed, failed or not
+// checked; not checked never counts as passed.
+
+const TEST_KEYS: [str; 11] = ["id", "kind", "a", "b", "amps", "max_mv", "max_mohm", "when", "why", "if_wrong", "file"]
+const TEST_FORM: str = "{\"id\":\"no-short-in\",\"kind\":\"open\",\"a\":\"J1.1\",\"b\":\"J1.2\",\"why\":\"...\",\"if_wrong\":\"...\"}"
+
+fn board_tests_of(root: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    for t in list_of(root, "tests") {
+        out.push(std.json.Value.encode(t))
+    }
+    out
+}
+
+/// What is wrong with the form of a test, or "".
+fn test_fault(t: std.json.Value) -> str {
+    let id = text_or(t, "id", "")
+    if id.trim().is_empty() { return "a test needs an id: ${TEST_FORM}" }
+    let kind = text_or(t, "kind", "")
+    if kind != "connected" && kind != "open" && kind != "drop" {
+        return "test ${id}: kind is connected, open or drop, not '${kind}'"
+    }
+    if text_or(t, "a", "").trim().is_empty() || text_or(t, "b", "").trim().is_empty() {
+        return "test ${id}: give the two points a and b, for example \"a\":\"J1.1\",\"b\":\"R1.1\""
+    }
+    for key in ["amps", "max_mv", "max_mohm"] {
+        if t.get_view(key) is .Some(v) && !((v.as_f64() ?? 0.0) > 0.0) { return "test ${id}: ${key} is a number above 0" }
+    }
+    if kind == "drop" && num_or(t, "max_mohm", 0.0) <= 0.0 && (num_or(t, "max_mv", 0.0) <= 0.0 || num_or(t, "amps", 0.0) <= 0.0) {
+        return "test ${id}: drop needs amps and max_mv, or max_mohm"
+    }
+    let when = text_or(t, "when", "before_power")
+    if when != "before_power" && when != "powered" { return "test ${id}: when is before_power or powered" }
+    ""
+}
+
+/// One test: ("passed" | "failed" | "not_checked", the reason in words).
+fn test_result(f: BoardFile, copper: Result<board.Board, str>, t: std.json.Value) -> (str, str) {
+    let kind = text_or(t, "kind", "")
+    if kind == "voltage" || kind == "current" { return ("not_checked", "a ${kind} needs a simulation, which Veins does not have") }
+    let fault = test_fault(t)
+    if !fault.is_empty() { return ("not_checked", fault) }
+    let amps = num_or(t, "amps", 0.0)
+    let got = json_value(probe_said(f, copper, text_or(t, "a", ""), text_or(t, "b", ""), amps))
+    let result = text_or(got, "result", "")
+    let words: str = text_or(got, "text", "").split("\n")[0].clone()
+    if result == "not_calculated" { return ("not_checked", words.replace("NOT CALCULATED: ", "")) }
+    if kind == "open" {
+        if result == "not_connected" { return ("passed", words) }
+        return ("failed", if result == "open" { "${words}, but both are in one net: they belong together" } else { "${words}; they must not be joined" })
+    }
+    if result != "connected" { return ("failed", words) }
+    if kind == "connected" { return ("passed", words) }
+    if got.get_view("milliohm") is .None { return ("not_checked", "${words}, but only through the ground area: its resistance is not calculated") }
+    let ohms = num_or(got, "milliohm", 0.0)
+    let limit = num_or(t, "max_mohm", 0.0)
+    let most = num_or(t, "max_mv", 0.0)
+    let over = limit > 0.0 && ohms > limit || most > 0.0 && ohms * amps > most
+    let wanted = if most > 0.0 { "expected at most ${num(most)} mV at ${num(amps)} A, calculated ${two(ohms * amps)} mV" } else { "expected at most ${num(limit)} mOhm, calculated ${two(ohms)} mOhm" }
+    if limit > 0.0 && most > 0.0 && ohms > limit { wanted = "expected at most ${num(limit)} mOhm, calculated ${two(ohms)} mOhm" }
+    let said = "${text_or(t, "a", "")} -> ${text_or(t, "b", "")} ${wanted}"
+    if !over { return ("passed", said) }
+    if got.get_view("upper_limit") is .Some(_) { return ("not_checked", "${said} without the ground area, which makes it lower") }
+    ("failed", said)
+}
+
+pub struct TestLine {
+    id: str
+    kind: str
+    result: str
+    text: str
+    if_wrong: str
+}
+
+/// All tests of the board on its present tracks.
+pub fn run_tests(f: BoardFile, path: str) -> Vec<TestLine> needs { std.sys.Fs } {
+    let out = Vec.new<TestLine>()
+    if f.tests.is_empty() { return out }
+    let copper = copper_now(f, path)
+    let seen = Vec.new<str>()
+    for raw in f.tests {
+        let t = json_value(raw)
+        let id = text_or(t, "id", "")
+        let got = if !id.is_empty() && seen.contains(id) { ("not_checked", "two tests have this id") } else { test_result(f, copper, t) }
+        seen.push(id.clone())
+        out.push(TestLine { id: if id.is_empty() { "?" } else { id }, kind: text_or(t, "kind", ""), result: got.0, text: got.1, if_wrong: text_or(t, "if_wrong", "") })
+    }
+    out
+}
+
+/// "2 passed, 1 failed, 2 not checked".
+pub fn tests_count(lines: Vec<TestLine>) -> str {
+    let n: [u64; 3] = [0, 0, 0]
+    for l in lines {
+        let at: u64 = if l.result == "passed" { 0 } else if l.result == "failed" { 1 } else { 2 }
+        n[at] += 1
+    }
+    "${n[0]} passed, ${n[1]} failed, ${n[2]} not checked"
+}
+
+/// The tool board_test: text, or JSON with format "json".
+pub fn board_test(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let lines = run_tests(f, path)
+    let said = Vec.new<str>()
+    let rows = Vec.new<str>()
+    let passed = Vec.new<str>()
+    for l in lines {
+        rows.push("{\"id\": ${std.json.encode(l.id)}, \"kind\": ${std.json.encode(l.kind)}, \"result\": ${std.json.encode(l.result)}, \"text\": ${std.json.encode(l.text)}}")
+        if l.result == "passed" {
+            passed.push(l.id.clone())
+            continue
+        }
+        said.push("${if l.result == "failed" { "FAILED     " } else { "NOT CHECKED" }} ${l.id}: ${l.text}")
+        if l.result == "failed" && !l.if_wrong.is_empty() { said.push("            if wrong: ${l.if_wrong}") }
+    }
+    if !passed.is_empty() { said.push("PASSED      ${std.text.join(passed, ", ")}") }
+    if lines.is_empty() {
+        said.push("there are no tests. Write what the board must do, for example with test_add ${TEST_FORM}")
+    } else {
+        said.push("${tests_count(lines)} (copper only, no test of the function)")
+    }
+    let text = std.text.join(said, "\n")
+    if text_or(args, "format", "") == "json" {
+        text = "{\"tests\": [${std.text.join(rows, ", ")}], \"count\": ${std.json.encode(tests_count(lines))}, \"all_passed\": ${!lines.is_empty() && passed.len() == lines.len()}, \"text\": ${std.json.encode(text)}}"
+    }
+    ToolOut { text: text, is_error: false, image: "" }
+}
+
+fn test_keys(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    }
+    out
+}
+
+fn test_field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { std.json.Value.encode(x.to_owned()) } else { "none" }
+}
+
+/// What differs in the tests of two board files, one text for each test.
+fn test_changes(old: str, now: str) -> Vec<str> {
+    let was = board_tests_of(json_value(old))
+    let has = board_tests_of(json_value(now))
+    let out = Vec.new<str>()
+    for raw in was {
+        let a = json_value(raw)
+        let id = text_or(a, "id", "?")
+        let found = false
+        for other in has {
+            let b = json_value(other)
+            if text_or(b, "id", "?") != id { continue }
+            found = true
+            let keys = test_keys(a)
+            for k in test_keys(b) {
+                if !keys.contains(k) { keys.push(k.clone()) }
+            }
+            let parts = Vec.new<str>()
+            for k in keys {
+                if test_field(a, k) != test_field(b, k) { parts.push("${k} ${test_field(a, k)} -> ${test_field(b, k)}") }
+            }
+            if !parts.is_empty() { out.push("test ${id}: ${std.text.join(parts, ", ")}") }
+            break
+        }
+        if !found { out.push("test ${id} removed") }
+    }
+    for raw in has {
+        let id = text_or(json_value(raw), "id", "?")
+        let old_one = false
+        for other in was {
+            if text_or(json_value(other), "id", "?") == id { old_one = true }
+        }
+        if !old_one { out.push("test ${id} added") }
+    }
+    out
+}
+
+/// Put a test into the board: a new one, or in the place of the same id.
+/// "" or the fault.
+fn put_test(mut f: BoardFile, given: std.json.Value) -> str {
+    let fault = test_fault(given)
+    if !fault.is_empty() { return fault }
+    for x in odd_keys("test ${text_or(given, "id", "")}", given, TEST_KEYS.to_vec()) {
+        return x.clone()
+    }
+    let raw = std.json.Value.encode(merged(given, json_value("{}"), ["file"].to_vec()))
+    for i in 0..f.tests.len() {
+        if text_or(json_value(f.tests[i]), "id", "") == text_or(given, "id", "") {
+            f.tests[i] = raw
+            return ""
+        }
+    }
+    f.tests.push(raw)
+    ""
+}
+
+pub fn test_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    if path.is_empty() { return tool_error("missing argument: file (the path of the board file)") }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let before = format(f)
+    let given = list_of(args, "tests")
+    if given.is_empty() { given.push(merged(args, json_value("{}"), ["tests"].to_vec())) }
+    for t in given {
+        let fault = put_test(mut f, t)
+        if !fault.is_empty() { return tool_error("not done: ${fault}") }
+    }
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let changes = test_changes(before, format(f))
+    ToolOut { text: "${if changes.is_empty() { "nothing changed" } else { std.text.join(changes, "; ") }}. The board has ${f.tests.len()} tests; run them: board_test", is_error: false, image: "" }
+}
+
+pub fn test_remove(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = arg_path(args)
+    let id = arg_text(args, "id") ?? ""
+    let reason = arg_text(args, "reason") ?? ""
+    if path.is_empty() || id.is_empty() || reason.trim().is_empty() {
+        return tool_error("give file, id and reason (why the board does not need this test any more)")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let kept = Vec.new<str>()
+    let ids = Vec.new<str>()
+    for raw in f.tests {
+        let name = text_or(json_value(raw), "id", "")
+        ids.push(name.clone())
+        if name != id { kept.push(raw.clone()) }
+    }
+    if kept.len() == f.tests.len() { return tool_error("there is no test ${id}; the tests are: ${std.text.join(ids, ", ")}") }
+    f.tests = kept
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let _ = history_record(path, "agent", "test ${id} removed: ${reason}")
+    ToolOut { text: "test ${id} removed: ${reason}. The person sees this in the history.", is_error: false, image: "" }
+}
