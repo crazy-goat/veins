@@ -143,3 +143,44 @@ test "Lua: a zone, a text and a hole of a part move with it" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+
+test "Lua: also_buy and have give the shopping list of the JSON file" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/lua-also-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let head = "board{name=\"a\"}\npart(\"R1\", \"R-7.62\", {value=\"1k\", have=true})\npart(\"R2\", \"R-7.62\", {value=\"330\"})\nnet(\"A\", {\"R1.1\", \"R2.1\"})\nnet(\"B\", {\"R1.2\", \"R2.2\"})\n"
+        let ran = run_script("${head}also_buy{\"soil sensor\", {text=\"USB charger 5 V\", qty=2, what_for=\"power\", have=1}}\nalso_buy{text=\"wire\"}\n")
+        assert ran.error.is_empty()
+        assert mcp.script_write(path, ran.calls.clone()).is_empty()
+        let json = "${dir}/j.board.json"
+        let body = "{\"name\":\"a\",\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"1k\",\"have\":true},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"value\":\"330\"}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]},{\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}],\"overrides\":{\"manual\":{\"also_buy\":[\"soil sensor\",{\"text\":\"USB charger 5 V\",\"qty\":2,\"for\":\"power\",\"have\":1},\"wire\"]}}}"
+        try std.sys.Fs.write(json, std.bytes.of_str(body))
+        let lists = Vec.new<str>()
+        for file in [path.clone(), json] {
+            let args: std.json.Value = std.json.Value.parse("{\"file\":${std.json.encode(file)},\"format\":\"json\",\"all\":true}") catch { _ => std.json.Value.Null }
+            let got = mcp.parts_buy(args)
+            assert !got.is_error && got.text.contains("USB charger 5 V") && got.text.contains("soil sensor")
+            lists.push(got.text.replace("j.board.json", "a.board.json"))
+        }
+        assert lists[0] == lists[1]
+        // A new build: the script wins, and without the call the old words stay.
+        let next = "${dir}/n.board.json"
+        assert mcp.script_write(next, run_script("${head}also_buy{\"battery\"}\n").calls.clone()).is_empty()
+        let _ = mcp.script_keep(path, next)
+        let text: str = try { std.sys.Fs.read_text(next)? } catch { _ => "" }
+        assert text.contains("battery") && !text.contains("soil sensor")
+        let _ = try std.sys.Fs.remove(next)
+        assert mcp.script_write(next, run_script(head).calls.clone()).is_empty()
+        let _ = mcp.script_keep(path, next)
+        text = try { std.sys.Fs.read_text(next)? } catch { _ => "" }
+        assert text.contains("soil sensor")
+        for (call, says) in [("also_buy{}", "write also_buy{"), ("also_buy{{qty=2}}", "write also_buy{"), ("also_buy{{text=\"x\", qty=0}}", "qty is a whole number"), ("also_buy{{text=\"x\", have=\"yes\"}}", "have is true"), ("also_buy{{text=\"x\", amount=2}}", "unknown option 'amount'")] {
+            let _ = try std.sys.Fs.remove(next)
+            let faults = mcp.script_write(next, run_script("${head}${call}\n").calls.clone())
+            assert faults.len() == 1 && faults[0].0 == 6 && faults[0].1.contains(says)
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
