@@ -172,3 +172,66 @@ test "a note in the window names no tool of the agent" {
     assert person_words("part D2: open pins: D2.1.\nPut each pin in a net with net_add, or mark it with pin_nc.") == "part D2: open pins: D2.1.\nAsk your agent to repair it."
     assert person_words("GND mark: no room at M36.2.") == "GND mark: no room at M36.2."
 }
+
+test "the field Find a part takes the letters after a click on the glass or the key /" {
+    provide { std.sys.Host } {
+        let s = routed_viewer()
+        s.good = model_of("{\"name\":\"t\",\"width\":30,\"height\":30,\"parts\":[{\"ref\":\"R4\",\"type\":\"R-7.62\",\"x\":8,\"y\":8}]}")
+        // A narrow bar has the glass, a wide one the field.
+        for width in [1280.0f32, 1600.0f32] {
+            s.width = width
+            s.finding = true
+            ui.TextField.set(mut s.find, "")
+            let host = ui.OutlineText {}
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(8192u64, width, 800.0)
+            w.prefer(.Instant)
+            let _ = w.step_with(s, mut sh, host, win_draw)
+            let _ = w.input_with(mut s, ui.Input.Focus { id: find_id() }, win_draw, win_find)
+            let _ = w.step_with(s, mut sh, host, win_draw)
+            let _ = w.input_with(mut s, ui.Input.Commit { text: "r4" }, win_draw, win_find)
+            assert s.find.value == "r4"
+        }
+    }
+}
+
+priv fn win_find(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Find { change } {
+        let _ = ui.TextField.apply_change(mut s.find, change)
+    }
+    cmds
+}
+
+test "a click into the code gives it the keyboard" {
+    provide { std.sys.Host } {
+        let s = routed_viewer()
+        s.good = model_of("{\"name\":\"t\",\"width\":30,\"height\":30,\"parts\":[{\"ref\":\"R4\",\"type\":\"R-7.62\",\"x\":8,\"y\":8}]}")
+        s.width = 1280.0
+        s.show_code = true
+        replace(mut s.editor, "{}", false)
+        let host = ui.OutlineText {}
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(8192u64, 1280.0, 800.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, host, win_draw)
+        let _ = w.input_with(mut s, ui.Input.Focus { id: text_id() }, win_draw, win_typed)
+        let _ = w.step_with(s, mut sh, host, win_draw)
+        let _ = w.input_with(mut s, ui.Input.Commit { text: "x" }, win_draw, win_typed)
+        assert s.seen_blocks.len() == 1
+    }
+}
+
+priv fn win_typed(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Typed { .. } { s.seen_blocks.push("typed") }
+    cmds
+}
+
+test "an angle button of 3D stops the turn and keeps its view" {
+    provide { std.sys.Host } {
+        let s = routed_viewer()
+        s.three.open = true
+        let cmds = ui.Cmds.new<Msg>()
+        on_msg(mut s, Msg.Angle { at: 1 }, mut cmds)
+        assert !s.three.spin && s.three.view.height == view3d.preset("top").height
+    }
+}
