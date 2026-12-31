@@ -1,0 +1,70 @@
+namespace mcp
+
+/// Two equal outputs (lamp, two resistors, diode) at one plug with many pins.
+fn twin_board(fixed: str) -> Option<BoardFile> {
+    let text = "{\"name\": \"t\", \"width\": 80, \"height\": 50, \"parts\": [{\"ref\": \"U1\", \"type\": \"PinHeader-1x8\"}, {\"ref\": \"J1\", \"type\": \"Terminal-3.5-1x2\", \"edge\": \"right\"}, {\"ref\": \"J2\", \"type\": \"Terminal-3.5-1x2\", \"edge\": \"right\"}, {\"ref\": \"Q1\", \"type\": \"LED-5mm\"${fixed}}, {\"ref\": \"Q2\", \"type\": \"LED-5mm\"}, {\"ref\": \"R1\", \"type\": \"R-7.62\", \"value\": \"100\"}, {\"ref\": \"R2\", \"type\": \"R-7.62\", \"value\": \"100k\"}, {\"ref\": \"R3\", \"type\": \"R-7.62\", \"value\": \"100\"}, {\"ref\": \"R4\", \"type\": \"R-7.62\", \"value\": \"100k\"}, {\"ref\": \"D1\", \"type\": \"D-7.62\"}, {\"ref\": \"D2\", \"type\": \"D-7.62\"}], \"nets\": [{\"name\": \"+12V\", \"pins\": [\"U1.1\", \"J1.1\", \"J2.1\", \"D1.K\", \"D2.K\"]}, {\"name\": \"GND\", \"pins\": [\"U1.2\", \"R2.2\", \"R4.2\", \"Q1.K\", \"Q2.K\"]}, {\"name\": \"A\", \"pins\": [\"U1.3\", \"R1.1\"]}, {\"name\": \"B\", \"pins\": [\"R1.2\", \"R2.1\", \"Q1.A\", \"D1.A\"]}, {\"name\": \"C\", \"pins\": [\"U1.5\", \"J1.2\"]}, {\"name\": \"X\", \"pins\": [\"U1.4\", \"R3.1\"]}, {\"name\": \"Y\", \"pins\": [\"R3.2\", \"R4.1\", \"Q2.A\", \"D2.A\"]}, {\"name\": \"Z\", \"pins\": [\"U1.6\", \"J2.2\"]}]}"
+    try { .Some(parse(text)?) } catch { FileError { .. } => .None }
+}
+
+/// The board with a place from the program for each part without one.
+fn twin_placed(source: BoardFile) -> BoardFile {
+    let f = source.clone()
+    for i in 0..f.parts.len() {
+        if !f.parts[i].placed {
+            f.overrides.push(Placement { ref: f.parts[i].ref.clone(), x: 10.0 + 6.0 * i.to_f64(), y: 20.0 })
+        }
+    }
+    f
+}
+
+test "two equal outputs are twins, part for part, without their edge plugs" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(source) = twin_board("") else {
+            assert false
+            return
+        }
+        let f = twin_placed(source)
+        let twins = twins_of(f)
+        assert twins.len() == 1 && twins[0].len() == 2 && twins[0][0].len() == 4
+        for k in 0..4u64 {
+            let a = f.parts[twins[0][0][k]].clone()
+            let b = f.parts[twins[0][1][k]].clone()
+            assert a.ref != b.ref && a.kind == b.kind && a.value == b.value
+            assert !a.kind.starts_with("Terminal")
+        }
+    }
+}
+
+test "a part with a set position is in no twin" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(source) = twin_board(", \"x\": 40, \"y\": 25") else {
+            assert false
+            return
+        }
+        let f = twin_placed(source)
+        assert twins_of(f).is_empty()
+    }
+}
+
+test "the twins of a placed board stand in one arrangement" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(source) = twin_board("") else {
+            assert false
+            return
+        }
+        let f = twin_placed(source)
+        let twins = twins_of(f)
+        assert twins.len() == 1
+        let cell = twin_cell(f, twins[0][0])
+        assert cell.len() == 4
+        let done = place_with(twin_file(f, twins, [cell].to_vec()), true, TRY_STEPS)
+        assert done.unplaced.is_empty()
+        let now = resolved(done.file)
+        // Equal distances between the parts in both twins: one rigid body.
+        for k in 1..4u64 {
+            let a = std.f64.hypot(now.parts[twins[0][0][k]].x - now.parts[twins[0][0][0]].x, now.parts[twins[0][0][k]].y - now.parts[twins[0][0][0]].y)
+            let b = std.f64.hypot(now.parts[twins[0][1][k]].x - now.parts[twins[0][1][0]].x, now.parts[twins[0][1][k]].y - now.parts[twins[0][1][0]].y)
+            assert std.f64.abs(a - b) < 0.01
+        }
+    }
+}

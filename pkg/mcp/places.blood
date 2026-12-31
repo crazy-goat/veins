@@ -176,6 +176,26 @@ fn turn_degrees(turn: u64) -> str {
 }
 
 /// The file with the moves, or why they are refused (with a free place).
+/// One exact call made from the parts of this board that may move: the first
+/// goes by dx and dy, a second gets x, y and rotation.
+fn try_example(f: BoardFile, path: str) -> str {
+    let now = resolved(f)
+    let moves = Vec.new<str>()
+    for i in 0..f.parts.len() {
+        if moves.len() == 2 || !stays_why(f, i).is_empty() {
+            continue
+        }
+        let p = now.parts[i].clone()
+        let how: str = if moves.is_empty() { "\"dx\":-2,\"dy\":0" } else { "\"x\":${num(p.x)},\"y\":${num(p.y + 2.0)},\"rotation\":${num(p.rotation)}" }
+        moves.push("{\"ref\":${std.json.encode(p.ref)},${how}}")
+    }
+    if moves.is_empty() {
+        return "No part may move now: all places are set, or the parts have no place yet (veins place)."
+    }
+    let list = "[${std.text.join(moves, ",")}]"
+    "Try: veins try ${path} '${list}'\n(MCP: places_try {\"file\":${std.json.encode(path)},\"moves\":${list}}); kept only if better."
+}
+
 fn moved_file(f: BoardFile, moves: Vec<std.json.Value>) -> Result<BoardFile, str> {
     if moves.is_empty() {
         return .Err("moves is empty. Example: [{\"ref\":\"R1\",\"dx\":-5,\"dy\":2},{\"ref\":\"C2\",\"x\":30,\"y\":40,\"rotation\":90}]")
@@ -346,6 +366,9 @@ fn places_try(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Proce
         return tool_error("a run is active for this board. Wait (route_status), then try.")
     }
     let moves = list_of(args, "moves")
+    if moves.is_empty() {
+        return tool_error("nothing changed: give the moves, one for each part to move. ${try_example(f, path)}")
+    }
     if moved_file(f, moves) is .Err(why) {
         add_try(path, "r")
         return tool_error(why.clone())
@@ -842,7 +865,7 @@ fn places_look(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Proc
         shown = png_path
     }
     let head = "Picture: ${shown}\nBoard ${num(f.width)} x ${num(f.height)} mm, x right, y down.${if routed is .None { " No tracks yet." } else { "" }}"
-    let how = "Try: veins try ${path} '[{\"ref\":\"R1\",\"dx\":-5,\"dy\":2},{\"ref\":\"C2\",\"x\":30,\"y\":40,\"rotation\":90}]' (MCP: places_try); kept only if better."
+    let how = try_example(f, path)
     ToolOut { text: "${head}\n${look_text(f, b)}\n${how}", is_error: false, image: image }
 }
 
