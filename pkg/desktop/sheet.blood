@@ -238,7 +238,9 @@ pub fn lit_sheet(s: Sheet, b: board.Board, picked: str, panel: str) -> Sheet {
             prims[i].min_px = 2.0
         }
     }
-    for a in boxes {
+    for spot in boxes {
+        // Round the symbol and its label: the frame never crosses a word.
+        let a = with_label(s.notes, spot, part)
         let c = [geom.Pt { x: a.x0 - 3.0, y: a.y0 - 3.0 }, geom.Pt { x: a.x1 + 3.0, y: a.y0 - 3.0 }, geom.Pt { x: a.x1 + 3.0, y: a.y1 + 3.0 }, geom.Pt { x: a.x0 - 3.0, y: a.y1 + 3.0 }]
         for k in 0..4u64 {
             add_line(mut prims, c[k], c[(k + 1) % 4], 2.0, 2.0, ink)
@@ -257,6 +259,38 @@ pub fn lit_sheet(s: Sheet, b: board.Board, picked: str, panel: str) -> Sheet {
     }
     let pages = page_starts(prims)
     Sheet { width: s.width, height: s.height, prims: prims, pages: pages, notes: notes, blocks: s.blocks.clone(), spots: s.spots.clone(), first: s.first }
+}
+
+/// The area of one text of the drawing; its letters have one width.
+priv fn text_area(n: Note) -> Area {
+    let letters: u64 = 0
+    for i in 0..n.text.len() {
+        // Not a second byte of a letter.
+        if n.text.byte(i) < 128u8 || n.text.byte(i) >= 192u8 {
+            letters += 1
+        }
+    }
+    let wide = letters.to_f64() * n.size * 0.6
+    let left = n.x - wide * n.anchor.to_f64() / 2.0
+    Area { x0: left, y0: n.y - n.size, x1: left + wide, y1: n.y + n.size * 0.2 }
+}
+
+/// The area of the symbol of `part` together with its label: the line with its
+/// name near the symbol, and the value in the next line.
+pub fn with_label(notes: Vec<Note>, spot: Area, part: str) -> Area {
+    let out = spot
+    for n in notes {
+        if (n.text != part && !n.text.starts_with("$part ")) || !within(spot, n.x, n.y, 40.0) {
+            continue
+        }
+        for m in notes {
+            if std.f64.abs(m.x - n.x) < 0.5 && m.anchor == n.anchor && m.y >= n.y - 0.5 && m.y - n.y <= n.size * 1.6 {
+                let a = text_area(m)
+                out = Area { x0: std.f64.min(out.x0, a.x0), y0: std.f64.min(out.y0, a.y0), x1: std.f64.max(out.x1, a.x1), y1: std.f64.max(out.y1, a.y1) }
+            }
+        }
+    }
+    out
 }
 
 /// Distance from (x, y) to the segment a-b.

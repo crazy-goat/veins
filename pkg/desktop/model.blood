@@ -62,6 +62,8 @@ pub struct Model {
     buy: mcp.BuyList = mcp.BuyList {}
     /// The solder mask colour of the board file.
     color: str = ""
+    /// The schematic is not drawn yet: draw_waiting_sheet does it.
+    sheet_waits: bool = false
 }
 
 /// Model from the parts of a board. It builds the drawing once.
@@ -254,12 +256,17 @@ priv fn mcp_model(file: str, text: str, size: u64, mtime_ns: i64, routing: Routi
     for o in mcp.open_pins(f) {
         m.open += o.1.len()
     }
-    m.drawn_from = sheet_key(f, routing.light)
-    m.sheet = match routing.kept {
-        .Some(k) if k.0 == m.drawn_from => k.1.clone(),
-        _ => sheet_of(mcp.schematic_of(f), !routing.light),
+    // The layout of a large schematic takes longer than all the rest.
+    if routing.sheet_later && routing.kept is .None && m.unplaced == 0 && m.schematic_missing.is_empty() {
+        m.sheet_waits = true
+    } else {
+        m.drawn_from = sheet_key(f, routing.light)
+        m.sheet = match routing.kept {
+            .Some(k) if k.0 == m.drawn_from => k.1.clone(),
+            _ => sheet_of(mcp.schematic_of(f), !routing.light),
+        }
+        m.blocks = block_infos(f, m.sheet)
     }
-    m.blocks = block_infos(f, m.sheet)
     let notes = mcp.schematic_notes(f)
     for i in 0..notes.len() {
         m.warnings.push("[${i + 1}] ${notes[i].1}")
@@ -268,6 +275,19 @@ priv fn mcp_model(file: str, text: str, size: u64, mtime_ns: i64, routing: Routi
         m.warnings.push("${w.location}: ${w.reason}.\n${w.hint}")
     }
     m
+}
+
+/// Draw the schematic of a model that was loaded without it.
+pub fn add_sheet(mut m: Model, text: str, components: Vec<(str, str)>, light: bool) {
+    try {
+        let f = mcp.read_text_board(text, components)?
+        m.drawn_from = sheet_key(f, light)
+        m.sheet = sheet_of(mcp.schematic_of(f), !light)
+        m.blocks = block_infos(f, m.sheet)
+    } catch {
+        _ => {}
+    }
+    m.sheet_waits = false
 }
 
 /// Model of the text of a board file. The key pads selects the routed format,

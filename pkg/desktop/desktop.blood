@@ -306,6 +306,8 @@ pub struct Viewer {
     panel: str = ""
     /// The width of the window at the start, in points.
     width: f32 = 960.0
+    /// The height of a window of `shot`; 0 for the usual one.
+    tall: f32 = 0.0
     /// Green or not, for each name in DOTS.
     lit: Vec<u8> = []
     /// Open pins of the shown board.
@@ -516,6 +518,27 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     if s.fresh && s.good is .Some(_) {
         s.fresh = false
         first_view(mut s)
+    }
+    if on_sheet(s) || approving(s) {
+        draw_waiting_sheet(mut s)
+    }
+}
+
+/// The schematic that waited for the first picture.
+priv fn draw_waiting_sheet(mut s: Viewer) needs { std.sys.Fs } {
+    if !(s.good is .Some(w) && w.sheet_waits) {
+        return
+    }
+    let components: Vec<(str, str)> = []
+    try {
+        components = mcp.component_files(mcp.parse(s.editor.text)?, s.file)
+    } catch {
+        _ => {}
+    }
+    if s.good is .Some(old) {
+        let m = old.clone()
+        add_sheet(mut m, s.editor.text, components, s.light)
+        s.good = .Some(m)
     }
 }
 
@@ -800,7 +823,7 @@ fn check(mut s: Viewer) needs { std.sys.Fs, std.sys.Process } {
     if filled is .None && kept is .None && s.fill != "off" && !routed.is_empty() && s.good is .Some(m) && !m.board.fills.is_empty() {
         filled = .Some(m.board.clone())
     }
-    let routing = Routing { routed: routed, status: text_of_file(status_path(s.file)) ?? "", filled: filled, wires: kept is .Some(c) && !c.connected, light: s.light }
+    let routing = Routing { routed: routed, status: text_of_file(status_path(s.file)) ?? "", filled: filled, wires: kept is .Some(c) && !c.connected, light: s.light, sheet_later: s.good is .None }
     if s.good is .Some(m) && !m.drawn_from.is_empty() {
         routing.kept = .Some((m.drawn_from.clone(), m.sheet.clone()))
     }
@@ -1464,7 +1487,7 @@ priv fn mouse(e: ui.InputEvent, dragging: bool) -> ui.Reply<Msg> {
 
 /// Window title and timer. The shell runs before each turn of the window.
 pub fn shell(s: Viewer, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let size = ui.app.Size { w: s.width, h: if s.width >= 1400.0 { 900.0 } else { 640.0 } }
+    let size = ui.app.Size { w: s.width, h: if s.tall > 0.0 { s.tall } else if s.width >= 1400.0 { 900.0 } else { 640.0 } }
     let spec = ui.app.WindowSpec { kind: ui.app.WindowKind.Standard { initial_size: size, close: .Ask } }
     sh.window_with(ui.app.MAIN, "Veins: ${window_name(s)}", spec)
     // The close button and Cmd+Q ask first: unsaved text must not get lost.
@@ -1741,6 +1764,9 @@ priv fn close(mut s: Viewer, mut cmds: ui.Cmds<Msg>) {
 
 /// A timer tick looks at the file again; the other messages edit or move.
 priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // The schematic of a board just opened: any click or tick may need it.
+    // The first tick comes after the first picture.
+    draw_waiting_sheet(mut s)
     // Nothing else starts while parts move.
     if s.edit.on && starts_work(msg) {
         s.notice = "Finish moving first."
