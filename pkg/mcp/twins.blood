@@ -18,6 +18,15 @@ const TWIN_PINS: u64 = 4
 const TWIN_PARTS: u64 = 3
 /// A net with more pins joins no parts to a twin.
 const TWIN_NET_PINS: u64 = 8
+/// So many of the present arrangements are tried for all twins.
+const TWIN_WAYS: u64 = 2
+/// Without a size from the person: other shapes up to this much larger or
+/// smaller, and so many of them are placed with care besides the present one.
+const TWIN_AREA: f64 = 1.1
+const TWIN_SHORT: u64 = 3
+/// The steps (mm) for one part in all twins, and the passes with each step.
+const TWIN_MOVES: [f64; 3] = [4.0, 2.0, 0.5]
+const TWIN_PASSES: u64 = 6
 /// The copper of the board with equal twins may be this much longer.
 const TWIN_LONGER: f64 = 1.05
 
@@ -244,6 +253,18 @@ fn twin_cell(f: BoardFile, set: Vec<u64>) -> Vec<Pose> needs { std.tasks.Tasks }
     out
 }
 
+/// The arrangement of one twin as it stands on the board.
+fn twin_as_placed(f: BoardFile, set: Vec<u64>) -> Vec<Pose> {
+    let now = resolved(f)
+    let first = now.parts[set[0]].clone()
+    let out = Vec.new<Pose>()
+    for i in set {
+        let p = now.parts[i].clone()
+        out.push(Pose { dx: p.x - first.x, dy: p.y - first.y, rotation: p.rotation })
+    }
+    out
+}
+
 /// The board with each twin as a group in the arrangement cells[t]. The parts
 /// of the twins lose their places.
 fn twin_file(f: BoardFile, twins: Vec<Vec<Vec<u64>>>, cells: Vec<Vec<Pose>>) -> BoardFile {
@@ -259,6 +280,101 @@ fn twin_file(f: BoardFile, twins: Vec<Vec<Vec<u64>>>, cells: Vec<Vec<Pose>>) -> 
         }
     }
     with
+}
+
+/// Move or turn one part in all twins at the same time while the connections
+/// get shorter and no new error comes. The twins stay equal.
+fn twin_polish(source: BoardFile, twins: Vec<Vec<Vec<u64>>>) -> BoardFile {
+    let f = source.clone()
+    let errors = check(f).len()
+    let broken = rules_broken(f).len()
+    let mm = airwire_mm(f)
+    for step in TWIN_MOVES {
+        for _ in 0..TWIN_PASSES {
+            let better = false
+            for t in twins {
+                for k in 0..t[0].len() {
+                    for way in 0..7u64 {
+                        let turn = if way < 4 { 0u64 } else { way - 3 }
+                        let dx = if way == 0 { step } else if way == 1 { -step } else { 0.0 }
+                        let dy = if way == 2 { step } else if way == 3 { -step } else { 0.0 }
+                        let next = twin_shift(f, t, k, dx, dy, turn)
+                        let now = airwire_mm(next)
+                        if now < mm - 0.05 && check(next).len() <= errors && rules_broken(next).len() <= broken {
+                            f = next
+                            mm = now
+                            better = true
+                        }
+                    }
+                }
+            }
+            if !better { break }
+        }
+    }
+    f
+}
+
+/// Part k of each twin moved by (dx, dy) and turned about its middle, as the
+/// first twin sees it.
+fn twin_shift(f: BoardFile, sets: Vec<Vec<u64>>, k: u64, dx: f64, dy: f64, turn: u64) -> BoardFile {
+    let now = resolved(f)
+    let out = f.clone()
+    let zero = quarter(now.parts[sets[0][0]].rotation) ?? 0
+    for set in sets {
+        let p = now.parts[set[k]].clone()
+        let own = quarter(p.rotation) ?? 0
+        let seen = ((quarter(now.parts[set[0]].rotation) ?? 0) + 4 - zero) % 4
+        // Turning the first part would turn the view of the twin.
+        if k == 0 && turn != 0 { return out }
+        let by = turned(dx, dy, seen)
+        let x = p.x + by.x
+        let y = p.y + by.y
+        let q = (own + turn) % 4
+        if turn != 0 && type_of(p) is .Some(t) {
+            let was = turned((t.x0 + t.x1) / 2.0, (t.y0 + t.y1) / 2.0, own)
+            let is_now = turned((t.x0 + t.x1) / 2.0, (t.y0 + t.y1) / 2.0, q)
+            x += was.x - is_now.x
+            y += was.y - is_now.y
+        }
+        out.overrides = without_override(out, p.ref)
+        out.overrides.push(Placement { ref: p.ref.clone(), x: x, y: y, rotation: if q == 3 { -90.0 } else { 90.0 * q.to_f64() } })
+    }
+    out
+}
+
+/// The person gave no size: each file also on the other shapes with nearly the
+/// same area. A short placing of each finds the TWIN_SHORT best.
+fn twin_sizes(f: BoardFile, files: Vec<BoardFile>) -> Vec<BoardFile> needs { std.tasks.Tasks } {
+    let area = f.width * f.height
+    let all = files.clone()
+    for s in sizes(f) {
+        if s.0 * s.1 > area * TWIN_AREA || s.0 * s.1 < area / TWIN_AREA || s.0 == f.width && s.1 == f.height { continue }
+        for g in files {
+            let other = resized(g, s.0, s.1)
+            other.auto_w = if f.width == f.auto_w { s.0 } else { f.auto_w }
+            other.auto_h = if f.height == f.auto_h { s.1 } else { f.auto_h }
+            all.push(other)
+        }
+    }
+    let mm = std.tasks.par_map(all.view_of(), {
+        (g: BoardFile) -> f64 => {
+            let done = place_with(g, true, TRY_STEPS)
+            if done.unplaced.is_empty() { done.after_mm } else { 1.0e30 }
+        }
+    })
+    // The first one, a twin placed by itself on the present shape, always.
+    let out = [files[0].clone()].to_vec()
+    let taken = [0u64].to_vec()
+    while out.len() <= TWIN_SHORT {
+        let best = all.len()
+        for k in 0..all.len() {
+            if mm[k] < 1.0e30 && !has_index(taken.view_of(), k) && (best == all.len() || mm[k] < mm[best]) { best = k }
+        }
+        if best == all.len() { break }
+        taken.push(best)
+        out.push(all[best].clone())
+    }
+    out
 }
 
 /// Missing connections, vias and copper of the first fast routing.
@@ -280,24 +396,41 @@ fn twins_equal(done: Placed) -> Placed needs { std.tasks.Tasks } {
     if twins.is_empty() {
         return done.clone()
     }
-    let files = [f.clone()].to_vec()
-    // Each twin as a small block that was placed by itself.
-    let cells = Vec.new<Vec<Pose>>()
+    // The arrangements to try: each twin placed by itself, then as each of
+    // the twins stands on the board now.
+    let ways = Vec.new<Vec<Vec<Pose>>>()
+    let own = Vec.new<Vec<Pose>>()
     for t in twins {
-        let cell = twin_cell(f, t[0])
-        if cell.len() == t[0].len() {
-            cells.push(cell)
+        own.push(twin_cell(f, t[0]))
+    }
+    ways.push(own)
+    for s in 0..std.num.min(twins[0].len(), TWIN_WAYS) {
+        let cells = Vec.new<Vec<Pose>>()
+        for t in twins {
+            cells.push(twin_as_placed(f, t[s % t.len()]))
+        }
+        ways.push(cells)
+    }
+    let tries = Vec.new<BoardFile>()
+    for cells in ways {
+        let whole = true
+        for t in 0..twins.len() {
+            whole = whole && cells[t].len() == twins[t][0].len()
+        }
+        if whole { tries.push(twin_file(f, twins, cells.clone())) }
+    }
+    if tries.is_empty() { return done.clone() }
+    if size_open(f) { tries = twin_sizes(f, tries) }
+    let made = std.tasks.par_map(tries.view_of(), { (g: BoardFile) -> Placed => place_with(g, true, PLACE_STEPS) })
+    let files = [f.clone()].to_vec()
+    for next in made {
+        let file = next.file.clone()
+        file.groups = f.groups.clone()
+        if next.unplaced.is_empty() && check(file).len() <= check(f).len() && rules_broken(file).len() <= rules_broken(f).len() {
+            files.push(file.clone())
+            files.push(twin_polish(file, twins))
         }
     }
-    if cells.len() != twins.len() {
-        return done.clone()
-    }
-    let next = place_with(twin_file(f, twins, cells), true, PLACE_STEPS)
-    next.file.groups = f.groups.clone()
-    if !next.unplaced.is_empty() || check(next.file).len() > check(f).len() || rules_broken(next.file).len() > rules_broken(f).len() {
-        return done.clone()
-    }
-    files.push(next.file.clone())
     let prices = std.tasks.par_map(files.view_of(), { (g: BoardFile) -> (u64, u64, f64) => twin_price(g) })
     let best: u64 = 0
     for k in 1..files.len() {
