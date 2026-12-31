@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- A pin no longer stays open when the wide track of its net finds no way to it: the track gets as wide as the pin, when that is enough for the current. A note says how long the narrower part is.
 - `veins update` adds the window when it is missing, also when the programs are the newest already.
 - A board with the whole GND net locked can be routed again: a locked track whose copper joins another one no longer counts as "ends on nothing".
 - The router lays no new track across a track that the person locked: a net that cannot get past it stays open and is named.
