@@ -1437,8 +1437,6 @@ fn finished(move out: Drawing, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<N
     out
 }
 
-/// Turn the markup of pin and net names into a drawing: ~{X} is X with a line
-/// over it, _{X} is plain X.
 /// The byte after the character that starts at `k`.
 fn next_char(s: str, k: u64) -> u64 {
     let end = k + 1
@@ -1448,18 +1446,12 @@ fn next_char(s: str, k: u64) -> u64 {
     end
 }
 
+/// Turn the markup of pin and net names into a drawing: ~{X} is X with a line
+/// over it, _{X} is plain X.
 fn markup(mut d: Drawing) {
     for i in 0..d.texts.len() {
         let t = d.texts[i].clone()
         if !t.text.contains("~{") && !t.text.contains("_{") {
-            continue
-        }
-        // The text is cut byte by byte: leave a text with other letters alone.
-        let ascii = true
-        for k in 0..t.text.len() {
-            ascii = ascii && t.text.byte(k) < 128
-        }
-        if !ascii {
             continue
         }
         let out = ""
@@ -1467,32 +1459,35 @@ fn markup(mut d: Drawing) {
         let from: Option<u64> = .None
         let open = false
         let k = 0u64
+        // Characters written so far: a letter such as Φ has two bytes.
+        let n = 0u64
         while k < t.text.len() {
             let c = t.text.byte(k)
             if (c == '~' || c == '_') && k + 1 < t.text.len() && t.text.byte(k + 1) == '{' {
                 open = true
                 if c == '~' {
-                    from = .Some(out.len())
+                    from = .Some(n)
                 }
                 k += 2
                 continue
             }
             if c == '}' && open {
                 if from is .Some(a) {
-                    bars.push((a, out.len()))
+                    bars.push((a, n))
                 }
                 from = .None
                 open = false
             } else {
                 let end = next_char(t.text, k)
                 out.push(t.text[k..end])
+                n += 1
                 k = end
                 continue
             }
             k += 1
         }
         let step = t.size * CHAR_W
-        let w = out.len().to_f64() * step
+        let w = n.to_f64() * step
         let start = if t.anchor == 0 { t.x } else if t.anchor == 1 { t.x - w / 2.0 } else { t.x - w }
         for b in bars {
             line(mut d, start + b.0.to_f64() * step, t.y - t.size + 0.5, start + b.1.to_f64() * step, t.y - t.size + 0.5, t.ink)

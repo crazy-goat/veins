@@ -28,3 +28,54 @@ test "history: each change is kept, going back is a new change" {
     }
     }
 }
+
+test "a stopped run leaves no unfinished files, try locks or files of its worker" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/sweep-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        for n in [".a-try0.route.lock", ".a-try1.routed.json.tmp-5.blood-tmp-5-1", "a-try2.live.json.tmp-6", ".a.routed.json.tmp-7.blood-tmp-7-1", "a.board.json", "a-tryout.board.json", ".a.route.lock"] {
+            assert write_whole("$dir/$n", "x")
+        }
+        sweep_run("$dir/a", 7)
+        let kept = Vec.new<str>()
+        match try std.sys.Fs.list(dir) {
+            .Ok(entries) => for e in entries { kept.push(e.name.clone()) },
+            .Err(_) => assert false,
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert kept.len() == 3
+        assert kept.contains("a.board.json") && kept.contains("a-tryout.board.json") && kept.contains(".a.route.lock")
+    }
+}
+
+test "going back brings the straight tracks too, also with a history of before" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/straight-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "$dir/a.board.json"
+        let _ = history_call(path, "board_new", ",\"name\":\"a\",\"width\":20,\"height\":20")
+        let routed = "$dir/a.routed.json"
+        let straight = "$dir/a.straight.routed.json"
+        assert write_whole(routed, "round 1") && write_whole(straight, "straight 1")
+        assert history_record(path, "program", "")
+        assert write_whole(routed, "round 2") && write_whole(straight, "straight 2")
+        assert history_record(path, "program", "")
+        assert history_back(path, 2, "person").is_empty()
+        assert (read_maybe(routed) ?? "") == "round 1" && (read_maybe(straight) ?? "") == "straight 1"
+        // A history of before keeps no straight copy: the tracks stand for it.
+        let b = to_board(load(path)?)
+        let hash = input_hash(load(path)?)
+        assert write_whole(routed, routed_text(b.clone(), hash)) && write_whole(straight, routed_text(b.clone(), hash))
+        assert history_record(path, "program", "")
+        let id = history(path)[history(path).len() - 1].id
+        let _ = try std.sys.Fs.remove("$dir/a.history/$id.straight.json")
+        assert write_whole(routed, "round 3") && write_whole(straight, "straight 3")
+        assert history_back(path, id, "person").is_empty()
+        assert (read_maybe(straight) ?? "") == routed_text(b, hash)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+    }

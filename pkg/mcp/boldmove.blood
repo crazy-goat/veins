@@ -103,6 +103,30 @@ fn stop_trials(base: str) needs { std.sys.Fs, std.sys.Process } {
     let _ = remove_file("${base}.live.board.json")
 }
 
+/// The files that killed workers leave: the unfinished writes and the locks of
+/// the candidates, and the unfinished writes of the worker `pid` (0: none).
+fn sweep_run(base: str, pid: u64) needs { std.sys.Fs } {
+    let dir = base.split("/")
+    if dir.len() < 2 { return }
+    let name: str = dir[dir.len() - 1].clone()
+    let at: str = base[0..base.len() - name.len() - 1].clone()
+    let head = "${name}-try"
+    let entries = try {
+        std.sys.Fs.list(at)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        let n: str = if e.name.starts_with(".") { e.name[1..e.name.len()].clone() } else { e.name.clone() }
+        let trial = n.starts_with(head) && n.len() > head.len() && n.byte(head.len()) >= '0' && n.byte(head.len()) <= '9'
+        let left = trial && (n.contains(".tmp-") || n.ends_with(".route.lock"))
+        let own = pid != 0 && n.starts_with("${name}.") && (n.contains(".tmp-${pid}.") || n.ends_with(".tmp-${pid}"))
+        if left || own {
+            let _ = remove_file("$at/${e.name}")
+        }
+    }
+}
+
 /// Route the candidates side by side, `width` at a time. For each: its routed
 /// board, or .None when its run did not end well.
 fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> Vec<Option<board.Board>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
@@ -197,6 +221,7 @@ fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> 
     for k in 0..started {
         remove_trial("${base}-try$k")
     }
+    sweep_run(base, 0)
     out
 }
 

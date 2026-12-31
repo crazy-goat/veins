@@ -176,6 +176,19 @@ fn history_words(answer: str) -> str {
     }
 }
 
+/// An answer of a tool as a command says it: no names of tools. A JSON answer
+/// keeps its form.
+fn shell_words(args: str, words: str) -> str {
+    let path: str = try {
+        let v = std.json.Value.parse("{${args}}")?
+        text(v, "file")
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+    let board: str = if path.is_empty() { "<board>" } else { path }
+    if words.starts_with("{") || words.starts_with("[") { command_names(board, without_mcp(words)) } else { cli_words(board, words) }
+}
+
 /// Call one MCP tool: the text of its answer and the error flag.
 fn tool(name: str, args: str) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let line = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":{${args}}}}")
@@ -188,7 +201,7 @@ fn tool(name: str, args: str) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs
                     if content.at_view(i) is .Some(part) {
                         let words = mcp.text_or(part, "text", "")
                         if !words.is_empty() {
-                            return (parts.json_answer(words), line.contains("\"isError\":true"))
+                            return (shell_words(args, parts.json_answer(words)), line.contains("\"isError\":true"))
                         }
                     }
                 }
@@ -589,7 +602,7 @@ fn manual(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std
             std.sys.Stdio.eprintln("${path}: warning: ${w}")
         }
         if !text(v, "ask_for_the_manual").is_empty() {
-            std.sys.Stdio.eprintln(cli_words(path, text(v, "ask_for_the_manual").replace("call manual_note", "use veins note ${path} '{...}' (it keeps the rest of the file)")))
+            std.sys.Stdio.eprintln(cli_words(path, text(v, "ask_for_the_manual").replace("call veins note ${path}", "use veins note ${path} '{...}' (it keeps the rest of the file)")))
         }
         if !text(v, "use_text").is_empty() {
             std.sys.Stdio.eprintln(text(v, "use_text"))
@@ -1249,7 +1262,7 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
     }
     if name == "parts" && g.words.len() >= 2 && g.words[0] == "pins" {
         let answer = mcp.pins_text(g.words.slice(1, g.words.len()))
-        say(answer.0)
+        say(cli_words("<board>", answer.0))
         return if answer.1 { 1 } else { 0 }
     }
     if name == "parts" && g.words.len() >= 2 && g.words[0] == "find" {
@@ -1286,7 +1299,14 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
         if answer.1 {
             return refused(path, answer.0)
         }
-        say(answer.0)
+        // A notice must not be the first line of a redirected file.
+        let notice = "${parts.LIBRARY_GET}\n"
+        if answer.0.starts_with(notice) {
+            std.sys.Stdio.eprintln(parts.LIBRARY_GET)
+            say(answer.0[notice.len()..answer.0.len()].clone())
+        } else {
+            say(answer.0)
+        }
         return 0
     }
     if name != "parts" {

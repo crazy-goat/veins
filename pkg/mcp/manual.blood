@@ -193,11 +193,20 @@ fn is_to92(x: Item) -> bool {
     !x.smd && (x.p.kind.starts_with("TO92") || x.p.kind.contains("TO-92") || x.t.description.contains("TO-92") || x.t.name.contains("TO-92") || x.p.kind.starts_with("DS18"))
 }
 
+/// A pin name for a person: the signs ~{ } and _{ } of the library are taken
+/// out.
+fn plain_pin(name: str) -> str {
+    if !name.contains("~{") && !name.contains("_{") {
+        return name.clone()
+    }
+    name.replace("~{", "").replace("_{", "").replace("}", "")
+}
+
 /// A pin name of a pad.
 fn pad_label(x: Item, pin: str) -> str {
     for info in pins_of(x.p) {
         if info.number == pin {
-            return info.name.clone()
+            return plain_pin(info.name)
         }
     }
     ""
@@ -345,7 +354,7 @@ fn shown_value(lang: str, x: Item) -> str {
         }
     }
     if x.kind == "TERM" || x.kind == "HDR" || x.kind == "SOCK" {
-        return "${x.t.pads.len()} pin"
+        return if lang == "pl" { pins_pl(x.t.pads.len()) } else { "${x.t.pads.len()} pin" }
     }
     if x.kind == "LED" && lang == "pl" {
         for pair in LED_COLOURS {
@@ -357,7 +366,7 @@ fn shown_value(lang: str, x: Item) -> str {
     if x.kind == "BUZ" {
         return v.replace("buzzer", "").replace("Buzzer", "").trim().clone()
     }
-    if v == x.p.ref { "" } else { v }
+    if v == x.p.ref { "" } else { ready_in(lang, v) }
 }
 
 const COLOURS: [str; 10] = ["#111111", "#7a4a1e", "#d52b1e", "#f28c00", "#f5d90a", "#2e9e3e", "#1f5fd0", "#8b3fb0", "#8a8a8a", "#ffffff"]
@@ -1073,7 +1082,7 @@ fn part_svg(lang: str, it: Item) -> str {
 }
 
 /// The pins of a connector: number and net.
-fn pin_functions(f: BoardFile, x: Item) -> str {
+fn pin_functions(f: BoardFile, lang: str, x: Item) -> str {
     let out = Vec.new<str>()
     let seen = Vec.new<str>()
     for pad in x.t.pads {
@@ -1086,7 +1095,7 @@ fn pin_functions(f: BoardFile, x: Item) -> str {
         let shown: str = if !said.is_empty() { said } else if net.is_empty() { "–" } else { net.clone() }
         out.push("<b>${h_esc(pad.pin)}</b> ${h_esc(shown)}")
     }
-    "<p><b>${h_esc(x.p.ref)}</b> ${h_esc(shown_words(f, x.p))}: ${std.text.join(out, " · ")}</p>"
+    "<p><b>${h_esc(x.p.ref)}</b> ${h_esc(ready_in(lang, shown_words(f, x.p)))}: ${std.text.join(out, " · ")}</p>"
 }
 
 fn owner_text(f: BoardFile, ref: str) -> str {
@@ -1214,12 +1223,12 @@ fn kind_text(f: BoardFile, lang: str, group: Vec<Item>) -> str {
         s.push("<p class=\"small\">${word(lang, "MOD.pads")}: ${std.text.join(pads, " · ")}</p>")
     }
     if x.kind == "REG" {
-        s.push(pin_functions(f, x))
+        s.push(pin_functions(f, lang, x))
     }
     if x.kind == "TERM" || x.kind == "HDR" || x.kind == "SOCK" || x.kind == "CONN" || x.kind == "HOLDER" {
         s.push("<div class=\"small\"><p>${word(lang, "pins")}:</p>")
         for y in group {
-            s.push(pin_functions(f, y))
+            s.push(pin_functions(f, lang, y))
         }
         s.push("</div>")
     }
@@ -1455,7 +1464,7 @@ fn direction_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
         }
         list.push(x.p.ref.clone())
         let flag = if confirmed(x) { "" } else { " — <span class=\"red\">${word(lang, "unconfirmed")}</span>" }
-        s.push("<li><label><input type=\"checkbox\" data-k=\"${h_esc(x.p.ref)}\"> <b>${h_esc(x.p.ref)}</b> ${h_esc(x.p.value)} (${word(lang, x.kind)})${flag}</label></li>")
+        s.push("<li><label><input type=\"checkbox\" data-k=\"${h_esc(x.p.ref)}\"> <b>${h_esc(x.p.ref)}</b> ${h_esc(ready_in(lang, x.p.value))} (${if lang == "pl" { kind_word(lang, x) } else { word(lang, x.kind) }})${flag}</label></li>")
     }
     if s.is_empty() {
         s = "<li>${word(lang, "nodir")}</li>"
