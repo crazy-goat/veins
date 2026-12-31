@@ -114,6 +114,7 @@ pub enum Msg {
     EditSwitch
     Undo { forward: bool }
     CopyPicture
+    Bare { on: bool }
     /// The selection in the middle; x and y are the middle of the picture.
     ShowSelected { x: f64, y: f64 }
     EditPress { x: f64, y: f64, mx: f64, my: f64, scale: f64 }
@@ -156,6 +157,8 @@ pub enum Msg {
     TabHover { at: u64 }
     /// The start page: a button, the name field and the text box.
     Page { act: str }
+    /// The search of the list of projects.
+    ProjectFind { change: ui.FieldChange }
     NameEdit { change: ui.FieldChange }
     IdeaAt { at: u64, extend: bool }
     IdeaFocus { on: bool }
@@ -367,6 +370,10 @@ pub struct Viewer {
     hist_file: str = ""
     /// The picture of the board goes to the clipboard after this turn.
     want_picture: bool = false
+    /// The window shows only the board, for the picture that is copied.
+    bare_picture: bool = false
+    /// The check mark at the camera stays until this time, ns; 0 none.
+    copied_until: u64 = 0
     /// The history change with the tracks that "Clear tracks" took away.
     cleared: u64 = 0
     edit: EditState = EditState {}
@@ -1399,7 +1406,7 @@ const AGENT_WORKS: str = "the agent works here: Place, Route and Bend are off"
 
 /// Part refs as small texts near the body centres. A ref never covers a pad,
 /// a hole or another ref; a ref without a free place is not drawn.
-priv fn draw_labels(mut v: ui.View<Msg>, m: Model, f: Fit, cw: f64, ch: f64, k: Colors, picked: str, panel: str) {
+pub fn draw_labels(mut v: ui.View<Msg>, m: Model, f: Fit, cw: f64, ch: f64, k: Colors, picked: str, panel: str) {
     let font = ui.Font.sized(REF_PT, 0u8)
     let st = v.style(ui.Style.plain().with_font(font).with_color(ui.Color.from_rgb(k.pad_text, 1.0)))
     let dim = v.style(ui.Style.plain().with_font(font).with_color(ui.Color.from_rgb(k.pad_text, 0.4)))
@@ -1686,6 +1693,9 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
     }
     match move msg {
         Msg.Tick => {
+            if s.copied_until != 0 && std.perf.now_ns() > s.copied_until {
+                s.copied_until = 0
+            }
             page_tick(mut s)
             look(mut s)
             // The name field has the keyboard at the start of the page.
@@ -1722,6 +1732,7 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         Msg.GndBack => gnd_back(mut s),
         Msg.Undo { forward } => step_history(mut s, forward),
         Msg.CopyPicture => s.want_picture = true,
+        Msg.Bare { on } => s.bare_picture = on,
         Msg.ShowSelected { x, y } => show_selected(mut s, x, y),
         Msg.OptMove { at } => tick_move(mut s, at),
         Msg.OptTime { minutes } => {
@@ -1875,6 +1886,9 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
                 cmds.focus(box_id())
             }
         }
+        Msg.ProjectFind { change } => {
+            let _ = ui.TextField.apply_change(mut s.page.query, change)
+        },
         Msg.NameEdit { change } => {
             s.page.box_focus = false
             let before = s.page.name.value.clone()

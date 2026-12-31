@@ -46,7 +46,16 @@ priv fn thumb_stamp(board: str) -> str needs { std.sys.Fs } {
     let none = Stamp { mtime_ns: 0, len: 0 }
     let a = stamp_of(board) ?? none
     let b = stamp_of(routed_path(board)) ?? none
-    "${a.mtime_ns}:${a.len}:${b.mtime_ns}:${b.len}"
+    // The first number is the version of the picture file.
+    "3:${a.mtime_ns}:${a.len}:${b.mtime_ns}:${b.len}"
+}
+
+/// The outline of the board and its holes, round parts as short lines.
+priv fn edges_of(b: board.Board) -> Vec<Vec<geom.Pt>> {
+    if !b.edges.is_empty() {
+        return b.edges.clone()
+    }
+    [board.outline_points(b.width, b.height, board.corner_radii(b.shape, b.width, b.height, b.corner_radius))].to_vec()
 }
 
 /// The text of a picture: the stamp, the size, then one line for each mark.
@@ -100,6 +109,13 @@ priv fn thumb_text(board: str, stamp: str) -> str needs { std.sys.Fs } {
             count += 1
         }
     }
+    let edges = edges_of(b)
+    for e in edges {
+        for i in 0..e.len() {
+            let next = e[(i + 1) % e.len()]
+            out = "${out}3 ${e[i].x} ${e[i].y} ${next.x} ${next.y}\n"
+        }
+    }
     for p in b.pads {
         out = "${out}0 ${p.x} ${p.y} ${p.x} ${p.y}\n"
     }
@@ -120,20 +136,6 @@ priv fn read_thumb(mut c: Card, text: str) {
         }
     }
     c.lines = lines
-}
-
-/// "today, 9:12", "yesterday" or "5 days ago".
-priv fn when(seconds: u64) -> str needs { std.sys.Clock } {
-    let now = std.time.wall_ns() / 1000000000
-    let age = now - seconds.to_i64()
-    if age < 86400 {
-        let clock = local_clock(seconds.to_i64() * 1000000000)
-        "today, ${if clock.len() > 5 { clock[0..5].clone() } else { clock }}"
-    } else if age < 172800 {
-        "yesterday"
-    } else {
-        "${age / 86400} days ago"
-    }
 }
 
 /// The work of the second process that makes one picture: a large board takes
@@ -182,14 +184,15 @@ pub fn card_tick(mut p: Page, count: u64) needs { std.sys.Env, std.sys.Fs, std.s
             c.state = CARD_WORKS
             c.words = "agent works"
         } else if !c.stamp.is_empty() && c.width == 0.0 {
+            // No part yet.
             c.state = CARD_WAITING
-            c.words = "waiting"
+            c.words = used_words(project.used)
         } else if activity is .Some(a) && a.session_done {
             c.state = CARD_DONE
-            c.words = "finished"
+            c.words = used_words(project.used)
         } else {
             c.state = CARD_TIME
-            c.words = when(project.used)
+            c.words = used_words(project.used)
         }
         cards.push(c)
     }
@@ -222,8 +225,7 @@ pub fn draw_thumb(mut ctx: ui.canvas.Ctx, lines: Vec<ThumbLine>, box_w: f64, box
     let scale = std.f64.min((box_w - 8.0) / width, (box_h - 8.0) / height)
     let ox = (box_w - width * scale) / 2.0
     let oy = (box_h - height * scale) / 2.0
-    stroke_path(mut ctx, "M0 0 H$width V$height H0 Z", ox, oy, scale, 1.0, edge)
-    for side in [2u8, 1, 0] {
+    for side in [3u8, 2, 1, 0] {
         for l in lines {
             if l.side != side {
                 continue
@@ -234,8 +236,8 @@ pub fn draw_thumb(mut ctx: ui.canvas.Ctx, lines: Vec<ThumbLine>, box_w: f64, box
                 let dot = ui.canvas.StrokeStyle { width: 2.6, ink: ui.Color.from_rgb(pad, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
                 ctx.line(a, ui.canvas.Pt.new((ox + l.x0 * scale + 0.1).to_f32(), (oy + l.y0 * scale).to_f32()), dot)
             } else {
-                let ink: u32 = if side == 1 { front } else { back }
-                let st = ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.from_rgb(ink, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
+                let ink: u32 = if side == 3 { edge } else if side == 1 { front } else { back }
+                let st = ui.canvas.StrokeStyle { width: if side == 3 { 1.0 } else { 1.2 }, ink: ui.Color.from_rgb(ink, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
                 ctx.line(a, ui.canvas.Pt.new((ox + l.x1 * scale).to_f32(), (oy + l.y1 * scale).to_f32()), st)
             }
         }
