@@ -23,17 +23,15 @@ refused() {
         failed=1
     fi
 }
-for c in check test place route finish bend optimize export; do
+for c in check test place route finish bend optimize export stop clear history; do
     refused "$c" no-such.board.json
-done
-# These answer on a missing board too: stdout is still one JSON value.
-for c in stop clear history; do
-    "$bin" "$c" no-such.board.json --json 2>/dev/null | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null || { echo "json-guard: veins $c --json: no JSON" >&2; failed=1; }
 done
 refused probe no-such.board.json J1.1 J1.2
 refused lock no-such.board.json GND
 refused unlock no-such.board.json GND
-refused parts find "resistor 330"
+# Without the library: 0 when the built-in parts answer each need.
+"$bin" parts find "resistor 330" --json 2>/dev/null | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null || { echo "json-guard: veins parts find with a built-in part --json: exit or JSON" >&2; failed=1; }
+refused parts find "resistor 330" "xyzzy qqq"
 refused parts find ""
 refused parts pins NE555
 

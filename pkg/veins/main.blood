@@ -359,6 +359,13 @@ fn refused(path: str, answer: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
     1
 }
 
+/// `stop`, `clear` and `history` refuse a board that is not there.
+fn no_board(name: str, why: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    json_refusal(why)
+    std.sys.Stdio.eprintln("veins ${name}: ${why}")
+    1
+}
+
 /// The reason why a command must not write now, or "".
 fn held(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let parts = path.split("/")
@@ -1284,6 +1291,10 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
         if args.len() != 1 {
             return misuse("veins stop <board>")
         }
+        let why = not_a_board(args[0])
+        if !why.is_empty() {
+            return no_board("stop", why)
+        }
         let answer = tool("route_stop", "\"file\":${std.json.encode(args[0])}")
         if answer.1 {
             json_refusal(answer.0)
@@ -1296,6 +1307,10 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
     if name == "clear" {
         if args.len() != 1 {
             return misuse("veins clear <board>")
+        }
+        let why = not_a_board(args[0])
+        if !why.is_empty() {
+            return no_board("clear", why)
         }
         let answer = tool("tracks_clear", "\"file\":${std.json.encode(args[0])}")
         if answer.1 {
@@ -1314,6 +1329,10 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
         let id: u64 = if back { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
         if back && id == 0 {
             return misuse("--back needs the number of a change (veins history <board>)")
+        }
+        let why = not_a_board(args[0])
+        if !why.is_empty() {
+            return no_board("history", why)
         }
         let answer = tool(if back { "board_back" } else { "board_history" }, "\"file\":${std.json.encode(args[0])}${if back { ",\"id\":${id}" } else { "" }}")
         if answer.1 {
@@ -1496,8 +1515,9 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
         } else {
             say(answer.0)
         }
-        // Without the library the answer is not the whole one.
-        return if answer.1 || parts.library_missing(parts.default_dir()) { 1 } else { 0 }
+        // Without the library only the built-in parts answer: 1 when one need
+        // has none of them.
+        return if answer.1 || parts.library_missing(parts.default_dir()) && mcp.unanswered(needs_list) { 1 } else { 0 }
     }
     if name == "parts" && !g.words.is_empty() && g.words[0] == "buy" {
         if g.words.len() != 2 {
