@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - The height of the printed part names: `name_size` for the board, and `size` in `printed_name` for one part. A set height is never made smaller; a name that does not fit is an error.
 - Printed texts without a part: `turn` (0, 90, 180, 270 degrees), a place such as `"at": "bottom-left"`, and the words `{version}` and `{date}`. The board has a field `version`. In the board JSON, in Lua and in `board_set`.
 - Window: "+ Text" beside "Move parts" adds a printed text. A press takes a text: move it with the mouse or the arrow keys, change its words and height, turn it, put it on the other side, or delete it. Undo works for each step.
+- Window: no headline while the tracks are drawn. The list of steps stays in its place and shows which step runs (#100).
 
 ### Fixed
 

@@ -278,10 +278,9 @@ pub fn working_now(s: Viewer) -> u64 {
     now
 }
 
-/// The vein of the present state. `head` is the height of the headline,
-/// `sign` the sign at the headline, `tail` the place of the ring of
-/// "Factory files" while the tracks are drawn.
-pub fn tree_of(s: Viewer, g: Geo, working: bool, sign: u8, lines: u64, sub_h: f64) -> Tree {
+/// The vein of the present state. `sign` is the sign at the headline; while the
+/// tracks are drawn there is no headline, and it stands at the living stage.
+pub fn tree_of(s: Viewer, g: Geo, working: bool, sign: u8) -> Tree {
     let done = done_of(s)
     let t = root(g, s.light)
     let ready = [s.good is .Some(m) && !m.info.is_empty(), done[0], done[1], done[2]]
@@ -297,18 +296,17 @@ pub fn tree_of(s: Viewer, g: Geo, working: bool, sign: u8, lines: u64, sub_h: f6
     }
     let circles = window_circles(s)
     if working {
-        let top = g.free + g.stage * 3.0 + g.before
-        add_sign(mut t, top + g.line / 2.0, sign)
-        let first = top + g.line * lines.to_f64() + sub_h
         let now = working_now(s)
+        add_sign(mut t, g.free + g.stage * 3.5, if now == 0 { sign } else { SIGN_CHECK })
+        let first = g.free + g.stage * 4.0 + 2.0
         for i in 0..5u64 {
             t.at[i] = first + step_y(g, i) + g.step / 2.0
             t.pads[i] = if i == now { if s.agent.is_empty() { PAD_PROGRAM } else { PAD_LIVE } } else if i < now { PAD_DONE } else { PAD_TODO }
         }
-        add_sign(mut t, first + g.step + g.stage / 2.0, SIGN_RING)
+        add_sign(mut t, first + g.step + g.stage / 2.0, if now == 0 { SIGN_RING } else { sign })
         // The trunk ends in the branch of the living step.
         t.copper = t.at[now] - std.f64.min(30.0, 0.95 * g.step)
-        add_sign(mut t, factory_y(g, lines, sub_h) + g.stage / 2.0, SIGN_RING)
+        add_sign(mut t, factory_y(g) + g.stage / 2.0, SIGN_RING)
     } else {
         let stages = g.free + g.stage * 4.0
         for i in 0..5u64 {
@@ -354,14 +352,13 @@ pub fn title_y(g: Geo, optimize: f64) -> f64 {
 }
 
 /// Where the row "Factory files" starts while the tracks are drawn.
-priv fn factory_y(g: Geo, lines: u64, sub_h: f64) -> f64 {
-    g.free + g.stage * 3.0 + g.before + g.line * lines.to_f64() + sub_h + steps_h(g) + 14.0 + g.stop + g.below
+pub fn factory_y(g: Geo) -> f64 {
+    g.free + g.stage * 4.0 + 2.0 + steps_h(g) + 14.0 + g.stop + g.below
 }
 
 /// The stages above the present state: parts, schematic, placement, tracks with
 /// "Connect pins", then "Finish and optimize" with its four steps and the
-/// longer search. While the tracks are drawn, the headline takes the place of
-/// the tracks.
+/// longer search. While the tracks are drawn, draw_working draws the steps.
 pub fn draw_stages(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, working: bool) {
     let .Some(m) = s.good else {
         return
@@ -373,21 +370,21 @@ pub fn draw_stages(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, working: 
     let open = if m.routed { open_wires(m) } else { 0u64 }
     let left = finish_left(s)
     let tracks: str = if !m.routed { "" } else if open > 0 { "$open open" } else if !m.errors.is_empty() { counted(m.errors.len(), "problem") } else if too_near(s) { "too near" } else { "no problems" }
-    let rows = [("Parts", parts > 0, counted(solder_count(m), "part")), ("Schematic", done[0], counted(m.nets.len(), "connection")), ("Placement", done[1], size), ("Tracks", done[2], tracks)]
+    let rows = [("Parts", parts > 0, counted(solder_count(m), "part")), ("Schematic", done[0], counted(m.nets.len(), "connection")), ("Placement", done[1], size), ("Tracks", done[2] || working, if working { "" } else { tracks })]
     vein_piece(mut v, "top", t, 0.0, g.name, g.free)
     let y = g.free
     // The open row says which view is there; every row opens its view.
     let here: u64 = if s.show_code || s.manual_tab { 9 } else if s.parts_view { 0 } else if on_sheet(s) { 1 } else if s.placing_view || s.edit.on { 2 } else { 3 }
-    for i in 0..if working { 3u64 } else { 4u64 } {
+    for i in 0..4u64 {
         let (name, ready, said) = rows[i].clone()
         stage_row(mut v, s, k, t, y, i, name, ready, said, here == i)
         y += g.stage
     }
+    vein_piece(mut v, "gap", t, y, g.pad + 14.0, 2.0)
+    y += 2.0
     if working {
         return
     }
-    vein_piece(mut v, "gap", t, y, g.pad + 14.0, 2.0)
-    y += 2.0
     let circles = window_circles(s)
     let begun = false
     for i in 1..5u64 {
@@ -586,15 +583,10 @@ priv fn step_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, y0: f64, i:
 
 /// Below the headline while the tracks are drawn: the five steps, Stop and
 /// the factory files.
-pub fn draw_working(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, y0: f64, sub_h: f64, move msg: Msg) {
+pub fn draw_working(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, move msg: Msg) {
     let g = t.g
-    let muted = font_look(mut v, 14.0, ui.FACE_REGULAR, k.muted)
-    v.row("calm", ui.Box { w: side_w(g.width), h: side_w(sub_h) }) { mut v =>
-        vein_piece(mut v, "calm", t, y0, g.name, sub_h)
-        v.col("t", ui.Box { pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", "You do not need to do anything.", muted) }
-    }
     let circles = window_circles(s)
-    let y = y0 + sub_h
+    let y = g.free + g.stage * 4.0 + 2.0
     for i in 0..5u64 {
         if i == 1 {
             y = finish_row(mut v, s, k, t, y, working_now(s) > 0, "")

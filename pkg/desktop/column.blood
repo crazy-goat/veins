@@ -80,8 +80,8 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     let staged = !blocks && card_of(s).is_empty()
     let working = staged && (s.run.running || s.live.on) && !optimizing(s)
     if working {
-        let who: str = if s.agent.is_empty() { "The program" } else { "The agent" }
-        st.head = if working_now(s) > 0 { "$who makes the tracks better." } else { "$who draws the tracks." }
+        // The list of steps says what goes on: no headline.
+        st.head = ""
         st.sub = ""
         st.other = ""
     }
@@ -100,14 +100,16 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
         let head = lines_of(mut v, st.head, g.head, ui.FACE_SEMIBOLD, width - g.name - g.edge + 8.0).len().to_f64()
         // Without the vein to the buttons they stand in a column with gaps.
         let gaps = if st.kind == WHO_DONE { 0.0 } else { 20.0 }
-        if title_y(g, optimize_row_h(s, g)) + g.line * std.f64.max(head, 1.0) + 4.0 + text + 14.0 + g.yellow + second + offer + g.below + gaps <= tall {
+        if working && factory_y(g) + g.stage <= tall {
+            break
+        }
+        if !working && title_y(g, optimize_row_h(s, g)) + g.line * std.f64.max(head, 1.0) + 4.0 + text + 14.0 + g.yellow + second + offer + g.below + gaps <= tall {
             break
         }
     }
     let lines = head_lines(mut v, st.head, g)
-    let sub_h = 4.0 + 21.0 + 12.0
     let sign = if working { if s.agent.is_empty() { SIGN_PROGRAM } else { SIGN_AGENT } } else if st.kind == WHO_DONE || st.kind == WHO_YOU { SIGN_YOU } else if st.kind == WHO_AGENT { SIGN_AGENT } else if st.kind == WHO_PROGRAM { SIGN_PROGRAM } else if st.kind == WHO_PROBLEM { SIGN_PROBLEM } else { SIGN_RING }
-    let tree = tree_of(s, g, working, sign, lines.len(), sub_h)
+    let tree = tree_of(s, g, working, sign)
     let pri = if staged {
         let y = yellow.with_pad_xy(6.0, ((g.yellow - 19.0) / 2.0).to_f32()).with_radius(11.0).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center))
         v.style(if s.light { y.with_border(1.0, ui.Color.from_rgb(k.you_border, 1.0)) } else { y })
@@ -130,15 +132,12 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
             // One column without gaps, so that the vein does not break.
             v.col("vein", ui.Box { w: ui.Sizing.fixed(width.to_f32()), gap: 0.0 }) { mut v =>
                 draw_stages(mut v, s, k, tree, working)
-                let y = if working { g.free + g.stage * 3.0 } else { title_y(g, optimize_row_h(s, g)) }
+                let y = title_y(g, optimize_row_h(s, g))
+                let below: u8 = if st.kind != WHO_DONE || st.next.is_empty() { 0 } else if st.act == "finder" || st.other_act == "manual" { 2 } else { 1 }
                 if working {
-                    vein_piece(mut v, "open", tree, y, g.name, g.before)
-                }
-                let y = if working { y + g.before } else { y }
-                let below: u8 = if working || st.kind != WHO_DONE || st.next.is_empty() { 0 } else if st.act == "finder" || st.other_act == "manual" { 2 } else { 1 }
-                draw_title(mut v, k, tree, y, lines, below)
-                if working {
-                    draw_working(mut v, s, k, tree, y + g.line * lines.len().to_f64(), sub_h, act_msg("stop"))
+                    draw_working(mut v, s, k, tree, act_msg("stop"))
+                } else {
+                    draw_title(mut v, k, tree, y, lines, below)
                 }
             }
         } else {
