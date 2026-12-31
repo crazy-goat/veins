@@ -225,6 +225,8 @@ pub struct Viewer {
     row_at: u64 = 0
     tab_hover: u64 = 0
     tab_state: u8 = 0
+    /// The files that a saved answer was asked for, as a background tab.
+    tab_asked: str = ""
     page: Page = Page {}
     /// The last read status file of the run; the line of steps shows it.
     status: Option<mcp.RunStatus> = .None
@@ -486,6 +488,10 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
                     s.run = look_run(path)
                     if !s.run.running {
                         record(path, "program")
+                        // The files did not change: the worker died.
+                        if mcp.route_state(file_args(path)).text.contains("ended without a result") {
+                            s.notice = "the run stopped without a result"
+                        }
                     }
                 }
                 return
@@ -1494,6 +1500,9 @@ pub fn shell(s: Viewer, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     if turning(s) {
         sh.every("turn", std.time.millis(50), Msg.TurnTick)
+    } else if s.three.open && !s.three.dragging && !s.three.pending.is_empty() {
+        // The sharp picture shows as soon as its painter has written it.
+        sh.every("sharp", std.time.millis(30), Msg.TurnTick)
     }
 }
 
@@ -1573,9 +1582,7 @@ pub fn run_window(target: str, front: bool) -> u8 needs { Objc, ObjcData, EnvSet
             give_back(display)
             let _ = set_icon()
         }
-        if a.views[a.active].three.open && a.views[a.active].three.seen != three_key(a.views[a.active]) {
-            show_three(mut r, mut a)
-        }
+        sharpen(mut r, mut a)
         if a.views[a.active].want_picture {
             copy_picture(mut r, mut a)
         }
@@ -1610,6 +1617,23 @@ pub fn run_window(target: str, front: bool) -> u8 needs { Objc, ObjcData, EnvSet
         }
     }
     0
+}
+
+/// The 3D picture follows the state and the size of its area on the screen.
+fn sharpen(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    let at = a.active
+    if !a.views[at].three.open {
+        return
+    }
+    if r.window(ui.app.MAIN) is .Some(info) {
+        let (w, h) = three_area(a.views[at], info.w.to_f64(), info.h.to_f64())
+        let (pw, ph) = area_pixels(w, h, info.scale.to_f64())
+        a.views[at].three.area_w = pw
+        a.views[at].three.area_h = ph
+    }
+    if a.views[at].three.seen != three_key(a.views[at]) {
+        show_three(mut r, mut a)
+    }
 }
 
 /// Draw the 3D picture again and give it to the window.

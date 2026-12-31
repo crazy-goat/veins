@@ -4,7 +4,7 @@ Veins makes printed circuit boards with two copper layers. An LLM writes the boa
 
 **State: early.** Veins is a research prototype. File formats and commands can change. Read the [known limits](#known-limits) before you order a board.
 
-![A wall clock board with 106 parts, placed and routed by Veins](docs/img/clock.png)
+![A wall clock board with 102 parts and 4 mounting holes, placed and routed by Veins](docs/img/clock.png)
 
 ![The window with the finished wall clock board, ready for the factory](docs/img/window.png)
 
@@ -166,7 +166,7 @@ Save this text as `usb.board.json` in an empty directory. Then use the same comm
 
 ## A larger example
 
-`examples/clock/` is a wall clock with an LED ring (106 parts). Copy it, then place and route it. The route takes under a minute on an Apple M4.
+`examples/clock/` is a wall clock with an LED ring (102 parts and 4 mounting holes). Copy it, then place and route it. The route takes under a minute on an Apple M4.
 
 ```sh
 cp -R examples/clock ~/veins-clock

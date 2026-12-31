@@ -287,3 +287,59 @@ test "without a library all of KiCad is checked, but not over a wish of the agen
     pick_missing(mut asked)
     assert !asked.rows[0].picked
 }
+
+test "a card is finished only when the window said the board is ready" {
+    let ready = Card { words: "today" }
+    read_thumb(mut ready, "s\n10 10 $WHO_DONE\n")
+    assert ready.done
+    let open = Card { words: "today" }
+    read_thumb(mut open, "s\n10 10 $WHO_YOU\n")
+    assert !open.done && state_words(open, false) == "not finished, today"
+}
+
+test "a card without its picture does not say not started" {
+    let c = Card { words: "today", width: -1.0 }
+    assert state_words(c, false) == "today"
+}
+
+test "a background tab takes the saved answer of the window, not the word done of the agent" {
+    provide { std.sys.Host } {
+        let dir = "${mcp.user_home()}/tabsign-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.make_dir_all("${mcp.state_dir()}/thumbs")
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let board = "$dir/sign.board.json"
+        let _ = try std.sys.Fs.write_atomic(board, std.bytes.of_str("{}").view_of())
+        let _ = try std.sys.Fs.write_atomic("$dir/sign.activity.json", std.bytes.of_str(r#"{"time":1,"who":"agent","kind":"check","text":"","state":"done","session_done":true}"#).view_of())
+        let _ = try std.sys.Fs.write_atomic(thumb_file(thumb_id(board)), std.bytes.of_str("${thumb_stamp(board)}\n0 0 $WHO_YOU\n").view_of())
+        let a = app_of(viewer(""), false)
+        a.views.push(unread_view(board, 960.0))
+        labels(mut a)
+        assert a.views[1].tab_state == TAB_YOU
+    }
+}
+
+test "a second process that ended is not alive" {
+    provide { std.sys.Host } {
+        let pid = start_program("/bin/sleep", ["0"].to_vec().view_of())
+        assert pid != 0
+        let end = std.perf.now_ns() + 5000000000
+        loop {
+            if !alive(pid) || std.perf.now_ns() > end { break }
+        }
+        assert !alive(pid)
+    }
+}
+
+test "a painter of the 3D picture that died is not waited for" {
+    provide { std.sys.Host } {
+        let s = viewer("")
+        s.three.child = start_program("/bin/sleep", ["0"].to_vec().view_of())
+        s.three.pending = full_key(s)
+        let end = std.perf.now_ns() + 5000000000
+        loop {
+            let _ = three_pixels(mut s)
+            if s.three.failed || std.perf.now_ns() > end { break }
+        }
+        assert s.three.failed && s.three.pending.is_empty() && placer_said("no-such-board.board.json", s.three.child) is .Some(_)
+    }
+}

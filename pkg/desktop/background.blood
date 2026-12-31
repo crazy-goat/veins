@@ -198,27 +198,23 @@ pub fn open_link(at: str) needs { std.sys.Process } {
 
 /// Start this program again for one piece of work. Returns its pid, or 0.
 pub fn start_self(args: [str]) -> u64 needs { std.sys.Process } {
+    let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    if me.is_empty() { 0 } else { start_program(me, args) }
+}
+
+/// Start a program that the system takes over at once: a child of the window
+/// that ended would stay as a zombie, and `alive` would be true for ever.
+pub fn start_program(program: str, args: [str]) -> u64 needs { std.sys.Process } {
     try {
-        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, r#"set -m 2>/dev/null; "$0" "$@" </dev/null >/dev/null 2>&1 & echo $!"#)
+        std.sys.arg(mut cmd, program.clone())
         for a in args {
             std.sys.arg(mut cmd, a)
         }
-        let options = std.sys.SpawnOptions {
-            stdin: std.sys.StdinMode.Null,
-            stdout: std.sys.Stream.Null,
-            stderr: std.sys.Stream.Null,
-            own_group: true,
-            reset_sigpipe: true,
-            detached: true,
-        }
-        let child = std.sys.spawn_io(cmd, options)?
-        match move std.sys.IoChild.detach(move child) {
-            .Ok(pid) => pid.to_u64(),
-            .Err(std.sys.IoDetachError { child: left, .. }) => {
-                std.sys.IoChild.abort(move left)
-                0
-            }
-        }
+        let out = std.sys.Process.run_status(cmd)?
+        std.num.parse_u64(out.stdout.trim().clone()) ?? 0
     } catch {
         std.sys.IoError { .. } => 0,
     }

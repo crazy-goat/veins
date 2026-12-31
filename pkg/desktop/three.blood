@@ -3,9 +3,11 @@ namespace desktop
 // The tab 3D: the picture of pkg/view3d. A drag turns the view, the wheel
 // zooms, the buttons give the four fixed views.
 
-/// Width of the full picture, and of the fast one while the mouse turns or
-/// zooms, in pixels. The full one is drawn by a second process.
-const PICTURE_W: u64 = 1100
+/// The largest full picture in pixels, and the width of the fast one while the
+/// mouse turns or zooms. The full one has the pixels of its area on the screen
+/// and is drawn by a second process.
+const MOST_W: f64 = 2880.0
+const MOST_H: f64 = 1800.0
 const DRAG_W: u64 = 370
 /// The argument that starts this program as the painter of a full 3D picture.
 pub const THREE_ARG: str = "three-worker"
@@ -52,9 +54,14 @@ pub struct Three {
     turn_h: u64 = 0
     turn_key: str = ""
     turn_child: u64 = 0
+    /// The painter of the full picture ended without it.
+    failed: bool = false
     /// The time of the first picture, and the view at the start of the play.
     turn_start: u64 = 0
     turn_view: view3d.View = view3d.View { around: 0.0, height: 0.0 }
+    /// The pixels of the area of the picture on the screen.
+    area_w: u64 = 1100
+    area_h: u64 = 825
     /// The scene and the view of the shown picture.
     seen: str = ""
     image: ui.ImageId = ui.ImageId.none()
@@ -168,11 +175,20 @@ priv fn lit_scene(scene: view3d.Scene, m: Model, part: str, net: str, under: boo
     out
 }
 
+/// The pixels of an area of w x h points at `scale`, not larger than the
+/// most, in the same shape.
+pub fn area_pixels(w: f64, h: f64, scale: f64) -> (u64, u64) {
+    let pw = std.f64.max(w * scale, 64.0)
+    let ph = std.f64.max(h * scale, 64.0)
+    let k = std.f64.min(1.0, std.f64.min(MOST_W / pw, MOST_H / ph))
+    ((pw * k).to_u64(), (ph * k).to_u64())
+}
+
 /// All that the full picture depends on.
 priv fn full_key(s: Viewer) -> str {
     let v = s.three.view
     let (part, net) = chosen_of(s)
-    "${scene_key(s)} ${v.around} ${v.height} ${v.zoom} ${s.light} $part $net"
+    "${scene_key(s)} ${v.around} ${v.height} ${v.zoom} ${s.light} ${s.three.area_w} ${s.three.area_h} $part $net"
 }
 
 priv fn full_path(s: Viewer) -> str {
@@ -537,7 +553,13 @@ priv fn spin_pixels(mut s: Viewer) -> Option<(Vec<u8>, u64, u64)> needs { std.sy
     }
     // Look for the sharp pictures while the fast ones play.
     if s.three.turn_at.len() != TURN_PICTURES {
+        // Ask for the process first: it writes the pictures before it ends.
+        let ended = s.three.turn_child != 0 && !alive(s.three.turn_child)
         let _ = load_turn(mut s)
+        if ended {
+            s.three.turn_child = 0
+            if s.three.turn_at.len() != TURN_PICTURES { s.notice = "the turning 3D picture failed" }
+        }
     }
     if s.three.turn_at.is_empty() {
         return .None
@@ -584,7 +606,7 @@ pub fn run_three(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     }
     write_scene(s)
     let scene = if s.three.lit_key.is_empty() { s.three.scene.clone() } else { s.three.lit.clone() }
-    let pic = rgba(view3d.render_fit(scene, s.three.view, PICTURE_W, PICTURE_W * 3 / 4, 2, back_of(s)))
+    let pic = rgba(view3d.render_fit(scene, s.three.view, (std.num.parse_f64(n[5]) ?? 1100.0).to_u64(), (std.num.parse_f64(n[6]) ?? 825.0).to_u64(), 2, back_of(s)))
     let bytes = std.bytes.of_str("${args[6]}\n${pic.1} ${pic.2}\n")
     bytes.push_bytes(pic.0.view_of())
     let part = "${args[5]}.part"
@@ -648,8 +670,9 @@ priv fn paint_beside(mut s: Viewer, key: str) needs { std.sys.Fs, std.sys.Proces
     let v = s.three.view
     let (part, net) = chosen_of(s)
     end_process(s.three.child)
-    s.three.child = start_self([THREE_ARG, s.file.clone(), "${v.around} ${v.height} ${v.zoom} ${s.light} ${s.fill}", part, net, out, key.clone()].to_vec().view_of())
+    s.three.child = start_self([THREE_ARG, s.file.clone(), "${v.around} ${v.height} ${v.zoom} ${s.light} ${s.fill} ${s.three.area_w} ${s.three.area_h}", part, net, out, key.clone()].to_vec().view_of())
     s.three.pending = key.clone()
+    s.three.failed = false
 }
 
 /// The picture to show now as RGBA bytes with its size; None when the shown one
@@ -665,10 +688,18 @@ pub fn three_pixels(mut s: Viewer) -> Option<(Vec<u8>, u64, u64)> needs { std.sy
             return .None
         }
         if s.three.pending == key {
+            // Ask for the process first: it writes the picture before it ends.
+            // No process (0) is not alive: kill(0) would ask the whole group.
+            let lives = s.three.child != 0 && alive(s.three.child)
             let full = read_full(full_path(s), key)
             if full is .Some(_) {
                 s.three.done = key
                 s.three.pending = ""
+            } else if !lives {
+                s.three.done = key
+                s.three.pending = ""
+                s.three.failed = true
+                s.notice = "the 3D picture failed"
             }
             return full
         }
@@ -726,7 +757,7 @@ pub fn draw_three(mut v: ui.View<Msg>, t: Three, cw: f64, ch: f64, active: ui.St
             }
         }
         if t.image.is_none() {
-            v.text("loading", "Loading the 3D picture…", plain)
+            v.text("loading", if t.failed { "The 3D picture failed. Turn the view to try again." } else { "Loading the 3D picture…" }, plain)
         }
         if !t.image.is_none() && t.width > 0 {
             let k = std.f64.min(cw / t.width.to_f64(), (ch - BAR_H) / t.height.to_f64())

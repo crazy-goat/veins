@@ -1,0 +1,117 @@
+namespace mcp
+
+// Plated slots of sockets that are a little too narrow for the factory, for
+// example 0.45 mm where it mills 0.5 mm or more. The slot is made wider here,
+// in the part, so that the check, the pictures, the 3D view and the factory
+// files show the same hole. A pin fits a hole that is a little wider. A hole
+// never gets smaller.
+
+/// The most that a slot is made wider, in mm.
+pub const SLOT_MORE: f64 = 0.1
+
+const SLOT_EPS: f64 = 0.0005
+
+/// Make the narrow slots of all parts as wide as `rules` (the text of a rules
+/// file) needs. A pad gets as much wider when its ring would be too thin and
+/// there is room. Otherwise the slot stays, and the check reports it.
+pub fn fit_slots(mut f: BoardFile, rules: str) {
+    let slot = 0.0
+    let ring = 0.0
+    let copper = 0.0
+    let holes = 0.0
+    try {
+        let r = verify.parse_rules(rules)?
+        slot = if r.min_slot_width is .Some(l) { l.min } else { 0.0 }
+        ring = r.pad_ring.min
+        copper = std.f64.max(r.copper_spacing.min, r.smd_pad_spacing.min)
+        holes = r.pad_to_pad_hole.min
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    for i in 0..f.parts.len() {
+        if !is_builtin(f.parts[i].origin) && f.parts[i].own is .Some(t) {
+            let own = t.clone()
+            let changed = false
+            for k in 0..own.pads.len() {
+                if widen_slot(mut own, k, slot, ring, copper, holes) { changed = true }
+            }
+            if changed { f.parts[i].own = .Some(own) }
+        }
+    }
+}
+
+fn widen_slot(mut t: PartType, k: u64, slot: f64, ring: f64, copper: f64, holes: f64) -> bool {
+    let p = t.pads[k].clone()
+    let more = slot - p.drill
+    if !(p.slot > 0.0 && p.drill > 0.0 && more > SLOT_EPS && more <= SLOT_MORE + SLOT_EPS) { return false }
+    let wide = p.clone()
+    let short = std.f64.min(p.w, p.h)
+    wide.drill = slot
+    wide.was = p.drill
+    if (short - slot) / 2.0 < ring - SLOT_EPS {
+        if p.w < p.h { wide.w = p.w + more } else { wide.h = p.h + more }
+        if (short + more - slot) / 2.0 < ring - SLOT_EPS { return false }
+    }
+    let grown = wide.w > t.pads[k].w || wide.h > t.pads[k].h
+    for j in 0..t.pads.len() {
+        if j == k { continue }
+        let q = t.pads[j].clone()
+        if grown && q.pin != wide.pin {
+            let dx = std.f64.max(std.f64.abs(wide.x - q.x) - (wide.w + q.w) / 2.0, 0.0)
+            let dy = std.f64.max(std.f64.abs(wide.y - q.y) - (wide.h + q.h) / 2.0, 0.0)
+            if std.f64.sqrt(dx * dx + dy * dy) < copper - SLOT_EPS { return false }
+        }
+        if q.drill > 0.0 {
+            let a = slot_ends(wide)
+            let b = slot_ends(q)
+            if geom.seg_seg_dist(a.0, a.1, b.0, b.1) - (wide.drill + q.drill) / 2.0 < holes - SLOT_EPS { return false }
+        }
+    }
+    t.pads[k] = wide
+    true
+}
+
+/// The ends of the drill path of a pad of a type.
+fn slot_ends(p: TypePad) -> (geom.Pt, geom.Pt) {
+    let half = std.f64.max(p.slot - p.drill, 0.0) / 2.0
+    let dx = if p.w >= p.h { half } else { 0.0 }
+    let dy = if p.w >= p.h { 0.0 } else { half }
+    (geom.Pt { x: p.x - dx, y: p.y - dy }, geom.Pt { x: p.x + dx, y: p.y + dy })
+}
+
+/// One hint for all the parts whose slots are wider than in the library.
+fn slot_hints(f: BoardFile, mut out: Vec<Hint>) {
+    let refs = Vec.new<str>()
+    let was = 0.0
+    let now = 0.0
+    for p in f.parts {
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        for q in t.pads {
+            if q.was > 0.0 {
+                refs.push(p.ref.clone())
+                was = q.was
+                now = q.drill
+                break
+            }
+        }
+    }
+    if !refs.is_empty() {
+        add_hint(mut out, "part ${refs[0]}", "slot-wider", "${std.text.join(refs, ", ")}: the slot holes are ${num(now)} mm wide, not ${num(was)} mm as in the library, so that the factory can make them; the pins still fit. Nothing to do.")
+    }
+}
+
+test "a slot a little too narrow gets the width of the factory, others stay" {
+    let narrow = TypePad { pin: "6", x: 0.0, y: 0.0, w: 1.0, h: 1.9, drill: 0.45, shape: "oval", slot: 1.4 }
+    let thin = TypePad { pin: "7", x: 4.0, y: 0.0, w: 0.84, h: 1.9, drill: 0.45, shape: "oval", slot: 1.4 }
+    let far = TypePad { pin: "8", x: 8.0, y: 0.0, w: 1.0, h: 1.9, drill: 0.3, shape: "oval", slot: 1.4 }
+    let t = PartType { name: "t", pads: [narrow, thin, far].to_vec() }
+    assert widen_slot(mut t, 0, 0.5, 0.18, 0.15, 0.45) && t.pads[0].drill == 0.5 && t.pads[0].w == 1.0
+    assert widen_slot(mut t, 1, 0.5, 0.18, 0.15, 0.45) && std.f64.abs(t.pads[1].w - 0.89) < 1e-9
+    assert !widen_slot(mut t, 2, 0.5, 0.18, 0.15, 0.45) && t.pads[2].drill == 0.3
+}
+
+test "a pad MP with no signal name is a mounting tab, a shield is not" {
+    assert mechanical_name("") && mechanical_name("MP") && !mechanical_name("Shield")
+}
