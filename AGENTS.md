@@ -12,7 +12,7 @@ bin/lint.sh                              # all checks of CI, without the tests
 bin/veins help                           # build and run the program
 ```
 
-The window (`pkg/desktop`) builds on macOS only.
+The window (`pkg/desktop`) builds on macOS and on Linux. On Linux it needs more packages.
 
 ## Rules
 
@@ -22,3 +22,4 @@ The window (`pkg/desktop`) builds on macOS only.
 - Before you merge a change that touches boards, run `bin/veins check <file.board.json>` on them.
 - Do not add private boards, host names or user names to the repository.
 - The process from issue to merge is in [docs/workflow.md](docs/workflow.md).
+- New ideas, checks of ideas, proof with measurements and pictures, and the labels are in [docs/ideas.md](docs/ideas.md). Read it before you take an issue or write one.
