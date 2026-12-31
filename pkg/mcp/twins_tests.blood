@@ -68,3 +68,38 @@ test "the twins of a placed board stand in one arrangement" {
         }
     }
 }
+
+test "a part that moves in all twins keeps them equal and makes the connections shorter" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(source) = twin_board("") else {
+            assert false
+            return
+        }
+        let f = twin_placed(source)
+        let twins = twins_of(f)
+        let cell = twin_cell(f, twins[0][0])
+        let done = place_with(twin_file(f, twins, [cell].to_vec()), true, TRY_STEPS)
+        assert done.unplaced.is_empty()
+        let start = done.file.clone()
+        start.groups = f.groups.clone()
+        // One part away from its good place, in both twins: the search brings it back.
+        let worse = twin_shift(start, twins[0], 1, 1.0, 0.0, 0)
+        let after = twin_polish(worse, twins)
+        assert airwire_mm(after) < airwire_mm(worse) && airwire_mm(after) <= airwire_mm(start) + 0.05 * airwire_mm(start)
+        assert check(after).len() <= check(worse).len()
+        for g in [worse, after] {
+            let now = resolved(g)
+            for k in 1..4u64 {
+                let place: Vec<(f64, f64, u64)> = Vec.new<(f64, f64, u64)>()
+                for set in twins[0] {
+                    let a = now.parts[set[0]].clone()
+                    let b = now.parts[set[k]].clone()
+                    let turn = quarter(a.rotation) ?? 0
+                    let d = turned(b.x - a.x, b.y - a.y, (4 - turn) % 4)
+                    place.push((d.x, d.y, ((quarter(b.rotation) ?? 0) + 4 - turn) % 4))
+                }
+                assert std.f64.abs(place[0].0 - place[1].0) < 0.01 && std.f64.abs(place[0].1 - place[1].1) < 0.01 && place[0].2 == place[1].2
+            }
+        }
+    }
+}

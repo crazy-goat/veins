@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - `veins probe` and the MCP tool `board_probe`: two probes on the copper of the board. They tell connected, open or short, the resistance of tracks and vias, and the lost voltage at a given current.
 - Tests of a board: the field `tests`, `veins test`, `veins check` and the MCP tools `board_test`, `test_add` and `test_remove`. The history names each changed or removed test.
 - Lua scripts: `also_buy{...}` adds things to the shopping list that are not on the board, as in the board JSON.
+- Equal circuits (for example two pump drivers) get equal places more often, also on a board without a given size: all copies look for one good arrangement together.
 
 ### Fixed
 
