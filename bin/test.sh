@@ -35,3 +35,9 @@ if [ "$packages" = 0 ] || [ "$mcp" = 1 ]; then
     done
 fi
 blood test ${args[@]+"${args[@]}"} "$@"
+code=$?
+# The --json refusals and the read-only folder, with the built program.
+if [ "$packages" = 0 ] || [ "$mcp" = 1 ]; then
+    bin/json-guard.sh || code=1
+fi
+exit "$code"

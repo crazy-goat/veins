@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Refusals of each command with --json, in an empty HOME: stdout is one JSON
+# value. Also the refusal of a route in a read-only folder.
+# Usage: bin/json-guard.sh [veins program]   (default: bin/veins)
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin=${1:-$root/bin/veins}
+case "$bin" in /*) ;; *) bin=$PWD/$bin ;; esac
+# Build before HOME changes: the compiler is in the home of the person.
+"$bin" version >/dev/null 2>&1 || { echo "json-guard: $bin does not run" >&2; exit 1; }
+work="$HOME/tmp/veins-json-guard-$$"
+mkdir -p "$work/home" "$work/ro"
+trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
+export BLOOD="${BLOOD:-$HOME/.blood/bin/blood}" HOME="$work/home" VEINS_NO_OPEN=1
+cd "$work" || exit 1
+failed=0
+refused() {
+    local out code
+    out=$("$bin" "$@" --json 2>/dev/null)
+    code=$?
+    if [ "$code" = 0 ] || ! printf '%s' "$out" | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then
+        echo "json-guard: veins $* --json: exit $code, stdout: ${out:0:200}" >&2
+        failed=1
+    fi
+}
+for c in check test place route finish bend optimize export; do
+    refused "$c" no-such.board.json
+done
+# These answer on a missing board too: stdout is still one JSON value.
+for c in stop clear history; do
+    "$bin" "$c" no-such.board.json --json 2>/dev/null | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null || { echo "json-guard: veins $c --json: no JSON" >&2; failed=1; }
+done
+refused probe no-such.board.json J1.1 J1.2
+refused lock no-such.board.json GND
+refused unlock no-such.board.json GND
+refused parts find "resistor 330"
+refused parts find ""
+refused parts pins NE555
+
+printf '{"name":"r","width":30,"height":20,"parts":[{"ref":"R1","type":"R-7.62","x":8,"y":6},{"ref":"R2","type":"R-7.62","x":8,"y":14}],"nets":[{"name":"A","pins":["R1.1","R2.1"]},{"name":"B","pins":["R1.2","R2.2"]}]}' >ro/r.board.json
+chmod a-w ro
+# root can write anywhere: nothing to see then.
+if [ "$(id -u)" != 0 ]; then
+    refused route ro/r.board.json
+    said=$("$bin" route ro/r.board.json 2>&1)
+    case "$said" in
+        *"cannot write in the folder of the board"*) ;;
+        *) echo "json-guard: a route in a read-only folder says: ${said:0:200}" >&2; failed=1 ;;
+    esac
+fi
+[ "$failed" = 0 ] && echo "json-guard: ok"
+exit "$failed"

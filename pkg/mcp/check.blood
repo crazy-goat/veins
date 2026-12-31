@@ -405,6 +405,68 @@ fn has_ref(refs: Vec<str>, ref: str) -> bool {
     false
 }
 
+/// Fields that take one of a fixed set of words: another word would be left
+/// aside without a word, or stop a later step.
+fn word_faults(f: BoardFile) -> Vec<Problem> {
+    let out = Vec.new<Problem>()
+    if !f.size_fault.is_empty() {
+        out.push(Problem { location: "board", reason: f.size_fault.clone(), hint: "Delete width and height from the file." })
+    }
+    one_of(mut out, "board", "clean_side", f.clean_side, ["front", "back"])
+    one_of(mut out, "board", "shape", f.shape, ["round"])
+    one_of(mut out, "board", "parts_side", f.parts_side, ["front", "back"])
+    one_of(mut out, "board", "place_under", f.place_under, ["auto", "prefer", "off"])
+    one_of(mut out, "board", "mounting", f.mounting, ["none"])
+    one_of(mut out, "board", "ground_plane", f.ground_plane, ["auto", "yes", "no"])
+    one_of(mut out, "board", "priorities", f.priorities, ["auto"])
+    one_of(mut out, "board", "front_names", f.front_names, ["yes", "no"])
+    for p in f.parts {
+        let loc = "part ${p.ref}"
+        if pad_side(p.side).is_empty() {
+            out.push(Problem { location: loc.clone(), reason: "side '${p.side}' is not front, back or both", hint: "Set side to front, back or both." })
+        }
+        if !p.corner.is_empty() && !is_corner(p.corner) {
+            out.push(Problem { location: loc.clone(), reason: "corner '${p.corner}' is not top-left, top-right, bottom-left or bottom-right", hint: "Set corner to one of these with part_set." })
+        }
+        one_of(mut out, loc, "edge", p.edge_side, ["left", "right", "top", "bottom"])
+        one_of(mut out, loc, "solder", p.solder, ["factory", "hand"])
+    }
+    for o in f.overrides {
+        one_of(mut out, "overrides.placement ${o.ref}", "side", o.side, ["front", "back", "both"])
+    }
+    for t in f.silk_texts {
+        one_of(mut out, "text '${t.text}'", "side", t.written_side, ["front", "back"])
+    }
+    for n in f.nets {
+        one_of(mut out, "net ${n.name}", "priority", n.priority, ["first", "normal", "last"])
+    }
+    for t in f.track_types {
+        one_of(mut out, "track type ${t.name}", "priority", t.priority, ["first", "normal", "last"])
+    }
+    for g in f.panel {
+        one_of(mut out, "panel ${g.label}", "edge", g.edge, ["top", "bottom"])
+    }
+    out
+}
+
+/// A problem when the word is written and is none of the words of the field.
+fn one_of(mut out: Vec<Problem>, at: str, key: str, word: str, words: [str]) {
+    if word.is_empty() {
+        return
+    }
+    for w in words {
+        if w == word {
+            return
+        }
+    }
+    let all = Vec.new<str>()
+    for w in words {
+        all.push("\"${w}\"")
+    }
+    let said = std.text.join(all, ", ")
+    out.push(Problem { location: at.clone(), reason: "${key} '${word}' is not known: it is ${said}", hint: "Set ${key} to one of ${said}, or leave it out." })
+}
+
 /// Check the board file. An empty list means no problem.
 pub fn check(source: BoardFile) -> Vec<Problem> {
     let f = resolved(source)
@@ -412,10 +474,10 @@ pub fn check(source: BoardFile) -> Vec<Problem> {
     if f.name.is_empty() {
         out.push(Problem { location: "board", reason: "the name is empty", hint: "Set name to the board name, for example demo." })
     }
-    if f.width < 0.0 {
+    if f.width < 0.0 && f.size_fault.is_empty() {
         out.push(Problem { location: "board", reason: "width is ${num(f.width)} mm; it must be above 0", hint: "Set width to the board width in mm, for example 100." })
     }
-    if f.height < 0.0 {
+    if f.height < 0.0 && f.size_fault.is_empty() {
         out.push(Problem { location: "board", reason: "height is ${num(f.height)} mm; it must be above 0", hint: "Set height to the board height in mm, for example 61." })
     }
 
@@ -463,12 +525,6 @@ pub fn check(source: BoardFile) -> Vec<Problem> {
             }
             out.push(Problem { location: loc.clone(), reason: "unknown type '${p.kind}'; did you mean ${nearest_type(p.kind)}?", hint: "Set type right; the known types are: ${known_types_text()}. A footprint of a library is not a type: write \"from\": \"kicad:Library:Name\"." })
         }
-        if pad_side(p.side).is_empty() {
-            out.push(Problem { location: loc.clone(), reason: "side '${p.side}' is not front, back or both", hint: "Set side to front, back or both." })
-        }
-        if !p.corner.is_empty() && !is_corner(p.corner) {
-            out.push(Problem { location: loc.clone(), reason: "corner '${p.corner}' is not top-left, top-right, bottom-left or bottom-right", hint: "Set corner to one of these with part_set." })
-        }
         if quarter(p.rotation) is .None {
             out.push(Problem { location: loc.clone(), reason: "the rotation ${num(p.rotation)} is not a multiple of 90 degrees", hint: "Set rotation to 0, 90, 180 or -90." })
         }
@@ -477,15 +533,12 @@ pub fn check(source: BoardFile) -> Vec<Problem> {
         }
     }
 
-    if !f.clean_side.is_empty() && f.clean_side != "front" && f.clean_side != "back" {
-        out.push(Problem { location: "board", reason: "clean_side '${f.clean_side}' is not known", hint: "Set clean_side to \"front\" or \"back\", or leave it out." })
-    }
     for m in f.outline_faults {
         out.push(Problem { location: "board", reason: m.clone(), hint: "Change \"outline\" or \"cutouts\"; see help json shape." })
     }
 
-    if !f.shape.is_empty() && f.shape != "round" {
-        out.push(Problem { location: "board", reason: "shape '${f.shape}' is not known", hint: "Set shape to \"round\", or leave it out for a rectangle." })
+    for x in word_faults(f) {
+        out.push(x.clone())
     }
 
     if !waiting.is_empty() {

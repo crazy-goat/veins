@@ -36,3 +36,45 @@ test "a value as a number and a library part without its name say what to do" {
     assert all.contains("the library is not on this computer")
     assert !all.contains("did you mean")
 }
+
+test "a word that no field takes is refused by check" {
+    let f = parse("{\"name\":\"a\",\"ground_plane\":\"tak\",\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"side\":\"tył\",\"solder\":\"ręcznie\",\"edge\":\"lewo\"}],\"nets\":[{\"name\":\"A\",\"priority\":\"high\",\"pins\":[]}]}") catch { _ => BoardFile { name: "a", width: 0.0, height: 0.0, parts: [], nets: [] } }
+    let said = Vec.new<str>()
+    for p in check(f) { said.push(p.reason.clone()) }
+    let all = std.text.join(said, "\n")
+    for word in ["ground_plane 'tak'", "side 'tył'", "solder 'ręcznie'", "edge 'lewo'", "priority 'high'"] {
+        assert all.contains(word)
+    }
+}
+
+test "an empty printed_name, a size of 0 and a value below 0 are refused" {
+    for body in ["{\"name\":\"a\",\"width\":0,\"parts\":[]}", "{\"name\":\"a\",\"height\":-3,\"parts\":[]}"] {
+        let f = parse(body) catch { _ => BoardFile { name: "a", width: 0.0, height: 0.0, parts: [], nets: [] } }
+        let found = false
+        for p in check(f) { found = found || p.reason.contains("leave the size out") }
+        assert found
+    }
+    let said = try {
+        let _ = parse("{\"name\":\"a\",\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"printed_name\":\"\"}]}")?
+        ""
+    } catch {
+        FileError { message } => message,
+    }
+    assert said.contains("printed_name is")
+    assert !value_fault("-5 Ω").is_empty() && !value_fault("capacitor -100nF").is_empty()
+    assert value_fault("regulator -5 V").is_empty() && value_fault("resistor 0").is_empty()
+}
+
+test "an MCP call with nothing to do says what to give" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let empty = std.json.Value.parse("{\"file\":\"/nonexistent/a.board.json\",\"parts\":\"x\"}") catch { _ => std.json.Value.Null }
+        let got = batch("part_add", empty)
+        assert got is .Some(o) && o.is_error && o.text.contains("\"parts\" must be a list")
+        let many = std.json.Value.parse("{\"needs\":[${std.text.join([0u64; 101].to_vec().map(|n: u64| "\"x\""), ",")}]}") catch { _ => std.json.Value.Null }
+        assert part_search(many).text.contains("at most 100")
+        let side = std.json.Value.parse("{\"file\":\"/nonexistent/a.board.json\",\"ref\":\"R1\",\"side\":\"top\"}") catch { _ => std.json.Value.Null }
+        assert run_tool("part_set", side) is .Some(o2) && o2.text.contains("side is \"front\"")
+    }
+    }
+}
