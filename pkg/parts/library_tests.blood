@@ -100,3 +100,22 @@ test "the library is missing when empty, half or cut off" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+
+test "a second process waits for the library and then says that it is busy" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-libs/tests/wait-${std.sys.Process.pid()}"
+        assert await_library(dir, 0)
+        try std.sys.Fs.make_dir_all(dir)
+        let held: bool = try {
+            let lock = std.sys.Fs.lock_path("${dir}/.convert")?
+            let busy = !await_library(dir, 200)
+            std.sys.Fs.Lock.release(move lock)
+            busy
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert held && await_library(dir, 0)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

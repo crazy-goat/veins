@@ -321,9 +321,20 @@ struct Drill {
     kind: u64
     x: f64
     y: f64
+    /// Round: the diameter. Slot: the length.
     d: f64
     name: str
     net: str = ""
+    /// The true shape: the ends of the drill path and the width of the tool.
+    ends: (geom.Pt, geom.Pt)
+    width: f64
+}
+
+/// The wall of a hole: a circle, or a line with round ends for a slot.
+fn hole_shape(d: Drill) -> Shape {
+    let segs = Vec.new<Seg>()
+    segs.push(Seg { a: d.ends.0, b: d.ends.1 })
+    make_shape(segs, d.width / 2.0, "", d.name)
 }
 
 /// Check the board against the factory limits.
@@ -351,7 +362,8 @@ pub fn factory_check(b: board.Board, f: FactoryRules) -> FactoryReport {
         let name = "via ${i} (net '${v.net}')"
         check_ring(mut out, v.d, v.drill, f.via_ring, v.x, v.y, name)
         copper.push(disc(v.x, v.y, v.d / 2.0, v.net, name))
-        drills.push(Drill { kind: 0, x: v.x, y: v.y, d: v.drill, name: name.clone(), net: v.net.clone() })
+        drills.push(Drill { kind: 0, x: v.x, y: v.y, d: v.drill, name: name.clone(), net: v.net.clone(),
+                            ends: (geom.Pt { x: v.x, y: v.y }, geom.Pt { x: v.x, y: v.y }), width: v.drill })
     }
 
     let pads = Vec.new<board.Pad>()
@@ -374,14 +386,15 @@ pub fn factory_check(b: board.Board, f: FactoryRules) -> FactoryReport {
                 }
             }
             check_ring(mut out, size, p.hole, f.pad_ring, p.x, p.y, s.name)
-            // A slot counts as a circle of its length, which is on the safe side.
-            drills.push(Drill { kind: 1, x: p.x, y: p.y, d: long, name: s.name.clone(), net: p.net.clone() })
+            drills.push(Drill { kind: 1, x: p.x, y: p.y, d: long, name: s.name.clone(), net: p.net.clone(),
+                                ends: board.drill_ends(p), width: p.hole })
         }
         smd.push(p.hole <= 0.0)
         copper.push(s)
     }
     for h in b.holes {
-        drills.push(Drill { kind: 2, x: h.x, y: h.y, d: board.hole_long(h), name: "hole ${h.ref}" })
+        drills.push(Drill { kind: 2, x: h.x, y: h.y, d: board.hole_long(h), name: "hole ${h.ref}",
+                            ends: board.hole_ends(h), width: h.drill })
     }
 
     // Copper to copper.
@@ -455,7 +468,13 @@ pub fn factory_check(b: board.Board, f: FactoryRules) -> FactoryReport {
     for d in drills {
         let at = geom.Pt { x: d.x, y: d.y }
         let lim = if d.kind == 0 { f.via_drill } else if d.kind == 1 { f.pad_drill } else { f.npth_drill }
-        judge(mut out, "min_drill", d.d, 0.0, lim, at, d.name)
+        // A slot is made by its width. The own slot limit of the factory, if it gives one.
+        if d.d > d.width {
+            let rule = if f.min_slot_width is .Some(_) { "min_slot_width" } else { "min_drill" }
+            judge(mut out, rule, d.width, 0.0, f.min_slot_width ?? lim, at, d.name)
+        } else {
+            judge(mut out, "min_drill", d.d, 0.0, lim, at, d.name)
+        }
         if d.d > f.max_drill + CLEARANCE_EPS {
             out.push(Finding { level: "warning", rule: "max_drill", value: round4(d.d),
                                limit: f.max_drill, x: round4(d.x), y: round4(d.y), item: d.name.clone() })
@@ -470,18 +489,22 @@ pub fn factory_check(b: board.Board, f: FactoryRules) -> FactoryReport {
             let lim = if a.kind == 0 && c.kind == 0 { f.via_to_via_hole }
                       else if a.kind == 0 || c.kind == 0 { f.via_to_pad_hole }
                       else { f.pad_to_pad_hole }
-            let g = shape_gap(disc(a.x, a.y, a.d / 2.0, "", a.name), disc(c.x, c.y, c.d / 2.0, "", c.name))
+            let g = shape_gap(hole_shape(a), hole_shape(c))
             judge(mut out, "hole_to_hole", g.0, 0.0, lim, g.1, "${a.name} - ${c.name}")
         }
     }
 
     // Plated hole to a track of another net.
+    // Only tracks: a foreign via or pad is already a pad ring (pad_ring) plus a
+    // copper gap (copper_spacing) away, 0.28 mm or more with the JLCPCB values.
+    // A slot is measured by its true wall. The router still keeps a circle of
+    // the slot length (mcp holes_kept), so it stays on the safe side.
     for d in drills {
         if d.kind == 2 { continue }
         let lim = if d.kind == 0 { f.via_hole_to_track } else { f.pth_to_track }
         if lim.min <= 0.0 { continue }
         let rule = if d.kind == 0 { "via_hole_to_track" } else { "pth_to_track" }
-        let hole = disc(d.x, d.y, d.d / 2.0, "", d.name)
+        let hole = hole_shape(d)
         for i in 0..tracks {
             let c = copper[i]
             if (c.net == d.net && !d.net.is_empty()) || !may_touch(hole, c, lim.min) { continue }
@@ -491,8 +514,9 @@ pub fn factory_check(b: board.Board, f: FactoryRules) -> FactoryReport {
     }
 
     // Hole without copper to copper.
-    for h in b.holes {
-        let hole = disc(h.x, h.y, board.hole_long(h) / 2.0, "", "hole ${h.ref}")
+    for d in drills {
+        if d.kind != 2 { continue }
+        let hole = hole_shape(d)
         for c in copper {
             if !may_touch(hole, c, f.npth_to_copper.min) { continue }
             let g = shape_gap(hole, c)

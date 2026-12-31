@@ -1,0 +1,41 @@
+namespace mcp
+
+/// Longest wait for another process that makes the part library.
+const LIBRARY_WAIT_MS: u64 = 120000
+
+/// What a command says when the wait was too short.
+pub const LIBRARY_BUSY: str = "Veins prepares the part library (another process does it). Try again in a minute; nothing is to be downloaded."
+
+/// Before a command: wait while another process makes the library. When that
+/// process was killed, this one converts the kept archives. False: still busy.
+pub fn library_ready() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let dir = parts.default_dir()
+    if !parts.await_library(dir, LIBRARY_WAIT_MS) {
+        return false
+    }
+    if parts.library_missing(dir) {
+        try {
+            let _ = parts.refresh(dir)?
+        } catch {
+            parts.LibraryError { message } => std.sys.Stdio.eprintln("parts: ${message}"),
+        }
+    }
+    true
+}
+
+/// The reply to a tool call that cannot wait any longer; .None: not a tool call.
+pub fn busy_reply(line: str) -> Option<str> {
+    try {
+        let root = std.json.Value.parse(line)?
+        if text_or(root, "method", "") != "tools/call" {
+            return .None
+        }
+        let id = match root.get_view("id") {
+            .Some(v) => std.json.Value.encode(v.clone()),
+            .None => return .None,
+        }
+        .Some(result_reply(id, tool_result_json(tool_error(LIBRARY_BUSY.clone()))))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}

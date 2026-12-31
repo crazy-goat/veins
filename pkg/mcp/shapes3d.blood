@@ -1,0 +1,222 @@
+namespace mcp
+
+// The shapes of the parts in the 3D picture, by family. Our own simple shapes.
+// The family comes from the name of the footprint and the sizes from its body
+// box and pads. Only the picture uses them: placing and checks do not.
+
+priv const METAL: str = "#b0b0b0"
+priv const BLACK: str = "#202020"
+
+priv fn shape_box(x0: f64, y0: f64, x1: f64, y1: f64, z0: f64, z1: f64, colour: str) -> parts.Solid {
+    parts.Solid { shape: "box", x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0, z: z0, size: [x1 - x0, y1 - y0, z1 - z0].to_vec(), colour: "$colour" }
+}
+
+priv fn shape_can(x: f64, y: f64, d: f64, z0: f64, z1: f64, colour: str) -> parts.Solid {
+    parts.Solid { shape: "cylinder", x: x, y: y, z: z0, size: [d, z1 - z0].to_vec(), colour: "$colour" }
+}
+
+/// A cylinder that lies, along x or along y; z is its axis.
+priv fn shape_roll(x: f64, y: f64, z: f64, d: f64, length: f64, along_x: bool, colour: str) -> parts.Solid {
+    parts.Solid { shape: "cylinder", x: x, y: y, z: z, size: [d, length].to_vec(), rotation: if along_x { 90.0 } else { 0.0 }, rotation_x: 90.0, colour: "$colour" }
+}
+
+/// The footprint name starts with one of these words.
+priv fn is_one(key: str, starts: [str]) -> bool {
+    for s in starts {
+        if key.starts_with(s) {
+            return true
+        }
+    }
+    false
+}
+
+/// The shapes of a family that Veins knows, or None.
+priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
+    let key: str = if t.element.is_empty() { t.name.clone() } else { t.element.clone() }
+    if !(t.x1 > t.x0 && t.y1 > t.y0) || t.pads.is_empty() {
+        return .None
+    }
+    let w = t.x1 - t.x0
+    let d = t.y1 - t.y0
+    let cx = (t.x0 + t.x1) / 2.0
+    let cy = (t.y0 + t.y1) / 2.0
+    let small = std.f64.min(w, d)
+    // From the first pad to the pad that is farthest from it.
+    let a = t.pads[0].clone()
+    let b = t.pads[0].clone()
+    for p in t.pads {
+        if std.f64.hypot(p.x - a.x, p.y - a.y) > std.f64.hypot(b.x - a.x, b.y - a.y) {
+            b = p.clone()
+        }
+    }
+    let along_x = std.f64.abs(b.x - a.x) >= std.f64.abs(b.y - a.y)
+    let pitch = std.f64.hypot(b.x - a.x, b.y - a.y)
+    let mx = (a.x + b.x) / 2.0
+    let my = (a.y + b.y) / 2.0
+    let out = Vec.new<parts.Solid>()
+    if is_one(key, ["DIP-"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.5, 4.0, BLACK))
+        out.push(shape_can(a.x + (if a.x < cx { 1.8 } else { -1.8 }), a.y, 1.0, 4.0, 4.05, "#d0d0d0"))
+        for p in t.pads {
+            out.push(shape_box(p.x - 0.6, p.y - 0.25, p.x + 0.6, p.y + 0.25, 0.0, 1.5, METAL))
+        }
+    } else if is_one(key, ["D_", "D-7", "R_Axial"]) && t.pads.len() == 2 && pitch > 3.0 {
+        let diode = key.starts_with("D")
+        // A small glass diode, as the 1N4148: red-orange with a black ring.
+        let glass = diode && (key.contains("DO-35") || key.contains("DO-34"))
+        let thick = std.f64.max(1.2, std.f64.min(small, 6.0))
+        let body = if glass { "#d2501e" } else if diode { "#303030" } else { "#c8a165" }
+        if key.contains("Vertical") {
+            out.push(shape_can(a.x, a.y, thick, 0.0, thick + 3.0, body))
+        } else {
+            let length = pitch * (if diode { 0.52 } else { 0.65 })
+            out.push(shape_roll(mx, my, thick / 2.0, thick, length, along_x, body))
+            out.push(shape_roll(mx, my, thick / 2.0, 0.6, pitch, along_x, METAL))
+            if diode {
+                // The band is at the cathode, pin 1.
+                let k = 0.32 * length / pitch
+                out.push(shape_roll(mx + (a.x - b.x) * k, my + (a.y - b.y) * k, thick / 2.0, thick + 0.08, length * 0.12, along_x, if glass { "#101010" } else { "#d8d8d8" }))
+            }
+        }
+    } else if is_one(key, ["CP_Radial", "C_Radial"]) {
+        let tall = if small <= 6.5 { 11.0 } else if small <= 8.5 { 12.0 } else if small <= 10.5 { 16.0 } else if small <= 13.0 { 21.0 } else { 26.0 }
+        out.push(shape_can(cx, cy, small, 0.3, tall, "#30343f"))
+        out.push(shape_can(cx, cy, small * 0.8, tall, tall + 0.1, METAL))
+    } else if is_one(key, ["C_Disc", "C_Rect"]) {
+        let tall = std.f64.min(std.f64.max(w, d) + 1.0, 9.0)
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 1.0, tall, if key.starts_with("C_Disc") { "#d08a2e" } else { "#b8552e" }))
+    } else if is_one(key, ["LED_D"]) {
+        out.push(shape_can(cx - (w - small) / 2.0 * (if w > d { 1.0 } else { 0.0 }), cy, small, 1.0, 1.0 + small * 1.6, "#b8bcc0"))
+    } else if is_one(key, ["TO-92"]) {
+        out.push(shape_can(cx, cy, std.f64.min(std.f64.max(w, d), 4.8), 1.5, 6.5, BLACK))
+    } else if is_one(key, ["TO-220"]) {
+        if key.contains("Horizontal") {
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 4.6, BLACK))
+        } else {
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 3.0, 12.0, BLACK))
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y0 + 1.3, 12.0, 19.0, METAL))
+            for p in t.pads {
+                out.push(shape_box(p.x - 0.4, p.y - 0.25, p.x + 0.4, p.y + 0.25, 0.0, 3.0, METAL))
+            }
+        }
+    } else if is_one(key, ["PinHeader", "PinSocket"]) && key.contains("Vertical") || is_one(key, ["PinHeader-", "PinSocket-"]) {
+        let socket = key.starts_with("PinSocket")
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, if socket { 8.5 } else { 2.5 }, BLACK))
+        if !socket {
+            for p in t.pads {
+                out.push(shape_box(p.x - 0.32, p.y - 0.32, p.x + 0.32, p.y + 0.32, 2.5, 8.5, "#d4af37"))
+            }
+        }
+    } else if is_one(key, ["TerminalBlock"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 10.0, "#2e7d32"))
+        for p in t.pads {
+            out.push(shape_can(p.x, p.y, 2.5, 10.0, 10.1, METAL))
+        }
+    } else if is_one(key, ["Relay"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 15.5, "#2a62d6"))
+    } else if is_one(key, ["Buzzer"]) {
+        out.push(shape_can(cx, cy, small, 0.0, 9.5, BLACK))
+        out.push(shape_can(cx, cy, 2.0, 9.5, 9.6, "#606060"))
+    } else if is_one(key, ["Button", "SW_PUSH"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 3.5, "#404040"))
+        out.push(shape_can(cx, cy, small * 0.55, 3.5, if small > 8.0 { 7.0 } else { 5.0 }, BLACK))
+    } else if is_one(key, ["SW_Slide"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 4.0, METAL))
+        out.push(shape_box(cx - 1.5, cy - 0.8, cx, cy + 0.8, 4.0, 8.0, BLACK))
+    } else if is_one(key, ["BatteryHolder"]) {
+        // A tray and the cells in it.
+        let cell: f64 = if key.contains("18650") { 18.4 } else if key.contains("AAA") { 10.5 } else if key.contains("AA") { 14.5 } else { 0.0 }
+        if cell > 0.0 {
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 3.0, BLACK))
+            let wide = w >= d
+            let across = if wide { d } else { w }
+            let count = std.f64.max(1.0, std.f64.floor(across / cell + 0.2)).to_u64()
+            let step = across / count.to_f64()
+            for i in 0..count {
+                let off = (i.to_f64() + 0.5) * step - across / 2.0
+                let size = std.f64.min(cell, step)
+                // In short pieces: long thin triangles are slow to draw.
+                let long = std.f64.max(w, d) * 0.85 / 8.0
+                for k in 0..8u64 {
+                    let at = (k.to_f64() - 3.5) * long
+                    out.push(shape_roll(if wide { cx + at } else { cx + off }, if wide { cy + off } else { cy + at }, 3.0 + size / 2.0, size, long, wide, "#3a7bd5"))
+                }
+            }
+        } else if key.contains("2032") && !key.contains("Vertical") {
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 2.0, BLACK))
+            out.push(shape_can(cx, cy, std.f64.min(small, 20.0), 2.0, 5.2, METAL))
+        } else {
+            return .None
+        }
+    } else if is_one(key, ["USB_C"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 3.2, METAL))
+    } else if is_one(key, ["USB_Micro", "USB_Mini"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 3.0, METAL))
+    } else if is_one(key, ["USB_A"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 7.0, METAL))
+    } else if is_one(key, ["BarrelJack"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 11.0, BLACK))
+    } else if is_one(key, ["Potentiometer", "RotaryEncoder"]) {
+        if key.contains("3296") {
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 10.0, "#2a62d6"))
+        } else {
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 7.0, METAL))
+            out.push(shape_can(cx, cy, 6.0, 7.0, 20.0, "#808080"))
+        }
+    } else if is_one(key, ["Crystal_HC"]) {
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.5, if key.contains("Vertical") { 13.0 } else { 4.0 }, METAL))
+    } else if is_one(key, ["R_LDR"]) {
+        out.push(shape_can(cx, cy, small, 2.0, 4.5, "#c0563a"))
+    } else {
+        return .None
+    }
+    .Some(out)
+}
+
+/// The shapes of a part in the picture. The built-in types have their own.
+fn picture_shapes(t: PartType) -> Vec<parts.Solid> {
+    // The library gives each part on two legs the model of a resistor. A diode
+    // must not look like one.
+    let key: str = if t.element.is_empty() { t.name.clone() } else { t.element.clone() }
+    let as_resistor = t.model.is_empty() || t.model.len() == 1 && t.model[0].colour == "#c8a165" || t.model.len() == 2 && t.model[0].colour == "#c8a165"
+    if is_one(key, ["D_", "D-7"]) && as_resistor && family_shapes(t) is .Some(made) {
+        return made
+    }
+    let builtin = t.model.is_empty()
+    if builtin && !is_one(t.name, ["Button", "Relay"]) {
+        return model_of(t)
+    }
+    // A model of one box is the guess of the library or the program.
+    if t.model.len() > 1 || t.model.len() == 1 && t.model[0].shape != "box" {
+        return t.model.clone()
+    }
+    if family_shapes(t) is .Some(made) {
+        return made
+    }
+    // A box of the size of the outline: a stored box may be of another package.
+    if t.x1 > t.x0 && t.y1 > t.y0 && t.model.len() == 1 && t.model[0].size.len() == 3 {
+        let s = t.model[0].clone()
+        let outline = (t.x1 - t.x0) * (t.y1 - t.y0)
+        if s.size[0] * s.size[1] < 0.7 * outline || s.size[0] * s.size[1] > 1.4 * outline {
+            return [shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, std.f64.max(t.height, 1.0), "#404040")].to_vec()
+        }
+    }
+    model_of(t)
+}
+
+/// The short line of the window under the 3D view; "" when all heights are known.
+pub fn heights_line(f: BoardFile) -> str {
+    let guessed = guessed_heights(resolved(f))
+    if guessed.is_empty() { "" } else { "In 3D the height of ${guessed} is an estimate." }
+}
+
+/// The parts whose height in the picture is a guess, as "D1, U2".
+pub fn guessed_heights(f: BoardFile) -> str {
+    let refs = Vec.new<str>()
+    for p in f.parts {
+        if type_of(p) is .Some(t) && p.placed && t.guessed && t.stl.file.is_empty() && !t.pads.is_empty() && !(t.model.len() > 1) && family_shapes(t) is .None {
+            refs.push(p.ref.clone())
+        }
+    }
+    std.text.join(refs, ", ")
+}

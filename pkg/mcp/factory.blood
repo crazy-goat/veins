@@ -17,9 +17,14 @@ fn rules_text(name: str) -> Option<str> needs { std.sys.Fs } {
     built_in_rules(name)
 }
 
-/// The check with the built-in JLCPCB limits, for the window: it reads no file.
-pub fn built_in_report(b: board.Board) -> Option<verify.FactoryReport> {
-    let .Some(text) = built_in_rules("jlcpcb") else {
+/// The factory of the board: the one of its last export (<name>.factory).
+pub fn factory_of(path: str) -> str needs { std.sys.Fs } {
+    (read_maybe("${run_base(path)}.factory") ?? "jlcpcb").trim().clone()
+}
+
+/// The check with the built-in limits of a factory, for the window: it reads no file.
+pub fn built_in_report(b: board.Board, name: str) -> Option<verify.FactoryReport> {
+    let .Some(text) = built_in_rules(name) else {
         return .None
     }
     try {
@@ -29,7 +34,7 @@ pub fn built_in_report(b: board.Board) -> Option<verify.FactoryReport> {
     }
 }
 
-fn factory_report(b: board.Board, name: str) -> Option<verify.FactoryReport> needs { std.sys.Fs, std.sys.Process } {
+pub fn factory_report(b: board.Board, name: str) -> Option<verify.FactoryReport> needs { std.sys.Fs, std.sys.Process } {
     let .Some(text) = rules_text(name) else {
         return .None
     }
@@ -92,7 +97,7 @@ fn checked(args: std.json.Value) -> (str, Option<(str, board.Board, verify.Facto
     if path.is_empty() {
         return ("missing argument: file (the path of the board file)", .None)
     }
-    let name = arg_text(args, "rules") ?? "jlcpcb"
+    let name = arg_text(args, "rules") ?? factory_of(path)
     if !rules_known(name) {
         return ("unknown rules '${name}'; the profiles are: ${std.text.join(PROFILES.to_vec(), ", ")}; or give the path of a .json rules file", .None)
     }
@@ -216,11 +221,11 @@ pub fn export_now(args: std.json.Value) -> ToolOut needs { std.sys.Env, std.sys.
     } catch {
         FileError { message } => return tool_error(message),
     }
-    let limits: (f64, f64) = match rules_text(arg_text(args, "rules") ?? "jlcpcb") {
+    let profile = arg_text(args, "rules") ?? factory_of(got.0)
+    let limits: (f64, f64) = match rules_text(profile) {
         .Some(text) => silk_limits(text),
         .None => (0.0, 0.0),
     }
-    let profile = arg_text(args, "rules") ?? "jlcpcb"
     let silk = silkscreen(source, b, limits.0, limits.1)
     let under = back_silkscreen(source, b, limits.0, limits.1)
     let files = try {
