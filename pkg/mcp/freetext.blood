@@ -161,3 +161,128 @@ fn today() -> str needs { std.sys.Clock } {
     }
     day_text(now / 1000000000 + offset)
 }
+
+/// One change of the texts by hand, in the window.
+pub enum TextStep {
+    /// A new text: the words, x, y in mm as seen from the front, on the back.
+    Add(str, f64, f64, bool),
+    Place(f64, f64),
+    /// A quarter turn against the clock.
+    Turn,
+    Flip,
+    Words(str, f64),
+    Remove,
+}
+
+/// The characters of a text that the print does not have.
+fn unprintable(text: str) -> bool {
+    for c in std.bytes.of_str(text) {
+        if c != ' ' && glyph(c).is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// The texts of a board file as they are written there.
+pub fn written_texts(path: str) -> Vec<SilkText> needs { std.sys.Fs } {
+    try { load(path)?.silk_texts.clone() } catch { FileError { .. } => Vec.new<SilkText>() }
+}
+
+/// Change the text number `at` of the file. Returns why not, or "".
+pub fn change_text(path: str, at: u64, step: TextStep) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(folder_of(path), std.sys.OpenHow.Read) {
+        .Ok(v) => v,
+        .Err(_) => return "cannot open the folder of the board file",
+    }
+    let held = match try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let why: str = if held { change_locked(path, at, step) } else { "cannot lock the folder of the board file" }
+    let _ = try std.sys.Fs.close(fd)
+    why
+}
+
+fn change_locked(path: str, at: u64, step: TextStep) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return message,
+    }
+    let (texts, said) = stepped(f, at, step)
+    if texts is .None {
+        return said
+    }
+    f.silk_texts = texts ?? Vec.new<SilkText>()
+    let _ = history_record(path, "person", "")
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return message,
+    }
+    let _ = history_record(path, "person", said)
+    ""
+}
+
+/// The texts after one step and the words for the history, or None and why not.
+fn stepped(f: BoardFile, at: u64, step: TextStep) -> (Option<Vec<SilkText>>, str) {
+    let out = f.silk_texts.clone()
+    if step is .Add(words, x, y, back) {
+        let side: str = if back { "back" } else { "front" }
+        out.push(SilkText { text: words.clone(), x: x, y: y, side: side.clone(), written_side: side })
+        return (.Some(out), "Text '${words}' added")
+    }
+    if at >= out.len() {
+        return (.None, "this text is no longer in the file")
+    }
+    let t = out[at].clone()
+    let said = "Text '${t.text}'"
+    match step {
+        .Add(_, _, _, _) => {},
+        .Place(x, y) => {
+            t.x = x
+            t.y = y
+            t.at = ""
+            if !t.of.is_empty() && standing(resolved(f), t.of) is .Some(p) {
+                let l = local_of(p, geom.Pt { x: x, y: y })
+                t.lx = l.x
+                t.ly = l.y
+            }
+            said.push(" moved")
+        }
+        .Turn => {
+            t.turn = if t.turn >= 270.0 { 0.0 } else { t.turn + 90.0 }
+            said.push(" turned")
+        }
+        .Flip => {
+            let side: str = if t.written_side == "back" { "front" } else { "back" }
+            t.side = side.clone()
+            t.written_side = side
+            said.push(" to the ${t.side}")
+        }
+        .Words(words, size) => {
+            if words.trim().is_empty() {
+                return (.None, "the text needs words; Delete takes it away")
+            }
+            if unprintable(words) {
+                return (.None, "the print has no such letters: use A to Z without accents, digits and signs")
+            }
+            if !(size >= 0.8 && size <= 100.0) {
+                return (.None, "the height is 0.8 mm or more")
+            }
+            t.text = words.clone()
+            t.size = size
+            said = "Text '${words}' changed"
+        }
+        .Remove => {
+            let left = Vec.new<SilkText>()
+            for i in 0..out.len() {
+                if i != at { left.push(out[i].clone()) }
+            }
+            return (.Some(left), "${said} removed")
+        }
+    }
+    out[at] = t
+    (.Some(out), said)
+}

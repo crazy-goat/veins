@@ -1,0 +1,272 @@
+namespace desktop
+
+// The texts of the person on the board while Edit is on: add, move, turn,
+// change and take away. Each step is written at once (mcp.change_text) and is
+// one step of the history.
+
+/// A text in the hand.
+pub struct WordDrag {
+    number: u64
+    /// The centre of the text in the print.
+    from: geom.Pt
+    at_x: f64
+    at_y: f64
+    px: f64
+    py: f64
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    moved: bool = false
+}
+
+/// The words of a new text.
+const NEW_TEXT: str = "TEXT"
+
+/// The text under the pointer, of a side that is shown.
+pub fn text_under(s: Viewer, m: Model, x: f64, y: f64, scale: f64) -> Option<u64> {
+    let reach = 0.3 + REACH_PX / std.f64.max(scale, 1.0)
+    for w in m.words {
+        if if m.back_words.contains(w.number) { !s.back } else { !s.front } {
+            continue
+        }
+        if x >= std.f64.min(w.a.x, w.b.x) - reach && x <= std.f64.max(w.a.x, w.b.x) + reach && y >= std.f64.min(w.a.y, w.b.y) - reach && y <= std.f64.max(w.a.y, w.b.y) + reach {
+            return .Some(w.number)
+        }
+    }
+    .None
+}
+
+/// The box and the centre of a text in the print; None when it is not printed.
+pub fn text_box(m: Model, number: u64) -> Option<(Area, geom.Pt)> {
+    let out: Option<(Area, geom.Pt)> = .None
+    for w in m.words {
+        if w.number != number { continue }
+        let a = match out {
+            .Some(o) => o.0,
+            .None => Area { x0: w.a.x, y0: w.a.y, x1: w.a.x, y1: w.a.y },
+        }
+        for p in [w.a, w.b] {
+            a = Area { x0: std.f64.min(a.x0, p.x), y0: std.f64.min(a.y0, p.y), x1: std.f64.max(a.x1, p.x), y1: std.f64.max(a.y1, p.y) }
+        }
+        out = .Some((a, w.centre))
+    }
+    out
+}
+
+/// Take the text under the pointer; true when there is one.
+fn text_press(mut s: Viewer, mx: f64, my: f64, px: f64, py: f64, scale: f64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(m) = s.good else {
+        return false
+    }
+    let .Some(number) = text_under(s, m, mx, my, scale) else {
+        return false
+    }
+    let centre = text_box(m, number)
+    text_choose(mut s, number)
+    let why = edit_shut(s)
+    if !why.is_empty() {
+        s.notice = why
+    } else if centre is .Some(at) {
+        s.notice = ""
+        s.edit.word_drag = .Some(WordDrag { number: number, from: at.1, at_x: mx, at_y: my, px: px, py: py })
+    }
+    true
+}
+
+/// Choose a text and fill its fields from the file.
+fn text_choose(mut s: Viewer, number: u64) needs { std.sys.Fs } {
+    let all = mcp.written_texts(s.file)
+    if number >= all.len() {
+        text_drop_choice(mut s)
+        return
+    }
+    s.edit.sel = ""
+    s.picked = ""
+    s.edit.word = .Some(number)
+    ui.TextField.set(mut s.edit.words, all[number].text.clone())
+    ui.TextField.set(mut s.edit.high, "${round_mm(all[number].size)}")
+    s.edit.typing = false
+    s.edit.unsaved = false
+}
+
+fn text_drop_choice(mut s: Viewer) {
+    if s.edit.word is .Some(_) {
+        s.edit.typing = false
+    }
+    s.edit.word = .None
+    s.edit.word_drag = .None
+    s.edit.unsaved = false
+}
+
+/// The choice ends: typed words are not lost.
+fn text_leave(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.edit.word is .Some(_) && s.edit.unsaved {
+        text_save(mut s)
+    }
+    text_drop_choice(mut s)
+}
+
+/// The pointer moved with the text: the same grid and keys as for a part.
+fn text_drag(mut s: Viewer, mx: f64, my: f64, px: f64, py: f64, scale: f64, shift: bool, alt: bool) {
+    let .Some(d) = s.edit.word_drag else {
+        return
+    }
+    let n = d.clone()
+    if !n.moved && std.f64.abs(px - n.px) < HOLD_PX && std.f64.abs(py - n.py) < HOLD_PX {
+        return
+    }
+    n.moved = true
+    let slow = if shift { 0.2 } else { 1.0 }
+    let step = if scale >= 5.0 { 0.1 } else { 0.5 }
+    n.dx = if alt { (mx - n.at_x) * slow } else { grid((mx - n.at_x) * slow, step) }
+    n.dy = if alt { (my - n.at_y) * slow } else { grid((my - n.at_y) * slow, step) }
+    s.edit.word_drag = .Some(n)
+}
+
+fn text_drop(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(d) = s.edit.word_drag else {
+        return
+    }
+    let done = d.clone()
+    s.edit.word_drag = .None
+    if done.moved {
+        let _ = text_step(mut s, .Place(round_mm(done.from.x + done.dx), round_mm(done.from.y + done.dy)))
+    }
+}
+
+/// An arrow key.
+fn text_by(mut s: Viewer, dx: f64, dy: f64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(number) = s.edit.word else {
+        return
+    }
+    let box: Option<(Area, geom.Pt)> = match s.good {
+        .Some(m) => text_box(m, number),
+        .None => .None,
+    }
+    if box is .Some(at) {
+        let _ = text_step(mut s, .Place(round_mm(at.1.x + dx), round_mm(at.1.y + dy)))
+    }
+}
+
+/// "+ Text": a new text in the middle of the board, on the side that is seen.
+pub fn text_add(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    text_leave(mut s)
+    let .Some(m) = s.good else {
+        return
+    }
+    let number = mcp.written_texts(s.file).len()
+    let step = mcp.TextStep.Add(NEW_TEXT, round_mm(m.board.width / 2.0), round_mm(m.board.height / 2.0), seen_from_back(s))
+    s.edit.word = .Some(number)
+    if !text_step(mut s, step) {
+        text_drop_choice(mut s)
+    }
+}
+
+/// The words and the height of the fields.
+pub fn text_save(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(high) = number(s.edit.high.value) else {
+        s.notice = "The height must be a number, in mm"
+        return
+    }
+    let words: str = s.edit.words.value.trim().clone()
+    let _ = text_step(mut s, .Words(words, high))
+}
+
+/// Write one step of the chosen text and show the board again; true when it
+/// is written.
+pub fn text_step(mut s: Viewer, step: mcp.TextStep) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(number) = s.edit.word else {
+        return false
+    }
+    // Typed words first: they are not lost by a turn or a move.
+    if s.edit.unsaved && !(step is .Words(_, _)) && !(step is .Remove) && !(step is .Add(_, _, _, _)) {
+        text_save(mut s)
+        if s.edit.unsaved { return false }
+    }
+    let shut = edit_shut(s)
+    let why: str = if !s.edit.on { "" } else if shut.is_empty() { mcp.change_text(s.file, number, step) } else { shut }
+    if !s.edit.on || !why.is_empty() {
+        s.notice = why
+        return false
+    }
+    s.notice = ""
+    s.live = Live {}
+    s.seen_valid = false
+    look(mut s)
+    if step is .Remove {
+        text_drop_choice(mut s)
+        return true
+    }
+    text_choose(mut s, number)
+    if s.good is .Some(m) && text_box(m, number) is .None {
+        s.notice = "No free place for this text at this height. Make it lower or shorter."
+    }
+    true
+}
+
+/// A frame around a text, in points.
+priv fn text_frame(mut v: ui.View<Msg>, key: str, m: Model, number: u64, f: Fit, cw: f64, ch: f64, rgb: u32) {
+    let .Some(at) = text_box(m, number) else {
+        return
+    }
+    let sx = span_x(f, at.0.x0, at.0.x1)
+    let y0 = px_y(f, at.0.y0)
+    let y1 = px_y(f, at.0.y1)
+    v.canvas_static("${key}-${number}-${sx.0}-${sx.1}-${y0}-${y1}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => frame_box(mut ctx, sx.0 - 5.0, y0 - 5.0, sx.1 + 5.0, y1 + 5.0, rgb) })
+}
+
+/// The frame, the fields and the buttons of the chosen text, and the text in
+/// the hand.
+pub fn draw_text_tools(mut v: ui.View<Msg>, s: Viewer, m: Model, f: Fit, cw: f64, ch: f64, k: Colors) {
+    if !s.edit.on {
+        return
+    }
+    if s.edit.word_drag is .Some(d) && d.moved {
+        let over = Vec.new<Prim>()
+        for w in m.words {
+            if w.number == d.number {
+                add_line(mut over, geom.Pt { x: w.a.x + d.dx, y: w.a.y + d.dy }, geom.Pt { x: w.b.x + d.dx, y: w.b.y + d.dy }, 0.16, 1.0, GHOST_RGB)
+            }
+        }
+        let pages = page_starts(over)
+        for i in 0..pages.len() {
+            let from = pages[i]
+            let to = if i + 1 < pages.len() { pages[i + 1] } else { over.len() }
+            v.canvas_static("wg${i}-${d.number}-${d.dx}-${d.dy}-${f.scale}-${f.ox}-${f.oy}-${f.back}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => paint_page(mut ctx, over, from, to, f, false) })
+        }
+        return
+    }
+    if s.edit.hover_word is .Some(h) && s.edit.word != .Some(h) {
+        text_frame(mut v, "wh", m, h, f, cw, ch, k.warning)
+    }
+    let .Some(number) = s.edit.word else {
+        return
+    }
+    text_frame(mut v, "ws", m, number, f, cw, ch, k.text)
+    let wide = 500.0
+    let left = 8.0
+    let top = 8.0
+    if text_box(m, number) is .Some(at) {
+        let sx = span_x(f, at.0.x0, at.0.x1)
+        left = std.f64.max(8.0, std.f64.min(cw - wide - 8.0, (sx.0 + sx.1) / 2.0 - wide / 2.0))
+        let below = px_y(f, at.0.y1) + 18.0
+        top = if below + 48.0 < ch - 48.0 { below } else { std.f64.max(8.0, px_y(f, at.0.y0) - 58.0) }
+    }
+    let card = v.style(ui.Style.plain().with_radius(12.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)))
+    let few = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let base = ui.Style.plain().with_pad_xy(10.0, 7.0).with_radius(8.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0))
+    let free = v.style(base.with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)))
+    let field = v.style(base.with_pad_xy(8.0, 6.0).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)))
+    v.col("text-tools", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), pad: ui.Insets { left: left.to_f32(), top: top.to_f32() } }) { mut v =>
+        v.row("card", ui.Box { style: card, w: ui.Sizing.hug(), h: ui.Sizing.fixed(40.0), gap: 4.0, pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0 } }) { mut v =>
+            v.text_field("words", "Words", s.edit.words, ui.FieldSpec { w: ui.Sizing.fixed(170.0), h: ui.Sizing.fixed(30.0), style: field }, { move change => Msg.TextField { at: 0u8, change: change } })
+            v.text_field("high", "2", s.edit.high, ui.FieldSpec { w: ui.Sizing.fixed(46.0), h: ui.Sizing.fixed(30.0), style: field }, { move change => Msg.TextField { at: 1u8, change: change } })
+            v.col("mm", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 7.0, right: 4.0 } }) { mut v => v.text("t", "mm", few) }
+            if s.edit.unsaved {
+                v.button_box("save", "Save", ui.Sizing.Hug, ui.Sizing.fixed(30.0), free, Msg.TextSave)
+            }
+            v.button_box("turn", "Turn", ui.Sizing.Hug, ui.Sizing.fixed(30.0), free, Msg.EditTurn)
+            v.button_box("flip", "Other side", ui.Sizing.Hug, ui.Sizing.fixed(30.0), free, Msg.FlipPart)
+            v.button_box("away", "Delete", ui.Sizing.Hug, ui.Sizing.fixed(30.0), free, Msg.TextRemove)
+        }
+    }
+}

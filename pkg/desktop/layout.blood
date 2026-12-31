@@ -158,7 +158,8 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
     }
     // Plain letters would be lost for a text.
     if s.edit.on && s.edit.typing {
-        v.key(.Enter, ui.Mods {}, Msg.PlaceAt)
+        v.key(.Enter, ui.Mods {}, if s.edit.word is .Some(_) { Msg.TextSave } else { Msg.PlaceAt })
+        if s.edit.word is .Some(_) { v.key(.Escape, ui.Mods {}, Msg.EditEscape) }
     }
     if on_start(s) {
         v.key(.Enter, ui.Mods { cmd: true }, Msg.Page { act: "create" })
@@ -169,7 +170,7 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
             v.key(.Escape, ui.Mods {}, Msg.Turntable { on: false })
         }
         // The fields of a chosen part take digits: the first one must reach them.
-        let numbers = s.edit.on && !s.edit.sel.is_empty()
+        let numbers = s.edit.on && (!s.edit.sel.is_empty() || s.edit.word is .Some(_))
         if !numbers {
             v.key(.Char { ch: '1' }, ui.Mods {}, Msg.Row { at: 0 })
             v.key(.Char { ch: '2' }, ui.Mods {}, Msg.Row { at: 1 })
@@ -178,13 +179,17 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
         }
         v.key(.Char { ch: '/' }, ui.Mods {}, Msg.FindStart)
         // F turns the chosen part over while Edit is on; else it picks the view.
-        v.key(.Char { ch: 'f' }, ui.Mods {}, if s.edit.on && !s.edit.sel.is_empty() { Msg.FlipPart } else { Msg.Side { at: if s.back { 1 } else { 0 } } })
+        v.key(.Char { ch: 'f' }, ui.Mods {}, if numbers { Msg.FlipPart } else { Msg.Side { at: if s.back { 1 } else { 0 } } })
         v.key(.Char { ch: 'b' }, ui.Mods {}, Msg.Side { at: if s.front { 2 } else { 0 } })
         v.key(.Char { ch: 'g' }, ui.Mods {}, Msg.Gnd { at: (gnd_at(s.fill) + 1) % 4 })
         v.key(.Char { ch: 'l' }, ui.Mods {}, Msg.ShowNames)
         if s.edit.on {
             v.key(.Escape, ui.Mods {}, Msg.EditEscape)
             v.key(.Char { ch: 'r' }, ui.Mods {}, Msg.EditTurn)
+            if s.edit.word is .Some(_) {
+                v.key(.Delete, ui.Mods {}, Msg.TextRemove)
+                v.key(.Backspace, ui.Mods {}, Msg.TextRemove)
+            }
             v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, Msg.Undo { forward: false })
             v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, Msg.Undo { forward: true })
             for step in [(ui.Mods {}, 0.5f64), (ui.Mods { shift: true }, 0.1), (ui.Mods { opt: true }, 5.0)] {
@@ -377,6 +382,7 @@ priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors
                     }
                 }
                 draw_part_tools(mut v, s, m, f, cw, ch, k)
+                draw_text_tools(mut v, s, m, f, cw, ch, k)
                 draw_lit_card(mut v, s, m, f, cw, ch, k)
                 // Its own canvas: the board under it is not drawn again.
                 if s.edit.drag is .Some(d) && d.moved {
