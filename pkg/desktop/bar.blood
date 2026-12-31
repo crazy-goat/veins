@@ -247,6 +247,8 @@ pub fn bar_side(s: Viewer, cw: f64, high: f64) -> f64 {
 
 /// Below this width of the picture the controls take two rows.
 const STRIP_ONE: f64 = 590.0
+/// The width of one row of controls, without the words of a zoom button.
+const TIP_ROOM: f64 = 500.0
 
 /// The height at the bottom of the picture that the controls take.
 pub fn strip_h(cw: f64) -> f64 {
@@ -261,7 +263,19 @@ pub fn draw_strip(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
     let l = quiet_looks(mut v, k)
     let two = cw < STRIP_ONE
     let side = bar_side(s, cw, ch + VIEWS_H) - 12.0
-    v.col("strip", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), gap: 6.0, pad: ui.Insets { left: side.to_f32(), top: (ch - strip_h(cw)).to_f32(), right: side.to_f32() } }) { mut v =>
+    // In a short row the words of a zoom button would cut the words of the
+    // sides: then they stand above the buttons.
+    let tip = zoom_words(s)
+    let above = !two && !tip.is_empty() && cw - 2.0 * side - 24.0 < TIP_ROOM + v.measure_text(tip, ui.Font.sized(12.0, ui.FACE_REGULAR)).to_f64()
+    let lift: f64 = if above { 26.0 } else { 0.0 }
+    v.col("strip", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), gap: 6.0, pad: ui.Insets { left: side.to_f32(), top: (ch - strip_h(cw) - lift).to_f32(), right: side.to_f32() } }) { mut v =>
+        if above {
+            let words = v.style(ui.Style.plain().with_radius(5.0).with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+            v.row("above", ui.Box { h: ui.Sizing.fixed(20.0), pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
+                v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+                v.col("tip", ui.Box { style: words, w: ui.Sizing.hug(), pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 } }) { mut v => v.text("t", tip, words) }
+            }
+        }
         // In a narrow picture the sides stand above, the zoom stays in the corner.
         if two {
             v.row("second", ui.Box { h: ui.Sizing.fixed(34.0), gap: 8.0, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
@@ -278,7 +292,7 @@ pub fn draw_strip(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
                 sides_group(mut v, s, l, front, back)
             }
             v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
-            draw_zoom(mut v, s, k, cw / 2.0, (ch - strip_h(cw)) / 2.0)
+            draw_zoom(mut v, s, k, cw / 2.0, (ch - strip_h(cw)) / 2.0, !above)
         }
     }
 }
@@ -287,7 +301,7 @@ pub fn draw_strip(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
 pub fn draw_zoom_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
     v.row("zoomrow", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ZOOM_H.to_f32()), gap: 8.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0 } }) { mut v =>
         v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
-        draw_zoom(mut v, s, k, cw / 2.0, ch / 2.0)
+        draw_zoom(mut v, s, k, cw / 2.0, ch / 2.0, true)
     }
 }
 
@@ -335,9 +349,14 @@ pub fn zoom_msgs(s: Viewer, x: f64, y: f64) -> (Option<Msg>, Option<Msg>, Msg) {
     (if shown.zoom < MAX_ZOOM { .Some(Msg.ZoomBy { x: x, y: y, factor: ZOOM_STEP, framed: framed }) } else { .None }, if shown.zoom > MIN_ZOOM { .Some(Msg.ZoomBy { x: x, y: y, factor: 1.0 / ZOOM_STEP, framed: framed }) } else { .None }, Msg.ShowAll)
 }
 
+/// The words of the zoom button under the pointer; "" for none.
+priv fn zoom_words(s: Viewer) -> str {
+    if s.zoom_tip == 1 { "Zoom in (+)" } else if s.zoom_tip == 2 { "Zoom out (-)" } else if s.zoom_tip == 3 { "Show all (0)" } else if s.zoom_tip == 4 { "Show selected" } else { "" }
+}
+
 /// The zoom buttons "+", "-" and "Show all" with their keys, for a view whose
 /// middle is (x, y).
-pub fn draw_zoom(mut v: ui.View<Msg>, s: Viewer, k: Colors, x: f64, y: f64) {
+pub fn draw_zoom(mut v: ui.View<Msg>, s: Viewer, k: Colors, x: f64, y: f64, beside: bool) {
     let l = quiet_looks(mut v, k)
     let grey = v.style(ui.Style.plain().with_pad_xy(9.0, 4.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_color(ui.Color.from_rgb(k.line, 1.0)))
     let (closer, farther, all) = zoom_msgs(s, x, y)
@@ -359,8 +378,8 @@ pub fn draw_zoom(mut v: ui.View<Msg>, s: Viewer, k: Colors, x: f64, y: f64) {
     }
     // The tooltip stands left of the group: the group ends the row, so its
     // buttons do not move under the pointer.
-    if s.zoom_tip > 0 && s.zoom_tip < 5 {
-        let tip: str = if s.zoom_tip == 1 { "Zoom in (+)" } else if s.zoom_tip == 2 { "Zoom out (-)" } else if s.zoom_tip == 3 { "Show all (0)" } else { "Show selected" }
+    let tip = zoom_words(s)
+    if beside && !tip.is_empty() {
         let look = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)))
         v.col("tip", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 9.0 } }) { mut v => v.text("t", tip, look) }
     }

@@ -139,3 +139,134 @@ test "typed words that are not saved come back with redo" {
 }
 
 test "undo and redo of a ground change that leaves the board file" { provide { std.sys.Host } { assert both(["ground", "ground", "ground"].to_vec())? == "" } }
+
+// The steps that start a second process: a test does the work of that process
+// itself, after what the button of the window does.
+
+priv fn small_viewer(name: str, placed: bool) -> (Viewer, str) needs { std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/undo-${name}-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/x.board.json"
+    let text = "{\"name\": \"x\", \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\", \"value\": \"1k\"}, {\"ref\": \"R2\", \"type\": \"R-7.62\", \"value\": \"2k\"}], \"nets\": [{\"name\": \"A\", \"pins\": [\"R1.1\", \"R2.1\"]}, {\"name\": \"B\", \"pins\": [\"R1.2\", \"R2.2\"]}]}\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    if placed {
+        let _ = mcp.board_place(file_args(path))
+    }
+    let s = viewer(path)
+    look(mut s)
+    (s, dir)
+}
+
+/// The work of a run, as the button starts it and as the window then sees it.
+priv fn run_step(mut s: Viewer, kind: str) needs { std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    record(s.file, "person")
+    let _ = mcp.run_worker(s.file, kind)
+    s.seen_valid = false
+    look(mut s)
+}
+
+/// One Undo gives the files of before, one Redo those of after. "" or what
+/// went wrong.
+priv fn one_back(mut s: Viewer, before: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let after = files(s.file)
+    if after == before { return "the step changed nothing: ${s.notice}" }
+    press_undo(mut s, false)
+    if files(s.file) != before { return "undo is wrong: ${s.notice}\nwant $before\ngot ${files(s.file)}" }
+    press_undo(mut s, true)
+    if files(s.file) != after { return "redo is wrong: ${s.notice}" }
+    ""
+}
+
+test "undo and redo of saved code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, dir) = small_viewer("code", true)?
+        let before = files(s.file)
+        s.editor.text = s.editor.text.replace("\"2k\"", "\"3k\"")
+        let cmds = ui.Cmds.new<Msg>()
+        on_msg(mut s, Msg.Save, mut cmds)
+        assert one_back(mut s, before) == ""
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "undo and redo of the placement" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, dir) = small_viewer("place", false)?
+        let before = files(s.file)
+        record(s.file, "person")
+        // A process that has ended and left its words.
+        s.placing = 999999999
+        std.sys.Fs.write_atomic(place_result_path(s.file), std.bytes.of_str(place_now(s.file)).view_of())?
+        s.seen_valid = false
+        look(mut s)
+        assert one_back(mut s, before) == ""
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "undo and redo of Connect pins and Finish" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, dir) = small_viewer("runs", true)?
+        for kind in ["fast", "rest"] {
+            let before = files(s.file)
+            run_step(mut s, kind)
+            assert one_back(mut s, before) == ""
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// The number after `"key": ` in `text`, as written.
+priv fn route_number(text: str, key: str) -> str {
+    let parts = std.text.split(text, "\"${key}\": ")
+    if parts.len() < 2 { return "0" }
+    std.text.split(parts[1].clone(), ",")[0].trim().clone()
+}
+
+priv fn line_piece(ax: str, ay: str, bx: str, by: str) -> str {
+    "{\"kind\": \"line\", \"x0\": $ax, \"y0\": $ay, \"x1\": $bx, \"y1\": $by, \"cx\": 0.0, \"cy\": 0.0, \"r\": 0.0, \"a0\": 0.0, \"sweep\": 0.0, \"p1x\": 0.0, \"p1y\": 0.0, \"p2x\": 0.0, \"p2y\": 0.0}"
+}
+
+/// Draw the track of net A the long way round, over a corner: the search of
+/// Optimize then has a gain on a board of two parts.
+priv fn make_detour(file: str) -> bool needs { std.sys.Fs } {
+    let head = "\"net\": \"A\""
+    // The pads name their nets too: only the routes count.
+    let all = std.text.split(text_of_file(file) ?? "", "\"routes\"")
+    if all.len() != 2 { return false }
+    let parts = std.text.split(all[1].clone(), head)
+    if parts.len() != 2 { return false }
+    let route = parts[1].clone()
+    let (x0, y0, x1, y1) = (route_number(route, "x0"), route_number(route, "y0"), route_number(route, "x1"), route_number(route, "y1"))
+    let open = std.text.split(route, "\"pieces\": [")
+    if open.len() < 2 { return false }
+    let close = std.text.split(open[1].clone(), "]")
+    let rest = close[1..]
+    let tail: str = std.text.join(rest.to_vec(), "]")
+    let out: str = "${all[0]}\"routes\"${parts[0]}${head}${open[0]}\"pieces\": [${line_piece(x0, y0, x0, y1)}, ${line_piece(x0, y1, x1, y1)}]${tail}"
+    let done = try std.sys.Fs.write_atomic(file, std.bytes.of_str(out).view_of())
+    done.is_ok()
+}
+
+test "undo and redo of Optimize" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, dir) = small_viewer("optimize", false)?
+        // Known places, so that the long way round stays clear of each pad.
+        let text = text_of_file(s.file) ?? ""
+        let far: str = "${text[0..text.len() - 2]}, \"overrides\": {\"board\": {\"width\": 60, \"height\": 40}, \"placement\": [{\"ref\": \"R1\", \"x\": 10, \"y\": 8, \"rotation\": 0}, {\"ref\": \"R2\", \"x\": 48, \"y\": 32, \"rotation\": 90}]}}\n"
+        std.sys.Fs.write_atomic(s.file, std.bytes.of_str(far).view_of())?
+        s.seen_valid = false
+        look(mut s)
+        run_step(mut s, "fast")
+        assert make_detour(routed_path(s.file))
+        let straight = "${dir}/x.straight.routed.json"
+        assert !std.sys.Fs.exists(straight)? || make_detour(straight)
+        s.seen_valid = false
+        look(mut s)
+        let before = files(s.file)
+        run_step(mut s, "optimize:both:5:20:0")
+        assert one_back(mut s, before) == ""
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
