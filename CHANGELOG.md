@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- The window shows the names of the parts as the factory prints them: with the value, in mm, at the same place. Zoom does not change their size on the board. A name without a place in the print is pale.
 - The window draws wide tracks with round ends, as the factory makes them.
 - The "+" in a printed text such as +12V is a clear cross, not a dot.
 - A pin no longer stays open when the wide track of its net finds no way to it: the track gets as wide as the pin, when that is enough for the current. A note says how long the narrower part is.
