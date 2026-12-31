@@ -399,8 +399,6 @@ pub struct Viewer {
     hist_file: str = ""
     /// The picture of the board goes to the clipboard after this turn.
     want_picture: bool = false
-    /// The GND choice that was on at a change of the history: (id, fill file).
-    gnd_fills: Vec<(u64, str)> = []
     /// The check mark at the camera stays until this time, ns; 0 none.
     copied_until: u64 = 0
     /// The history change with the tracks that "Clear tracks" took away.
@@ -553,7 +551,7 @@ priv fn look_changes(mut s: Viewer) needs { std.sys.Fs, std.sys.Clock } {
     let none = Stamp { mtime_ns: 0, len: 0 }
     let now = stamp_of(history_index(s.file)) ?? none
     let changed = !same_stamp(now, s.changes_seen)
-    if !changed && (s.changes.is_empty() || !s.changes[0].recent) {
+    if !changed && s.hist_file == s.file && (s.changes.is_empty() || !s.changes[0].recent) {
         return
     }
     s.changes_seen = now
@@ -729,6 +727,7 @@ priv fn set_colour(mut s: Viewer, name: str) needs { std.sys.Fs, std.sys.Process
     try {
         let f = mcp.load(s.file)?
         f.color = name.clone()
+        record(s.file, "person")
         mcp.save(s.file, f)?
         record(s.file, "person")
         s.notice = "board colour: ${name}"
@@ -1015,6 +1014,8 @@ priv fn save(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, st
     if !may_save(mut s.editor, text_of_file(s.file)) {
         return
     }
+    // Each write keeps the board of before, for Undo.
+    record(s.file, "person")
     let failed = try {
         std.sys.Fs.write_atomic(s.file, std.bytes.of_str(s.editor.text).view_of())?
         false
@@ -1076,9 +1077,11 @@ priv fn clicked(mut s: Viewer, button: Button) needs { std.sys.Env, std.sys.Fs, 
     }
     s.notice = reason(s, button)
     if s.notice.is_empty() && button is .Place {
+        record(s.file, "person")
         s.placing = start_placer(s.file)
         s.notice = if s.placing == 0 { "cannot start the placement" } else { "placing the parts, please wait" }
     } else if s.notice.is_empty() {
+        if !(button is .Stop) { record(s.file, "person") }
         s.notice = press_button(button, s.file)
         s.seen_valid = false
         look(mut s)
@@ -1125,11 +1128,9 @@ pub fn choose_fill(mut s: Viewer, at: u64) needs { std.sys.Env, std.sys.Fs, std.
     if s.run.running {
         let _ = press_button(.Stop, s.file)
     }
-    let before = text_of_file(fill_path(s.file)) ?? ""
     // The state with the old choice and its tracks: one Undo brings it back.
     record(s.file, "person")
     sync_undo(mut s, mcp.history(s.file))
-    let was = s.hist_seen
     let gone = mcp.clear_tracks(s.file)
     if !gone.why.is_empty() {
         s.notice = gone.why.clone()
@@ -1148,7 +1149,6 @@ pub fn choose_fill(mut s: Viewer, at: u64) needs { std.sys.Env, std.sys.Fs, std.
     }
     let _ = mcp.history_record(s.file, "person", "Changed the ground")
     sync_undo(mut s, mcp.history(s.file))
-    s.gnd_fills.push((was, before))
     s.gnd_back = 0
     s.opt.state = .None
     s.opt.back = 0
@@ -1159,23 +1159,6 @@ pub fn choose_fill(mut s: Viewer, at: u64) needs { std.sys.Env, std.sys.Fs, std.
     s.live = Live {}
     s.seen_valid = false
     look(mut s)
-}
-
-/// The GND choice of the state `id`, written back after a step in the history.
-pub fn fill_back(s: Viewer, id: u64) needs { std.sys.Fs } {
-    let fill: Option<str> = .None
-    for (at, text) in s.gnd_fills {
-        if at == id {
-            fill = .Some(text.clone())
-        }
-    }
-    if fill is .Some(text) {
-        if text.is_empty() {
-            let _ = try std.sys.Fs.remove(fill_path(s.file))
-        } else {
-            let _ = try std.sys.Fs.write_atomic(fill_path(s.file), std.bytes.of_str(text).view_of())
-        }
-    }
 }
 
 /// A file that said nothing about the ground gets its silence back: then the
@@ -1836,7 +1819,8 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         Msg.Gnd { at } => choose_fill(mut s, at),
         Msg.GndBack => gnd_back(mut s),
         Msg.Undo { forward } => {
-            text_drop_choice(mut s)
+            // Typed words first: Redo brings them back.
+            text_leave(mut s)
             step_history(mut s, forward)
         }
         Msg.CopyPicture => s.want_picture = true,
@@ -1861,7 +1845,9 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         Msg.OptClose => s.opt.closed = s.opt.pid,
         Msg.GndAuto => {
             s.menu = ""
+            record(s.file, "person")
             let _ = try std.sys.Fs.remove(fill_path(s.file))
+            let _ = mcp.history_record(s.file, "person", "Changed the ground")
             fill_changed(mut s)
         },
         Msg.StopWork => stop_work(mut s),
@@ -2162,6 +2148,7 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         Msg.Approve => {
             s.walking = false
             s.looked = true
+            record(s.file, "person")
             approve_now(mut s)
             record(s.file, "person")
         }

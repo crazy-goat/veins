@@ -2,7 +2,13 @@ namespace desktop
 
 // A picture of the window without a window on the screen, for tests by eye:
 // veins-desktop shot <board> <out.png> <width>[x<height>] [step ...]. A step is fill,
-// wait=<ms>, or a click: see docs/window.md. Prints the time of each step.
+// wait=<ms>, or the message of a button: see docs/window.md. Prints the time of
+// each step. For tests of focus, buttons and shortcuts: click=x,y is a mouse
+// click and key=name a key, sent to the window as the system sends them. x,y are
+// points of the window from its top left corner, as in the picture: the picture
+// has 2 pixels for each point, so halve its pixel numbers. A name is one
+// character or enter, esc, tab, space, backspace, delete, up, down, left, right,
+// home, end; cmd+, shift+, alt+ and ctrl+ may stand before it (cmd+shift+z).
 // Warning: the step manual opens the browser of the person.
 
 pub const SHOT_ARG: str = "shot"
@@ -276,6 +282,24 @@ pub fn run_shot(args: Vec<str>) -> u8 needs { ObjcData, std.sys.Stdio, std.sys.E
             .None
         }
         let t = std.perf.now_ns()
+        if step.starts_with("click=") || step.starts_with("key=") {
+            // The steps before sent messages: draw their result first, or the
+            // click meets the buttons of an old frame.
+            r.invalidate_all()
+            let _ = turns(mut r, mut a, 100)
+            // A click: first the pointer goes there, as a hand does; the window
+            // draws its hover before the button goes down.
+            if step.starts_with("click=") {
+                let _ = send_input(mut r, step, true)
+                let _ = turns(mut r, mut a, 100)
+            }
+            let sent = send_input(mut r, step, false)
+            let slowest = turns(mut r, mut a, 400)
+            if a.views[a.active].want_picture {
+                copy_picture(mut r, mut a)
+            }
+            std.sys.Stdio.eprintln("${step}${if sent { "" } else { " NOT SENT: see the head of shot.blood" }}; notice '${a.views[a.active].notice}'; edit ${a.views[a.active].edit.on}; slowest frame $slowest ms")
+        }
         if step.starts_with("turn=") {
             // Picture N of the turntable, when its pictures are loaded.
             let n = (std.num.parse_f64(step[5..]) ?? 0.0).to_u64()
@@ -310,6 +334,52 @@ pub fn run_shot(args: Vec<str>) -> u8 needs { ObjcData, std.sys.Stdio, std.sys.E
     let done = false
     let _ = r.with_window(ui.app.MAIN, { win => done = ui.Window.screenshot(win, out) })
     if done { 0u8 } else { 1u8 }
+}
+
+/// The steps click=x,y and key=name; false when the step cannot be read.
+priv fn send_input(mut r: ui.app.Runner<ui.app.Main, Msg>, step: str, only_move: bool) -> bool needs { ui.WindowHost } {
+    let events: Vec<(u32, u32, i32, i32)> = []
+    if step.starts_with("click=") {
+        let xy = std.text.split(step[6..].clone(), ",")
+        if xy.len() != 2 { return false }
+        let (.Some(x), .Some(y)) = (host_unit(xy[0]), host_unit(xy[1])) else { return false }
+        if only_move {
+            events.push((ui.engine.EV_MOVE, 0u32, x, y))
+        } else {
+            events.push((ui.engine.EV_DOWN, 0u32, x, y))
+            events.push((ui.engine.EV_UP, 0u32, x, y))
+        }
+    } else {
+        let name: str = step[4..].clone()
+        let mods: u32 = 0
+        for (word, bit) in [("cmd+", 1u32), ("shift+", 2u32), ("alt+", 4u32), ("ctrl+", 8u32)] {
+            if name.starts_with(word) {
+                name = name[word.len()..].clone()
+                mods += bit
+            }
+        }
+        let code: i32 = if name.len() == 1 { name.byte(0).to_i32() } else { 0 }
+        for (word, number) in [("enter", 13i32), ("esc", 27), ("tab", 9), ("space", 32), ("backspace", 127), ("delete", 63272), ("up", 63232), ("down", 63233), ("left", 63234), ("right", 63235), ("home", 63273), ("end", 63275)] {
+            if name == word { code = number }
+        }
+        if code == 0 { return false }
+        events.push((ui.engine.EV_KEY, mods, code, 0))
+    }
+    let sent = true
+    let found = r.with_window(ui.app.MAIN, { win =>
+        for (kind, mods, a, b) in events {
+            sent = ui.Window.post_event(win, kind, mods, a, b) && sent
+        }
+    })
+    found && sent
+}
+
+/// A point of the window as the host counts it: sixteenths.
+priv fn host_unit(text: str) -> Option<i32> {
+    match try std.num.parse_f64(text.trim()) {
+        .Ok(v) => .Some((v * 16.0).to_i32()),
+        .Err(_) => .None,
+    }
 }
 
 /// Run the window for `ms` milliseconds; the time of the slowest turn.

@@ -27,6 +27,8 @@ pub struct HistoryEntry {
     tracks_in: u64 = 0
     /// Hash of the straight tracks (empty: none, or a history of before).
     straight: str = ""
+    /// The GND choice of the window; "-": none (empty: a history of before).
+    fill: str = ""
 }
 
 @derive(std.Json)
@@ -174,9 +176,11 @@ fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, straig
     let said = text.clone()
     let refs = Vec.new<str>()
     let new_tracks = !tracks_hash.is_empty()
+    let fill = read_maybe("${run_base(board_path)}.fill") ?? "-"
     if n > 0 {
         let last = all[n - 1].clone()
-        if last.board == board_hash && last.tracks == tracks_hash {
+        let same_fill = last.fill.is_empty() || last.fill == fill
+        if last.board == board_hash && last.tracks == tracks_hash && same_fill {
             return false
         }
         id = last.id + 1
@@ -196,7 +200,7 @@ fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, straig
                 if !said.contains(x) { said = if said.is_empty() { x.clone() } else { "${said}; ${x}" } }
             }
         } else if said.is_empty() {
-            said = if tracks.is_empty() { "Removed the tracks" } else { "Drew the tracks" }
+            said = if last.tracks == tracks_hash { "Changed the ground" } else if tracks.is_empty() { "Removed the tracks" } else { "Drew the tracks" }
         }
     } else if said.is_empty() {
         said = "The board as it was"
@@ -219,7 +223,7 @@ fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, straig
         tracks_in = id
     }
     let now = std.time.wall_ns() / 1000000000
-    all.push(HistoryEntry { id: id, time: if now < 0 { 0u64 } else { now.to_u64() }, who: who.clone(), text: said, parts: refs, board: board_hash, tracks: tracks_hash, tracks_in: tracks_in, straight: straight_hash })
+    all.push(HistoryEntry { id: id, time: if now < 0 { 0u64 } else { now.to_u64() }, who: who.clone(), text: said, parts: refs, board: board_hash, tracks: tracks_hash, tracks_in: tracks_in, straight: straight_hash, fill: fill })
     // Drop the oldest changes, then the old copies of the tracks.
     let kept = Vec.new<HistoryEntry>()
     for i in 0..all.len() {
@@ -290,6 +294,12 @@ pub fn history_back(board_path: str, id: u64, who: str) -> str needs { std.sys.F
                     let _ = write_whole(straight, t)
                 }
             }
+        }
+        let fill = "${run_base(board_path)}.fill"
+        if e.fill == "-" {
+            let _ = remove_file(fill)
+        } else if !e.fill.is_empty() {
+            let _ = write_whole(fill, e.fill)
         }
         if e.tracks.is_empty() {
             let _ = remove_file("${run_base(board_path)}.routed.json")
