@@ -366,22 +366,31 @@ fn mirrored(source: board.Board) -> board.Board {
 /// The strokes of the printed texts and ground marks of one side, as the factory file has them
 /// (the back ones are mirrored when seen from the front).
 pub fn text_strokes(source: BoardFile, b: board.Board, back: bool) -> Vec<(geom.Pt, geom.Pt)> {
+    printed_strokes(source, b, back, true).0
+}
+
+/// All printed texts of one side as lines in mm: the texts of the person, the
+/// words and the ground marks, then the names of the parts, each line with the
+/// name of its part ("": of a panel group).
+pub fn print_strokes(source: BoardFile, b: board.Board, back: bool) -> (Vec<(geom.Pt, geom.Pt)>, Vec<(str, geom.Pt, geom.Pt)>) {
     printed_strokes(source, b, back, true)
 }
 
 /// The ground symbols and ground words alone, where the whole print has them.
 fn ground_strokes(source: BoardFile, b: board.Board, back: bool) -> Vec<(geom.Pt, geom.Pt)> {
-    printed_strokes(source, b, back, false)
+    printed_strokes(source, b, back, false).0
 }
 
-fn printed_strokes(source: BoardFile, b: board.Board, back: bool, texts: bool) -> Vec<(geom.Pt, geom.Pt)> {
+fn printed_strokes(source: BoardFile, b: board.Board, back: bool, texts: bool) -> (Vec<(geom.Pt, geom.Pt)>, Vec<(str, geom.Pt, geom.Pt)>) {
     let out = Vec.new<(geom.Pt, geom.Pt)>()
+    let names = Vec.new<(str, geom.Pt, geom.Pt)>()
+    let part: Option<str> = .None
     // The parts stay: the print of the factory goes around them.
     let f = source.clone()
     let text = if back {
         match back_silkscreen(f, b, 0.0, 0.0) {
             .Some(s) => s.0,
-            .None => return out,
+            .None => return (out, names),
         }
     } else {
         silkscreen(f, b, 0.0, 0.0).0
@@ -393,8 +402,12 @@ fn printed_strokes(source: BoardFile, b: board.Board, back: bool, texts: bool) -
             own = true
         } else if line == "G04 end of own texts*" || line == "G04 end of ground marks*" || line == "G04 end of ground word*" || line == "G04 end of plug word*" {
             own = false
+        } else if line.starts_with("G04 name ") {
+            part = .Some(line[9..line.len() - 1].clone())
+        } else if line == "G04 end of name*" {
+            part = .None
         }
-        if !own || !line.starts_with("X") {
+        if !own && part is .None || !line.starts_with("X") {
             continue
         }
         let body: str = line[1..line.len() - 4].clone()
@@ -404,11 +417,11 @@ fn printed_strokes(source: BoardFile, b: board.Board, back: bool, texts: bool) -
         }
         let to = geom.Pt { x: (std.num.parse_f64(xy[0]) ?? 0.0) / 1000000.0, y: b.height - (std.num.parse_f64(xy[1]) ?? 0.0) / 1000000.0 }
         if line.ends_with("D01*") {
-            out.push((from, to))
+            if part is .Some(ref) { names.push((ref.clone(), from, to)) } else { out.push((from, to)) }
         }
         from = to
     }
-    out
+    (out, names)
 }
 
 pub fn picture(source: BoardFile, routed: Option<board.Board>) -> str {

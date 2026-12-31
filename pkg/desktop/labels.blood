@@ -112,3 +112,71 @@ pub fn pad_areas(b: board.Board, f: Fit) -> Vec<Area> {
     }
     out
 }
+
+/// One line of the name of a part, in mm.
+pub struct NameLine {
+    ref: str
+    a: geom.Pt
+    b: geom.Pt
+    rgb: u32
+}
+
+/// The colour of a name that is not printed.
+pub const LOST_RGB: u32 = 0x5b6472
+/// The height of such a name, mm: the smallest print.
+const LOST_H: f64 = 0.8
+/// Points for one mm in the search for a place: steps of 0.375 mm.
+const LOST_SCALE: f64 = 8.0
+
+/// The names that the print has no place for, pale: near the middle of the
+/// part, off the pads and the print, so that a person still finds the part.
+pub fn lost_names(mut names: Vec<NameLine>, labels: Vec<Label>, b: board.Board, print: Vec<Prim>) {
+    let f = Fit { scale: LOST_SCALE, ox: 0.0, oy: 0.0 }
+    let taken = Vec.new<Area>()
+    for l in labels {
+        let printed = false
+        for n in names {
+            printed = printed || n.ref == l.text
+        }
+        if printed { continue }
+        if taken.is_empty() {
+            taken = pad_areas(b, f)
+            for n in names { taken.push(line_area(n.a, n.b)) }
+            for p in print {
+                if !p.tri && p.width_mm > 0.0 && p.width_mm < 0.2 { taken.push(line_area(p.a, p.b)) }
+            }
+        }
+        let w = (l.text.len().to_f64() * 0.75 - 0.25) * LOST_H
+        let at = geom.Pt { x: l.x, y: l.y }
+        if place_label(l.x * LOST_SCALE, l.y * LOST_SCALE, w * LOST_SCALE, LOST_H * LOST_SCALE, taken) is .Some(a) {
+            taken.push(a)
+            at = geom.Pt { x: (a.x0 + a.x1) / 2.0 / LOST_SCALE, y: (a.y0 + a.y1) / 2.0 / LOST_SCALE }
+        }
+        for x in mcp.text_lines(l.text, at.x, at.y, LOST_H, false) {
+            names.push(NameLine { ref: l.text.clone(), a: x.0, b: x.1, rgb: LOST_RGB })
+        }
+    }
+}
+
+/// The room of a printed line, in points of the search.
+priv fn line_area(a: geom.Pt, b: geom.Pt) -> Area {
+    let e = 0.15
+    Area { x0: (std.f64.min(a.x, b.x) - e) * LOST_SCALE, y0: (std.f64.min(a.y, b.y) - e) * LOST_SCALE, x1: (std.f64.max(a.x, b.x) + e) * LOST_SCALE, y1: (std.f64.max(a.y, b.y) + e) * LOST_SCALE }
+}
+
+/// The names as lines of the picture. The names of parts outside the selection
+/// are half transparent.
+pub fn name_prims(m: Model, picked: str, panel: str) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    let last = ""
+    let dim = false
+    for i in 0..m.names.len() {
+        let n = m.names[i]
+        if i == 0 || n.ref != last {
+            last = n.ref.clone()
+            dim = label_alpha(m.board, picked, panel, n.ref) < 1.0
+        }
+        add_line(mut out, n.a, n.b, 0.16, 0.5, if dim { n.rgb | SEE_THROUGH } else { n.rgb })
+    }
+    out
+}

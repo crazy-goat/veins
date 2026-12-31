@@ -179,8 +179,9 @@ fn free_box(s: Silk, a: Keep) -> bool {
     true
 }
 
-/// The strokes of a text with its centre at (cx, cy).
-fn write_text(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, upright: bool) {
+/// The lines of a text with its centre at (cx, cy), in mm.
+pub fn text_lines(text: str, cx: f64, cy: f64, h: f64, upright: bool) -> Vec<(geom.Pt, geom.Pt)> {
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
     let step = h * 0.75
     let long = text.len().to_f64() * step - h * 0.25
     for i in 0..text.len() {
@@ -193,13 +194,29 @@ fn write_text(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, upright: bool) {
                 let u1 = i.to_f64() * step + (points[k].byte(0) - '0').to_f64() * h / 8.0
                 let v1 = (points[k].byte(1) - '0').to_f64() * h / 6.0
                 if upright {
-                    stroke(mut s, cx - h / 2.0 + v0, cy + long / 2.0 - u0, cx - h / 2.0 + v1, cy + long / 2.0 - u1)
+                    out.push((geom.Pt { x: cx - h / 2.0 + v0, y: cy + long / 2.0 - u0 }, geom.Pt { x: cx - h / 2.0 + v1, y: cy + long / 2.0 - u1 }))
                 } else {
-                    stroke(mut s, cx - long / 2.0 + u0, cy - h / 2.0 + v0, cx - long / 2.0 + u1, cy - h / 2.0 + v1)
+                    out.push((geom.Pt { x: cx - long / 2.0 + u0, y: cy - h / 2.0 + v0 }, geom.Pt { x: cx - long / 2.0 + u1, y: cy - h / 2.0 + v1 }))
                 }
             }
         }
     }
+    out
+}
+
+/// The strokes of a text with its centre at (cx, cy).
+fn write_text(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, upright: bool) {
+    for l in text_lines(text, cx, cy, h, upright) {
+        stroke(mut s, l.0.x, l.0.y, l.1.x, l.1.y)
+    }
+}
+
+/// The name of the part `own` ("": of a panel group). The comments tell the
+/// window which strokes are a name, and of which part.
+fn write_name(mut s: Silk, own: str, text: str, cx: f64, cy: f64, h: f64, upright: bool) {
+    s.body.push("G04 name ${own}*\n")
+    write_text(mut s, text, cx, cy, h, upright)
+    s.body.push("G04 end of name*\n")
 }
 
 /// A text of the part `own` may stand here: free, and in no other outline.
@@ -259,7 +276,7 @@ fn label(mut s: Silk, text: str, own: str, body: Keep, h: f64, inside: bool) -> 
                 }
                 s.texts.push(a)
                 s.names.push((own.clone(), a))
-                write_text(mut s, text, c.0, c.1, h, upright)
+                write_name(mut s, own, text, c.0, c.1, h, upright)
                 return true
             }
         }
@@ -284,7 +301,7 @@ fn beside_label(mut s: Silk, text: str, body: Keep, h: f64) -> bool {
                     if name_free(s, a, text) {
                         s.texts.push(a)
                         s.names.push((text.clone(), a))
-                        write_text(mut s, text, c.0, c.1, h, upright)
+                        write_name(mut s, text, text, c.0, c.1, h, upright)
                         return true
                     }
                 }
