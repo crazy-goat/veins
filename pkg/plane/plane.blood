@@ -1012,6 +1012,13 @@ priv fn item(label: str) -> Option<(bool, u64)> {
     }
 }
 
+/// `item`, but None for a track or via that the person locked.
+priv fn loose_item(b: board.Board, label: str) -> Option<(bool, u64)> {
+    let .Some(it) = item(label) else { return .None }
+    let held = if it.0 { b.vias[it.1].lock is .Some(_) } else { b.routes[it.1].kind == "lock" }
+    if held { .None } else { .Some(it) }
+}
+
 /// `b` without the GND tracks and vias that collide with one of `nets`.
 pub fn drop_colliding(b: board.Board, nets: [str]) -> board.Board {
     let routes = Vec.new<u64>()
@@ -1048,9 +1055,10 @@ pub fn cut_faults(b: board.Board) -> board.Board {
         let routes = Vec.new<u64>()
         let vias = Vec.new<u64>()
         for f in board.drc(out) {
-            // One of the pair goes: the later one of two, else the one that is not a pad.
-            let x = item(f.b.clone())
-            if x is .None { x = item(f.a.clone()) }
+            // One of the pair goes: the later one of two, else the one that is not
+            // a pad. What the person locked stays.
+            let x = loose_item(out, f.b.clone())
+            if x is .None { x = loose_item(out, f.a.clone()) }
             let .Some(it) = x else { continue }
             if it.0 { vias.push(it.1) } else { routes.push(it.1) }
         }

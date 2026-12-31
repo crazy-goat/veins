@@ -108,3 +108,29 @@ test "trim_loose cuts a tail back to the joint and keeps the connection" {
     assert board.piece_end(p.routes[0].pieces[0]).x < 10.5
     assert net_missing(p, "A") == 0
 }
+
+test "a net that locked tracks enclose stays open and the locked tracks stay" {
+    let b = rr_enclosed_board(move Vec.new<Vec<geom.Pt>>())
+    b.routes[0].kind = "lock"
+    b.routes[1].kind = "lock"
+    let through = provide { route.Sink.Null, route.Timer.Null } {
+        push_through(b, "A", CROSS_COST, Mode { vias: true, policy: POLICY_FREE }, mut route.unlimited())
+    }
+    assert through is .None
+    let out = provide { route.Timer.Null } { connect(b, "") }
+    assert net_missing(out, "A") == 1
+    assert board.drc(out).is_empty()
+    let held: u64 = 0
+    for r in out.routes {
+        if r.kind == "lock" { held += 1 }
+    }
+    assert held == 2
+}
+
+test "a loose locked track is not pruned" {
+    let b = rr_enclosed_board(move Vec.new<Vec<geom.Pt>>())
+    b.routes = [board.Route { net: "A", width: 0.3, pieces: [board.Piece { kind: "line", x0: 5.0, y0: 5.0, x1: 9.0, y1: 5.0 }].to_vec(), layer: "top", kind: "lock" }].to_vec()
+    assert remove_dangling(b).routes.len() == 1
+    b.routes[0].kind = ""
+    assert remove_dangling(b).routes.is_empty()
+}

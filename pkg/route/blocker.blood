@@ -170,7 +170,8 @@ fn blk_octile(ix: u64, iy: u64, gx: u64, gy: u64) -> f64 {
 /// Find the cheapest path of one connection over both copper layers. Copper of other
 /// nets can be entered at cross_cost per route. Pads, vias, keepouts and the board
 /// edge are hard obstacles, with the clearance of the net. Routes in banned can not be
-/// entered at all, which gives the second-best choice.
+/// entered at all, which gives the second-best choice. Nor can a route that the person
+/// locked: no caller may take it out.
 ///
 /// The blockers are the other-net routes on the path. The search lays no copper.
 pub fn find_blocker_path(b: board.Board, net: str, sources: [Terminal], to: Terminal, width: f64, config: BlockerConfig, banned: [u64]) -> BlockerPath {
@@ -190,6 +191,10 @@ pub fn find_blocker_path(b: board.Board, net: str, sources: [Terminal], to: Term
     let n = nx * ny
     let n2 = 2 * n
     let owners = blk_owners(b, net, w, cell, nx, ny)
+    let shut = Vec.new<bool>()
+    for i in 0..b.routes.len() {
+        shut.push(b.routes[i].kind == "lock" || blk_contains(banned, i))
+    }
     // A via needs more room than a track: its own cells and its own owners.
     let vt = prepare(without_tracks(b, 0), net, b.via_d, grid)
     let vb = prepare(without_tracks(b, 1), net, b.via_d, grid)
@@ -260,7 +265,7 @@ pub fn find_blocker_path(b: board.Board, net: str, sources: [Terminal], to: Term
                 let banned_hit = false
                 let extra = 0.0
                 for o in owners[nst] {
-                    if blk_contains(banned, o) {
+                    if shut[o] {
                         banned_hit = true
                     } else if !blk_contains(owners[st].view_of(), o) {
                         extra = extra + config.cross_cost
@@ -285,7 +290,7 @@ pub fn find_blocker_path(b: board.Board, net: str, sources: [Terminal], to: Term
             let extra = 0.0
             for layer in [st, oc] {
                 for o in via_owners[layer] {
-                    if blk_contains(banned, o) {
+                    if shut[o] {
                         banned_hit = true
                     } else if !blk_contains(owners[st].view_of(), o) {
                         extra = extra + config.cross_cost
