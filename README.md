@@ -8,7 +8,9 @@ Veins makes printed circuit boards with two copper layers. An LLM writes the boa
 
 ![The window with the finished wall clock board, ready for the factory](docs/img/window.png)
 
-The start page of the window shows your projects.
+The column on the left has four rows: **Parts**, **Schematic**, **Placement** and **Tracks**. The yellow button does the next step: **Draw the tracks**, **Finish and optimize**, then **Make the factory files**. **Optimize more…** searches longer for a better board. Click **Parts** to see **What to buy**.
+
+The start page shows your projects.
 
 ![The start page: a new project and the list "Your projects"](docs/img/start.png)
 
@@ -104,7 +106,7 @@ A 5 V terminal, a resistor and an LED. Make an empty directory, then save this t
 }
 ```
 
-Sizes are in millimetres. Pin 1 of the LED is the cathode (minus). The [reference](docs/reference.md) lists the part types. `veins new name` makes an empty board file.
+Sizes are in millimetres. Pin 1 of the LED is the cathode (minus). The [reference](docs/reference.md) lists the part types. `veins new name.board.json` makes an empty board file.
 
 ```sh
 veins check led.board.json                     # what is wrong and what is next
@@ -131,7 +133,10 @@ The socket is a part from the KiCad libraries. Get the libraries one time (this 
 ```sh
 veins parts fetch all-footprints all-symbols
 veins parts pins USB_C_Receptacle_PowerOnly_6P    # shows the pin names
+veins parts find "resistor 330" "transistor 24 V 3 A"   # write voltage and current in the need
 ```
+
+`parts find` gives exit code 1 if one need has no result.
 
 Save this text as `usb.board.json` in an empty directory. Then use the same commands as for the first board.
 
@@ -180,7 +185,7 @@ veins show ~/veins-clock/clock.board.json --out ~/veins-clock/clock.png
 
 No tool and no command waits for a person. The order is: parts, schematic, board, placement, tracks, factory files. Incomplete parts, open pins and electrical errors stop it.
 
-You can look at the schematic at any time in the window (`veins open`). Click **Approve schematic** to keep the mark "a person checked this version". Without the mark, `check` and the order text say: "No person has checked the schematic yet."
+You can look at the schematic at any time in the window (`veins open`). Click **Go through the schematic**, read each block, then click **Done**. This keeps the mark "a person checked this version". Without the mark, `check` and the order text say: "No person has checked the schematic yet."
 
 ## Connect an LLM
 
@@ -240,16 +245,20 @@ The manual needs a few words that only you know: what to connect first and what 
 
 ```sh
 veins note led.board.json '{"first_power": "Connect 5 V to J1. The red light goes on."}'
+veins note led.board.json '{"also_buy": [{"text": "5 V power adapter"}]}'   # not on the board
+veins parts buy led.board.json --lang pl                                  # what to buy
 ```
+
+## Check the copper
+
+`veins probe led.board.json J1.1 R1.1 --amps 2` shows if two pins are connected, the resistance and the lost voltage. `veins test led.board.json` runs the [tests](docs/reference.md#tests-of-a-board) that the board file has. It gives exit code 1 if the file has no test.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `veins new <name>` | Makes a project; with `name.board.json`, an empty board file |
+| `veins new <name>` | Makes a project in `~/Documents/Veins`; with `name.board.json`, only an empty board file |
 | `veins projects` | Lists, renames or forgets projects |
-| `veins test <board>` | Runs the tests that the board file has: passed, failed or not checked |
-| `veins probe <board> <pin> <pin> [--amps 2]` | The copper between two pins: connected or not, resistance, lost voltage |
 | `veins check <board>` | Errors, warnings, hints and the next step |
 | `veins review <board>` | The circuit in words, with questions to answer |
 | `veins build <script.lua>` | Makes a board file from a Lua script |
@@ -257,7 +266,6 @@ veins note led.board.json '{"first_power": "Connect 5 V to J1. The red light goe
 | `veins route <board> [--again] [--full]` | Connects the pins (enough to make the board) and waits. After a change of a routed board it lays only the tracks that no longer fit; `--full` routes everything with all steps |
 | `veins try <board> [moves]` | Tries other places for parts. Keeps a move only if the board gets better |
 | `veins finish <board>` | When you are content: fewer vias, shorter and round tracks, round pads; then the check |
-| `veins bend <board>` | The old word for `finish` |
 | `veins optimize <board>` | Tries to make a finished board better (vias, length) within a time |
 | `veins lock <board> <net>\|<pin> <pin>`, `veins unlock ...` | Keeps tracks: no command moves them |
 | `veins clear <board>` | Takes the tracks away; locked tracks stay |
@@ -266,7 +274,9 @@ veins note led.board.json '{"first_power": "Connect 5 V to J1. The red light goe
 | `veins show <board> [--view board\|schematic\|3d] [--out f.png]` | Draws a picture |
 | `veins export <board> [--out dir]` | Factory files |
 | `veins manual <board> [--lang en\|pl]` | Assembly manual (HTML) |
-| `veins note <board> <json>` | Adds your texts to the manual |
+| `veins note <board> <json>` | Adds your texts and `also_buy` things |
+| `veins parts buy <board> [--lang en\|pl]` | The shopping list |
+| `veins probe`, `veins test` | [Check the copper](#check-the-copper) |
 | `veins open [board or directory]` | Starts the window |
 | `veins find <words> [--json]` | Searches parts on the web |
 | `veins parts find "need" ...` | Finds the best parts for each need, with pin names |
@@ -288,10 +298,11 @@ Exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file.
 | Some parts have no height. This changes only the 3D picture. | Read the height in the data sheet before you select a case. |
 | USB-C is always a flat part (SMD). | Solder it with care, or ask the factory to solder it. |
 | Veins makes no program for a chip. | Write the program with other tools. |
-| Our own independent reader checks the factory files. No real order and no KiCad check proved them yet. | Look at the Gerber files in a second viewer. Order a small quantity first. |
+| No real order proved the factory files yet. A KiCad rule check was done on some example boards only. | Look at the Gerber files in a second viewer. Order a small quantity first. |
 | Two copper layers only. | Make the board larger if the tracks do not fit. |
-| A board with more than 120 parts has a limit of work for Connect pins. A full board can end with open pins that more time would join. | Give the parts more room. |
-| Connect pins has no time limit for a board with more than 120 parts that has a ground plane or many flat (SMD) parts. This was not measured. | Stop the run if it takes too long. |
+| More than 120 parts: **Connect pins** stops after a fixed quantity of work, so pins can stay open. With a ground plane or many flat (SMD) parts it has no limit (not measured). | Give the parts more room. Stop a run that is too long. |
+| There is no simulation. Veins does not calculate what the circuit does. | Test the circuit on a breadboard, or ask a person who knows electronics. |
+| The currents and voltages of parts come from search summaries of data sheets. | For a load above 1 A, read the data sheet of the part yourself. |
 | The program does not check safety distances. | Do not use it for mains voltage. |
 | The window has tests without a mouse only. On Linux, a build from the source was used on GNOME only; the window of the download was tested only under a virtual display. | If the window fails on Linux, use the commands. |
 | Linux was tested on Ubuntu only. Windows was not tested. | Use macOS on Apple silicon or Ubuntu. |

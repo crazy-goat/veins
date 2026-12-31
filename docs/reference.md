@@ -31,7 +31,7 @@ One call with `board_set` sets this: `{"parts_side": "back", "front": "H*,M*"}`.
 The folder `parts/` beside the board file holds copies of the library parts that the board uses, also after a command that only reads; you may keep it.
 
 ```sh
-bin/veins new mine                      # an empty board file mine.board.json
+bin/veins new mine.board.json           # an empty board file (a name alone makes a project)
 bin/veins check mine.board.json         # errors, warnings and hints
 bin/veins place mine.board.json         # place the parts
 bin/veins route mine.board.json         # route and wait
@@ -119,6 +119,10 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | Tool | Input | Result |
 |---|---|---|
 | `board_new` | `file`, `name`, `width`, `height` | Creates a board file. It does not overwrite an existing file. Returns the error list. |
+| `board_design` | `file` and the whole design | Writes parts, nets and the other fields in one call. |
+| `review` | `file` | The circuit in words, with questions to answer. |
+| `note_answer` | `file`, `id`, `done`, `said` | Answers a note of the person: what you did, or why not. |
+| `board_history`, `board_back` | `file`, `change` | Lists the changes and goes back to one. |
 | `part_add` | `file`, `ref`, `type`, optional `x`, `y`, `rotation`, `value` | Adds a part. Without `x` and `y` the part is not placed. An invalid part is still written. Returns the error list. |
 | `part_set` | `file`, `ref`, optional `value`, `corner`, `inset`, `edge`, `fixed`, `autoplace` | Changes settings of a part. `autoplace`: the routing may move or turn the part (default: only parts that `board_place` put; not connectors, holes or groups). `false`: it stays. `corner` keeps a mounting hole in a corner when the board size changes. |
 | `part_add`, `part_set` field `near` | `{"pin": "U1.8", "max": 5}` | The part stays near the pin (decoupling capacitor). `board_place` keeps it, `board_check` tests it. |
@@ -288,90 +292,49 @@ The board file can have `color` (solder mask: `green` default, `red`, `blue`, `b
 
 ## Board window (desktop)
 
-The window runs on macOS and on Linux (Wayland or X11; on Linux tested only under a virtual display, see the [README](../README.md#download) for the system packages). It shows one board file. It updates by itself when the file changes. You can edit the text on the left; Cmd+S (Ctrl+S on Linux) saves, Cmd+R loads the file, Cmd+Z and Cmd+Shift+Z undo and redo, Cmd+A, C, X and V select all, copy, cut and paste.
+The window runs on macOS and on Linux (Wayland or X11; on Linux it was tested only under a virtual display, see the [README](../README.md#download) for the system packages). It is for you to watch and to control. It updates when a file changes.
 
 ### Start
 
-Run this command in the `veins` directory:
-
 ```sh
-bin/veins open boards/demo.board.json
+veins open                        # the start page and your projects
+veins open mine.board.json        # one board, or a project name or ID
 ```
 
-`open` needs the window program: `blood build --release desktop.main -o out/veins-desktop`.
-
-Or give a directory. The window then shows the `*.board.json` file that changed last, and it switches when another file changes:
-
-```sh
-bin/veins open
-```
-
-With no argument, it looks in `boards`, or in the present directory when there is no `boards`.
+There is one window. Each project is a tab. `+` or Cmd+T opens a new tab.
 
 ### What you see
 
-- The header: file name, size, number of parts, and the time of the last change.
-- Left side: the text of the file with line numbers. Read only. The wheel scrolls it. A red line defines a part or a net that an error names, or has the JSON parse error.
-- Right side, the board: outline, holes with their copper-free zones, pads, tracks (red on top, blue on the bottom), vias, part bodies, zones, and airwires (thin dashed lines for connections without copper yet), and part refs.
-- The button `⚠ n` shows the number of errors. It opens the list below the board; a click on an error selects its line in the text.
+- The column on the left: **Parts**, **Schematic**, **Placement** and **Tracks**. A green mark shows a finished row. Click a row to see its view. Below **Tracks** are **Connect pins** and **Finish and optimize** with its four steps.
+- The yellow button does your next step: **Draw the tracks**, **Finish and optimize**, **Make the factory files** or **Show the files**. **Make the manual** is below it.
+- **Optimize more…** searches longer for a better board.
+- **Parts** shows **What to buy**, with **Copy list** and **Save CSV**.
+- The gear beside **Tracks** sets how GND is connected: tracks (normal), small areas, large areas or the whole back.
+- **2D** and **3D** change the view of the board. The magnifier finds a part. The camera copies a picture. The eraser removes the tracks.
+- **Labels**, **Parts**, **Both sides**, **Front** and **Back** below the board show or hide things.
+- **What changed** (bottom left) is the history of the board. You can go back.
+- The menu **⋯** has **Show the code**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
 
-The buttons **Route**, **Bend** and **Stop** above the board do what the MCP tools `board_route`, `board_bend` and `route_stop` do; a run goes on when the window closes, and a grey button says why after a click.
+In the schematic, **Go through the schematic** shows one block at a time. **Done** keeps your mark in `<name>.approved.json`. No tool waits for it.
 
-While an agent works on a board of the directory through MCP, the window is read only and the header says which agent. Unsaved text goes to `<name>.unsaved.json` beside the board. A part without a position is not drawn; the header counts such parts.
-
-The button **Place** does what `board_place` does: it gives a position to each part that has none. It runs in a second process, so the window stays alive.
-
-The button **GND** goes through "GND: lines" (only tracks), "GND: fill small" (copper about 3 mm around the tracks) and "GND: fill full" (all free area), on both sides. The fill and the factory check run in the background; a line over the board shows the work and has a Stop button. The fill is added to the finished routing; no track changes. The choice is kept in `<name>.fill` beside the board.
-
-**3D** shows the board in 3D: a drag turns it, the wheel zooms, and four buttons give fixed views.
-
-While an agent is connected, **Place**, **Route** and **Bend** are off; **Stop**, the approval, **Gerber** and the views stay on.
-
-A click on a part of the board marks it and selects its line in the text. **Front**, **Back** and **Labels** show or hide the copper of a side and the part names.
-
-**Libraries** lists the KiCad libraries in groups, with a filter and check boxes for the recommended ones and for all of KiCad; the dialog shows the number of parts in the collection. Nothing is fetched without your click on **Fetch selected**, then converted to components; **Remove** deletes a library or refuses a request.
-
-Above the button you see the warnings, the accepted ones with their reason, estimated parts, missing data sheets and the notes of the parts. **Approve schematic** keeps your mark in `<name>.approved.json`. The agent does not wait for it.
-
-The step bar shows parts, schematic, board, placement, tracks, the checks and the JLCPCB factory check; a click on a step opens its points in the side panel. A click on a track, pad or part opens it there too. The text of the file is hidden until **Code**. Keys: 1 to 5 views (code, schematic, board, 3D, manual), F B L switches, 0 fit, Esc close. When all are green, **Gerber** writes the files of the shown board, with its GND fill, to `<name>-gerber/`. The schematic dot is yellow with the count of open pins; each other dot shows its own state, and Gerber asks once before it writes with open pins.
-
-**Boards** lists the board files of the directory; a click opens one.
-
-The tabs **Board** and **Schematic** change the right side; each keeps its zoom and pan. In the schematic a double click shows the block at that place, and the next one the whole sheet. A board without a size opens on the schematic.
-
-The button **Theme** goes through System (follows macOS), Light and Dark. The choice is kept in `~/.config/veins/theme`.
-
-### Bad files
-
-The window looks at the file four times each second. A file that is half written or not valid keeps the last good board. The window shows the reason below the board.
+While an agent works on the board, you can look at it. The button **Take over from** gives you the control.
 
 ### Tracks
 
-The window reads `<name>.routed.json` and `<name>.route-status.json` beside `<name>.board.json`.
-
-- It draws the tracks and vias when the routing belongs to the present board.
-- When the board changed after the routing, the header says `routing is out of date` and no tracks are drawn.
-- The header shows the state and the stage of the run.
-- Dashed lines show only the connections without copper.
+The window draws the tracks when they belong to the present board. When the board changed after that, it says that the tracks are old.
 
 ### Mouse
 
 - Turn the wheel to zoom. The point under the pointer stays in place.
 - Drag the board to move it.
-- Double click to fit the board again.
-
-### Limits
-
-- A part ref is shown near the middle of the part body. A ref never covers a pad. A ref with no free place is not shown; zoom in to see it.
-- Refs are shown only for MCP board files.
 
 ## Clear tracks
 
-The tool `tracks_clear` and the button "Clear tracks" in the Board view remove the tracks, vias, drops and GND fill. Parts, outline and zones stay. The history keeps the tracks. No board has tracks laid by hand, thus `which` = `automatic` and `all` do the same.
+The tool `tracks_clear` and the eraser button remove the tracks, vias, drops and GND fill. Parts, outline and zones stay. The history keeps the tracks. No board has tracks laid by hand, thus `which` = `automatic` and `all` do the same.
 
-## Edit in the Board view
+## Move parts in the window
 
-The switch "Edit" is off at the start and opens when the schematic is complete. Drag a part with the mouse: grid 0.1 mm (0.5 mm in a far view), Shift slow, Alt free. R or the right button turns by 90°. F or "Other side" puts the chosen part on the other side; a part on the back has a double blue frame. The "Back" view is mirrored, as a board turned over; the pointer and the arrow keys move as seen. Arrows move 0.5 mm (Shift 0.1, Alt 5). The panel has X, Y and angle of the chosen part; type a value and press Enter or "Move there". Escape puts the part back. Cmd+Z and Shift+Cmd+Z undo and redo. A place over other pads or outside the board is not taken. A part with a set place is grey with a lock; "Unlock" and "Lock" in the panel change it (Cmd+Z reverses). A moved part gets `by_hand` in `overrides.placement`; `board_place` does not move it again. "Back to the previous state" returns places and tracks. When Edit is switched off, only the nets of the moved parts are routed again, then bent and given drops as after a normal run; if that leaves a fault, the whole board is routed.
+The button **Move parts** is off at the start and opens when the schematic is complete. Drag a part with the mouse: grid 0.1 mm (0.5 mm in a far view), Shift slow, Alt free. R or the right button turns by 90°. F or "Other side" puts the chosen part on the other side; a part on the back has a double blue frame. The "Back" view is mirrored, as a board turned over; the pointer and the arrow keys move as seen. Arrows move 0.5 mm (Shift 0.1, Alt 5). A small card beside the chosen part has **Turn**, **Other side** and **Lock** or **Unlock**. Escape puts the part back. Cmd+Z and Shift+Cmd+Z undo and redo. A place over other pads or outside the board is not taken. A part with a set place is grey with a lock; "Unlock" and "Lock" change it (Cmd+Z reverses). A moved part gets `by_hand` in `overrides.placement`; `board_place` does not move it again. Undo returns places and tracks. When you click **Done**, only the nets of the moved parts are routed again, then bent and given drops as after a normal run; if that leaves a fault, the whole board is routed.
 
 ## Locked stages
 
