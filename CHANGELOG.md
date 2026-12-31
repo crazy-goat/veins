@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- A board with the whole GND net locked can be routed again: a locked track whose copper joins another one no longer counts as "ends on nothing".
 - `bin/install.sh` builds the window on Linux too, when what it needs is there; the README tells how.
 - Linux: links, the manual, the folder of a project and the file dialogs open with `xdg-open` and `zenity` (or `kdialog`).
 - `veins check` and `veins route` work without the part library: they no longer stop at the message about it.
