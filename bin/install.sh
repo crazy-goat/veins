@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds Veins from this checkout and puts it into ~/.local/bin: veins,
-# veins-mcp and, on macOS, the window (veins-desktop). No sudo. Run it again
-# after `git pull` to update.
+# veins-mcp and the window (veins-desktop). No sudo. Run it again after
+# `git pull` to update. On Linux the window needs some packages and
+# wgpu-native, see README.md; without them only the commands are built.
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
@@ -11,7 +12,34 @@ command -v blood >/dev/null || {
     exit 1
 }
 programs="veins.main:veins mcp.main:veins-mcp"
-if [ "$(uname -s)" = Darwin ]; then programs="$programs desktop.main:veins-desktop"; fi
+window="$programs desktop.main:veins-desktop"
+missing=""
+if [ "$(uname -s)" = Darwin ]; then
+    programs=$window
+else
+    for lib in wayland-client xcb xcb-randr xkbcommon freetype2 harfbuzz fontconfig; do
+        pkg-config --exists "$lib" 2>/dev/null || missing="$missing $lib"
+    done
+    wgpu=${WGPU_NATIVE:-$HOME/.local/wgpu-native}
+    if [ -n "${BLOOD_CC:-}" ] || [ -f /usr/local/include/webgpu/webgpu.h ]; then
+        : # The person has a compiler for it, or it is in the system.
+    elif [ -f "$wgpu/include/webgpu/webgpu.h" ] && [ -f "$wgpu/lib/libwgpu_native.so" ]; then
+        # Blood reads the headers beside its C compiler only: <dir>/bin and
+        # <dir>/include. Thus the compiler is a small script in this directory.
+        mkdir -p "$wgpu/bin"
+        cat >"$wgpu/bin/wgpu-clang" <<'C'
+#!/bin/sh
+prefix=$(dirname "$(dirname "$(readlink -f "$0")")")
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
+C
+        chmod +x "$wgpu/bin/wgpu-clang"
+        BLOOD_CC="$wgpu/bin/wgpu-clang"
+        export BLOOD_CC
+    else
+        missing="$missing wgpu-native"
+    fi
+    [ -n "$missing" ] || programs=$window
+fi
 dest="$HOME/.local/bin"
 mkdir -p out/install "$dest"
 echo "install: fetching the Blood packages"
@@ -29,6 +57,11 @@ for p in $programs; do
     cp "out/install/${p##*:}" "$dest/.${p##*:}.new"
     mv -f "$dest/.${p##*:}.new" "$dest/${p##*:}"
 done
+if [ -n "$missing" ]; then
+    echo "install: no window, these are missing:$missing. See \"On Linux\" in README.md"
+elif [ "$(uname -s)" = Linux ]; then
+    tools/linux-menu.sh
+fi
 echo "install: done: $("$dest/veins" version), in $dest"
 case ":$PATH:" in
     *":$dest:"*) ;;
