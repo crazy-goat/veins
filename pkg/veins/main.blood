@@ -612,6 +612,9 @@ fn manual(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std
     0
 }
 
+/// The system packages of the window on Ubuntu and Debian (see README).
+const WINDOW_PACKAGES: str = "libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfreetype6 libfontconfig1 libvulkan1 mesa-vulkan-drivers"
+
 /// Start the window that lies beside this program.
 fn open_window(board: str, focus: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     // A wrong path must not open an empty window and take the focus.
@@ -631,7 +634,12 @@ fn open_window(board: str, focus: bool) -> u8 needs { std.sys.Env, std.sys.Stdio
     let program = "${me[..me.len() - parts[parts.len() - 1].len()]}veins-desktop"
     let there = try std.sys.Fs.read(program)
     if there.is_err() {
-        std.sys.Stdio.eprintln("veins: the window program ${program} is not built${if std.os.linux() { "; the download has no window, see \"On Linux\" in README.md" } else { " (blood build --release desktop.main -o out/veins-desktop)" }}")
+        std.sys.Stdio.eprintln("veins: the window program ${program} is not built${if std.os.linux() { "; see \"On Linux\" in README.md" } else { " (blood build --release desktop.main -o out/veins-desktop)" }}")
+        return 1
+    }
+    let linux = std.os.linux()
+    if linux && (std.sys.Env.var_non_empty("DISPLAY") ?? "").is_empty() && (std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? "").is_empty() {
+        std.sys.Stdio.eprintln("veins open: there is no display here (no DISPLAY, no WAYLAND_DISPLAY). Run it on the desktop of this computer. The other commands work without one.")
         return 1
     }
     let dir: str = std.sys.Env.var("PWD") ?? ""
@@ -653,6 +661,11 @@ fn open_window(board: str, focus: bool) -> u8 needs { std.sys.Env, std.sys.Stdio
         }
     }
     std.sys.Stdio.eprintln("veins open: the window did not start: ${why}. See ${log}")
+    let said: str = std.sys.Fs.read_text(log) catch { _ => "" }
+    // The loader of Linux says this when a library of the window is missing.
+    if linux && said.contains("error while loading shared libraries") {
+        std.sys.Stdio.eprintln("veins open: libraries of the window are missing. On Ubuntu or Debian: sudo apt-get install ${WINDOW_PACKAGES}")
+    }
     1
 }
 

@@ -83,6 +83,26 @@ fn stop_trial(pid: u64) needs { std.sys.Process } {
     }
 }
 
+/// The candidates of a stopped Optimize: their workers run on without it.
+fn stop_trials(base: str) needs { std.sys.Fs, std.sys.Process } {
+    let dir = base.split("/")
+    if dir.len() < 2 { return }
+    let at: str = base[0..base.len() - dir[dir.len() - 1].len() - 1].clone()
+    let head = "${dir[dir.len() - 1]}-try"
+    let entries = try {
+        std.sys.Fs.list(at)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        if !e.name.starts_with(head) || !e.name.ends_with(".route-status.json") { continue }
+        let trial: str = "$at/${e.name[0..e.name.len() - ".route-status.json".len()]}"
+        if run_active(trial) && read_status(trial) is .Some(s) { stop_trial(s.pid) }
+        remove_trial(trial)
+    }
+    let _ = remove_file("${base}.live.board.json")
+}
+
 /// Route the candidates side by side, `width` at a time. For each: its routed
 /// board, or .None when its run did not end well.
 fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> Vec<Option<board.Board>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {

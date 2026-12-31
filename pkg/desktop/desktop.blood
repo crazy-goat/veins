@@ -114,7 +114,6 @@ pub enum Msg {
     EditSwitch
     Undo { forward: bool }
     CopyPicture
-    Bare { on: bool }
     /// The selection in the middle; x and y are the middle of the picture.
     ShowSelected { x: f64, y: f64 }
     EditPress { x: f64, y: f64, mx: f64, my: f64, scale: f64 }
@@ -122,6 +121,18 @@ pub enum Msg {
     EditRelease
     EditTurn
     EditEscape
+    /// Open a row of the list to buy, or close the open one.
+    PartsRow { id: str }
+    /// Copy a name; "" copies the whole list.
+    PartsCopy { what: str }
+    PartsCsv
+    PartsSheet { url: str }
+    PartsShow { id: str }
+    PartsBack
+    PartsAsk
+    PartsScroll { top: f64, held: bool }
+    PartsStep { down: bool, top: f64 }
+    PartsEnter { top: f64 }
     Nudge { dx: f64, dy: f64 }
     EditUndo { forward: bool }
     EditBack
@@ -267,6 +278,18 @@ pub struct Viewer {
     placing_view: bool = false
     /// The row Parts is open: the list to buy.
     parts_view: bool = false
+    /// The open row of the list, and the row that the keys or "Find" chose.
+    parts_open: str = ""
+    parts_at: str = ""
+    /// How far the list is scrolled; `parts_follow` keeps `parts_at` in sight.
+    parts_top: f64 = 0.0
+    parts_follow: bool = false
+    /// The scroll bar of the list is held.
+    parts_drag: bool = false
+    parts_copied_until: u64 = 0
+    parts_note: str = ""
+    /// The row whose parts "Show on the board" lights; "" for none.
+    parts_lit: str = ""
     manual_tab: bool = false
     /// The language of the manual, and MANUAL_NONE, OLD or NEW.
     polish: bool = false
@@ -370,8 +393,8 @@ pub struct Viewer {
     hist_file: str = ""
     /// The picture of the board goes to the clipboard after this turn.
     want_picture: bool = false
-    /// The window shows only the board, for the picture that is copied.
-    bare_picture: bool = false
+    /// The GND choice that was on at a change of the history: (id, fill file).
+    gnd_fills: Vec<(u64, str)> = []
     /// The check mark at the camera stays until this time, ns; 0 none.
     copied_until: u64 = 0
     /// The history change with the tracks that "Clear tracks" took away.
@@ -587,6 +610,7 @@ priv fn next_block(mut s: Viewer) {
 /// Show one of the five tabs and keep it as the last view.
 fn open_tab(mut s: Viewer, tab: str) needs { std.sys.Fs, std.sys.Env } {
     s.parts_view = false
+    s.parts_lit = ""
     s.show_code = tab == "code"
     s.manual_tab = tab == "manual"
     s.three.open = tab == "3d"
@@ -1055,56 +1079,70 @@ priv fn least(a: u64, b: u64) -> u64 {
 /// GND tracks. "Whole back" is the ground plane: the router plans the tracks
 /// with it, so a change to or from it routes the board again.
 pub fn choose_fill(mut s: Viewer, at: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let to: str = GND_WORDS[at].clone()
-    let plane = at + 1 == GND_WORDS.len()
-    let f = try { mcp.load(s.file)? } catch { mcp.FileError { message } => { s.notice = message.clone(); return } }
-    let now = mcp.area_on(f, s.file)
-    // Another choice than the area also ends "auto", or the next route takes it.
-    let again = plane != now || !plane && mcp.plane_on(f)
-    let routed = (stamp_of(routed_path(s.file)) ?? Stamp { mtime_ns: 0, len: 0 }).len != 0 || s.run.running
-    if again && dirty(s.editor) {
+    // The choice that is on changes nothing.
+    if at == gnd_at(s.fill) && !s.gnd_says_auto {
+        return
+    }
+    if dirty(s.editor) {
         s.notice = "save your text first"
         return
     }
-    let before = text_of_file(fill_path(s.file)) ?? ""
-    if again && routed && !(s.gnd_back != 0 && s.run.running) {
-        record(s.file, "person")
-        let entries = mcp.history(s.file)
-        s.gnd_back = if entries.is_empty() { 0u64 } else { entries[entries.len() - 1].id }
-        s.gnd_fill = before
-    }
-    if again && s.run.running {
+    let to: str = GND_WORDS[at].clone()
+    let plane = at + 1 == GND_WORDS.len()
+    if s.run.running {
         let _ = press_button(.Stop, s.file)
+    }
+    let before = text_of_file(fill_path(s.file)) ?? ""
+    // The state with the old choice and its tracks: one Undo brings it back.
+    record(s.file, "person")
+    sync_undo(mut s, mcp.history(s.file))
+    let was = s.hist_seen
+    let gone = mcp.clear_tracks(s.file)
+    if !gone.why.is_empty() {
+        s.notice = gone.why.clone()
+        return
     }
     let done = try std.sys.Fs.write_atomic(fill_path(s.file), std.bytes.of_str(to).view_of())
     if !done.is_ok() {
         s.notice = "cannot write ${fill_path(s.file)}"
         return
     }
-    if again {
-        s.follow_state.own_run = true
-        let why = set_plane(s.file, if plane { "yes" } else { "no" })
-        if !why.is_empty() {
-            s.notice = why
-            return
-        }
-        if !plane {
-            silent_ground(s.file)
-        }
+    s.follow_state.own_run = true
+    let why = set_plane(s.file, if plane { "yes" } else { "no" })
+    if !why.is_empty() {
+        s.notice = why
+        return
     }
+    let _ = mcp.history_record(s.file, "person", "Changed the ground")
+    sync_undo(mut s, mcp.history(s.file))
+    s.gnd_fills.push((was, before))
+    s.gnd_back = 0
+    s.opt.state = .None
+    s.opt.back = 0
     s.work.failed = ""
     s.work.what = ""
     s.work.sign = ""
     s.notice = ""
-    if !again {
-        record(s.file, "person")
-        check(mut s)
-        return
-    }
-    // Nothing draws by itself: the track steps are open until the person
-    // connects the pins again, and the old choice brings them back.
+    s.live = Live {}
     s.seen_valid = false
     look(mut s)
+}
+
+/// The GND choice of the state `id`, written back after a step in the history.
+pub fn fill_back(s: Viewer, id: u64) needs { std.sys.Fs } {
+    let fill: Option<str> = .None
+    for (at, text) in s.gnd_fills {
+        if at == id {
+            fill = .Some(text.clone())
+        }
+    }
+    if fill is .Some(text) {
+        if text.is_empty() {
+            let _ = try std.sys.Fs.remove(fill_path(s.file))
+        } else {
+            let _ = try std.sys.Fs.write_atomic(fill_path(s.file), std.bytes.of_str(text).view_of())
+        }
+    }
 }
 
 /// A file that said nothing about the ground gets its silence back: then the
@@ -1406,7 +1444,7 @@ const AGENT_WORKS: str = "the agent works here: Place, Route and Bend are off"
 
 /// Part refs as small texts near the body centres. A ref never covers a pad,
 /// a hole or another ref; a ref without a free place is not drawn.
-pub fn draw_labels(mut v: ui.View<Msg>, m: Model, f: Fit, cw: f64, ch: f64, k: Colors, picked: str, panel: str) {
+priv fn draw_labels(mut v: ui.View<Msg>, m: Model, f: Fit, cw: f64, ch: f64, k: Colors, picked: str, panel: str) {
     let font = ui.Font.sized(REF_PT, 0u8)
     let st = v.style(ui.Style.plain().with_font(font).with_color(ui.Color.from_rgb(k.pad_text, 1.0)))
     let dim = v.style(ui.Style.plain().with_font(font).with_color(ui.Color.from_rgb(k.pad_text, 0.4)))
@@ -1508,6 +1546,7 @@ pub fn run_window(target: str, front: bool) -> u8 needs { Objc, ObjcData, EnvSet
     start_page(mut s)
     let a = restore(move s)
     let display = ask_for_title_bar()
+    prefer_narrow_font()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_quit_policy(ui.app.QuitPolicy.Ask)
@@ -1629,11 +1668,32 @@ priv fn find_id() -> ui.Id {
     ui.Id.child(ui.Id.child(ui.Id.child(ui.Id.child(ui.Id.child(ui.Id.root(), "root"), "main"), "top"), "bar"), "find")
 }
 
+/// Open a row of the list to buy; the open row closes.
+priv fn parts_row(mut s: Viewer, id: str) {
+    let next: str = if s.parts_open == id { "" } else { id.clone() }
+    s.parts_open = next.clone()
+    // The keys stay on the row, also when it closes.
+    s.parts_at = id.clone()
+    s.parts_follow = true
+}
+
 /// Choose the part that the field names, without case.
 priv fn find_part(mut s: Viewer) {
     let want = s.find.value.trim().upper()
     s.finding = false
     if want.is_empty() {
+        return
+    }
+    if s.parts_view && s.good is .Some(m) {
+        if find_row(m.buy, s.find.value) is .Some(row) {
+            s.notice = ""
+            s.parts_note = ""
+            s.parts_open = row.clone()
+            s.parts_at = row
+            s.parts_follow = true
+        } else {
+            s.parts_note = "No part has this name or these words."
+        }
         return
     }
     let found = ""
@@ -1694,10 +1754,17 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
     }
     match move msg {
         Msg.Tick => {
-            if s.copied_until != 0 && std.perf.now_ns() > s.copied_until {
+            if s.parts_copied_until != 0 && std.perf.now_ns() > s.parts_copied_until {
+                    s.parts_copied_until = 0
+                }
+                if s.copied_until != 0 && std.perf.now_ns() > s.copied_until {
                 s.copied_until = 0
             }
             page_tick(mut s)
+            // The run may have ended since the click.
+            if s.opt.stop == 1 {
+                if optimizing(s) { optimize_stop(mut s) } else { s.opt.stop = 0 }
+            }
             look(mut s)
             // The name field has the keyboard at the start of the page.
             if !s.page.focused && on_start(s) && !s.page.default_home.is_empty() {
@@ -1733,7 +1800,6 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         Msg.GndBack => gnd_back(mut s),
         Msg.Undo { forward } => step_history(mut s, forward),
         Msg.CopyPicture => s.want_picture = true,
-        Msg.Bare { on } => s.bare_picture = on,
         Msg.ShowSelected { x, y } => show_selected(mut s, x, y),
         Msg.OptMove { at } => tick_move(mut s, at),
         Msg.OptTime { minutes } => {
@@ -1749,7 +1815,8 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
                 if s.opt.ask { read_choice(mut s) }
             }
         },
-        Msg.OptStop => optimize_stop(mut s),
+        // The next tick does the work, after "Stopping" is on the screen.
+        Msg.OptStop => s.opt.stop = 1,
         Msg.OptBack => optimize_back(mut s),
         Msg.OptClose => s.opt.closed = s.opt.pid,
         Msg.GndAuto => {
@@ -1798,6 +1865,79 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         }
         Msg.EditTurn => edit_turn(mut s),
         Msg.EditEscape => edit_escape(mut s),
+        Msg.PartsRow { id } => parts_row(mut s, id),
+        Msg.PartsCopy { what } => if s.good is .Some(m) {
+            if what.is_empty() {
+                s.clip = .Some(mcp.buy_table(m.buy, mcp.why_person(window_name(s), m.buy), false))
+                s.parts_copied_until = std.perf.now_ns() + 2000000000
+            } else {
+                s.clip = .Some(what.clone())
+                s.parts_note = "Copied: $what"
+            }
+        },
+        Msg.PartsCsv => if s.good is .Some(m) {
+            let name = "${window_name(s)}-parts.csv"
+            let text = mcp.buy_csv(m.buy)
+            s.parts_note = try {
+                std.sys.Fs.write_atomic("${dir_of(s.file)}/$name", std.bytes.of_str(text).view_of())?
+                "Saved: $name, beside the project."
+            } catch {
+                _ => "The file $name could not be written.",
+            }
+        },
+        Msg.PartsSheet { url } => if s.quiet {
+            s.opened = url.clone()
+        } else {
+            open_link(url)
+        },
+        Msg.PartsShow { id } => {
+            on_msg(mut s, Msg.Row { at: 2 }, mut cmds)
+            s.parts_lit = id
+            s.picked = ""
+        }
+        Msg.PartsBack => {
+            let id: str = s.parts_lit.clone()
+            on_msg(mut s, Msg.Row { at: 0 }, mut cmds)
+            s.parts_open = id.clone()
+            s.parts_at = id
+            s.parts_follow = true
+        }
+        Msg.PartsAsk => if s.good is .Some(m) {
+            let next = mcp.why_next(s.file, m.buy, true)
+            let ask: str = if next.is_empty() { "please give the missing values of the parts (veins parts buy)." } else { next }
+            s.clip = .Some("In Veins, project ${window_name(s)}: $ask")
+            s.parts_note = "Copied. Paste it into your agent."
+        },
+        Msg.PartsScroll { top, held } => {
+            s.parts_drag = held
+            s.parts_top = top
+            s.parts_follow = false
+        }
+        Msg.PartsStep { down, top } => if s.good is .Some(m) {
+            s.parts_top = top
+            let order = row_order(m.buy)
+            if !order.is_empty() {
+                let at: u64 = 0
+                let found = false
+                for i in 0..order.len() {
+                    if order[i] == s.parts_at {
+                        at = i
+                        found = true
+                    }
+                }
+                if found {
+                    if down && at + 1 < order.len() { at += 1 }
+                    if !down && at > 0 { at -= 1 }
+                }
+                s.parts_at = order[at].clone()
+                s.parts_follow = true
+            }
+        },
+        Msg.PartsEnter { top } => if !s.parts_at.is_empty() {
+            let id: str = s.parts_at.clone()
+            s.parts_top = top
+            parts_row(mut s, id)
+        },
         Msg.Nudge { dx, dy } => nudge(mut s, dx, dy, 0.0),
         Msg.EditUndo { forward } => edit_undo(mut s, forward),
         Msg.EditBack => edit_back(mut s),
@@ -2086,6 +2226,14 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
             s.on_block = false
         },
         Msg.Row { at } => {
+            // The row of a part that is chosen on the board is open in Parts.
+            if at == 0 && !s.picked.is_empty() && s.good is .Some(m) && find_row(m.buy, s.picked) is .Some(row) {
+                s.parts_open = row.clone()
+                s.parts_at = row
+                s.parts_follow = true
+            }
+            s.parts_lit = ""
+            s.parts_note = ""
             s.placing_view = at == 2
             s.parts_view = at == 0
             s.panel = ""

@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Factory files (Gerber, drill, parts list, order text) and limits of ten PCB factories.
 - Assembly manual in English and Polish.
 - Parts from the KiCad libraries, on request.
+- Window for Linux (x86_64) in the Linux archive: tried under a virtual display only.
 
 ### Fixed
 

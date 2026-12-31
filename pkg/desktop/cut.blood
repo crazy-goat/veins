@@ -1,0 +1,168 @@
+namespace desktop
+
+// The piece of a screenshot for Linux, which has no /usr/bin/sips. It reads the
+// PNG files of the window there (8 bit, RGB or RGBA, one deflate block with the
+// fixed codes or stored blocks) and of pkg/view3d, not every PNG.
+
+struct BitsIn {
+    at: u64
+    hold: u64 = 0
+    n: u64 = 0
+}
+
+priv fn bits(data: Vec<u8>, mut b: BitsIn, count: u64) -> u64 {
+    while b.n < count {
+        let next: u64 = if b.at < data.len() { data[b.at].to_u64() } else { 0 }
+        b.hold += next << b.n
+        b.at += 1
+        b.n += 8
+    }
+    let v = b.hold % (1u64 << count)
+    b.hold >>= count
+    b.n -= count
+    v
+}
+
+/// The next `count` bits as a code: its highest bit comes first.
+priv fn code_bits(data: Vec<u8>, mut b: BitsIn, count: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..count {
+        v = v * 2 + bits(data, mut b, 1)
+    }
+    v
+}
+
+priv fn fixed_symbol(data: Vec<u8>, mut b: BitsIn) -> u64 {
+    let v = code_bits(data, mut b, 7)
+    if v < 24 {
+        return 256 + v
+    }
+    v = v * 2 + bits(data, mut b, 1)
+    if v < 192 {
+        return v - 48
+    }
+    if v < 200 {
+        return 280 + v - 192
+    }
+    144 + v * 2 + bits(data, mut b, 1) - 400
+}
+
+/// The bytes of a zlib stream; empty when it has another kind of block or is cut.
+priv fn inflate(data: Vec<u8>, most: u64) -> Vec<u8> {
+    let lbase = [3u64, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258].to_vec()
+    let lext = [0u64, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0].to_vec()
+    let dbase = [1u64, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577].to_vec()
+    let out = Vec.with_capacity<u8>(most)
+    let b = BitsIn { at: 2 }
+    let last = false
+    while !last {
+        if b.at >= data.len() {
+            return Vec.new<u8>()
+        }
+        last = bits(data, mut b, 1) == 1
+        let kind = bits(data, mut b, 2)
+        if kind == 0 {
+            b.hold = 0
+            b.n = 0
+            let count = bits(data, mut b, 16)
+            let _ = bits(data, mut b, 16)
+            for _ in 0..count {
+                out.push(bits(data, mut b, 8).to_u8())
+            }
+        } else if kind == 1 {
+            let s = fixed_symbol(data, mut b)
+            while s != 256 {
+                if s < 256 {
+                    out.push(s.to_u8())
+                } else {
+                    let k = s - 257
+                    if k >= lbase.len() {
+                        return Vec.new<u8>()
+                    }
+                    let length = lbase[k] + bits(data, mut b, lext[k])
+                    let d = code_bits(data, mut b, 5)
+                    if d >= dbase.len() {
+                        return Vec.new<u8>()
+                    }
+                    let back = dbase[d] + bits(data, mut b, if d < 2 { 0u64 } else { d / 2 - 1 })
+                    if back > out.len() {
+                        return Vec.new<u8>()
+                    }
+                    for _ in 0..length {
+                        let byte = out[out.len() - back]
+                        out.push(byte)
+                    }
+                }
+                if out.len() > most || b.at > data.len() + 4 {
+                    return Vec.new<u8>()
+                }
+                s = fixed_symbol(data, mut b)
+            }
+        } else {
+            return Vec.new<u8>()
+        }
+    }
+    out
+}
+
+priv fn word_at(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() * 16777216 + data[at + 1].to_u64() * 65536 + data[at + 2].to_u64() * 256 + data[at + 3].to_u64()
+}
+
+/// The rectangle of the PNG file `data` as a new PNG file; empty when the file
+/// is not of the kind above or the rectangle is outside it.
+pub fn cut_png(data: Vec<u8>, left: u64, top: u64, width: u64, height: u64) -> Vec<u8> {
+    if data.len() < 33 {
+        return Vec.new<u8>()
+    }
+    let w = word_at(data, 16)
+    let h = word_at(data, 20)
+    let per: u64 = if data[25].to_u64() == 6 { 4 } else { 3 }
+    // As sips does: a rectangle over the edge ends at the edge.
+    let width = if left < w { std.num.min(width, w - left) } else { 0u64 }
+    let height = if top < h { std.num.min(height, h - top) } else { 0u64 }
+    if width == 0 || height == 0 || data[24].to_u64() != 8 {
+        return Vec.new<u8>()
+    }
+    let packed = Vec.new<u8>()
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let size = word_at(data, at)
+        if at + 12 + size > data.len() {
+            return Vec.new<u8>()
+        }
+        // "IDAT"
+        if word_at(data, at + 4) == 0x49444154 {
+            for i in 0..size {
+                packed.push(data[at + 8 + i])
+            }
+        }
+        at += 12 + size
+    }
+    let line = w * per + 1
+    let raw = inflate(packed, line * h)
+    if raw.len() != line * h {
+        return Vec.new<u8>()
+    }
+    let rgb = Vec.with_capacity<u8>(width * height * 3)
+    let row = Vec.with_capacity<u8>(w * per)
+    for y in 0..top + height {
+        let filter = raw[y * line].to_u64()
+        if filter > 1 {
+            return Vec.new<u8>()
+        }
+        row.clear()
+        for x in 0..w * per {
+            let before: u64 = if filter == 1 && x >= per { row[x - per].to_u64() } else { 0 }
+            row.push(((raw[y * line + 1 + x].to_u64() + before) % 256).to_u8())
+        }
+        if y >= top {
+            for x in left..left + width {
+                for c in 0..3u64 {
+                    rgb.push(row[x * per + c])
+                }
+            }
+        }
+    }
+    view3d.png(view3d.Image { width: width, height: height, rgb: rgb })
+}

@@ -83,24 +83,6 @@ priv fn gnd_words(fill: str) -> str {
     if fill == "off" { "GND as tracks only." } else if fill == "patches" || fill == "small" { "With GND copper: ${if fill == "small" { "small" } else { "medium" }}." } else { "With GND copper: full." }
 }
 
-/// The parts with a pin in a net: mounting holes do not count.
-priv fn wired_parts(m: Model) -> u64 {
-    let count: u64 = 0
-    for p in m.info {
-        let start = "${p.r#ref}."
-        let used = false
-        for n in m.nets {
-            for pin in n.pins {
-                used = used || pin.starts_with(start)
-            }
-        }
-        if used {
-            count += 1
-        }
-    }
-    count
-}
-
 /// The state of the window now.
 pub fn status_of(s: Viewer) -> Status {
     let st = state_of(s)
@@ -129,7 +111,7 @@ priv fn state_of(s: Viewer) -> Status {
     }
     if optimizing(s) || s.opt.start != 0 {
         // Its stop is "Stop and keep the best", in the item below.
-        return plain_status(WHO_PROGRAM, "The program works", "It optimizes the board.", "Your board stays complete; the program tries other places.")
+        return plain_status(WHO_PROGRAM, "The program works", "It optimizes the board.", "")
     }
     if s.run.running || s.live.on {
         return works("It draws the tracks.", if s.live.on { "${STEPS[s.live.step]}." } else { s.run.now.clone() })
@@ -198,11 +180,12 @@ priv fn state_of(s: Viewer) -> Status {
         return yours("Your turn", "The parts are on the board.", "The program can draw the tracks now.", "Draw the tracks", "route")
     }
     let size: str = match s.good {
-        .Some(m) => "${wired_parts(m)} parts, ${std.f64.round(m.board.width).to_i64()} x ${std.f64.round(m.board.height).to_i64()} mm. ",
+        .Some(m) => "${solder_count(m)} parts, ${std.f64.round(m.board.width).to_i64()} x ${std.f64.round(m.board.height).to_i64()} mm. ",
         .None => "",
     }
-    if at >= 3 && s.rounding == "straight" {
-        return Status { kind: WHO_YOU, who: "Your turn", head: "All pins are connected. The finish steps are still possible.", sub: "${size}The board can be made as it is.", next: "Finish the tracks", act: "round", other: "Make the factory files", other_act: "gerber" }
+    if at >= 3 && finish_left(s) {
+        let made = at > 3
+        return Status { kind: WHO_YOU, who: "Your turn", head: "All pins are connected. The finish steps are still possible.", sub: "${size}The board can be made as it is.", next: "Finish the tracks", act: "round", other: if made { "Show the files" } else { "Make the factory files" }, other_act: if made { "finder" } else { "gerber" } }
     }
     if at == 3 {
         return Status { kind: WHO_DONE, who: "No problems", head: "Your board is ready.", sub: "A factory makes it from one zip file.", next: "Make the factory files", act: "gerber", other: manual_words(s), other_act: manual_act(s) }
@@ -216,4 +199,19 @@ priv fn manual_words(s: Viewer) -> str {
 
 priv fn manual_act(s: Viewer) -> str {
     if s.manual == MANUAL_NEW { "manual" } else { "book" }
+}
+
+/// True when the tracks are complete and a finish step has no result: by the
+/// chain of runs, or by the circles that the column shows.
+pub fn finish_left(s: Viewer) -> bool {
+    if !(s.good is .Some(m) && m.routed) || s.rounding == "" {
+        return false
+    }
+    let clean = s.lit.len() > 5 && s.lit[5] != GREY
+    let circles = window_circles(s)
+    let empty = false
+    for i in 1..5u64 {
+        empty = empty || circles[i].state != DONE
+    }
+    mcp.chain_done(s.ran, s.rounding, true, clean) < 6 || (circles[0].state == DONE && empty)
 }

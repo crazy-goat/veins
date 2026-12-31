@@ -89,7 +89,8 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
         g = geo(width, size)
         let text = lines_of(mut v, st.sub, 14.0, ui.FACE_REGULAR, width - g.name - g.edge).len().to_f64() * 21.0
         let second = if st.other.is_empty() { 0.0 } else { 8.0 + g.stop }
-        if title_y(g) + g.line + 4.0 + text + 14.0 + g.yellow + second + g.below <= tall {
+        let head = lines_of(mut v, st.head, g.head, ui.FACE_SEMIBOLD, width - g.name - g.edge + 8.0).len().to_f64()
+        if title_y(g, optimize_row_h(s, g)) + g.line * std.f64.max(head, 1.0) + 4.0 + text + 14.0 + g.yellow + second + g.below <= tall {
             break
         }
     }
@@ -119,7 +120,7 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
             // One column without gaps, so that the vein does not break.
             v.col("vein", ui.Box { w: ui.Sizing.fixed(width.to_f32()), gap: 0.0 }) { mut v =>
                 draw_stages(mut v, s, k, tree, working)
-                let y = if working { g.free + g.stage * 3.0 } else { title_y(g) }
+                let y = if working { g.free + g.stage * 3.0 } else { title_y(g, optimize_row_h(s, g)) }
                 if working {
                     vein_piece(mut v, "open", tree, y, g.name, g.before)
                 }
@@ -170,9 +171,6 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
         if !st.other.is_empty() && !branched {
             v.button_box("other", st.other, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, act_msg(st.other_act))
         }
-        if st.act == "round" {
-            v.button_box("straight", "Leave them straight", ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, Msg.LeaveStraight)
-        }
         if !s.work.error.is_empty() {
             v.button_box("error", "Close: ${s.work.error}", ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, Msg.DropError)
         } else {
@@ -207,11 +205,6 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
             draw_card(mut v, s, k, card, inner, std.f64.max(rest, 160.0))
         } else {
             let inner = width - 2.0 * SIDE
-            let open = !s.edit.on && optimize_card(s) != "closed" && !optimize_card(s).is_empty()
-            // An open Optimize: its boxes, countdown and result must be in sight.
-            if open {
-                draw_optimizer(mut v, s, k, inner)
-            }
             if s.changes_open && !s.changes.is_empty() {
                 draw_changes(mut v, s, k, inner, 260.0)
             }
@@ -229,9 +222,9 @@ priv fn column_note(s: Viewer) -> str {
         return "The window shows what the agent does. Click anywhere to stay here."
     }
     if s.close_armed {
-        "Not saved: Cmd+S saves, close again to discard."
+        key_words("Not saved: Cmd+S saves, close again to discard.")
     } else if s.editor.conflict {
-        "The file changed on disk (Cmd+R load, Cmd+S overwrite)."
+        key_words("The file changed on disk (Cmd+R load, Cmd+S overwrite).")
     } else if dirty(s.editor) {
         "Not saved."
     } else if !s.notice.is_empty() {

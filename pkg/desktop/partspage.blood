@@ -1,0 +1,942 @@
+namespace desktop
+
+// The view Parts: what to buy (b-spec chapter 11). The rows are those of
+// `veins parts buy`; the window adds no facts of its own.
+
+/// The title of a section and whether its rows solder on the board.
+const BUY_SECTIONS: [str; 3] = ["solder", "connect", "also"]
+const BUY_TITLES: [str; 3] = ["Solder on the board", "Connect to the board", "Also needed"]
+
+priv fn part_look(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(ui.Color.from_rgb(color, 1.0)))
+}
+
+/// Lines of text in a column of `width`, each `high`.
+priv fn buy_block(mut v: ui.View<Msg>, key: str, said: str, size: f32, face: u8, color: u32, width: f64, high: f64) {
+    let look = part_look(mut v, size, face, color)
+    let parts = lines_of(mut v, tied(said), size, face, width - 4.0)
+    v.col(key, ui.Box { w: ui.Sizing.fixed(width.to_f32()), gap: 0.0 }) { mut v =>
+        for i in 0..parts.len() {
+            v.col("l$i", ui.Box { h: ui.Sizing.fixed(high.to_f32()) }) { mut v => v.text("t", parts[i].clone(), look) }
+        }
+    }
+}
+
+/// A number and its unit stay on one line: a space that no line breaks at.
+pub fn tied(text: str) -> str {
+    let words = std.text.split(text, " ")
+    let out = ""
+    for i in 0..words.len() {
+        let w: str = words[i].clone()
+        let bare: str = w.clone()
+        for mark in [",", ".", ";", ":", ")"] {
+            bare = std.text.replace(bare, mark, "")
+        }
+        let unit = ["V", "A", "W", "mm", "cm", "nF", "pF", "µF", "uF", "Ω", "kΩ", "MΩ", "x", "mA", "Ah", "mAh"].to_vec().contains(bare)
+        let tie = i > 0 && (unit && ends_digit(words[i - 1]) || words[i - 1] == "x" && i > 1 && ends_digit(words[i - 2]))
+        out = if i == 0 { w } else if tie { "$out\u{a0}$w" } else { "$out $w" }
+    }
+    out
+}
+
+priv fn ends_digit(w: str) -> bool {
+    !w.is_empty() && w.byte(w.len() - 1) >= '0' && w.byte(w.len() - 1) <= '9'
+}
+
+priv fn line_count(mut v: ui.View<Msg>, said: str, size: f32, face: u8, width: f64) -> f64 {
+    if said.is_empty() { 0.0 } else { lines_of(mut v, tied(said), size, face, width - 4.0).len().to_f64() }
+}
+
+/// Letters and digits only, small: "1000 uF" and "1000uF" are the same.
+priv fn bare_words(text: str) -> str {
+    let out = ""
+    for word in std.text.split(text.lower(), " ") {
+        out = "$out$word"
+    }
+    out
+}
+
+/// What the line "Buy:" says after "exactly this type" (b-spec 11.5).
+pub fn buy_values(r: mcp.BuyRow, mixed: bool) -> str {
+    let out = Vec.new<str>()
+    if r.smd && mixed {
+        out.push("SMD")
+    }
+    let name = bare_words(r.name)
+    for (key, value) in r.buy_with {
+        if key == "mount" {
+            continue
+        }
+        if value.is_empty() {
+            if !r.exact_type {
+                out.push("$key: not given")
+            }
+            continue
+        }
+        if name.contains(bare_words(value)) {
+            continue
+        }
+        out.push(if key == "pitch" { "$value between the pins" } else if key == "case" { "$value case" } else if key == "pins" { "$value pins" } else if key == "board size" { "for a board of $value" } else { value.clone() })
+    }
+    std.text.join(out, ", ")
+}
+
+/// "1 description is missing.", "" when nothing is.
+pub fn missing_line(why: u64, values: u64) -> str {
+    let a: str = if why == 1 { "1 description" } else if why > 1 { "$why descriptions" } else { "" }
+    let b: str = if values == 1 { "1 value" } else if values > 1 { "$values values" } else { "" }
+    if a.is_empty() && b.is_empty() {
+        return ""
+    }
+    let said: str = if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a and $b" }
+    let one = why + values == 1
+    "$said ${if one { "is" } else { "are" }} missing."
+}
+
+/// The words beside "Solder on the board": which form to buy.
+priv fn form_words(rows: Vec<mcp.BuyRow>, count: u64) -> str {
+    let smd = false
+    let legs = false
+    for r in rows {
+        if r.section == "solder" {
+            smd = smd || r.smd
+            legs = legs || !r.smd
+        }
+    }
+    if smd && legs {
+        "$count parts. Buy types with wire legs, if the row does not say SMD."
+    } else if smd {
+        "$count parts, all SMD: small parts without wire legs."
+    } else {
+        "$count parts, all with wire legs. Types without legs (SMD) do not fit."
+    }
+}
+
+/// The names on the board of a row; more than 6 are cut short.
+priv fn ref_words(refs: Vec<str>) -> str {
+    if refs.len() <= 6 {
+        return std.text.join(refs, " ")
+    }
+    let first = Vec.new<str>()
+    for i in 0..5u64 {
+        first.push(refs[i].clone())
+    }
+    "${std.text.join(first, " ")} and ${refs.len() - 5} more"
+}
+
+priv fn starts_capital(text: str) -> str {
+    if text.is_empty() || text.byte(0) < 'a' || text.byte(0) > 'z' {
+        return text.clone()
+    }
+    "${text[0..1].upper()}${text[1..text.len()]}"
+}
+
+/// The name of the drawing of a row: the first line of the table of 11.8 that
+/// fits.
+pub fn drawing_name(r: mcp.BuyRow, pins: u64) -> str {
+    let case: str = ""
+    for (key, value) in r.buy_with {
+        if key == "case" {
+            case = value.clone()
+        }
+    }
+    let k: str = r.kind.clone()
+    let name = r.name.lower()
+    if r.section == "solder" && r.smd && k != "MOD" && pins >= 2 {
+        return if pins == 2 { "small" } else if pins == 3 { "small3" } else { "smallchip" }
+    }
+    if (k == "Q" || k == "REG" || k == "D" || k == "case") && case.starts_with("TO-220") {
+        return "power"
+    }
+    if (k == "Q" || k == "case" || k == "REG" || k == "IC") && case.starts_with("TO-92") {
+        return "transistor"
+    }
+    for (kind, drawing) in [("REG", "block3"), ("IC", "chip"), ("R", "resistor"), ("C", "ceramic"), ("CP", "electrolytic"), ("L", "coil"), ("D", "diode"), ("LED", "light"), ("MOD", "module"), ("REL", "relay"), ("XTAL", "crystal"), ("FUSE", "fuse"), ("LDR", "lightsensor"), ("BUZ", "buzzer"), ("HDR", "pins"), ("TERM", "terminal"), ("USB", "usb"), ("SOCK", "socket"), ("BTN", "button"), ("SW", "slide"), ("POT", "knob"), ("KNOB", "shaft"), ("HOLDER", "holder")] {
+        if k == kind {
+            return drawing.clone()
+        }
+    }
+    if k == "CONN" {
+        return if name.contains("jack") { "jack" } else { "socket" }
+    }
+    if r.section != "solder" {
+        let words = std.text.split(std.text.replace(name.clone(), ",", " "), " ")
+        let screws = r.section == "also" && (r.id == "also|screws" || mcp.is_screws(r.name))
+        for word in ["sensor", "pump", "adapter", "battery"] {
+            if !screws && (words.contains(word) || words.contains("${word}s")) {
+                return word.clone()
+            }
+        }
+        if r.section == "connect" {
+            return "wire"
+        }
+        return if screws { "screws" } else { "box" }
+    }
+    "other"
+}
+
+priv fn role_pen(role: u8, k: Colors, c: Tones, scale: f64) -> (f64, u32) {
+    let thin = if scale > 1.5 { 0.5 } else { 1.0 }
+    if role == 'B' {
+        (1.5 * scale * thin, k.muted)
+    } else if role == 'L' {
+        (1.3 * scale * thin, k.off_text)
+    } else if role == 'G' {
+        (2.2 * scale * (if thin < 1.0 { 0.86 } else { 1.0 }), c.pad)
+    } else if role == 'P' {
+        (2.6 * scale * thin, c.pad)
+    } else if role == 'W' {
+        (1.8 * scale * thin, c.copper)
+    } else {
+        (1.5 * scale * thin, k.text)
+    }
+}
+
+/// One drawing, `scale` times the field of 48.
+priv fn paint_drawing(mut ctx: ui.canvas.Ctx, name: str, scale: f64, light: bool, fill: u32) {
+    let k = colors(light)
+    let c = tones_of(light)
+    for line in std.text.split(drawing_of(name), "|") {
+        let cut = std.text.split(line, ";")
+        if cut.len() != 2 {
+            continue
+        }
+        let role = cut[0].byte(0)
+        let pts = Vec.new<ui.canvas.Pt>()
+        let sum = (0.0f64, 0.0f64)
+        for pair in std.text.split(cut[1], " ") {
+            let xy = std.text.split(pair, ",")
+            if xy.len() == 2 {
+                let x = (std.num.parse_f64(xy[0]) ?? 0.0) * scale
+                let y = (std.num.parse_f64(xy[1]) ?? 0.0) * scale
+                sum = (sum.0 + x, sum.1 + y)
+                pts.push(point(x, y))
+            }
+        }
+        if pts.len() < 2 {
+            continue
+        }
+        let n = pts.len()
+        let mid = point(sum.0 / n.to_f64(), sum.1 / n.to_f64())
+        if role == 'B' || role == 'F' {
+            let paint = ui.Color.from_rgb(if role == 'F' { k.off_text } else { fill }, 1.0)
+            for i in 0..n {
+                ctx.tri_solid(mid, pts[i], pts[(i + 1) % n], paint, 0)
+            }
+        }
+        if role == 'F' {
+            continue
+        }
+        let (wide, color) = role_pen(role, k, c, scale)
+        for i in 1..n {
+            ctx.line(pts[i - 1], pts[i], stroke_of(wide, color))
+        }
+        if cut[0].len() > 1 {
+            ctx.line(pts[n - 1], pts[0], stroke_of(wide, color))
+        }
+    }
+}
+
+priv fn part_art(mut v: ui.View<Msg>, name: str, side: f64, light: bool, fill: u32) {
+    let scale = side / 48.0
+    v.canvas_static("part-$name-$side-$light-$fill", ui.Size { w: side.to_f32(), h: side.to_f32() }, { ctx => paint_drawing(mut ctx, name, scale, light, fill) })
+}
+
+/// The pins of the first part of a row: the pads of the board.
+priv fn pins_of_row(m: Model, r: mcp.BuyRow) -> u64 {
+    let n = 0u64
+    if !r.refs.is_empty() {
+        for p in m.board.pads {
+            if pad_ref(p.id) == r.refs[0] {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+/// The widths of the columns of one row.
+@derive(Copy) struct PartCols {
+    wide: bool
+    pic: f64
+    name: f64
+    text: f64
+    refs: f64
+}
+
+/// Left edge of the name in a row.
+priv fn name_x(c: PartCols) -> f64 {
+    13.0 + c.pic + (if c.wide { 6.0 } else { 4.0 }) + 29.0 + 9.0
+}
+
+priv fn part_cols(width: f64) -> PartCols {
+    let wide = width >= 800.0
+    let pic = if wide { 48.0 } else { 38.0 }
+    let name = if wide { std.f64.min(322.0, width * 0.31) } else { 200.0 }
+    let refs = if wide { 150.0 } else { 0.0 }
+    let c = PartCols { wide: wide, pic: pic, name: name, text: 0.0, refs: refs }
+    let rest = width - name_x(c) - name - 13.0 - (if wide { 48.0 + refs } else { 16.0 })
+    c.text = std.f64.max(rest, 140.0)
+    c
+}
+
+/// The line "You have it" of a row, "" when the person buys all.
+pub fn have_line(r: mcp.BuyRow) -> str {
+    if r.have == 0 {
+        ""
+    } else if mcp.to_buy(r) == 0 {
+        "You have it"
+    } else {
+        "You have ${r.have}, buy ${mcp.to_buy(r)}"
+    }
+}
+
+/// The height of the closed part of a row.
+priv fn row_high(mut v: ui.View<Msg>, r: mcp.BuyRow, mixed: bool, c: PartCols) -> f64 {
+    let left = line_count(mut v, r.name, 15.0, ui.FACE_SEMIBOLD, c.name) * 20.0 + line_count(mut v, r.what, 13.0, ui.FACE_REGULAR, c.name) * 19.0 + if r.have == 0 { 0.0 } else { 19.0 }
+    let right = line_count(mut v, r.why, 13.0, ui.FACE_REGULAR, c.text) * 19.0 + line_count(mut v, buy_line(r, mixed), 13.0, ui.FACE_REGULAR, c.text) * 19.0
+    std.f64.max(64.0, 13.0 + std.f64.max(left, right) + 12.0)
+}
+
+/// "Buy: exactly this type, TO-220 case", or "" when nothing is to say.
+pub fn buy_line(r: mcp.BuyRow, mixed: bool) -> str {
+    let rest = buy_values(r, mixed)
+    let exact: str = if r.exact_type { "exactly this type" } else { "" }
+    let both: str = if exact.is_empty() { rest.clone() } else if rest.is_empty() { exact.clone() } else { "$exact, $rest" }
+    if both.is_empty() { "" } else { "Buy: $both" }
+}
+
+/// The line "Buy:" with "exactly this type" stronger than the rest.
+priv fn buy_words(mut v: ui.View<Msg>, k: Colors, r: mcp.BuyRow, mixed: bool, width: f64) {
+    let buy = buy_line(r, mixed)
+    if buy.is_empty() {
+        return
+    }
+    let parts = lines_of(mut v, tied(buy), 13.0, ui.FACE_REGULAR, width - 4.0)
+    let muted = part_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
+    let strong = part_look(mut v, 13.0, ui.FACE_SEMIBOLD, k.text)
+    v.col("buy", ui.Box { w: ui.Sizing.fixed(width.to_f32()), gap: 0.0 }) { mut v =>
+        for i in 0..parts.len() {
+            v.row("l$i", ui.Box { h: ui.Sizing.fixed(19.0), gap: 0.0 }) { mut v =>
+                let line = parts[i].clone()
+                if i == 0 && r.exact_type && line.starts_with("Buy: exactly this type") {
+                    v.text("a", "Buy: ", muted)
+                    v.text("b", "exactly this type", strong)
+                    v.text("c", line["Buy: exactly this type".len()..line.len()].clone(), muted)
+                } else {
+                    v.text("t", line, muted)
+                }
+            }
+        }
+    }
+}
+
+priv fn row_body(mut v: ui.View<Msg>, s: Viewer, m: Model, k: Colors, r: mcp.BuyRow, mixed: bool, c: PartCols, high: f64, fill: u32) {
+    let name = drawing_name(r, pins_of_row(m, r))
+    v.row("body", ui.Box { h: ui.Sizing.fixed(high.to_f32()), gap: 0.0, pad: ui.Insets { left: 13.0 } }) { mut v =>
+        v.col("pic", ui.Box { w: ui.Sizing.fixed(c.pic.to_f32()), pad: ui.Insets { top: if c.wide { 8.0 } else { 12.0 } } }) { mut v => part_art(mut v, name, c.pic, s.light, fill) }
+        v.spacer("a", ui.Sizing.fixed(if c.wide { 6.0 } else { 4.0 }), ui.Sizing.fixed(1.0))
+        v.row("qty", ui.Box { w: ui.Sizing.fixed(29.0), gap: 4.0, pad: ui.Insets { top: 13.0 } }) { mut v =>
+            let n = part_look(mut v, 15.0, ui.FACE_REGULAR, k.text)
+            let x = part_look(mut v, 15.0, ui.FACE_REGULAR, k.muted)
+            v.spacer("g", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+            v.text("n", "${r.qty}", n)
+            v.text("x", "×", x)
+        }
+        v.spacer("b", ui.Sizing.fixed(9.0), ui.Sizing.fixed(1.0))
+        v.col("name", ui.Box { w: ui.Sizing.fixed(c.name.to_f32()), pad: ui.Insets { top: 13.0 }, gap: 0.0 }) { mut v =>
+            buy_block(mut v, "n", r.name, 15.0, ui.FACE_SEMIBOLD, k.text, c.name, 20.0)
+            if !r.what.is_empty() {
+                buy_block(mut v, "w", r.what, 13.0, ui.FACE_REGULAR, k.muted, c.name, 19.0)
+            }
+            if r.have > 0 {
+                buy_block(mut v, "h", have_line(r), 13.0, ui.FACE_SEMIBOLD, k.ok, c.name, 19.0)
+            }
+        }
+        v.spacer("c", ui.Sizing.fixed(if c.wide { 24.0 } else { 16.0 }), ui.Sizing.fixed(1.0))
+        v.col("text", ui.Box { w: ui.Sizing.fixed(c.text.to_f32()), pad: ui.Insets { top: 13.0 }, gap: 0.0 }) { mut v =>
+            if !r.why.is_empty() {
+                buy_block(mut v, "why", r.why, 13.0, ui.FACE_REGULAR, k.text, c.text, 19.0)
+            }
+            buy_words(mut v, k, r, mixed, c.text)
+        }
+        if c.wide {
+            v.spacer("d", ui.Sizing.fixed(24.0), ui.Sizing.fixed(1.0))
+            v.col("refs", ui.Box { w: ui.Sizing.fixed(c.refs.to_f32()), pad: ui.Insets { top: 13.0 } }) { mut v =>
+                if r.id != "also|screws" {
+                    buy_block(mut v, "r", ref_words(r.refs), 13.0, ui.FACE_REGULAR, k.muted, c.refs, 19.0)
+                }
+            }
+        }
+    }
+}
+
+/// The facts of an open row: (label, value).
+priv fn part_facts(r: mcp.BuyRow, narrow: bool) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    if r.why.is_empty() {
+        out.push(("What it does", "not given"))
+    }
+    out.push(("Type", if r.exact_type { "Buy exactly this type." } else { "Any maker is good, if the part has these values." }))
+    for (key, value) in r.buy_with {
+        let label: str = if key == "pitch" { "Distance" } else if key == "board size" { "Size" } else if key == "mount" { "Legs" } else if key == "also" { "Look at" } else { starts_capital(key) }
+        let said: str = if value.is_empty() { "not given" } else if key == "pitch" { "$value between the pins" } else { starts_capital(value) }
+        out.push((label, said))
+    }
+    if !r.take_care.is_empty() {
+        out.push(("Take care", r.take_care.clone()))
+    }
+    if !r.uses.is_empty() {
+        let each = Vec.new<str>()
+        for (ref, what) in r.uses {
+            each.push("$ref: $what")
+        }
+        out.push(("On the board", std.text.join(each, ", ")))
+    } else if narrow && !r.refs.is_empty() && r.id != "also|screws" {
+        out.push(("On the board", std.text.join(r.refs, " ")))
+    }
+    if !r.details.is_empty() {
+        out.push(("For experts", r.details.clone()))
+    }
+    out
+}
+
+/// The size of the small board: at most 262 x 170.
+priv fn small_size(m: Model) -> (f64, f64) {
+    if m.board.width <= 0.0 || m.board.height <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let scale = std.f64.min(262.0 / m.board.width, 170.0 / m.board.height)
+    (m.board.width * scale, m.board.height * scale)
+}
+
+/// True when a part of the row has a place on the board.
+priv fn row_on_board(m: Model, r: mcp.BuyRow) -> bool {
+    for b in m.outline.boxes {
+        if r.refs.contains(b.ref) {
+            return true
+        }
+    }
+    for h in m.board.holes {
+        if r.refs.contains(h.ref) {
+            return true
+        }
+    }
+    false
+}
+
+/// The leg distance that the large drawing shows: the two points of "legs".
+priv fn pitch_legs(r: mcp.BuyRow, drawing: str) -> (f64, f64, f64) {
+    if r.pitch <= 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    legs_of(drawing)
+}
+
+priv fn art_high(m: Model, r: mcp.BuyRow) -> f64 {
+    let name = drawing_name(r, pins_of_row(m, r))
+    let big = if pitch_legs(r, name).2 > 0.0 { 160.0 } else { 128.0 }
+    if row_on_board(m, r) { std.f64.max(big, small_size(m).1) } else { big }
+}
+
+/// The height of the open part under the row.
+priv fn open_high(mut v: ui.View<Msg>, m: Model, r: mcp.BuyRow, c: PartCols, facts_w: f64) -> f64 {
+    let all = part_facts(r, !c.wide)
+    let high = 7.0
+    for i in 0..all.len() {
+        high += line_count(mut v, all[i].1, 13.0, ui.FACE_REGULAR, facts_w - 110.0) * 19.0 + 5.0
+    }
+    high += 9.0 + 26.0
+    if c.wide { std.f64.max(high, 7.0 + art_high(m, r)) + 16.0 } else { high + 16.0 + art_high(m, r) + 16.0 }
+}
+
+priv fn big_art(mut v: ui.View<Msg>, s: Viewer, m: Model, k: Colors, r: mcp.BuyRow) {
+    let name = drawing_name(r, pins_of_row(m, r))
+    let legs = pitch_legs(r, name)
+    v.col("big", ui.Box { w: ui.Sizing.fixed(128.0), gap: 0.0 }) { mut v =>
+        part_art(mut v, name, 128.0, s.light, k.column)
+        if legs.2 > 0.0 {
+            let scale = 128.0 / 48.0
+            let (x0, x1) = (legs.0 * scale, legs.1 * scale)
+            let line = k.muted
+            v.canvas_static("pitch-$name-${s.light}", ui.Size { w: 128.0, h: 14.0 }, { ctx =>
+                ctx.line(point(x0, 7.0), point(x1, 7.0), stroke_of(1.0, line))
+                ctx.line(point(x0, 2.0), point(x0, 12.0), stroke_of(1.0, line))
+                ctx.line(point(x1, 2.0), point(x1, 12.0), stroke_of(1.0, line))
+            })
+            let said = "${r.pitch} mm"
+            let look = part_look(mut v, 13.0, ui.FACE_SEMIBOLD, k.text)
+            let wide = v.measure_text(said, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).to_f64()
+            v.col("mm", ui.Box { pad: ui.Insets { left: std.f64.max(0.0, (x0 + x1 - wide) / 2.0).to_f32(), top: 2.0 } }) { mut v => v.text("t", said, look) }
+        }
+    }
+}
+
+priv fn paint_small(mut ctx: ui.canvas.Ctx, b: board.Board, boxes: Vec<mcp.OutlineBox>, refs: Vec<str>, w: f64, h: f64, light: bool) {
+    let k = colors(light)
+    let scale = w / b.width
+    let ground = ui.Color.from_rgb(k.card, 1.0)
+    let lit = ui.Color.from_rgb(k.selection, 0.16)
+    ctx.tri_solid(point(0.0, 0.0), point(w, 0.0), point(w, h), ground, 0)
+    ctx.tri_solid(point(0.0, 0.0), point(w, h), point(0.0, h), ground, 0)
+    rect_lines(mut ctx, 0.5, 0.5, w - 0.5, h - 0.5, 1.5, k.line)
+    for x in boxes {
+        if x.ref.starts_with("H") && !refs.contains(x.ref) {
+            continue
+        }
+        let on = refs.contains(x.ref)
+        let (x0, y0, x1, y1) = (x.x0 * scale, x.y0 * scale, x.x1 * scale, x.y1 * scale)
+        if on {
+            ctx.tri_solid(point(x0, y0), point(x1, y0), point(x1, y1), lit, 0)
+            ctx.tri_solid(point(x0, y0), point(x1, y1), point(x0, y1), lit, 0)
+        }
+        rect_lines(mut ctx, x0, y0, x1, y1, if on { 2.0 } else { 1.0 }, if on { k.selection } else { k.off_text })
+    }
+    for x in b.holes {
+        let on = refs.contains(x.ref)
+        stroke_circle(mut ctx, x.x * scale, x.y * scale, std.f64.max(x.drill * scale / 2.0, 2.0), if on { 3.0 } else { 1.5 }, if on { k.selection } else { k.off_text })
+    }
+}
+
+priv fn rect_lines(mut ctx: ui.canvas.Ctx, x0: f64, y0: f64, x1: f64, y1: f64, wide: f64, color: u32) {
+    ctx.line(point(x0, y0), point(x1, y0), stroke_of(wide, color))
+    ctx.line(point(x1, y0), point(x1, y1), stroke_of(wide, color))
+    ctx.line(point(x1, y1), point(x0, y1), stroke_of(wide, color))
+    ctx.line(point(x0, y1), point(x0, y0), stroke_of(wide, color))
+}
+
+priv fn small_board(mut v: ui.View<Msg>, s: Viewer, m: Model, k: Colors, r: mcp.BuyRow) {
+    let (w, h) = small_size(m)
+    let b = m.board.clone()
+    let boxes = m.outline.boxes.clone()
+    let refs = r.refs.clone()
+    let light = s.light
+    v.stack("small", ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()) }) { mut v =>
+        v.canvas_static("small-${r.id}-$light-$w-${m.mtime_ns}", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx => paint_small(mut ctx, b, boxes, refs, w, h, light) })
+        if r.qty < 8 && r.id != "also|screws" {
+            let scale = w / m.board.width
+            let look = part_look(mut v, 12.5, ui.FACE_SEMIBOLD, k.text)
+            for i in 0..m.outline.boxes.len() {
+                let x = m.outline.boxes[i].clone()
+                if !r.refs.contains(x.ref) {
+                    continue
+                }
+                let wide = v.measure_text(x.ref, ui.Font.sized(12.5, ui.FACE_SEMIBOLD)).to_f64()
+                let left = std.f64.max(0.0, std.f64.min(w - wide, (x.x0 + x.x1) / 2.0 * scale - wide / 2.0))
+                let top = std.f64.max(0.0, std.f64.min(h - 16.0, (x.y0 + x.y1) / 2.0 * scale - 8.0))
+                v.col("n$i", ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()), pad: ui.Insets { left: left.to_f32(), top: top.to_f32() } }) { mut v => v.text("t", x.ref, look) }
+            }
+        }
+    }
+}
+
+/// A button with a pictogram: 26 high.
+priv fn icon_word(mut v: ui.View<Msg>, k: Colors, key: str, d: str, said: str, framed: bool, move msg: Msg) {
+    let font = ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    let wide = v.measure_text(said, font).to_f64() + 9.0 + 16.0 + 7.0 + 11.0
+    // Inside a common frame a button has no line of its own.
+    let edge = ui.Color.from_rgb(if framed { k.line } else { k.column }, 1.0)
+    let look = v.style(ui.Style.plain().with_radius(7.0).with_border(1.0, edge).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)))
+    let text = part_look(mut v, 12.5, ui.FACE_SEMIBOLD, k.text)
+    let ink = k.text
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(wide.to_f32()), h: ui.Sizing.fixed(26.0) }) { mut v =>
+        v.button_box("press", "", ui.Sizing.fixed(wide.to_f32()), ui.Sizing.fixed(26.0), look, msg.clone())
+        v.row("face", ui.Box { w: ui.Sizing.fixed(wide.to_f32()), h: ui.Sizing.fixed(26.0), gap: 7.0, pad: ui.Insets { left: 9.0 } }) { mut v =>
+            v.canvas_static("$key-$ink-$d", ui.Size { w: 16.0, h: 26.0 }, { ctx => stroke_path(mut ctx, d, 0.0, 5.0, 1.0, 1.4, ink) })
+            v.col("t", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", said, text) }
+        }
+        v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(msg.clone()) } else { ui.Reply.Pass } })
+    }
+}
+
+const ICON_SHOW: str = "M2.25 5.75 v-2 a1.5 1.5 0 0 1 1.5 -1.5 h2 M10.25 2.25 h2 a1.5 1.5 0 0 1 1.5 1.5 v2 M13.75 10.25 v2 a1.5 1.5 0 0 1 -1.5 1.5 h-2 M5.75 13.75 h-2 a1.5 1.5 0 0 1 -1.5 -1.5 v-2 M9.5 8 a1.5 1.5 0 0 1 -3 0 a1.5 1.5 0 0 1 3 0 z"
+const ICON_TWO: str = "M5.5 5.5 h7.5 v8 h-7.5 z M3 10.5 v-8 h7.5"
+const ICON_SAVE: str = "M8 2.5 v7.5 M4.75 7 L8 10.25 L11.25 7 M3 13 h10"
+const ICON_TICK: str = "M3.2 8.5 l3.2 3.2 l6.4 -7.2"
+
+/// "Copy list" and "Save CSV", in one frame at the right of the views row.
+pub fn draw_list_tools(mut v: ui.View<Msg>, s: Viewer, k: Colors) {
+    let .Some(m) = s.good else {
+        return
+    }
+    if m.buy.rows.is_empty() {
+        return
+    }
+    if list_waits(s, m) {
+        let off = part_look(mut v, 13.0, ui.FACE_REGULAR, k.off_text)
+        v.text("wait", "Wait: the agent works now", off)
+        return
+    }
+    let frame = v.style(ui.Style.plain().with_radius(10.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)))
+    let copied = s.parts_copied_until != 0
+    v.row("tools", ui.Box { style: frame, w: ui.Sizing.hug(), h: ui.Sizing.fixed(32.0), gap: 4.0, pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0 } }) { mut v =>
+        icon_word(mut v, k, "copylist", if copied { ICON_TICK } else { ICON_TWO }, if copied { "Copied" } else { "Copy list" }, false, Msg.PartsCopy { what: "" })
+        icon_word(mut v, k, "csv", ICON_SAVE, "Save CSV", false, Msg.PartsCsv)
+    }
+}
+
+/// True while the agent still chooses the parts.
+pub fn list_waits(s: Viewer, m: Model) -> bool {
+    status_of(s).kind == WHO_AGENT && (m.stage == "parts" || m.stage == "schematic")
+}
+
+priv fn open_body(mut v: ui.View<Msg>, s: Viewer, m: Model, k: Colors, r: mcp.BuyRow, c: PartCols, width: f64, facts: f64, high: f64) {
+    let start = name_x(c)
+    v.col("open", ui.Box { w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(high.to_f32()), gap: 0.0, pad: ui.Insets { left: start.to_f32(), top: 7.0 } }) { mut v =>
+        v.row("top", ui.Box { gap: 0.0 }) { mut v =>
+            v.col("facts", ui.Box { w: ui.Sizing.fixed(facts.to_f32()), gap: 5.0 }) { mut v =>
+                let all = part_facts(r, !c.wide)
+                for i in 0..all.len() {
+                    v.row("f$i", ui.Box { gap: 0.0 }) { mut v =>
+                        let muted = part_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
+                        v.col("l", ui.Box { w: ui.Sizing.fixed(110.0) }) { mut v => v.text("t", all[i].0.clone(), muted) }
+                        buy_block(mut v, "v", all[i].1.clone(), 13.0, ui.FACE_REGULAR, k.text, facts - 110.0, 19.0)
+                    }
+                }
+                v.row("buttons", ui.Box { gap: 6.0, pad: ui.Insets { top: 9.0 } }) { mut v =>
+                    if !r.refs.is_empty() && r.id != "also|screws" && row_on_board(m, r) {
+                        icon_word(mut v, k, "show", ICON_SHOW, "Show on the board", true, Msg.PartsShow { id: r.id.clone() })
+                    }
+                    icon_word(mut v, k, "name", ICON_TWO, "Copy the name", true, Msg.PartsCopy { what: r.name.clone() })
+                    if r.datasheet.starts_with("http://") || r.datasheet.starts_with("https://") {
+                        icon_word(mut v, k, "sheet", ICON_SAVE, "Data sheet", true, Msg.PartsSheet { url: r.datasheet.clone() })
+                    }
+                }
+            }
+            if c.wide {
+                // The drawing starts at 630 and the small board ends 14 before the box.
+                v.spacer("gap", ui.Sizing.fixed(std.f64.max(8.0, width - start - facts - 128.0 - small_size(m).0 - 41.0).to_f32()), ui.Sizing.fixed(1.0))
+                big_art(mut v, s, m, k, r)
+                if row_on_board(m, r) {
+                    v.spacer("gap2", ui.Sizing.fixed(27.0), ui.Sizing.fixed(1.0))
+                    small_board(mut v, s, m, k, r)
+                }
+            }
+        }
+        if !c.wide {
+            v.row("art", ui.Box { gap: 24.0, pad: ui.Insets { top: 16.0 } }) { mut v =>
+                big_art(mut v, s, m, k, r)
+                if row_on_board(m, r) {
+                    small_board(mut v, s, m, k, r)
+                }
+            }
+        }
+    }
+}
+
+/// The ids of the rows in the order of the list: for the arrow keys.
+pub fn row_order(list: mcp.BuyList) -> Vec<str> {
+    let out = Vec.new<str>()
+    for section in ["solder", "connect", "also"] {
+        for r in list.rows {
+            if r.section == section {
+                out.push(r.id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The row that "Find a part" means: a name on the board, else the words.
+pub fn find_row(list: mcp.BuyList, want: str) -> Option<str> {
+    let low = want.trim().lower()
+    if low.is_empty() {
+        return .None
+    }
+    for r in list.rows {
+        for ref in r.refs {
+            if ref.lower() == low {
+                return .Some(r.id.clone())
+            }
+        }
+    }
+    for r in list.rows {
+        if "${r.name} ${r.what} ${r.why}".lower().contains(low) {
+            return .Some(r.id.clone())
+        }
+    }
+    .None
+}
+
+/// "Ask the agent": text with a thin line below it.
+priv fn ask_button(mut v: ui.View<Msg>, k: Colors, look: ui.StyleId) {
+    let wide = v.measure_text("Ask the agent", ui.Font.sized(14.0, ui.FACE_SEMIBOLD))
+    let rule = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.muted, 1.0)))
+    v.col("ask", ui.Box { w: ui.Sizing.hug(), gap: 0.0 }) { mut v =>
+        v.button_styled("press", "Ask the agent", look, Msg.PartsAsk)
+        v.rect("line", ui.Box { style: rule, w: ui.Sizing.fixed(wide), h: ui.Sizing.fixed(1.0) })
+    }
+}
+
+/// The sentence at the top: can the person buy now?
+priv fn can_buy(s: Viewer, m: Model) -> str {
+    if list_waits(s, m) {
+        "The agent still works on this list. Do not buy now."
+    } else if status_of(s).kind == WHO_DONE {
+        "The list is ready. You can buy now."
+    } else if m.stage == "parts" || m.stage == "schematic" {
+        "The list is not complete yet. Do not buy now."
+    } else {
+        "The list is complete. Buy when the board is ready: a part can still change."
+    }
+}
+
+/// The parts that a person solders: the one count of the window.
+pub fn solder_count(m: Model) -> u64 {
+    let n: u64 = 0
+    for r in m.buy.rows {
+        if r.section == "solder" {
+            n += r.qty
+        }
+    }
+    n
+}
+
+/// The scroll bar of the list, at its right. A press and a drag move the list.
+priv fn parts_bar(mut v: ui.View<Msg>, k: Colors, top: f64, total: f64, view: f64, wide: f64, held: bool) {
+    let (at, len) = thumb(top, total, view, view)
+    let ink = k.muted
+    let line = k.line
+    v.canvas_static("parts-bar-$wide-$view-$at-$len-$ink", ui.Size { w: wide.to_f32(), h: view.to_f32() }, { ctx =>
+        fill_box(mut ctx, 0.0, 0.0, 8.0, view, line)
+        fill_box(mut ctx, 1.0, at, 7.0, at + len, ink)
+    })
+    v.on_input({ move e =>
+        let down = e.kind is .Down { .. }
+        let end = e.kind is .Up { .. } || e.kind is .Cancel
+        if down || held && (e.kind is .Move || end) {
+            ui.Reply.Send(Msg.PartsScroll { top: thumb_to(std.f64.max(e.y.to_f64(), 0.0), total, view, view), held: !end })
+        } else {
+            ui.Reply.Pass
+        }
+    })
+}
+
+/// The wheel over the list.
+priv fn wheel_reply(e: ui.InputEvent, top: f64, most: f64) -> ui.Reply<Msg> {
+    match e.kind {
+        .Wheel { dy, precise, .. } => {
+            let by = if precise { dy.to_f64() } else { dy.to_f64() * 60.0 }
+            ui.Reply.Send(Msg.PartsScroll { top: std.f64.max(0.0, std.f64.min(top + by, most)), held: false })
+        }
+        _ => ui.Reply.Pass,
+    }
+}
+
+/// The whole view, in the place of the board.
+pub fn draw_parts_page(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
+    let back = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 1.0)))
+    let rule = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.line, 1.0)))
+    let side = if cw >= 800.0 { 17.0 } else { 1.0 }
+    // Room for the scroll bar at the right.
+    let margin = std.f64.max(side, 10.0)
+    let width = cw - side - margin
+    let c = part_cols(width)
+    v.col("parts", ui.Box { style: back, w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), gap: 0.0, pad: ui.Insets { left: side.to_f32(), top: 6.0 } }) { mut v =>
+        let .Some(m) = s.good else {
+            return
+        }
+        let list = m.buy.clone()
+        if list.rows.is_empty() {
+            v.col("none", ui.Box { pad: ui.Insets { left: 13.0, top: 40.0 } }) { mut v =>
+                buy_block(mut v, "t", "No parts yet. Your agent chooses them first.", 14.0, ui.FACE_REGULAR, k.muted, width - 26.0, 21.0)
+            }
+            return
+        }
+        v.col("title", ui.Box { h: ui.Sizing.fixed(33.0), pad: ui.Insets { left: 13.0 } }) { mut v =>
+            let title = part_look(mut v, 21.0, ui.FACE_SEMIBOLD, k.text)
+            v.text("t", "What to buy", title)
+        }
+        let said = can_buy(s, m)
+        let missing: str = if list_waits(s, m) { "" } else { missing_line(mcp.without_why(list).len(), mcp.missing_values(list)) }
+        let font = ui.Font.sized(14.0, ui.FACE_REGULAR)
+        let one = v.measure_text(said, font).to_f64()
+        let two = if missing.is_empty() { 0.0 } else { 14.0 + v.measure_text(missing, font).to_f64() + 110.0 }
+        let beside = one + two <= width - 26.0
+        let muted = part_look(mut v, 14.0, ui.FACE_REGULAR, k.muted)
+        let ask = v.style(ui.Style.plain().with_pad_xy(0.0, 0.0).with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+        let used: f64 = 33.0
+        v.row("say", ui.Box { h: ui.Sizing.fixed(22.0), gap: 0.0, pad: ui.Insets { left: 13.0 } }) { mut v =>
+            v.text("t", said, muted)
+            if beside && !missing.is_empty() {
+                v.spacer("g", ui.Sizing.fixed(14.0), ui.Sizing.fixed(1.0))
+                v.text("m", missing, muted)
+                v.spacer("g2", ui.Sizing.fixed(6.0), ui.Sizing.fixed(1.0))
+                ask_button(mut v, k, ask)
+            }
+        }
+        used += 22.0
+        if !beside && !missing.is_empty() {
+            v.row("missing", ui.Box { h: ui.Sizing.fixed(22.0), gap: 6.0, pad: ui.Insets { left: 13.0 } }) { mut v =>
+                v.text("m", missing, muted)
+                ask_button(mut v, k, ask)
+            }
+            used += 22.0
+        }
+        if !s.parts_note.is_empty() {
+            v.col("note", ui.Box { h: ui.Sizing.fixed(20.0), pad: ui.Insets { left: 13.0 } }) { mut v =>
+                buy_block(mut v, "t", s.parts_note, 13.0, ui.FACE_SEMIBOLD, k.warning, width - 26.0, 20.0)
+            }
+            used += 20.0
+        }
+        v.spacer("s", ui.Sizing.fixed(1.0), ui.Sizing.fixed(10.0))
+        used += 10.0 + 6.0
+        let view = std.f64.max(ch - used - 1.0, 40.0)
+        let smd = false
+        let legs = false
+        for r in list.rows {
+            if r.section == "solder" {
+                smd = smd || r.smd
+                legs = legs || !r.smd
+            }
+        }
+        let mixed = smd && legs
+        let facts = if c.wide { std.f64.min(497.0, width - name_x(c) - 128.0 - 262.0 - 41.0) } else { std.f64.min(497.0, width - name_x(c) - 16.0) }
+
+        // First where each thing stands, then only the rows in the window.
+        let heads = [0.0f64, 0.0, 0.0]
+        let counts = [0u64, 0u64, 0u64]
+        let tops = Vec.new<f64>()
+        let highs = Vec.new<f64>()
+        let rows = Vec.new<mcp.BuyRow>()
+        let y: f64 = 0.0
+        let show = (0.0f64, 0.0f64)
+        for at in 0..3u64 {
+            let first = true
+            for r in list.rows {
+                if r.section != BUY_SECTIONS[at] {
+                    continue
+                }
+                if first {
+                    heads[at] = y
+                    y += (if at == 0 { 16.0 } else { 27.0 }) + 26.0 + if at == 0 && !c.wide { 20.0 } else { 0.0 }
+                    first = false
+                }
+                counts[at] = counts[at] + r.qty
+                let high = row_high(mut v, r, mixed, c)
+                let all = high + if s.parts_open == r.id { 12.0 + open_high(mut v, m, r, c, facts) } else { 0.0 }
+                if s.parts_at == r.id || (s.parts_at.is_empty() && s.parts_open == r.id) {
+                    let lead = rows.is_empty() || rows[rows.len() - 1].section != r.section
+                    show = (if lead { heads[at] } else { y }, y + all)
+                }
+                tops.push(y)
+                highs.push(all)
+                rows.push(r.clone())
+                y += all
+            }
+        }
+        let total = y + 24.0
+        let most = std.f64.max(total - view, 0.0)
+        let top = std.f64.min(s.parts_top, most)
+        if s.parts_follow && show.1 > 0.0 {
+            if show.1 + 8.0 > top + view {
+                top = show.1 + 8.0 - view
+            }
+            if show.0 < top {
+                top = show.0
+            }
+        }
+        top = std.f64.max(0.0, std.f64.min(top, most))
+        // The keys are here: they need to know where the list stands now.
+        v.key(.Up, ui.Mods {}, Msg.PartsStep { down: false, top: top })
+        v.key(.Down, ui.Mods {}, Msg.PartsStep { down: true, top: top })
+        if !s.parts_at.is_empty() {
+            v.key(.Enter, ui.Mods {}, Msg.PartsEnter { top: top })
+        }
+        v.col("edge", ui.Box { h: ui.Sizing.fixed(1.0) }) { mut v =>
+            if top > 0.0 {
+                v.rect("r", ui.Box { style: rule, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(1.0) })
+            }
+        }
+        let clip = v.style(ui.Style { clip_children: true })
+        let hover = v.style(ui.Style.plain().with_radius(12.0).with_bg(ui.Color.from_rgb(k.back, 0.0)).with_hover_bg(ui.Color.from_rgb(k.column, 1.0)))
+        let held = v.style(ui.Style.plain().with_radius(12.0).with_border(2.0, ui.Color.from_rgb(k.selection, 1.0)).with_bg(ui.Color.from_rgb(k.back, 0.0)).with_hover_bg(ui.Color.from_rgb(k.column, 1.0)))
+        let boxed = v.style(ui.Style.plain().with_radius(13.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.column, 1.0)))
+        let held_bar = s.parts_drag
+        v.row("listrow", ui.Box { h: ui.Sizing.fixed(view.to_f32()), gap: 0.0 }) { mut v =>
+        // A wheel goes to the node under the mouse and not to its parents:
+        // each row asks, and a clear sheet below them takes the rest.
+        v.stack("area", ui.Box { w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(view.to_f32()) }) { mut v =>
+        v.canvas_static("parts-wheel-$width-$view", ui.Size { w: width.to_f32(), h: view.to_f32() }, { ctx => () })
+        v.on_input({ move e => wheel_reply(e, top, most) })
+        v.col("list", ui.Box { style: clip, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(view.to_f32()), gap: 0.0 }) { mut v =>
+            // The list starts at a whole row: nothing can be drawn above the
+            // window. The first row at or below `top` is the first one built.
+            let from = rows.len()
+            for i in 0..rows.len() {
+                let lead = i == 0 || rows[i - 1].section != rows[i].section
+                let at: u64 = if rows[i].section == "solder" { 0 } else if rows[i].section == "connect" { 1 } else { 2 }
+                from = i
+                if (if lead { heads[at] } else { tops[i] }) >= top - 0.5 {
+                    break
+                }
+            }
+            let first_edge: f64 = 0.0
+            for i in from..rows.len() {
+                let lead = i == 0 || rows[i - 1].section != rows[i].section
+                let at: u64 = if rows[i].section == "solder" { 0 } else if rows[i].section == "connect" { 1 } else { 2 }
+                let edge = if lead { heads[at] } else { tops[i] }
+                if i == from {
+                    first_edge = edge
+                }
+                if edge > first_edge + view {
+                    break
+                }
+                let r = rows[i].clone()
+                let at: u64 = if r.section == "solder" { 0 } else if r.section == "connect" { 1 } else { 2 }
+                let lead = i == 0 || rows[i - 1].section != r.section
+                let edge = if lead { heads[at] } else { tops[i] }
+                v.col("i$i", ui.Box { h: ui.Sizing.fixed((tops[i] + highs[i] - edge).to_f32()), gap: 0.0 }) { mut v =>
+                    v.col("in", ui.Box { gap: 0.0 }) { mut v =>
+                        if lead {
+                            let count = counts[at]
+                            let beside: str = if at == 0 { form_words(list.rows, count) } else { "$count things" }
+                            let head_top: f64 = if at == 0 { 16.0 } else { 27.0 }
+                            v.row("h", ui.Box { h: ui.Sizing.fixed((head_top + 26.0).to_f32()), gap: 10.0, pad: ui.Insets { left: 13.0, top: head_top.to_f32() } }) { mut v =>
+                                let title = part_look(mut v, 15.0, ui.FACE_SEMIBOLD, k.text)
+                                let small = part_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
+                                v.text("t", BUY_TITLES[at].clone(), title)
+                                if at != 0 || c.wide {
+                                    v.col("b", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 1.0 } }) { mut v => v.text("t", beside, small) }
+                                }
+                                if at == 0 && c.wide {
+                                    v.spacer("g", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+                                    v.col("on", ui.Box { w: ui.Sizing.fixed((c.refs + 13.0).to_f32()), pad: ui.Insets { top: 1.0 } }) { mut v => v.text("t", "On the board", small) }
+                                }
+                            }
+                            if at == 0 && !c.wide {
+                                v.col("hb", ui.Box { h: ui.Sizing.fixed(20.0), pad: ui.Insets { left: 13.0 } }) { mut v =>
+                                    buy_block(mut v, "t", beside, 13.0, ui.FACE_REGULAR, k.muted, width - 14.0, 20.0)
+                                }
+                            }
+                        }
+                        let open = s.parts_open == r.id
+                        let high = row_high(mut v, r, mixed, c)
+                        let press: Msg = Msg.PartsRow { id: r.id.clone() }
+                        if open {
+                            v.spacer("o1", ui.Sizing.fixed(1.0), ui.Sizing.fixed(4.0))
+                            v.col("box", ui.Box { style: boxed, w: ui.Sizing.fixed(width.to_f32()), gap: 0.0 }) { mut v =>
+                                v.stack("head", ui.Box { w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(high.to_f32()) }) { mut v =>
+                                    row_body(mut v, s, m, k, r, mixed, c, high, k.card)
+                                    v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(press.clone()) } else { wheel_reply(e, top, most) } })
+                                }
+                                open_body(mut v, s, m, k, r, c, width, facts, highs[i] - high - 12.0)
+                            }
+                        } else {
+                            v.stack("head", ui.Box { w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(high.to_f32()) }) { mut v =>
+                                v.button_box("press", "", ui.Sizing.fixed(width.to_f32()), ui.Sizing.fixed(high.to_f32()), if s.parts_at == r.id { held } else { hover }, press.clone())
+                                row_body(mut v, s, m, k, r, mixed, c, high, k.card)
+                                v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(press.clone()) } else { wheel_reply(e, top, most) } })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+        if most > 0.0 {
+            parts_bar(mut v, k, top, total, view, margin, held_bar)
+        }
+        }
+    }
+}

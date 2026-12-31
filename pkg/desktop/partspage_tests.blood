@@ -1,0 +1,113 @@
+namespace desktop
+
+test "a USB-C socket, a chip and a potentiometer are named by their kind" {
+    let rows = [mcp.BuyRow { id: "a", section: "solder", qty: 1, name: "USB", kind: "USB", refs: ["J31"].to_vec() }, mcp.BuyRow { id: "b", section: "solder", qty: 1, name: "LM339", kind: "IC", refs: ["U81"].to_vec() }, mcp.BuyRow { id: "c", section: "solder", qty: 1, name: "10k", kind: "KNOB", refs: ["PK81"].to_vec() }].to_vec()
+    let list = mcp.BuyList { rows: rows }
+    assert part_kind_words(list, "J31") == "USB socket"
+    assert part_kind_words(list, "U81") == "Chip"
+    assert part_kind_words(list, "PK81") == "Potentiometer"
+    assert part_kind_words(list, "H1") == "Mounting hole"
+    assert find_row(list, "pk81") is .Some(id) && id == "c"
+}
+
+test "the lines of the list say what is missing and what the person has" {
+    assert missing_line(1, 0) == "1 description is missing."
+    assert missing_line(11, 1) == "11 descriptions and 1 value are missing."
+    assert missing_line(0, 0) == ""
+    let r = mcp.BuyRow { id: "a", section: "solder", qty: 5, name: "Capacitor 100 nF", exact_type: true, buy_with: [("case", "TO-220")].to_vec(), have: 2 }
+    assert have_line(r) == "You have 2, buy 3"
+    assert buy_line(r, false) == "Buy: exactly this type, TO-220 case"
+    assert on_board_words(["J1", "J4", "J5"].to_vec()) == "J1, J4 and J5 on the board."
+}
+
+priv fn parts_act(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let c = cmds
+    on_msg(mut s, move msg, mut c)
+    c
+}
+
+test "the list to buy: wheel, keys, find, the way to the board and the CSV" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/parts-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/e.board.json"
+        let f = mcp.new_file("e", 260.0, 200.0)
+        for i in 0..30u64 {
+            f.parts.push(mcp.Part { ref: "R${i + 1}", kind: "R-7.62", value: "${i + 1}00", x: 10.0 + 20.0 * (i % 10).to_f64(), y: 10.0 + 20.0 * (i / 10).to_f64() })
+        }
+        f.parts.push(mcp.Part { ref: "H1", kind: "M3", x: 4.0, y: 190.0 })
+        mcp.save(path, f)?
+        let s = viewer(path)
+        s.quiet = true
+        s.width = 1440.0
+        look(mut s)
+        on_board(mut s)
+        s.parts_view = true
+        let w = ui.Scene.new<Msg>(1440.0, 900.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        let order = Vec.new<str>()
+        if s.good is .Some(m) {
+            assert solder_count(m) == 30
+            order = row_order(m.buy)
+        }
+        // The wheel: to the last row and back.
+        let _ = w.input_with(mut s, ui.Input.Wheel { x: 900.0, y: 500.0, dy: 100000.0, precise: true }, paint, parts_act)
+        let most = s.parts_top
+        assert most > 500.0
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        let _ = w.input_with(mut s, ui.Input.Wheel { x: 900.0, y: 500.0, dy: -100000.0, precise: true }, paint, parts_act)
+        assert s.parts_top == 0.0
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        // The arrows go to the last row; one step up does not move the list.
+        for _ in 0..40u64 {
+            let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Down }, paint, parts_act)
+            let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        }
+        assert s.parts_at == order[order.len() - 1]
+        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Up }, paint, parts_act)
+        let low = s.parts_top
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Up }, paint, parts_act)
+        assert s.parts_top == low && s.parts_at == order[order.len() - 3]
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        // Return opens, Esc closes, Esc leaves the list.
+        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Enter }, paint, parts_act)
+        assert s.parts_open == order[order.len() - 3]
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        assert s.parts_follow
+        let _ = w.input_with(mut s, ui.Input.Wheel { x: 1400.0, y: 700.0, dx: 0.0, dy: -20.0, precise: true }, paint, parts_act)
+        assert !s.parts_follow
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape }, paint, parts_act)
+        assert s.parts_open.is_empty() && s.parts_view && s.parts_at == order[order.len() - 3]
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape }, paint, parts_act)
+        assert !s.parts_view
+        s.parts_view = true
+        // Find a part: a hit opens the row, no hit says so.
+        ui.TextField.set(mut s.find, "r30")
+        find_part(mut s)
+        assert !s.parts_open.is_empty() && s.parts_note.is_empty()
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        let open: str = s.parts_open.clone()
+        ui.TextField.set(mut s.find, "no such thing")
+        find_part(mut s)
+        assert !s.parts_note.is_empty() && s.parts_open == open
+        // The board and back.
+        let cmds = ui.Cmds.new<Msg>()
+        on_msg(mut s, Msg.PartsShow { id: open.clone() }, mut cmds)
+        assert !s.parts_view && s.parts_lit == open
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        on_msg(mut s, Msg.PartsBack, mut cmds)
+        assert s.parts_view && s.parts_open == open && s.parts_lit.is_empty()
+        on_msg(mut s, Msg.PartsCopy { what: "Resistor" }, mut cmds)
+        assert s.clip is .Some(text) && text == "Resistor"
+        on_msg(mut s, Msg.PartsSheet { url: "https://example.com/a.pdf" }, mut cmds)
+        assert s.opened == "https://example.com/a.pdf"
+        on_msg(mut s, Msg.PartsCsv, mut cmds)
+        let saved = text_of_file("${dir}/${window_name(s)}-parts.csv") ?? ""
+        assert saved == mcp.buy_csv(mcp.buy_list(mcp.load(path)?, "en"))
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
