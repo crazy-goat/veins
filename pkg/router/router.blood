@@ -2054,8 +2054,10 @@ fn finish_board(best: board.Board, b: board.Board, only_net: str, policy: u64, m
     rip_missing(work, only_net)
 }
 
-/// The longest neck, from the centre of its pad.
-const NECK_MM: f64 = 3.0
+/// The longest straight neck, from the centre of its pad. When no such neck
+/// helps, a pad that is wide enough for the current gets a whole way of its
+/// own width (neck_way).
+pub const NECK_MM: f64 = 3.0
 /// A pad narrower than the least neck width still gets a neck of its own
 /// width, when it has this share of it: at most SHORT_NECK_MM outside the pad.
 /// So short a piece cools into the pad and into the wide track.
@@ -2192,19 +2194,31 @@ fn neck_pad(work: board.Board, order: [str], net: str, i: u64, least: f64, only_
             }
         }
     }
+    // The pad is wide enough for the current: the whole way as wide as the pad.
+    if short { return .None }
+    for out in sets {
+        let base = if out.is_empty() { clone_board(work) } else { rip(work, out.view_of()) }
+        if neck_way(base, net, i, main, w, mut clk, emit) is .Some(cand) {
+            for name in out {
+                fill_net(mut cand, name, Mode { vias: true, policy: POLICY_FREE }, mut clk, emit)
+            }
+            if missing_count(cand, only_net) < missing_count(work, only_net) {
+                return .Some(cand)
+            }
+        }
+    }
     .None
 }
 
-/// The first stub out of pad `i`, along an axis or a diagonal, from whose end
-/// the group `main` of the net can be reached.
-fn neck_stub(base: board.Board, net: str, i: u64, main: u64, w: f64, short: bool, mut clk: route.Work, emit: bool) -> Option<board.Board> needs { route.Sink, route.Timer } {
+/// The points of the group `main` of the net where a new track can start.
+fn neck_sources(base: board.Board, net: str, main: u64) -> Vec<route.Terminal> {
     let terms = net_terms(base, net)
     let labels = net_labels(base, net)
     let joined = Vec.new<Term>()
     for t in 0..terms.len() {
         if labels.terms[t] == main { joined.push(Term { id: terms[t].id.clone(), pt: terms[t].pt, hw: terms[t].hw, hh: terms[t].hh, side: terms[t].side.clone(), oval: terms[t].oval }) }
     }
-    if joined.is_empty() { return .None }
+    if joined.is_empty() { return Vec.new<route.Terminal>() }
     let chains = Vec.new<board.Route>()
     for r in 0..base.routes.len() {
         if labels.routes[r] == main { chains.push(base.routes[r].clone()) }
@@ -2213,7 +2227,50 @@ fn neck_stub(base: board.Board, net: str, i: u64, main: u64, w: f64, short: bool
     for v in 0..base.vias.len() {
         if labels.vias[v] == main { vias.push(base.vias[v].clone()) }
     }
-    let sources = tree_sources(base, joined.view_of(), chains.view_of(), vias.view_of())
+    tree_sources(base, joined.view_of(), chains.view_of(), vias.view_of())
+}
+
+/// The way from pad `i` to the group `main` of the net with a track of width
+/// `w`, narrower than the net. Its pieces are necks: they keep their width.
+fn neck_way(base: board.Board, net: str, i: u64, main: u64, w: f64, mut clk: route.Work, emit: bool) -> Option<board.Board> needs { route.Sink, route.Timer } {
+    if expired(clk) { return .None }
+    let thin = clone_board(base)
+    let ruled = false
+    for k in 0..thin.net_rules.len() {
+        if thin.net_rules[k].net == net {
+            thin.net_rules[k].width = w
+            ruled = true
+        }
+    }
+    if !ruled { return .None }
+    let from = net_terms(base, net)[i].clone()
+    let sources = neck_sources(base, net, main)
+    if sources.is_empty() { return .None }
+    let layer = side_layer(from.side)
+    let target = route.Terminal { x: from.pt.x, y: from.pt.y, layer: layer }
+    let .Some(link) = route_connection(thin, net, sources.view_of(), target, Mode { vias: true, policy: POLICY_FREE }, mut clk, STAGE2_WORK, emit) else {
+        return .None
+    }
+    let grown = clone_board(base)
+    for r in link.routes {
+        let piece = r.clone()
+        piece.kind = "neck"
+        grown.routes.push(piece)
+    }
+    for v in link.vias {
+        grown.vias.push(v.clone())
+    }
+    if net_missing(grown, net) >= net_missing(base, net) || board.drc(grown).len() > board.drc(base).len() { return .None }
+    if emit { emit_link(link) }
+    .Some(grown)
+}
+
+/// The first stub out of pad `i`, along an axis or a diagonal, from whose end
+/// the group `main` of the net can be reached.
+fn neck_stub(base: board.Board, net: str, i: u64, main: u64, w: f64, short: bool, mut clk: route.Work, emit: bool) -> Option<board.Board> needs { route.Sink, route.Timer } {
+    let terms = net_terms(base, net)
+    let sources = neck_sources(base, net, main)
+    if sources.is_empty() { return .None }
     let layer = side_layer(terms[i].side)
     let from = terms[i].pt
     let clean = board.drc(base).len()

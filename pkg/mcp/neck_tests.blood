@@ -73,3 +73,43 @@ test "between pads at 0.5 mm pitch the necks leave the chip and break no rule" {
         }
     }
 }
+
+/// The board of issue 78: a track of 2.8 mm and a straight neck of 3 mm do not
+/// reach the GND pin of the row, because a resistor stands beside it.
+const PIN_BEHIND_PART: str = "{\"name\":\"behind\",\"parts\":[{\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\",\"value\":\"12V\"},{\"ref\":\"J2\",\"type\":\"Terminal-3.5-1x2\",\"value\":\"load\"},{\"ref\":\"U1\",\"type\":\"PinHeader-1x10\"},{\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"330\"},{\"ref\":\"D1\",\"type\":\"LED-5mm\",\"value\":\"red\"},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"value\":\"330\"},{\"ref\":\"D2\",\"type\":\"LED-5mm\",\"value\":\"red\"},{\"ref\":\"R3\",\"type\":\"R-7.62\",\"value\":\"330\"},{\"ref\":\"D3\",\"type\":\"LED-5mm\",\"value\":\"red\"}],\"nets\":[{\"name\":\"+12V\",\"track\":\"high_current\",\"pins\":[\"J1.1\",\"J2.1\"]},{\"name\":\"S1\",\"pins\":[\"U1.3\",\"R1.1\"]},{\"name\":\"L1\",\"pins\":[\"R1.2\",\"D1.A\"]},{\"name\":\"S2\",\"pins\":[\"U1.4\",\"R2.1\"]},{\"name\":\"L2\",\"pins\":[\"R2.2\",\"D2.A\"]},{\"name\":\"S3\",\"pins\":[\"U1.5\",\"R3.1\"]},{\"name\":\"L3\",\"pins\":[\"R3.2\",\"D3.A\"]},{\"name\":\"GND\",\"pins\":[\"J1.2\",\"J2.2\",\"U1.2\",\"D1.K\",\"D2.K\",\"D3.K\"]}],\"nc\":[\"U1.1\",\"U1.6\",\"U1.7\",\"U1.8\",\"U1.9\",\"U1.10\"],\"width\":60,\"height\":45,\"overrides\":{\"placement\":[{\"ref\":\"J1\",\"x\":26.75,\"y\":40,\"rotation\":0},{\"ref\":\"J2\",\"x\":38.25,\"y\":40,\"rotation\":0},{\"ref\":\"U1\",\"x\":57.5,\"y\":38,\"rotation\":180},{\"ref\":\"R1\",\"x\":53.5,\"y\":34.5,\"rotation\":-90},{\"ref\":\"D1\",\"x\":46.5,\"y\":42,\"rotation\":0},{\"ref\":\"R2\",\"x\":54,\"y\":30.5,\"rotation\":180},{\"ref\":\"D2\",\"x\":48,\"y\":37,\"rotation\":90},{\"ref\":\"R3\",\"x\":53.5,\"y\":26,\"rotation\":180},{\"ref\":\"D3\",\"x\":41,\"y\":33.5,\"rotation\":90}]}}"
+
+test "a pin that the wide track cannot reach gets a track of its own width, with a hint" {
+    provide { std.tasks.PoolTasks } {
+        let f = parse(PIN_BEHIND_PART) catch { _ => new_file("n", 30.0, 20.0) }
+        let done = router.route_board(to_board(f), "")
+        assert router.net_missing(done, "GND") == 0
+        assert board.drc(done).is_empty()
+        let long = 0.0
+        for r in done.routes {
+            if r.net != "GND" { continue }
+            assert r.width >= 1.7 - 0.001
+            if r.kind == "neck" { for p in r.pieces { long += board.piece_len(p) } }
+        }
+        assert long > router.NECK_MM
+        let notes = neck_notes(f, done)
+        assert notes.0.len() == 1 && notes.0[0].1.contains("1.7 mm wide, not 2.8 mm")
+    }
+}
+
+test "a pin too narrow for the current gets no long narrow track" {
+    provide { std.tasks.PoolTasks } {
+        let f = parse(PIN_BEHIND_PART) catch { _ => new_file("n", 30.0, 20.0) }
+        let b = to_board(f)
+        for k in 0..b.net_rules.len() {
+            if b.net_rules[k].net == "GND" { b.net_rules[k].neck = .Some(2.0) }
+        }
+        let done = router.route_board(b, "")
+        // The pin stays open: a track that gets too warm is not an answer.
+        assert router.net_missing(done, "GND") > 0
+        for r in done.routes {
+            let mm = 0.0
+            for p in r.pieces { mm += board.piece_len(p) }
+            assert r.kind != "neck" || mm <= router.NECK_MM + 0.001
+        }
+    }
+}
