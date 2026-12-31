@@ -22,10 +22,27 @@ pub fn serve() -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys
 }
 
 fn read_loop(mut reader: std.io.StdinLineReader, mut session: Session) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let too_long: u64 = 0
     loop {
         let next = try {
             std.io.StdinLineReader.next_line_bytes(mut reader)?
         } catch {
+            std.io.TooLong => {
+                // The old reader stays stopped. A new one reads on: the rest
+                // of the long line gets parse errors, and the server stays.
+                reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_LINE_BYTES))
+                too_long += 1
+                if too_long > 100 {
+                    return 1
+                }
+                let said = error_reply("null", -32600, "the message is longer than 16 MB and was not read: send the design in smaller calls (parts first, then nets)")
+                try {
+                    std.sys.Stdio.write_out("${said}\n")?
+                } catch {
+                    _ => return 1,
+                }
+                continue
+            },
             _ => {
                 std.sys.Stdio.eprintln("veins-mcp: cannot read stdin")
                 return 1

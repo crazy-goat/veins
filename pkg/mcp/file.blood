@@ -375,6 +375,9 @@ pub struct BoardFile {
     parts_side: str = ""
     /// "no": the front silkscreen has no part names (a clock face).
     front_names: str = ""
+    /// A written width or height of 0 or below. The file opens; check and
+    /// place refuse it.
+    size_fault: str = ""
     /// "none": the person wants no mounting holes.
     mounting: str = ""
     /// Own printed texts of the silkscreen.
@@ -500,6 +503,16 @@ pub fn num_or(v: std.json.Value, key: str, dflt: f64) -> f64 {
     }
 }
 
+/// A width or a height that is written and is not above 0; "": none.
+fn size_fault(root: std.json.Value) -> str {
+    for key in ["width", "height"] {
+        if root.get_view(key) is .Some(v) && v.as_f64() is .Some(mm) && !(mm > 0.0) {
+            return "\"${key}\" is ${num(mm)}: ${SIZE_ABOVE_0}"
+        }
+    }
+    ""
+}
+
 /// The object of the field printed_name; an empty one for "no" or without it.
 fn printed_of(item: std.json.Value) -> std.json.Value {
     match item.get_view("printed_name") {
@@ -528,7 +541,7 @@ fn printed_fault(item: std.json.Value) -> str {
     }
     if kind == "a text" {
         let word = text_or(item, "printed_name", "")
-        return if word == "no" || word == "yes" || word.is_empty() { "" } else { "${form}; not '${word}'" }
+        return if word == "no" || word == "yes" { "" } else { "${form}; not '${word}'" }
     }
     if kind != "an object" {
         return "${form}; not ${kind}"
@@ -954,7 +967,7 @@ pub fn parse(text: str) -> BoardFile fails { FileError } {
     if parts_named > 4 * MAX_PARTS {
         fail FileError { message: "the board file is refused: it has about ${parts_named - 1} parts; the limit is ${MAX_PARTS}" }
     }
-    if bad_number(text) is .Some(word) {
+    if text.trim().starts_with("{") && bad_number(text) is .Some(word) {
         let text_value: str = if text.contains("\"value\": ${word}") || text.contains("\"value\":${word}") { "; a \"value\" is a text: write \"value\": \"${word}\"" } else { "" }
         fail FileError { message: "the board file: ${number_text(word)}${text_value}" }
     }
@@ -1070,6 +1083,7 @@ pub fn parse(text: str) -> BoardFile fails { FileError } {
         place_under: text_or(root, "place_under", ""),
         parts_side: text_or(root, "parts_side", ""),
         mounting: text_or(root, "mounting", ""),
+        size_fault: size_fault(root.clone()),
         front_names: match root.get_view("front_names") {
             .Some(v) => if v.as_bool() is .Some(false) { "no" } else { text_or(root, "front_names", "") },
             .None => "",

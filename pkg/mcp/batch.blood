@@ -107,6 +107,10 @@ fn batch(name: str, args: std.json.Value) -> Option<ToolOut> needs { std.tasks.T
     if path.is_empty() {
         return .Some(tool_error("missing argument: file (the path of the board file)"))
     }
+    if list.is_empty() {
+        let key: str = if name.starts_with("net_") { "nets" } else { "parts" }
+        return .Some(tool_error("nothing done: \"${key}\" must be a list with at least one entry, for example ${if name.starts_with("net_") { "[{\"name\": \"GND\", \"pins\": [\"J1.2\", \"R1.2\"]}]" } else { "[{\"ref\": \"R1\", \"type\": \"R-7.62\"}]" }}"))
+    }
     let before = found_now(path)
     let drop = ["parts", "refs", "nets", "chain", "from", "to", "name", "radius", "cx", "cy", "start_angle", "step_angle", "turn", "group"].to_vec()
     // "from" of part_add is the library element of each part.
@@ -216,7 +220,9 @@ pub fn board_design(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, st
     for t in list_of(args, "tests") {
         calls.push(("test_add", "test ${text_or(t, "id", "?")}", merged(t, head, Vec.new<str>())))
     }
-    if args.get_view("panel") is .Some(_) {
+    if args.get_view("panel") is .Some(v) && !std.json.encode(v.to_owned()).starts_with("[") {
+        failed.push("panel: it is a list")
+    } else if args.get_view("panel") is .Some(_) {
         match try load(path) {
             .Ok(got) => {
                 let board_file = got.clone()
@@ -231,7 +237,9 @@ pub fn board_design(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, st
             .Err(_) => failed.push("panel: the board cannot be read"),
         }
     }
-    if args.get_view("rules") is .Some(_) {
+    if args.get_view("rules") is .Some(v) && !std.json.encode(v.to_owned()).starts_with("[") {
+        failed.push("rules: it is a list")
+    } else if args.get_view("rules") is .Some(_) {
         match try load(path) {
             .Ok(got) => {
                 let board_file = got.clone()
@@ -264,6 +272,9 @@ pub fn board_design(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, st
                 good += 1
             }
         }
+    }
+    if calls.is_empty() && said.is_empty() && failed.is_empty() {
+        return tool_error("nothing done: the call has no \"parts\" and no \"nets\". Write them as lists at the top of the call (not inside another key): {\"file\": ..., \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\"}], \"nets\": [...]}. For the board settings use board_set.")
     }
     said.push("${good} of ${calls.len()} entries done")
     summary(path, std.text.join(said, ", "), failed, before)

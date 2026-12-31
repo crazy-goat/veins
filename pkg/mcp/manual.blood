@@ -1963,11 +1963,14 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         } catch {
             FileError { message } => return tool_error(message),
         }
+        let gone = Vec.new<str>()
         for name in refs {
             let known = false
             for i in 0..f.parts.len() {
                 if f.parts[i].ref == name {
                     known = true
+                    if why is .Some(t) && t.is_empty() && !f.parts[i].why.is_empty() { gone.push(f.parts[i].why.clone()) }
+                    if care is .Some(t) && t.is_empty() && !f.parts[i].take_care.is_empty() { gone.push(f.parts[i].take_care.clone()) }
                     if why is .Some(t) { f.parts[i].why = t.clone() }
                     if care is .Some(t) { f.parts[i].take_care = t.clone() }
                 }
@@ -1981,7 +1984,8 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         } catch {
             FileError { message } => return tool_error(message),
         }
-        return ToolOut { text: "{\"written\": true}", is_error: false, image: "" }
+        let removed_text: str = if gone.is_empty() { "" } else { ", \"removed_text\": ${std.json.encode(std.text.join(gone, "; "))}" }
+        return ToolOut { text: "{\"written\": true${removed_text}}", is_error: false, image: "" }
     }
     let ref: str = if refs.is_empty() { "" } else { refs[0].clone() }
     let title = arg_text(args, "title") ?? ""
@@ -2000,6 +2004,9 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         FileError { message } => return tool_error(message),
     }
     let removed = false
+    let gone_texts = Vec.new<str>()
+    if first is .Some(t) && t.is_empty() && !f.manual_first_power.is_empty() { gone_texts.push(f.manual_first_power.clone()) }
+    if program is .Some(t) && t.is_empty() && !f.manual_program.is_empty() { gone_texts.push(f.manual_program.clone()) }
     let left_out = Vec.new<str>()
     if also {
         for x in list_of(args, "also_buy") {
@@ -2056,6 +2063,8 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         }
         for i in 0..f.parts.len() {
             if f.parts[i].ref == ref {
+                if why is .Some(t) && t.is_empty() && !f.parts[i].why.is_empty() { gone_texts.push(f.parts[i].why.clone()) }
+                if care is .Some(t) && t.is_empty() && !f.parts[i].take_care.is_empty() { gone_texts.push(f.parts[i].take_care.clone()) }
                 if why is .Some(t) { f.parts[i].why = t.clone() }
                 if care is .Some(t) { f.parts[i].take_care = t.clone() }
             }
@@ -2077,6 +2086,8 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
                 if buy is .None { shop = m.buy.clone() }
                 if args.get_view("text") is .None { words = m.text.clone() }
                 if asked_own is .None { own = m.own_page }
+                if words.is_empty() && !m.text.is_empty() { gone_texts.push(m.text.clone()) }
+                if shop.is_empty() && !m.buy.is_empty() { gone_texts.push(m.buy.clone()) }
             }
         }
         removed = words.is_empty() && shop.is_empty() && !own
@@ -2096,6 +2107,8 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         for m in f.manual_pages {
             if m.title != title {
                 keep.push(m.clone())
+            } else if text.is_empty() && !m.text.is_empty() {
+                gone_texts.push(m.text.clone())
             }
         }
         removed = text.is_empty() && parts.is_empty()
@@ -2111,6 +2124,9 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     }
     let dropped = if left_out.is_empty() { "" } else { ", \"left_out\": ${std.json.encode("already in the buy list from the board, not repeated: ${std.text.join(left_out, "; ")}. If the person has one of these, write \"have\" on the part (part_set).")}" }
     let said = dropped.clone()
+    if !gone_texts.is_empty() {
+        said.push(", \"removed_text\": ${std.json.encode(std.text.join(gone_texts, "; "))}")
+    }
     if also {
         let now = Vec.new<str>()
         for x in f.manual_buy {
