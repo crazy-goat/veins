@@ -61,14 +61,10 @@ test "a plus in a small text is a cross, not a dot, and the text is not longer" 
     for word in ["+", "-"] {
         let wide = 0.0
         let high = 0.0
-        for poly in glyph(word.byte(0), false).split(",") {
-            let points = poly.split(" ")
-            let a = points[0].clone()
-            let b = points[points.len() - 1].clone()
-            // The grid is 4 wide for half the height of the text, and 6 high.
-            wide = std.f64.max(wide, (b.byte(0).to_f64() - a.byte(0).to_f64()) / 8.0)
-            high = std.f64.max(high, (b.byte(1).to_f64() - a.byte(1).to_f64()) / 6.0)
-            assert a.byte(0) >= '0' && b.byte(0) <= '4'
+        for l in glyph(word.byte(0)) {
+            wide = std.f64.max(wide, l.1.x - l.0.x)
+            high = std.f64.max(high, l.1.y - l.0.y)
+            assert l.0.x >= 0.0 && l.1.x <= 0.5
         }
         // The line is 0.16 mm wide, the text 1 mm high.
         assert wide >= 3.0 * 0.16
@@ -83,4 +79,34 @@ test "a word of the person that finds no place is named" {
     let said = std.text.join(silkscreen(f, to_board(f), 0.15, 1.0).1, "\n")
     assert said.contains("D2: the word 'A VERY LONG WORD THAT CANNOT FIT' is not on the board")
     assert !said.contains("the word 'POWER'")
+}
+
+test "each letter, digit and sign has its own form, small letters too, and stays in its cell" {
+    let seen = Vec.new<str>()
+    for c in std.bytes.of_str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz()+-./_,:") {
+        let lines = glyph(c)
+        assert !lines.is_empty()
+        let form = ""
+        for l in lines {
+            for p in [l.0, l.1] {
+                // The next letter starts at 0.75; a tail is as long as a sixth.
+                assert p.x >= 0.0 && p.x <= 0.5 && p.y >= 0.0 && p.y <= 14.0 / 12.0
+            }
+            form.push("${l.0.x} ${l.0.y} ${l.1.x} ${l.1.y},")
+        }
+        assert !seen.contains(form)
+        seen.push(form)
+    }
+    assert glyph(' ').is_empty()
+}
+
+test "a round letter turns in small steps, and its lines meet" {
+    let lines = glyph('O')
+    for i in 1..lines.len() {
+        let (a, b) = (lines[i - 1], lines[i])
+        assert a.1.x == b.0.x && a.1.y == b.0.y
+        let (ax, ay, bx, by) = (a.1.x - a.0.x, a.1.y - a.0.y, b.1.x - b.0.x, b.1.y - b.0.y)
+        // Less than 40 degrees between two lines: no edge.
+        assert (ax * bx + ay * by) / (std.f64.sqrt(ax * ax + ay * ay) * std.f64.sqrt(bx * bx + by * by)) > 0.766
+    }
 }

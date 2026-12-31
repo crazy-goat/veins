@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Each ready block has a short text for the person: what it does, what each light, button and knob means. The help gives it to the agent; the manual shows it in English and Polish.
 - The printed name of a part: `printed_name` sets its place beside the part, its turn and its side of the board, or switches it off. In the board JSON, in Lua and in `part_set`.
 - Window: "Finish and optimize" is a step of its own after "Tracks". It holds the four steps that make quick tracks better, and the yellow button with the same name runs them. The longer search is now "Optimize more".
+- Printed letters are smooth, and small letters exist: "red" is no longer printed as "RED". The window draws them with round ends, as the factory does, so the corners have no gaps.
 
 ### Fixed
 
