@@ -222,18 +222,46 @@ fn add_stroke(mut out: Vec<Prim>, pts: Vec<geom.Pt>, width_mm: f64, min_px: f64,
     }
 }
 
+/// Tracks from this width on get round ends, mm. On a thinner one the eye sees
+/// no difference.
+const ROUND_ENDS: f64 = 0.5
+/// Corners of the half circle at the end of a track.
+const END_STEPS: u64 = 8
+
 /// A track: each segment reaches a little over its ends, so that two short
-/// pieces leave no seam between them.
+/// pieces leave no seam between them. The ends are round, as the copper is.
 fn add_track(mut out: Vec<Prim>, pts: Vec<geom.Pt>, width_mm: f64, rgb: u32) {
-    for i in 1..pts.len() {
+    let round = width_mm >= ROUND_ENDS && (rgb & SEE_THROUGH) == 0
+    let n = pts.len()
+    for i in 1..n {
         let a = pts[i - 1]
         let b = pts[i]
         let len = geom.dist(a, b)
-        let over = if len > 0.0 { std.f64.min(width_mm * 0.2, 0.25) / len } else { 0.0 }
-        let dx = (b.x - a.x) * over
-        let dy = (b.y - a.y) * over
-        add_line(mut out, geom.Pt { x: a.x - dx, y: a.y - dy }, geom.Pt { x: b.x + dx, y: b.y + dy }, width_mm, 1.0, rgb)
+        if len <= 0.0 {
+            add_line(mut out, a, b, width_mm, 1.0, rgb)
+            continue
+        }
+        let ux = (b.x - a.x) / len
+        let uy = (b.y - a.y) / len
+        let over = std.f64.min(width_mm * 0.2, 0.25)
+        // Only a hair over a round end: the corners stay in the half circle.
+        let before = if round && i == 1 { 0.03 } else { over }
+        let after = if round && i == n - 1 { 0.03 } else { over }
+        add_line(mut out, geom.Pt { x: a.x - ux * before, y: a.y - uy * before }, geom.Pt { x: b.x + ux * after, y: b.y + uy * after }, width_mm, 1.0, rgb)
+        if round && i == 1 { add_fill(mut out, half_circle(a, -ux, -uy, width_mm / 2.0), rgb) }
+        if round && i == n - 1 { add_fill(mut out, half_circle(b, ux, uy, width_mm / 2.0), rgb) }
     }
+}
+
+/// The half circle round `at` on the side of the direction (ux, uy).
+priv fn half_circle(at: geom.Pt, ux: f64, uy: f64, r: f64) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for k in 0..END_STEPS + 1 {
+        let a = geom.rad(180.0 * k.to_f64() / END_STEPS.to_f64() - 90.0)
+        let (c, s) = (std.f64.cos(a) * r, std.f64.sin(a) * r)
+        out.push(geom.Pt { x: at.x + ux * c - uy * s, y: at.y + uy * c + ux * s })
+    }
+    out
 }
 
 /// Points of a circle in mm.
@@ -343,7 +371,7 @@ pub fn build(b: board.Board) -> Vec<Prim> {
                 for k in 0..n {
                     let t0 = k.to_f64() / n.to_f64()
                     let t1 = t0 + 0.5 / n.to_f64()
-                    add_track(mut out, [geom.Pt { x: a.x + (z.x - a.x) * t0, y: a.y + (z.y - a.y) * t0 }, geom.Pt { x: a.x + (z.x - a.x) * t1, y: a.y + (z.y - a.y) * t1 }].to_vec(), r.width / 3.0, 0xffffff)
+                    add_line(mut out, geom.Pt { x: a.x + (z.x - a.x) * t0, y: a.y + (z.y - a.y) * t0 }, geom.Pt { x: a.x + (z.x - a.x) * t1, y: a.y + (z.y - a.y) * t1 }, r.width / 3.0, 1.0, 0xffffff)
                 }
             }
         }
