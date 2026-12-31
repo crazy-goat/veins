@@ -44,14 +44,22 @@ fn cannot(pair: str, why: str) -> str {
     probe_answer("not_calculated", "${pair}  NOT CALCULATED: ${why}", "")
 }
 
-/// The answer as JSON. Its field "text" is the answer in words.
-fn probe_said(f: BoardFile, path: str, from: str, to: str, amps: f64) -> str needs { std.sys.Fs } {
-    let pair = "${from} -> ${to}"
+/// The board with its present tracks, or why there are none to measure.
+fn copper_now(f: BoardFile, path: str) -> Result<board.Board, str> needs { std.sys.Fs } {
     let base = run_base(path)
-    if run_active(base) { return cannot(pair, "a run draws the tracks now. Wait for its end: route_status") }
-    let .Some(r) = read_routed("${base}.routed.json") else { return cannot(pair, "there are no tracks yet. First: board_route") }
-    if r.1 != input_hash(f) { return cannot(pair, "the tracks are old, the board changed after them. First: board_route") }
-    let b = with_copper(f, r.0)
+    if run_active(base) { return .Err("a run draws the tracks now. Wait for its end: route_status") }
+    let .Some(r) = read_routed("${base}.routed.json") else { return .Err("there are no tracks yet. First: board_route") }
+    if r.1 != input_hash(f) { return .Err("the tracks are old, the board changed after them. First: board_route") }
+    .Ok(with_copper(f, r.0))
+}
+
+/// The answer as JSON. Its field "text" is the answer in words.
+fn probe_said(f: BoardFile, copper: Result<board.Board, str>, from: str, to: str, amps: f64) -> str {
+    let pair = "${from} -> ${to}"
+    let b = match copper {
+        .Ok(x) => x.clone(),
+        .Err(why) => return cannot(pair, why),
+    }
     let a = match probe_end(f, b, from) {
         .Ok(x) => x,
         .Err(why) => return cannot(pair, why),
@@ -122,6 +130,6 @@ pub fn board_probe(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
     } catch {
         FileError { message } => return tool_error(message),
     }
-    let said = probe_said(f, path, from, to, amps)
+    let said = probe_said(f, copper_now(f, path), from, to, amps)
     ToolOut { text: if text_or(args, "format", "") == "json" { said } else { text_or(json_value(said), "text", "") }, is_error: false, image: "" }
 }

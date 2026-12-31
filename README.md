@@ -246,6 +246,7 @@ veins note led.board.json '{"first_power": "Connect 5 V to J1. The red light goe
 |---|---|
 | `veins new <name>` | Makes a project; with `name.board.json`, an empty board file |
 | `veins projects` | Lists, renames or forgets projects |
+| `veins test <board>` | Runs the tests that the board file has: passed, failed or not checked |
 | `veins probe <board> <pin> <pin> [--amps 2]` | The copper between two pins: connected or not, resistance, lost voltage |
 | `veins check <board>` | Errors, warnings, hints and the next step |
 | `veins review <board>` | The circuit in words, with questions to answer |

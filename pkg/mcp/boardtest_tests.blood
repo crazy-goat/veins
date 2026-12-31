@@ -1,0 +1,78 @@
+namespace mcp
+
+fn told(path: str, name: str, more: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    lock_call(name, "\"file\":${std.json.encode(path)}${more}")
+}
+
+test "tests of a board: passed, failed, not checked, and a broken board fails" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("board-tests"), "")
+        assert told(path, "board_test", "").contains("there are no tests")
+        assert told(path, "test_add", ",\"tests\":[{\"id\":\"joined\",\"kind\":\"connected\",\"a\":\"R1.1\",\"b\":\"R3.1\"},{\"id\":\"no-short\",\"kind\":\"open\",\"a\":\"net A\",\"b\":\"net GND\"},{\"id\":\"drop\",\"kind\":\"drop\",\"a\":\"R1.2\",\"b\":\"R2.1\",\"amps\":2,\"max_mv\":50}]").contains("The board has 3 tests")
+        assert told(path, "board_test", "").contains("0 passed, 0 failed, 3 not checked")
+        assert run_kind(path, "fast") == "done"
+        assert told(path, "board_test", "").contains("3 passed, 0 failed, 0 not checked")
+        // The tests do not make the tracks old. By hand 21.35 mOhm: 42.7 mV at 2 A.
+        let _ = told(path, "test_add", ",\"id\":\"drop\",\"kind\":\"drop\",\"a\":\"R1.2\",\"b\":\"R2.1\",\"amps\":2,\"max_mv\":40,\"if_wrong\":\"wider track\"")
+        let said = told(path, "board_test", "")
+        assert said.contains("expected at most 40 mV at 2 A, calculated 42.7 mV") && said.contains("if wrong: wider track") && said.contains("2 passed, 1 failed")
+        // A track is gone, and two nets touch.
+        let base = run_base(path)
+        let .Some(r) = read_routed("${base}.routed.json") else { assert false; return }
+        let cut = r.0.clone()
+        let kept = Vec.new<board.Route>()
+        for t in cut.routes {
+            if t.net != "C" { kept.push(t.clone()) }
+        }
+        let bridge = board.Route { net: "GND", width: 0.5, layer: "top", pieces: [board.Piece { kind: "line", x0: 12.62, y0: 20.0, x1: 12.62, y1: 8.0 }].to_vec() }
+        kept.push(bridge)
+        cut.routes = kept
+        assert write_whole("${base}.routed.json", routed_text(cut, r.1))
+        let broken = told(path, "board_test", ",\"format\":\"json\"")
+        assert broken.contains("OPEN: no copper path") && broken.contains("SHORT: copper of the nets A and GND touches") && broken.contains("0 passed, 3 failed")
+        // A renamed part: not checked, never passed.
+        let _ = told(path, "part_remove", ",\"ref\":\"R4\"")
+        assert told(path, "test_add", ",\"id\":\"gone\",\"kind\":\"connected\",\"a\":\"R3.2\",\"b\":\"R4.1\"").contains("test gone added")
+        assert told(path, "board_test", "").contains("0 passed, 0 failed, 4 not checked")
+    }
+    }
+}
+
+test "a test that is changed or removed is named in the history, also by hand" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("test-history"), "")
+        let _ = told(path, "test_add", ",\"id\":\"drop\",\"kind\":\"drop\",\"a\":\"R1.2\",\"b\":\"R2.1\",\"amps\":2,\"max_mv\":100")
+        assert told(path, "test_add", ",\"id\":\"drop\",\"kind\":\"drop\",\"a\":\"R1.2\",\"b\":\"R2.1\",\"amps\":2,\"max_mv\":500").contains("test drop: max_mv 100 -> 500")
+        assert told(path, "board_history", "").contains("test drop: max_mv 100 -> 500")
+        assert told(path, "test_remove", ",\"id\":\"drop\"").contains("give file, id and reason")
+        assert told(path, "test_remove", ",\"id\":\"drop\",\"reason\":\"no load here\"").contains("no load here")
+        assert told(path, "board_history", "").contains("test drop removed: no load here")
+        assert told(path, "test_remove", ",\"id\":\"drop\",\"reason\":\"x\"").contains("there is no test drop")
+        // By hand, together with a moved part.
+        let _ = told(path, "test_add", ",\"id\":\"keep\",\"kind\":\"open\",\"a\":\"net A\",\"b\":\"net GND\"")
+        let f = load(path)?
+        f.tests = Vec.new<str>()
+        save(path, f)?
+        let _ = history_record(path, "person", "")
+        assert told(path, "board_history", "").contains("test keep removed")
+    }
+    }
+}
+
+test "tests stay in the file, with keys of a later version, and are not a part of the tracks" {
+    let text = "{\"name\":\"t\",\"width\":40,\"height\":30,\"parts\":[],\"nets\":[],\"tests\":[{\"id\":\"v\",\"kind\":\"voltage\",\"at\":\"U1.7\",\"input\":{\"J2.1\":5},\"volts\":4.3}]}"
+    let f = parse(text)?
+    let again = parse(format(f))?
+    assert again.tests.len() == 1 && again.tests == f.tests && again.tests[0].contains("\"J2.1\":5")
+    let none = f.clone()
+    none.tests = Vec.new<str>()
+    assert input_hash(f) == input_hash(none)
+    let line = test_result(f, .Err("no tracks"), json_value(f.tests[0]))
+    assert line.0 == "not_checked" && line.1.contains("needs a simulation")
+    for (bad, says) in [("{\"kind\":\"open\"}", "needs an id"), ("{\"id\":\"x\",\"kind\":\"magic\",\"a\":\"A\",\"b\":\"B\"}", "not 'magic'"), ("{\"id\":\"x\",\"kind\":\"open\",\"a\":\"R1.1\"}", "two points"), ("{\"id\":\"x\",\"kind\":\"drop\",\"a\":\"A\",\"b\":\"B\",\"max_mv\":5}", "drop needs amps"), ("{\"id\":\"x\",\"kind\":\"open\",\"a\":\"A\",\"b\":\"B\",\"maxmv\":5}", "unknown option 'maxmv'")] {
+        assert put_test(mut none, json_value(bad)).contains(says)
+    }
+    assert none.tests.is_empty()
+}
