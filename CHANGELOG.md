@@ -15,9 +15,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Window for Linux (x86_64) in the Linux archive: tried under a virtual display only.
 - `veins probe` and the MCP tool `board_probe`: two probes on the copper of the board. They tell connected, open or short, the resistance of tracks and vias, and the lost voltage at a given current.
 - Tests of a board: the field `tests`, `veins test`, `veins check` and the MCP tools `board_test`, `test_add` and `test_remove`. The history names each changed or removed test.
+- Lua scripts: `also_buy{...}` adds things to the shopping list that are not on the board, as in the board JSON.
 
 ### Fixed
 
+- `veins update` adds the window when it is missing, also when the programs are the newest already.
+- A board with the whole GND net locked can be routed again: a locked track whose copper joins another one no longer counts as "ends on nothing".
 - The router lays no new track across a track that the person locked: a net that cannot get past it stays open and is named.
 - `bin/install.sh` builds the window on Linux too, when what it needs is there; the README tells how.
 - Linux: links, the manual, the folder of a project and the file dialogs open with `xdg-open` and `zenity` (or `kdialog`).
