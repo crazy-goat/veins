@@ -162,19 +162,13 @@ pub fn sweep_dead(base: str) needs { std.sys.Fs } {
 }
 
 /// The candidates of a stopped Optimize: their workers run on without it.
+/// Only those of the note of the run.
 fn stop_trials(base: str) needs { std.sys.Fs, std.sys.Process } {
-    let dir = base.split("/")
-    if dir.len() < 2 { return }
-    let at: str = base[0..base.len() - dir[dir.len() - 1].len() - 1].clone()
-    let head = "${dir[dir.len() - 1]}-try"
-    let entries = try {
-        std.sys.Fs.list(at)?
-    } catch {
-        std.sys.IoError { .. } => return,
-    }
-    for e in entries {
-        if !e.name.starts_with(head) || !e.name.ends_with(".route-status.json") { continue }
-        let trial: str = "$at/${e.name[0..e.name.len() - ".route-status.json".len()]}"
+    let text = read_maybe("${base}.route.trials") ?? ""
+    for line in text.split("\n") {
+        let k = std.num.parse_u64(line.clone()) ?? NO_NUMBER
+        if k == NO_NUMBER { continue }
+        let trial = "${base}-try$k"
         if run_active(trial) && read_status(trial) is .Some(s) { stop_trial(s.pid) }
         remove_trial(trial)
     }
@@ -205,11 +199,27 @@ fn sweep_run(base: str, pid: u64) needs { std.sys.Fs } {
     }
 }
 
+/// The first `count` numbers for which no file of a candidate is there: a run
+/// never writes over or deletes a file that it did not make.
+fn free_trials(base: str, count: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let out = Vec.new<u64>()
+    let n: u64 = 0
+    while out.len() < count {
+        let taken = false
+        for end in TRIAL_ENDS {
+            if file_there("${base}-try${n}${end}") { taken = true }
+        }
+        if !taken { out.push(n) }
+        n += 1
+    }
+    out
+}
+
 /// The note of the candidates of a run, written before their files.
-fn note_trials(base: str, count: u64) needs { std.sys.Fs, std.sys.Process } {
+fn note_trials(base: str, numbers: Vec<u64>) needs { std.sys.Fs, std.sys.Process } {
     let lines = Vec.new<str>()
-    for k in 0..count {
-        lines.push("$k")
+    for n in numbers {
+        lines.push("$n")
     }
     let _ = write_whole("${base}.route.trials", std.text.join(lines, "\n"))
 }
@@ -224,7 +234,8 @@ fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> 
         std.sys.IoError { .. } => return out,
     }
     let base = run_base(path)
-    note_trials(base, files.len())
+    let numbers = free_trials(base, files.len())
+    note_trials(base, numbers.clone())
     let began = now_ms()
     let started: u64 = 0
     let done = Vec.filled<bool>(files.len(), false)
@@ -242,8 +253,7 @@ fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> 
     let next_show: u64 = 0
     while finished < files.len() && now_ms() < until_ms && !gone(path) {
         while started < files.len() && running < width {
-            let trial = "${base}-try${started}"
-            remove_trial(trial)
+            let trial = "${base}-try${numbers[started]}"
             let ok = try {
                 save("${trial}.board.json", files[started])?
                 true
@@ -274,7 +284,7 @@ fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> 
         std.sys.Clock.sleep(std.time.millis(200))
         for k in 0..started {
             if done[k] { continue }
-            let trial = "${base}-try${k}"
+            let trial = "${base}-try${numbers[k]}"
             let .Some(s) = read_status(trial) else { continue }
             if s.state == "running" {
                 // A candidate far behind after its first stage is stopped.
@@ -308,7 +318,7 @@ fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> 
         if !done[k] { stop_trial(pids[k]) }
     }
     for k in 0..started {
-        remove_trial("${base}-try$k")
+        remove_trial("${base}-try${numbers[k]}")
     }
     sweep_run(base, 0)
     let _ = remove_file("${base}.route.trials")

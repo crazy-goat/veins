@@ -18,6 +18,7 @@ One task: veins help repair (check errors), own-part (no library has it), change
 <board> is a file (name.board.json) or the ID or name of a project: veins check p-7k2m.
 The answer starts with "name (id)" and says the path of the file. To write a whole
 design to a project: write the JSON into that path, then veins check <id>.
+The folder parts/ beside the board holds copies of the library parts that the board uses; it may stay.
   parts find "need" ... [--all] [--json]   the best parts for all needs, with pins
   parts pins NAME ...   the pins of parts by name, many in one call
   check <board> [--json] [--no-hints] [--stage S] [--factory rules.json]   errors, warnings, hints
@@ -1550,20 +1551,6 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
     misuse("unknown command '${name}'; did you mean '${nearest(name)}'? See veins help.")
 }
 
-/// The commands that only read a board get the library parts for their time
-/// only: nothing new stays beside the board.
-fn borrowed_parts(args: Vec<str>) -> Vec<mcp.Borrowed> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let out = Vec.new<mcp.Borrowed>()
-    let reads = ["check", "review", "show", "test", "probe", "history"].to_vec().contains(args[0]) || args[0] == "parts" && args.len() > 1 && args[1] == "buy"
-    if !reads || args.contains("--back") { return out }
-    for i in 1..args.len() {
-        if args[i].starts_with("-") { continue }
-        let path = mcp.resolve_board(args[i])
-        if path.ends_with(".json") && mcp.file_there(path) { out.push(mcp.borrow_elements(path)) }
-    }
-    out
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
@@ -1574,12 +1561,7 @@ pub fn main() -> u8 {
                 say(HELP)
                 2
             } else {
-                let borrowed = borrowed_parts(args)
-                let code = command(args[0], args.slice(1, args.len()))
-                for b in borrowed {
-                    mcp.return_elements(b.clone())
-                }
-                code
+                command(args[0], args.slice(1, args.len()))
             }
         }
     }
