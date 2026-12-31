@@ -18,6 +18,24 @@ struct Keep {
     y1: f64
 }
 
+/// Arm lengths of the "+" and "-" of a plug, mm, the wanted one first.
+const SIGN_SIZES: [f64; 4] = [2.0, 1.6, 1.2, 0.8]
+
+/// A "+" or "-" of a plug that waits for all other print: it then gets the
+/// largest size that is free near its own pin.
+struct Sign {
+    mark: str
+    /// Where the sign of the size of the words stands, and that size.
+    x: f64
+    y: f64
+    h: f64
+    upright: bool
+    /// Its box in `texts` when the word is the sign alone, else none.
+    own: Option<u64>
+    pad: geom.Pt
+    others: Vec<geom.Pt>
+}
+
 /// The strokes of a character on a grid 4 wide and 6 high, y down: polylines
 /// of "xy" points, separated by spaces.
 fn glyph(c: u8, small: bool) -> str {
@@ -75,6 +93,7 @@ struct Silk {
     worded: Vec<str> = []
     radii: (f64, f64)
     body: str = ""
+    signs: Vec<Sign> = []
 }
 
 fn nm(v: f64) -> i64 {
@@ -368,7 +387,7 @@ fn pin_text(f: BoardFile, t: PartType, p: Part, pin: str) -> str {
     if text.is_empty() {
         for info in pins_of(p) {
             if info.number == pin {
-                text = info.name.clone()
+                text = plain_pin(info.name)
             }
         }
     }
@@ -384,12 +403,116 @@ fn says_ground(text: str) -> bool {
 /// A word that says the ground is marked in the drawing: the screens show it
 /// as they show the ground symbol, without the other names.
 fn write_word(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, upright: bool, ground: bool) {
-    if ground {
-        s.body.push("G04 ground word*\n")
-    }
+    // The comments tell the pictures which strokes are words of a plug.
+    let what: str = if ground { "ground" } else { "plug" }
+    s.body.push("G04 ${what} word*\n")
     write_text(mut s, text, cx, cy, h, upright)
-    if ground {
-        s.body.push("G04 end of ground word*\n")
+    s.body.push("G04 end of ${what} word*\n")
+}
+
+/// A word of a plug beside the pin `pad` of the part, its box just pushed to
+/// `texts`. A "+" or "-" in front of it is left to `big_signs`.
+fn plug_text(mut s: Silk, p: Part, t: PartType, pin: str, text: str, cx: f64, cy: f64, h: f64, upright: bool, ground: bool, box: u64) {
+    let alone = text == "+" || text == "-"
+    if !alone && !text.starts_with("+ ") && !text.starts_with("- ") {
+        write_word(mut s, text, cx, cy, h, upright, ground)
+        return
+    }
+    let mark: str = if text.byte(0) == '+' { "+" } else { "-" }
+    // The sign is the first character: its middle is h/4 from the start.
+    let start = text.len().to_f64() * h * 0.375 - h * 0.125 - h / 4.0
+    let x = if upright { cx } else { cx - start }
+    let y = if upright { cy + start } else { cy }
+    let pad = geom.Pt { x: 0.0, y: 0.0 }
+    let others = Vec.new<geom.Pt>()
+    for q in t.pads {
+        if q.pin == pin {
+            pad = place(p, q.x, q.y)
+        } else {
+            others.push(place(p, q.x, q.y))
+        }
+    }
+    let own: Option<u64> = if alone { .Some(box) } else { .None }
+    s.signs.push(Sign { mark: mark, x: x, y: y, h: h, upright: upright, own: own, pad: pad, others: others })
+    if !alone {
+        // A space has no strokes: the word keeps its place.
+        write_word(mut s, " ${std.text.join(text.split(" ")[1..].to_vec(), " ")}", cx, cy, h, upright, ground)
+    }
+}
+
+/// The place for a sign with arms of `a` mm: free of all print, outside all
+/// parts, nearer to its pin than to another one of the plug, and as near as
+/// it can be to the place beside the pin.
+fn sign_place(s: Silk, g: Sign, a: f64) -> Option<(f64, f64)> {
+    let half = a / 2.0 + s.line / 2.0
+    let best: Option<(f64, f64)> = .None
+    let least = 1000.0
+    for i in 0..25u64 {
+        for j in 0..25u64 {
+            let x = g.x + i.to_f64() * 0.25 - 3.0
+            let y = g.y + j.to_f64() * 0.25 - 3.0
+            let far = std.f64.hypot(x - g.x, y - g.y)
+            if far >= least {
+                continue
+            }
+            let box = Keep { x0: x - half, y0: y - half, x1: x + half, y1: y + half }
+            let free = true
+            for o in g.others {
+                free = free && geom.dist(geom.Pt { x: x, y: y }, g.pad) < geom.dist(geom.Pt { x: x, y: y }, o)
+            }
+            for b in s.bodies {
+                free = free && !meets(box, b.1)
+            }
+            for k in s.keep {
+                free = free && !meets(box, k)
+            }
+            for k in 0..s.texts.len() {
+                if g.own is .Some(own) && own == k {
+                    continue
+                }
+                free = free && !meets(box, s.texts[k])
+            }
+            // The edge of the board, also a narrow notch.
+            for u in [-half, 0.0, half] {
+                for v in [-half, 0.0, half] {
+                    free = free && board.inside_outline(s.width, s.height, s.radii, s.edges.view_of(), x + u, y + v, EDGE_PRINT)
+                }
+            }
+            if free {
+                best = .Some((x, y))
+                least = far
+            }
+        }
+    }
+    best
+}
+
+/// The signs of the plugs, as large as there is room; else of the size of the
+/// words, where they stood.
+fn big_signs(mut s: Silk) {
+    for i in 0..s.signs.len() {
+        let done = false
+        for a in SIGN_SIZES {
+            if done {
+                break
+            }
+            if sign_place(s, s.signs[i], a) is .Some(at) {
+                let half = a / 2.0
+                s.body.push("G04 plug word*\n")
+                stroke(mut s, at.0 - half, at.1, at.0 + half, at.1)
+                if s.signs[i].mark == "+" {
+                    stroke(mut s, at.0, at.1 - half, at.0, at.1 + half)
+                }
+                s.body.push("G04 end of plug word*\n")
+                let e = half + s.line / 2.0
+                s.texts.push(Keep { x0: at.0 - e, y0: at.1 - e, x1: at.0 + e, y1: at.1 + e })
+                done = true
+            }
+        }
+        if !done {
+            let g = s.signs[i].mark.clone()
+            write_word(mut s, g, s.signs[i].x, s.signs[i].y, s.signs[i].h, s.signs[i].upright, false)
+        }
     }
 }
 
@@ -424,6 +547,7 @@ fn words_in_a_row(mut s: Silk, f: BoardFile, p: Part, t: PartType, body: Keep, s
                 let boxes = Vec.new<Keep>()
                 let grounds = Vec.new<str>()
                 let marked = Vec.new<bool>()
+                let beside = Vec.new<str>()
                 let wanted: u64 = 0
                 for pad in t.pads {
                     let text = pin_text(f, t, p, pad.pin)
@@ -465,9 +589,11 @@ fn words_in_a_row(mut s: Silk, f: BoardFile, p: Part, t: PartType, body: Keep, s
                         grounds.push("${p.ref}.${pad.pin}")
                     }
                     spots.push((text.clone(), x, y))
+                    beside.push(pad.pin.clone())
                     boxes.push(a)
                 }
                 if spots.len() == wanted && wanted > 0 && wanted >= count_texts(f, t, p) {
+                    let at_texts = s.texts.len()
                     for a in boxes {
                         s.texts.push(a)
                         s.names.push((p.ref.clone(), a))
@@ -485,7 +611,7 @@ fn words_in_a_row(mut s: Silk, f: BoardFile, p: Part, t: PartType, body: Keep, s
                             ground_symbol(mut s, w.1 - d.0 * half, w.2 - d.1 * half, d)
                             s.body.push("G04 end of ground marks*\n")
                         } else {
-                            write_word(mut s, w.0.clone(), w.1, w.2, h, flat, marked[i])
+                            plug_text(mut s, p, t, beside[i], w.0.clone(), w.1, w.2, h, flat, marked[i], at_texts + i)
                         }
                     }
                     return true
@@ -541,7 +667,7 @@ fn pin_labels(mut s: Silk, f: BoardFile, p: Part, body: Keep, sizes: Vec<f64>, m
         if text.is_empty() {
             for info in pins_of(p) {
                 if info.number == pad.pin {
-                    text = info.name.clone()
+                    text = plain_pin(info.name)
                 }
             }
         }
@@ -582,7 +708,7 @@ fn pin_labels(mut s: Silk, f: BoardFile, p: Part, body: Keep, sizes: Vec<f64>, m
                     if ground {
                         s.worded.push(pin.clone())
                     }
-                    write_word(mut s, text, c.0, c.1, h, turn, ground)
+                    plug_text(mut s, p, t, pad.pin, text.clone(), c.0, c.1, h, turn, ground, s.texts.len() - 1)
                     done = true
                 }
             }
@@ -1144,6 +1270,7 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
         }
         ground_marks(mut s, f, flat, printed, mut none)
     }
+    big_signs(mut s)
     // The last look: a name in the outline of another part is a wrong print.
     for n in s.names {
         for b in s.bodies {

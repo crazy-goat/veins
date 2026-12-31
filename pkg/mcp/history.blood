@@ -25,6 +25,8 @@ pub struct HistoryEntry {
     tracks: str
     /// The change that keeps the copy of these tracks (0: none).
     tracks_in: u64 = 0
+    /// Hash of the straight tracks (empty: none, or a history of before).
+    straight: str = ""
 }
 
 @derive(std.Json)
@@ -142,12 +144,13 @@ pub fn history_record(board_path: str, who: str, text: str) -> bool needs { std.
         return false
     }
     let tracks = read_maybe("${run_base(board_path)}.routed.json") ?? ""
+    let straight = read_maybe("${run_base(board_path)}.straight.routed.json") ?? ""
     let dir = history_dir(board_path)
     for _try in 0..300 {
         try {
             match std.sys.Fs.try_lock_path("${run_base(board_path)}.history")? {
                 .Some(lock) => {
-                    let done = record_locked(board_path, dir, board_text, tracks, who, text)
+                    let done = record_locked(board_path, dir, board_text, tracks, straight, who, text)
                     std.sys.Fs.Lock.release(move lock)
                     return done
                 }
@@ -160,10 +163,11 @@ pub fn history_record(board_path: str, who: str, text: str) -> bool needs { std.
     false
 }
 
-fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, who: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, straight: str, who: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let all = read_history(board_path)
     let board_hash = text_hash(board_text)
     let tracks_hash = if tracks.is_empty() { "" } else { text_hash(tracks) }
+    let straight_hash = if straight.is_empty() { "" } else { text_hash(straight) }
     let n = all.len()
     let id: u64 = 1
     let tracks_in: u64 = 0
@@ -176,7 +180,7 @@ fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, who: s
             return false
         }
         id = last.id + 1
-        if last.tracks == tracks_hash {
+        if last.tracks == tracks_hash && last.straight == straight_hash {
             new_tracks = false
             tracks_in = last.tracks_in
         }
@@ -205,10 +209,13 @@ fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, who: s
         if !write_whole("${dir}/${id}.routed.json", tracks) {
             return false
         }
+        if !straight.is_empty() && !write_whole("${dir}/${id}.straight.json", straight) {
+            return false
+        }
         tracks_in = id
     }
     let now = std.time.wall_ns() / 1000000000
-    all.push(HistoryEntry { id: id, time: if now < 0 { 0u64 } else { now.to_u64() }, who: who.clone(), text: said, parts: refs, board: board_hash, tracks: tracks_hash, tracks_in: tracks_in })
+    all.push(HistoryEntry { id: id, time: if now < 0 { 0u64 } else { now.to_u64() }, who: who.clone(), text: said, parts: refs, board: board_hash, tracks: tracks_hash, tracks_in: tracks_in, straight: straight_hash })
     // Drop the oldest changes, then the old copies of the tracks.
     let kept = Vec.new<HistoryEntry>()
     for i in 0..all.len() {
@@ -227,6 +234,7 @@ fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, who: s
             seen += 1
             if seen > HISTORY_TRACKS {
                 let _ = remove_file("${dir}/${t}.routed.json")
+                let _ = remove_file("${dir}/${t}.straight.json")
             }
         }
     }
@@ -238,6 +246,7 @@ fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, who: s
         }
         if !used {
             let _ = remove_file("${dir}/${e.id}.routed.json")
+            let _ = remove_file("${dir}/${e.id}.straight.json")
         }
     }
     write_whole("${dir}/index.json", std.json.encode(KeptChanges { entries: kept }))
@@ -262,11 +271,25 @@ pub fn history_back(board_path: str, id: u64, who: str) -> str needs { std.sys.F
         if !write_whole(board_path, board_text) {
             return "cannot write ${board_path}"
         }
+        let straight = "${run_base(board_path)}.straight.routed.json"
         if tracks is .Some(t) {
             let _ = write_whole("${run_base(board_path)}.routed.json", t)
+            if read_maybe("${dir}/${e.tracks_in}.straight.json") is .Some(s) {
+                let _ = write_whole(straight, s)
+            } else {
+                // A history of before has no straight copy. Tracks that do not
+                // fit the board give way to these, so that the next run works.
+                // load, not parse: the parts of the project folder count.
+                let hash = input_hash(load(board_path) catch { _ => new_file("", 0.0, 0.0) })
+                let fits = read_routed(straight) is .Some(r) && r.1 == hash
+                if !fits && read_routed("${run_base(board_path)}.routed.json") is .Some(r) && r.1 == hash {
+                    let _ = write_whole(straight, t)
+                }
+            }
         }
         if e.tracks.is_empty() {
             let _ = remove_file("${run_base(board_path)}.routed.json")
+            let _ = remove_file(straight)
         }
         let _ = history_record(board_path, who, "Went back to change ${id}: ${e.text}")
         return ""
