@@ -8,6 +8,20 @@ Veins makes printed circuit boards with two copper layers. An LLM writes the boa
 
 ![The window with the first board](docs/img/window.png)
 
+## Download
+
+Linux (x86_64): every change of `main` that passes the tests makes a `dev` build, see [Releases](https://github.com/crazy-goat/veins/releases). A dev build can have faults. Take `veins_linux_amd64.tar.gz`, then:
+
+```sh
+tar xzf veins_linux_amd64.tar.gz
+mkdir -p ~/.local/bin && cp veins_linux_amd64/bin/* ~/.local/bin/
+~/.local/bin/veins version
+```
+
+Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, so that `veins` works.
+
+Mac: there is no download; build it from the source (below).
+
 ## Install
 
 You need:

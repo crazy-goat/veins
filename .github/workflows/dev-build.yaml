@@ -1,0 +1,68 @@
+name: Dev build
+
+# After a green Tests run of a push to main: a prerelease vX.Y.Z-dev.N.
+
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  number:
+    name: Number
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - id: version
+        env:
+          NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          next=$(sed -n 's/^pub const NEXT_VERSION: str = "\(.*\)"$/\1/p' pkg/mcp/version.blood)
+          [ -n "$next" ]
+          echo "version=$next-dev.$NUMBER" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Build Linux
+    needs: number
+    uses: ./.github/workflows/build.yaml
+    with:
+      target: linux_amd64
+      runner: ubuntu-24.04
+      version: ${{ needs.number.outputs.version }}
+      ref: ${{ github.event.workflow_run.head_sha }}
+
+  publish:
+    name: Publish prerelease
+    needs: [number, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: dev-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: veins_linux_*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.number.outputs.version }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION" tools/dev-release.sh

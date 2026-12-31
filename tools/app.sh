@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
 app=out/Veins.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources" "$app/rules" out/veins.iconset
-blood build --release desktop.main -o "$app/MacOS/veins-desktop"
-blood build --release veins.main -o "$app/MacOS/veins"
+tools/build.sh desktop.main "$app/MacOS/veins-desktop"
+tools/build.sh veins.main "$app/MacOS/veins"
 cp rules/*.json "$app/rules/"
 for s in 16 32 128 256 512; do
     d=$((s * 2))
@@ -31,4 +31,6 @@ cat > "$app/Info.plist" <<'P'
 <key>NSDocumentsFolderUsageDescription</key><string>Veins keeps your projects in Documents/Veins.</string>
 </dict></plist>
 P
+# Ad-hoc: no Apple identity, but the bundle is whole and signed.
+codesign --force --deep --sign - out/Veins.app
 echo "made out/Veins.app"

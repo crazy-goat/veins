@@ -54,6 +54,23 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" pkg fetch
+      - name: Version of the part libraries
+        id: libraries
+        run: |
+          set -euo pipefail
+          echo "version=$(sed -n 's/.*"name": "all-footprints".*"version": "\([^"]*\)".*/\1/p' pkg/parts/catalog.blood)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: ~/.cache/veins/libraries
+          key: veins-libraries-${{ steps.libraries.outputs.version }}
+      - name: Fetch the part libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          blood build --release veins.main -o "$RUNNER_TEMP/veins"
+          "$RUNNER_TEMP/veins" parts fetch all-footprints all-symbols
+      # macOS runners are rarely free: the window tests run locally (bin/test.sh).
       - name: Test all packages except the window
         env:
           # The runner is much slower than a developer machine.
@@ -64,25 +81,9 @@ jobs:
           # shellcheck disable=SC2046
           bin/test.sh --all-reaching $(for d in pkg/*/; do [ "$d" = pkg/desktop/ ] || echo "$d"; done)
 
-  window:
-    name: Window (macOS)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Blood
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" | sh -s -- --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" pkg fetch
-      - run: blood test --all-reaching pkg/desktop/
-      - run: blood build --release desktop.main -o veins-desktop
-
   ci-ok:
     name: ci-ok
-    needs: [changes, docs, lint, test, window]
+    needs: [changes, docs, lint, test]
     runs-on: ubuntu-latest
     if: always()
     steps:

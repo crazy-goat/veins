@@ -41,8 +41,8 @@ In `CHANGELOG.md`:
 - Add a fresh empty `## [Unreleased]` above it.
 - Group entries under Added, Changed, Deprecated, Removed, Fixed, Security.
 - Update the compare links at the bottom, if the file has them.
-- The programs hold their version in the source (`VERSION` in `pkg/veins/main.blood`):
-  set it to `X.Y.Z` in the same pull request.
+- The release workflow writes `X.Y.Z` into the programs. Set `NEXT_VERSION` in
+  `pkg/mcp/version.blood` to the version after this one (the dev builds use it).
 
 Open a PR titled `chore: release vX.Y.Z`, wait for `ci-ok`, squash merge
 (`gh pr merge --squash --delete-branch`).
