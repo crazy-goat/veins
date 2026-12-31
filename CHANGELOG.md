@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- `veins show` draws the part names and texts where the factory prints them, those of the back pale (#102).
 - KiCad file: the rule check of KiCad does not warn any more about an unknown library for each part (#47).
 - A part name that does not fit on the board is an error: `veins check` does not pass, and no factory files are written.
 - The window shows the names of the parts as the factory prints them: with the value, in mm, at the same place. Zoom does not change their size on the board. A name without a place in the print is pale.

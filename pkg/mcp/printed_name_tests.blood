@@ -159,3 +159,27 @@ test "the height of names stays in the file, and a wrong one is refused" {
         assert one_named("R-7.62", 0, "front", "{\"size\": ${size}}").name == "bad"
     }
 }
+
+test "the picture draws the names and texts where the factory prints them" {
+    provide { std.sys.Host } {
+        let text = "{\"name\": \"k\", \"width\": 40, \"height\": 30, \"texts\": [{\"text\": \"UNDER\", \"x\": 12, \"y\": 25, \"size\": 2, \"side\": \"back\"}], \"parts\": [{\"ref\": \"D1\", \"type\": \"LED-5mm\", \"value\": \"red\", \"x\": 10, \"y\": 10}, {\"ref\": \"R2\", \"type\": \"R-0805\", \"value\": \"1k\", \"x\": 30, \"y\": 12, \"side\": \"back\"}], \"nets\": []}"
+        let f = read_text_board(text, Vec.new<(str, str)>())?
+        let b = to_board(f)
+        let front = print_strokes(f, b, false)
+        let back = print_strokes(f, b, true)
+        assert !front.1.is_empty() && !back.1.is_empty() && !back.0.is_empty()
+        let s = picture(f, .None)
+        for n in front.1 { assert s.contains(stroke_svg(n.1, n.2, "#f4f4f4")) }
+        // The back is pale, and mirrored as seen through the board.
+        for n in back.1 { assert s.contains(stroke_svg(n.1, n.2, "#6b7280")) }
+        for l in back.0 { assert s.contains(stroke_svg(l.0, l.1, "#6b7280")) }
+        // One name for each part, and no second label.
+        assert s.contains("<title>D1 red</title>") && s.contains("<title>R2 1k</title>") && !s.contains(">D1 red</text>")
+        // Turned over, the back is in sight; the part of the front keeps a label to read.
+        let under = picture_side(f, .None, "back")
+        for n in back.1 {
+            assert under.contains(stroke_svg(geom.Pt { x: 40.0 - n.1.x, y: n.1.y }, geom.Pt { x: 40.0 - n.2.x, y: n.2.y }, "#f4f4f4"))
+        }
+        assert under.contains(">D1 red</text>")
+    }
+}

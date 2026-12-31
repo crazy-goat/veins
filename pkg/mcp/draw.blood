@@ -94,11 +94,17 @@ fn find_place(body: Area, text: str, size: f64, f: BoardFile, edges: [Vec<geom.P
 /// Labels of all parts with pads. A label may cover another body, but never a
 /// pad. A part with no free place even for its ref gets no label.
 pub fn part_labels(source: BoardFile) -> Vec<Label> {
-    labels_clear_of(source, Vec.new<Area>())
+    // A name with a set place or height is drawn as it is printed.
+    let f = resolved(source)
+    let named = Vec.new<str>()
+    for p in f.parts {
+        if name_as_printed(f, p) { named.push(p.ref.clone()) }
+    }
+    labels_clear_of(source, Vec.new<Area>(), named)
 }
 
-/// `part_labels` that also keeps off the areas in `taken`.
-fn labels_clear_of(source: BoardFile, taken: Vec<Area>) -> Vec<Label> {
+/// `part_labels` that also keeps off the areas in `taken`, without the parts in `named`.
+fn labels_clear_of(source: BoardFile, taken: Vec<Area>, named: Vec<str>) -> Vec<Label> {
     let f = resolved(source)
     let pads = pad_areas(f)
     for a in taken { pads.push(a) }
@@ -106,8 +112,7 @@ fn labels_clear_of(source: BoardFile, taken: Vec<Area>) -> Vec<Label> {
     let used = Vec.new<Area>()
     let out = Vec.new<Label>()
     for p in f.parts {
-        // A name with a set place or height is drawn as it is printed.
-        if !p.placed || p.side == "front" && front_names_off(f) || p.name_off || name_as_printed(f, p) {
+        if !p.placed || p.side == "front" && front_names_off(f) || p.name_off || named.contains(p.ref) {
             continue
         }
         let t = match type_of(p) {
@@ -284,6 +289,12 @@ pub fn picture_side(source: BoardFile, routed: Option<board.Board>, side: str) -
         .Some(r) => r.clone(),
         .None => to_board(f),
     }
+    let print = if turn {
+        let under = print_strokes(f, b, true)
+        Print { seen: lines_over(under.0, under.1, f.width), pale: lines_over(ground_strokes(f, b, false), Vec.new<(str, geom.Pt, geom.Pt)>(), f.width) }
+    } else {
+        print_of(f, b)
+    }
     let pale = Vec.new<str>()
     for p in f.parts {
         if p.placed && type_of(p) is .Some(t) && !t.pads.is_empty() && p.side != side && p.side != "both" {
@@ -304,24 +315,12 @@ pub fn picture_side(source: BoardFile, routed: Option<board.Board>, side: str) -
                 f.zones[i].points[k].x = f.width - f.zones[i].points[k].x
             }
         }
-        // The back texts are the ones in sight, at their mirrored places.
-        let seen = Vec.new<SilkText>()
-        for t in f.silk_texts {
-            if t.side == "back" {
-                let u = t.clone()
-                u.of = ""
-                u.x = f.width - u.x
-                u.side = "front"
-                seen.push(u)
-            }
-        }
-        f.silk_texts = seen
         // The names of the parts seen now must stay.
         f.front_names = "yes"
         f.overrides = Vec.new<Placement>()
         f.groups = Vec.new<Group>()
     }
-    let s = picture(f, if routed is .Some(_) { .Some(b) } else { .None })
+    let s = picture_with(f, if routed is .Some(_) { .Some(b) } else { .None }, print)
     // Copper of the other side in a pale tone.
     let other = if turn { ("#e03131", "#45202c") } else { ("#1c7ed6", "#14345a") }
     let lines = Vec.new<str>()
@@ -450,8 +449,53 @@ fn printed_strokes(source: BoardFile, b: board.Board, back: bool, texts: bool) -
     (out, names, words)
 }
 
+/// The lines of a print: the texts and marks, then the names of the parts.
+struct Lines {
+    marks: Vec<(geom.Pt, geom.Pt)>
+    names: Vec<(str, geom.Pt, geom.Pt)>
+}
+
+/// The print of a picture: that of the side in sight, and that of the other
+/// side, pale, seen through the board.
+struct Print {
+    seen: Lines
+    pale: Lines
+}
+
+fn print_of(f: BoardFile, b: board.Board) -> Print {
+    let front = print_strokes(f, b, false)
+    let back = print_strokes(f, b, true)
+    Print { seen: Lines { marks: front.0.clone(), names: front.1.clone() }, pale: Lines { marks: back.0.clone(), names: back.1.clone() } }
+}
+
+/// The lines as seen from the other side: x becomes width - x.
+fn lines_over(from: Vec<(geom.Pt, geom.Pt)>, words: Vec<(str, geom.Pt, geom.Pt)>, w: f64) -> Lines {
+    let marks = Vec.new<(geom.Pt, geom.Pt)>()
+    for l in from {
+        marks.push((geom.Pt { x: w - l.0.x, y: l.0.y }, geom.Pt { x: w - l.1.x, y: l.1.y }))
+    }
+    let names = Vec.new<(str, geom.Pt, geom.Pt)>()
+    for n in words {
+        names.push((n.0.clone(), geom.Pt { x: w - n.1.x, y: n.1.y }, geom.Pt { x: w - n.2.x, y: n.2.y }))
+    }
+    Lines { marks: marks, names: names }
+}
+
+fn stroke_svg(a: geom.Pt, b: geom.Pt, colour: str) -> str {
+    "<line x1=\"${render.fmt3(a.x)}\" y1=\"${render.fmt3(a.y)}\" x2=\"${render.fmt3(b.x)}\" y2=\"${render.fmt3(b.y)}\" stroke=\"$colour\" stroke-width=\"0.16\" stroke-linecap=\"round\"/>"
+}
+
 pub fn picture(source: BoardFile, routed: Option<board.Board>) -> str {
     let f = resolved(source)
+    // The routed board has the vias that the print goes around.
+    let print = match routed {
+        .Some(r) => print_of(f, r),
+        .None => print_of(f, to_board(f)),
+    }
+    picture_with(f, routed, print)
+}
+
+fn picture_with(f: BoardFile, routed: Option<board.Board>, print: Print) -> str {
     let wires = match routed {
         .Some(b) => open_wires(b),
         .None => airwires(f),
@@ -493,65 +537,48 @@ pub fn picture(source: BoardFile, routed: Option<board.Board>) -> str {
     }
     let names = Vec.new<Area>()
     for n in shown { names.push(Area { x0: n.0, y0: n.1, x1: n.2, y1: n.3 }) }
-    // The printed words and ground marks of the front: a name does not lie on them.
-    if !f.silk_texts.is_empty() || !f.no_gnd_marks {
-        let under = match routed {
-            .Some(r) => r.clone(),
-            .None => to_board(f),
+    // The print is that of the factory files. Only a part without a printed
+    // name gets a label, which does not lie on the print.
+    let named = Vec.new<str>()
+    let silk = if f.silk_color == "black" { "#8a8a8a" } else { "#f4f4f4" }
+    let drawn = ""
+    for (lines, colour) in [(print.pale.clone(), "#6b7280"), (print.seen.clone(), silk)] {
+        for l in lines.marks {
+            names.push(line_area(l.0, l.1))
+            drawn.push(stroke_svg(l.0, l.1, colour))
         }
-        for line in text_strokes(f, under, false) {
-            names.push(Area { x0: std.f64.min(line.0.x, line.1.x) - 0.2, y0: std.f64.min(line.0.y, line.1.y) - 0.2, x1: std.f64.max(line.0.x, line.1.x) + 0.2, y1: std.f64.max(line.0.y, line.1.y) + 0.2 })
+        // The lines of one name are a group with the name as its title.
+        let last = ""
+        for n in lines.names {
+            names.push(line_area(n.1, n.2))
+            if n.0 != last {
+                drawn.push("${if last.is_empty() { "" } else { "</g>" }}<g><title>${esc(title_of(f, n.0))}</title>")
+                last = n.0.clone()
+                if !named.contains(n.0) { named.push(n.0.clone()) }
+            }
+            drawn.push(stroke_svg(n.1, n.2, colour))
         }
+        if !last.is_empty() { drawn.push("</g>") }
     }
-    for l in labels_clear_of(f, names) {
+    for l in labels_clear_of(f, names, named) {
         s.push(label_text_svg(l))
     }
-    if !f.silk_texts.is_empty() || !f.no_gnd_marks {
-        let silk = if f.silk_color == "black" { "#8a8a8a" } else { "#f4f4f4" }
-        // The routed board has the vias that the print goes around.
-        let b = match routed {
-            .Some(r) => r.clone(),
-            .None => to_board(f),
-        }
-        // The ground marks of the back are pale, seen through the board.
-        if !f.no_gnd_marks {
-            for line in ground_strokes(f, b, true) {
-                s.push("<line x1=\"${render.fmt3(line.0.x)}\" y1=\"${render.fmt3(line.0.y)}\" x2=\"${render.fmt3(line.1.x)}\" y2=\"${render.fmt3(line.1.y)}\" stroke=\"#6b7280\" stroke-width=\"0.16\" stroke-linecap=\"round\"/>")
-            }
-        }
-        for line in text_strokes(f, b, false) {
-            s.push("<line x1=\"${render.fmt3(line.0.x)}\" y1=\"${render.fmt3(line.0.y)}\" x2=\"${render.fmt3(line.1.x)}\" y2=\"${render.fmt3(line.1.y)}\" stroke=\"$silk\" stroke-width=\"0.16\" stroke-linecap=\"round\"/>")
-        }
-    }
-    s.push(set_names_svg(f, routed))
+    s.push(drawn)
     s.push("</svg>")
     s
 }
 
-/// The names whose place or height the person set, as the print has them. The ones on
-/// the back are pale, seen through the board.
-fn set_names_svg(f: BoardFile, routed: Option<board.Board>) -> str {
-    let set = Vec.new<str>()
+/// The part and its value, for example "R1 4.7k".
+fn title_of(f: BoardFile, ref: str) -> str {
     for p in f.parts {
-        if p.placed && !p.name_off && name_as_printed(f, p) {
-            set.push(p.ref.clone())
+        if p.ref == ref {
+            let value = shown_words(f, p)
+            return if value.is_empty() { ref.clone() } else { "$ref ${value}" }
         }
     }
-    let out = ""
-    if set.is_empty() {
-        return out
-    }
-    let b = match routed {
-        .Some(r) => r.clone(),
-        .None => to_board(f),
-    }
-    for back in [true, false] {
-        let colour = if back { "#6b7280" } else if f.silk_color == "black" { "#8a8a8a" } else { "#f4f4f4" }
-        for n in print_strokes(f, b, back).1 {
-            if set.contains(n.0) {
-                out.push("<line x1=\"${render.fmt3(n.1.x)}\" y1=\"${render.fmt3(n.1.y)}\" x2=\"${render.fmt3(n.2.x)}\" y2=\"${render.fmt3(n.2.y)}\" stroke=\"$colour\" stroke-width=\"0.16\" stroke-linecap=\"round\"/>")
-            }
-        }
-    }
-    out
+    ref.clone()
+}
+
+fn line_area(a: geom.Pt, b: geom.Pt) -> Area {
+    Area { x0: std.f64.min(a.x, b.x) - 0.2, y0: std.f64.min(a.y, b.y) - 0.2, x1: std.f64.max(a.x, b.x) + 0.2, y1: std.f64.max(a.y, b.y) + 0.2 }
 }
