@@ -6,9 +6,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 export PATH="$HOME/.blood/bin:$PATH"
-# The tests have their own registry, tabs, theme and projects (mcp.user_home);
-# a run of this script starts with an empty set.
-rm -rf "$HOME/tmp/veins-test-run"
+# Each work tree has its own registry, tabs, theme and projects for its tests
+# (mcp.user_home). Only old files go: a test run of another tree can be active.
+find "$HOME/tmp/veins-test-run" -type f -mmin +30 -delete 2>/dev/null
 slow=(
     "mcp.a change sends the design back: the rows of the table"
     "mcp.a robot that only follows next reaches ALL DONE"
