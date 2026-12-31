@@ -10,7 +10,7 @@ One call with `board_set` sets this: `{"parts_side": "back", "front": "H*,M*"}`.
 
 ## Printed texts
 
-`"texts": [{"text": "1..12", "x": 55, "y": 55, "r": 40, "size": 3}]`. With `r` above 0 the words stand around the circle: `1..12` (12 at the top), `5..60 step 5`, `dots 60`. `"side": "back"` prints on the back; x and y are as seen from the front. `"front_names": "no"` removes the part names from the front.
+`"texts": [{"text": "1..12", "x": 55, "y": 55, "r": 40, "size": 3}]`. With `r` above 0 the words stand around the circle: `1..12` (12 at the top), `5..60 step 5`, `dots 60`. `"side": "back"` prints on the back; x and y are as seen from the front. `"front_names": "no"` removes the part names from the front. For one part, `"printed_name": {"at": "below", "turn": "flat", "side": "back"}` sets the place (`inside`, `above`, `below`, `left`, `right`), the turn (`flat`, `upright`) and the side of its name; each may be left out. `"printed_name": "no"` prints no name.
 
 ## The board JSON, in chapters
 

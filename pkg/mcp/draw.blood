@@ -106,7 +106,8 @@ fn labels_clear_of(source: BoardFile, taken: Vec<Area>) -> Vec<Label> {
     let used = Vec.new<Area>()
     let out = Vec.new<Label>()
     for p in f.parts {
-        if !p.placed || p.side == "front" && front_names_off(f) {
+        // A name with a set place is drawn as it is printed.
+        if !p.placed || p.side == "front" && front_names_off(f) || p.name_off || name_is_set(p) {
             continue
         }
         let t = match type_of(p) {
@@ -267,6 +268,10 @@ fn zone_svg(z: Zone) -> str {
     s
 }
 
+fn other_side(side: str) -> str {
+    if side == "back" { "front" } else if side == "front" { "back" } else { "" }
+}
+
 /// The picture of a board file: the board, the part bodies and labels, the
 /// copper of the routed board when there is one, and as dashed lines the
 /// connections that have no copper.
@@ -290,6 +295,7 @@ pub fn picture_side(source: BoardFile, routed: Option<board.Board>, side: str) -
         for i in 0..f.parts.len() {
             f.parts[i].x = f.width - f.parts[i].x
             f.parts[i].rotation = 0.0 - f.parts[i].rotation
+            f.parts[i].name_side = other_side(f.parts[i].name_side)
             if f.parts[i].side != "both" { f.parts[i].side = if f.parts[i].side == "back" { "front" } else { "back" } }
         }
         for i in 0..f.zones.len() {
@@ -499,6 +505,35 @@ pub fn picture(source: BoardFile, routed: Option<board.Board>) -> str {
             s.push("<line x1=\"${render.fmt3(line.0.x)}\" y1=\"${render.fmt3(line.0.y)}\" x2=\"${render.fmt3(line.1.x)}\" y2=\"${render.fmt3(line.1.y)}\" stroke=\"$silk\" stroke-width=\"0.16\" stroke-linecap=\"round\"/>")
         }
     }
+    s.push(set_names_svg(f, routed))
     s.push("</svg>")
     s
+}
+
+/// The names whose place the person set, as the print has them. The ones on
+/// the back are pale, seen through the board.
+fn set_names_svg(f: BoardFile, routed: Option<board.Board>) -> str {
+    let set = Vec.new<str>()
+    for p in f.parts {
+        if p.placed && !p.name_off && name_is_set(p) {
+            set.push(p.ref.clone())
+        }
+    }
+    let out = ""
+    if set.is_empty() {
+        return out
+    }
+    let b = match routed {
+        .Some(r) => r.clone(),
+        .None => to_board(f),
+    }
+    for back in [true, false] {
+        let colour = if back { "#6b7280" } else if f.silk_color == "black" { "#8a8a8a" } else { "#f4f4f4" }
+        for n in print_strokes(f, b, back).1 {
+            if set.contains(n.0) {
+                out.push("<line x1=\"${render.fmt3(n.1.x)}\" y1=\"${render.fmt3(n.1.y)}\" x2=\"${render.fmt3(n.2.x)}\" y2=\"${render.fmt3(n.2.y)}\" stroke=\"$colour\" stroke-width=\"0.16\" stroke-linecap=\"round\"/>")
+            }
+        }
+    }
+    out
 }

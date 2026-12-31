@@ -235,7 +235,8 @@ fn name_free(s: Silk, a: Keep, own: str) -> bool {
 /// Write the text of the part `own` in the first free place: `inside` its
 /// outline, else beside it. An upright text reads from the bottom to the top.
 /// False: no place.
-fn label(mut s: Silk, text: str, own: str, body: Keep, h: f64, inside: bool) -> bool {
+/// `at` and `turn`: the place and the turn that the person set, or "".
+fn label(mut s: Silk, text: str, own: str, body: Keep, h: f64, inside: bool, at: str, turn: str) -> bool {
     let step = h * 0.75
     let long = text.len().to_f64() * step - h * 0.25
     let mx = (body.x0 + body.x1) / 2.0
@@ -248,6 +249,9 @@ fn label(mut s: Silk, text: str, own: str, body: Keep, h: f64, inside: bool) -> 
             break
         }
         for upright in [false, true] {
+            if other_turn(turn, upright) {
+                continue
+            }
             let bw = if upright { h } else { long }
             let bh = if upright { long } else { h }
             let places: [(f64, f64); 5] = if inside {
@@ -256,6 +260,9 @@ fn label(mut s: Silk, text: str, own: str, body: Keep, h: f64, inside: bool) -> 
                 [(mx, body.y0 - bh / 2.0 - pad - off), (mx, body.y1 + bh / 2.0 + pad + off), (body.x0 - bw / 2.0 - pad - off, my), (body.x1 + bw / 2.0 + pad + off, my), (mx, body.y0 - bh / 2.0 - pad - off)]
             }
             let tries = places.to_vec()
+            if !inside && !at.is_empty() {
+                tries = [places[side_index(at)]].to_vec()
+            }
             // Inside: then anywhere in the outline, for example beside the
             // row of pins of a connector.
             if inside {
@@ -284,8 +291,18 @@ fn label(mut s: Silk, text: str, own: str, body: Keep, h: f64, inside: bool) -> 
     false
 }
 
+/// True when the person wants the other turn.
+fn other_turn(turn: str, upright: bool) -> bool {
+    turn == "flat" && upright || turn == "upright" && !upright
+}
+
+/// The place in the lists of `label` and `beside_label` for a side of the part.
+fn side_index(at: str) -> u64 {
+    if at == "above" { 0 } else if at == "below" { 1 } else if at == "left" { 2 } else { 3 }
+}
+
 /// The last places for a name: along a side of the outline, not in its middle.
-fn beside_label(mut s: Silk, text: str, body: Keep, h: f64) -> bool {
+fn beside_label(mut s: Silk, text: str, body: Keep, h: f64, at: str, turn: str) -> bool {
     let long = text.len().to_f64() * h * 0.75 - h * 0.25
     let mx = (body.x0 + body.x1) / 2.0
     let my = (body.y0 + body.y1) / 2.0
@@ -293,10 +310,17 @@ fn beside_label(mut s: Silk, text: str, body: Keep, h: f64) -> bool {
     for off in [0.0f64, 0.6] {
         for shift in [-1.0f64, 1.0, -2.0, 2.0, -3.0, 3.0] {
             for upright in [false, true] {
+                if other_turn(turn, upright) {
+                    continue
+                }
                 let bw = if upright { h } else { long }
                 let bh = if upright { long } else { h }
                 let places: [(f64, f64); 4] = [(mx + shift, body.y0 - bh / 2.0 - pad - off), (mx + shift, body.y1 + bh / 2.0 + pad + off), (body.x0 - bw / 2.0 - pad - off, my + shift), (body.x1 + bw / 2.0 + pad + off, my + shift)]
-                for c in places {
+                for k in 0..4u64 {
+                    if !at.is_empty() && k != side_index(at) {
+                        continue
+                    }
+                    let c = places[k]
                     let a = Keep { x0: c.0 - bw / 2.0 - s.line, y0: c.1 - bh / 2.0 - s.line, x1: c.0 + bw / 2.0 + s.line, y1: c.1 + bh / 2.0 + s.line }
                     if name_free(s, a, text) {
                         s.texts.push(a)
@@ -1248,7 +1272,18 @@ fn ground_marks(mut s: Silk, f: BoardFile, pads: Vec<board.Pad>, printed: Vec<(P
 /// The silkscreen of the front: outline, pin 1, polarity, ref and value.
 /// Returns the Gerber text and the refs that found no place for their text.
 pub fn silkscreen(source: BoardFile, b: board.Board, min_line: f64, min_height: f64) -> (str, Vec<str>) {
-    draw_silk(resolved(source), b, min_line, min_height, false)
+    let f = resolved(source)
+    // The names that stand on the other side than their part.
+    let guests = Vec.new<Part>()
+    for i in 0..f.parts.len() {
+        let p = f.parts[i].clone()
+        if p.side == "back" && p.name_side == "front" {
+            guests.push(p)
+        } else if p.side != "back" && p.name_side == "back" {
+            f.parts[i].name_off = true
+        }
+    }
+    draw_silk(f, b, min_line, min_height, false, guests)
 }
 
 /// The silkscreen of the back, by the same rules, or None without a part
@@ -1256,12 +1291,17 @@ pub fn silkscreen(source: BoardFile, b: board.Board, min_line: f64, min_height: 
 pub fn back_silkscreen(source: BoardFile, b: board.Board, min_line: f64, min_height: f64) -> Option<(str, Vec<str>)> {
     let f = resolved(source)
     let parts = Vec.new<Part>()
+    let guests = Vec.new<Part>()
     for p in f.parts {
         if p.placed && p.side == "back" && type_of(p) is .Some(t) && !t.pads.is_empty() {
-            parts.push(turned_over(p, b.width))
+            let q = turned_over(p, b.width)
+            q.name_off = p.name_off || p.name_side == "front"
+            parts.push(q)
+        } else if p.placed && p.side != "back" && p.name_side == "back" && !p.name_off {
+            guests.push(seen_from_back(p, b.width))
         }
     }
-    let own = false
+    let own = !guests.is_empty()
     for i in 0..f.silk_texts.len() {
         if f.silk_texts[i].side == "back" {
             own = true
@@ -1295,10 +1335,19 @@ pub fn back_silkscreen(source: BoardFile, b: board.Board, min_line: f64, min_hei
     for i in 0..under.vias.len() {
         under.vias[i].x = b.width - under.vias[i].x
     }
-    .Some(draw_silk(f, under, min_line, min_height, true))
+    .Some(draw_silk(f, under, min_line, min_height, true, guests))
 }
 
-fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn: bool) -> (str, Vec<str>) {
+/// A front part whose name stands on the back, as seen with the board turned
+/// over: mirrored, as a back part is when seen from the front.
+fn seen_from_back(p: Part, width: f64) -> Part {
+    let q = turned_over(p, width)
+    q.side = "back"
+    q
+}
+
+/// `guests`: parts of the other side whose name stands on this one.
+fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn: bool, guests: Vec<Part>) -> (str, Vec<str>) {
     let keep = Vec.new<Keep>()
     let pads = b.pads.clone()
     for p in b.nonet_pads {
@@ -1432,7 +1481,7 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
             let at = if loose { Keep { x0: b.x0, y0: b.y1, x1: b.x1, y1: b.y1 } } else { b }
             for size in [1.5f64, h, std.f64.max(0.8, min_height)] {
                 if !done {
-                    done = label(mut s, g.label.clone(), "", at, size, false)
+                    done = label(mut s, g.label.clone(), "", at, size, false, "", "")
                 }
             }
             if !done {
@@ -1451,9 +1500,17 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
     }
     // Words of the person (a lamp, a button) that found no place.
     let lost = Vec.new<(str, Keep, str)>()
-    for first in [true, false] {
-        for x in printed {
-            if connector_kind(x.0.kind) != first || !turn && front_names_off(f) {
+    let named = printed.clone()
+    for p in guests {
+        if p.placed && type_of(p) is .Some(t) && !t.pads.is_empty() {
+            named.push((p.clone(), body_of(p, t)))
+        }
+    }
+    // The names with a set place first: the others go around them.
+    for step in 0..4u64 {
+        let first = step % 2 == 0
+        for x in named {
+            if connector_kind(x.0.kind) != first || (step < 2) != name_is_set(x.0) || x.0.name_off || !turn && front_names_off(f) {
                 continue
             }
             let value = shown_words(f, x.0)
@@ -1469,9 +1526,12 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
                 // Beside a plug with words, its own name goes outside too.
                 let order = if connector_kind(x.0.kind) && has_pin_words(f, x.0.ref) { [false, true] } else { [true, false] }
                 for inside in order {
+                    if !x.0.name_at.is_empty() && inside != (x.0.name_at == "inside") {
+                        continue
+                    }
                     for size in sizes {
                         if !done {
-                            done = label(mut s, text, x.0.ref, x.1, size, inside)
+                            done = label(mut s, text, x.0.ref, x.1, size, inside, x.0.name_at, x.0.name_turn)
                             if done {
                                 written = text.clone()
                             }
@@ -1482,8 +1542,8 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
                     break
                 }
             }
-            if !done {
-                done = beside_label(mut s, x.0.ref, x.1, sizes[sizes.len() - 1])
+            if !done && x.0.name_at != "inside" {
+                done = beside_label(mut s, x.0.ref, x.1, sizes[sizes.len() - 1], x.0.name_at, x.0.name_turn)
             }
             if !done {
                 none.push("${x.0.ref}${NO_ROOM}")
@@ -1552,9 +1612,29 @@ pub fn unnamed_parts(lost: Vec<str>) -> Vec<str> {
     out
 }
 
+/// True when the person set the place, the turn or the side of the name.
+fn name_is_set(p: Part) -> bool {
+    !p.name_at.is_empty() || !p.name_turn.is_empty() || !p.name_side.is_empty()
+}
+
+/// How the error of a name without a place starts.
+pub const UNNAMED: str = "its name does not fit on the board"
+
 /// The error for a part whose name is not in the print.
-pub fn unnamed_problem(ref: str) -> Problem {
-    Problem { location: "part ${ref}", reason: "its name does not fit on the board", hint: "Give the part more room, or make the board larger. To print no names of the front parts: \"front_names\": \"no\"." }
+pub fn unnamed_problem(f: BoardFile, ref: str) -> Problem {
+    let set = Vec.new<str>()
+    for p in f.parts {
+        if p.ref == ref {
+            for x in [p.name_at.clone(), p.name_turn.clone(), if p.name_side.is_empty() { "" } else { "on the ${p.name_side}" }] {
+                if !x.is_empty() {
+                    set.push(x.clone())
+                }
+            }
+        }
+    }
+    let at = if set.is_empty() { "" } else { " at the place that is set (${std.text.join(set, ", ")})" }
+    let other = if set.is_empty() { "" } else { "Set another place in \"printed_name\", or take it away. " }
+    Problem { location: "part ${ref}", reason: "${UNNAMED}${at}", hint: "${other}Give the part more room, or make the board larger. Not wanted on the board: \"printed_name\": \"no\" in the part." }
 }
 
 /// The parts of a placed board whose name is not in the print of their side.
@@ -1574,7 +1654,11 @@ fn unnamed(f: BoardFile, b: board.Board, rules: str) -> Vec<Problem> {
             refs.push(ref.clone())
         }
     }
-    refs.map(|r: str| unnamed_problem(r))
+    let out = Vec.new<Problem>()
+    for r in refs {
+        out.push(unnamed_problem(f, r))
+    }
+    out
 }
 
 /// The smallest silkscreen line and text height of the rules; 0: not given.

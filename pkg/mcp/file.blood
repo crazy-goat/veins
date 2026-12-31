@@ -10,6 +10,15 @@ pub struct Part {
     side: str = "both"
     /// The word on the print instead of the value: "cold", "STOP".
     label: str = ""
+    /// Where the printed name stands (field printed_name); empty: the program
+    /// looks for a place.
+    name_at: str = ""
+    /// flat or upright; "": the program chooses.
+    name_turn: str = ""
+    /// front or back; "": the side of the part.
+    name_side: str = ""
+    /// True: the name is not printed.
+    name_off: bool = false
     /// Text for people, for example 4.7k. Empty: no value.
     value: str = ""
     /// False: the part has no x and y yet (not placed).
@@ -478,6 +487,70 @@ pub fn num_or(v: std.json.Value, key: str, dflt: f64) -> f64 {
     }
 }
 
+/// The object of the field printed_name; an empty one for "no" or without it.
+fn printed_of(item: std.json.Value) -> std.json.Value {
+    match item.get_view("printed_name") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// True for "printed_name": "no" (or false).
+fn name_is_off(item: std.json.Value) -> bool {
+    match item.get_view("printed_name") {
+        .Some(v) => v.as_bool() is .Some(false) || text_or(item, "printed_name", "") == "no",
+        .None => false,
+    }
+}
+
+/// What is wrong with the field printed_name; "": nothing.
+fn printed_fault(item: std.json.Value) -> str {
+    let .Some(v) = item.get_view("printed_name") else {
+        return ""
+    }
+    let form = "printed_name is {\"at\": \"inside\", \"above\", \"below\", \"left\" or \"right\", \"turn\": \"flat\" or \"upright\", \"side\": \"front\" or \"back\"} (each may be left out), or \"no\" for no name in the print"
+    let kind = kind_of(v.clone())
+    if kind == "true or false" || kind == "null" {
+        return ""
+    }
+    if kind == "a text" {
+        let word = text_or(item, "printed_name", "")
+        return if word == "no" || word == "yes" || word.is_empty() { "" } else { "${form}; not '${word}'" }
+    }
+    if kind != "an object" {
+        return "${form}; not ${kind}"
+    }
+    let o = v.to_owned()
+    let known: [(str, [str]); 3] = [("at", ["inside", "above", "below", "left", "right"]), ("turn", ["flat", "upright"]), ("side", ["front", "back"])]
+    for k in known {
+        if o.get_view(k.0) is .Some(x) {
+            let word = text_or(o, k.0, "")
+            let fits = kind_of(x.clone()) == "a text" && word.is_empty()
+            for w in k.1 {
+                fits = fits || w == word
+            }
+            if !fits {
+                return "${form}; ${k.0} is not ${std.json.encode(x.to_owned())}"
+            }
+        }
+    }
+    ""
+}
+
+/// The field printed_name of a part as the file has it, or "".
+fn printed_json(p: Part) -> str {
+    if p.name_off {
+        return ", \"printed_name\": \"no\""
+    }
+    let out = Vec.new<str>()
+    for x in [("at", p.name_at.clone()), ("turn", p.name_turn.clone()), ("side", p.name_side.clone())] {
+        if !x.1.is_empty() {
+            out.push("\"${x.0}\": ${std.json.encode(x.1)}")
+        }
+    }
+    if out.is_empty() { "" } else { ", \"printed_name\": {${std.text.join(out, ", ")}}" }
+}
+
 fn part_from(item: std.json.Value) -> Part {
     Part {
         ref: text_or(item, "ref", ""),
@@ -492,6 +565,10 @@ fn part_from(item: std.json.Value) -> Part {
         side: text_or(item, "side", ""),
         value: text_or(item, "value", ""),
         label: text_or(item, "label", ""),
+        name_at: text_or(printed_of(item), "at", ""),
+        name_turn: text_or(printed_of(item), "turn", ""),
+        name_side: text_or(printed_of(item), "side", ""),
+        name_off: name_is_off(item),
         origin: text_or(item, "from", ""),
         datasheet: text_or(item, "datasheet", ""),
         lcsc: text_or(item, "lcsc", ""),
@@ -1347,7 +1424,7 @@ pub fn format(f: BoardFile) -> str {
             let source = if p.pins_source.is_empty() { "" } else { ", \"pins_source\": ${std.json.encode(p.pins_source)}" }
             let pins = if order.is_empty() { "" } else { ", \"pins\": {${std.text.join(order, ", ")}}${source}" }
             let corner = if p.corner.is_empty() { "" } else { ", \"corner\": ${std.json.encode(p.corner)}${inset}" }
-            s.push("    {\"ref\": ${std.json.encode(p.ref)}, \"type\": ${std.json.encode(p.kind)}, ${from}${value}${at}\"rotation\": ${num(p.rotation)}${if p.label.is_empty() { "" } else { ", \"label\": ${std.json.encode(p.label)}" }}, \"side\": ${std.json.encode(p.side)}${fixed}${auto}${edge}${corner}${near}${if p.height > 0.0 { ", \"height\": ${num(p.height)}" } else { "" }}${if p.find.is_empty() { "" } else { ", \"find\": ${std.json.encode(p.find)}" }}${pins}${under}${sheet}${body}${code}${note}${said}${have_json(p.have)}${solder}${limit}}${comma}\n")
+            s.push("    {\"ref\": ${std.json.encode(p.ref)}, \"type\": ${std.json.encode(p.kind)}, ${from}${value}${at}\"rotation\": ${num(p.rotation)}${if p.label.is_empty() { "" } else { ", \"label\": ${std.json.encode(p.label)}" }}${printed_json(p)}, \"side\": ${std.json.encode(p.side)}${fixed}${auto}${edge}${corner}${near}${if p.height > 0.0 { ", \"height\": ${num(p.height)}" } else { "" }}${if p.find.is_empty() { "" } else { ", \"find\": ${std.json.encode(p.find)}" }}${pins}${under}${sheet}${body}${code}${note}${said}${have_json(p.have)}${solder}${limit}}${comma}\n")
             i += 1
         }
         s.push("  ]")
