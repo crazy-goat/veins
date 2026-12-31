@@ -253,6 +253,34 @@ fn add_track(mut out: Vec<Prim>, pts: Vec<geom.Pt>, width_mm: f64, rgb: u32) {
     }
 }
 
+/// A track as triangles only, with round ends at any width: a canvas draws all
+/// its strokes above all its triangles, so a selected track that is a line lies
+/// over the pads that come after it.
+fn add_track_solid(mut out: Vec<Prim>, pts: Vec<geom.Pt>, width_mm: f64, rgb: u32) {
+    let n = pts.len()
+    let r = width_mm / 2.0
+    for i in 1..n {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let len = geom.dist(a, b)
+        if len <= 0.0 {
+            continue
+        }
+        let ux = (b.x - a.x) / len
+        let uy = (b.y - a.y) / len
+        let over = std.f64.min(width_mm * 0.2, 0.25)
+        // Only a hair over a round end: the corners stay in the half circle.
+        let before = if i == 1 { 0.03 } else { over }
+        let after = if i == n - 1 { 0.03 } else { over }
+        let from = geom.Pt { x: a.x - ux * before, y: a.y - uy * before }
+        let to = geom.Pt { x: b.x + ux * after, y: b.y + uy * after }
+        let (sx, sy) = (-uy * r, ux * r)
+        add_fill(mut out, [geom.Pt { x: from.x + sx, y: from.y + sy }, geom.Pt { x: to.x + sx, y: to.y + sy }, geom.Pt { x: to.x - sx, y: to.y - sy }, geom.Pt { x: from.x - sx, y: from.y - sy }].to_vec(), rgb)
+        if i == 1 { add_fill(mut out, half_circle(a, -ux, -uy, r), rgb) }
+        if i == n - 1 { add_fill(mut out, half_circle(b, ux, uy, r), rgb) }
+    }
+}
+
 /// The half circle round `at` on the side of the direction (ux, uy).
 priv fn half_circle(at: geom.Pt, ux: f64, uy: f64, r: f64) -> Vec<geom.Pt> {
     let out = Vec.new<geom.Pt>()

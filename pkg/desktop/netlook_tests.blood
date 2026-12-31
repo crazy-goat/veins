@@ -1,0 +1,35 @@
+namespace desktop
+
+test "a selected net is triangles only, so no track lies over a pad" {
+    let ps = Vec.new<Prim>()
+    add_track_solid(mut ps, [geom.Pt { x: 5.0, y: 5.0 }, geom.Pt { x: 9.0, y: 5.0 }].to_vec(), 2.0, FRONT_RGB)
+    let left = 9.0
+    for p in ps {
+        assert p.tri
+        for at in [p.a, p.b, p.c] {
+            left = std.f64.min(left, at.x)
+        }
+    }
+    // The round end reaches half the width past the end.
+    assert std.f64.abs(left - 4.0) < 0.001
+}
+
+test "the frame of a part takes in its name and its value" {
+    let spot = Area { x0: 0.0, y0: 0.0, x1: 10.0, y1: 40.0 }
+    let notes = [Note { x: 14.0, y: 15.0, size: 10.0, text: "R1", anchor: 0u8, rgb: 0u32 }, Note { x: 14.0, y: 27.0, size: 10.0, text: "2.2k", anchor: 0u8, rgb: 0u32 }, Note { x: 100.0, y: 15.0, size: 10.0, text: "R2", anchor: 0u8, rgb: 0u32 }].to_vec()
+    let a = with_label(notes, spot, "R1")
+    assert a.x1 >= 37.0 && a.x1 < 40.0 && a.y1 >= 40.0
+}
+
+test "the schematic that waited is the same as the one drawn at once" {
+    let text = "{\"name\":\"k\",\"width\":30,\"height\":30,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"1k\",\"x\":5,\"y\":5},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"value\":\"1k\",\"x\":5,\"y\":15}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]},{\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}]}"
+    try {
+        let now = from_files("k.board.json", text, 1, Routing { routed: "", status: "" })?
+        let later = from_files("k.board.json", text, 1, Routing { routed: "", status: "", sheet_later: true })?
+        assert later.sheet_waits && later.sheet.prims.is_empty()
+        add_sheet(mut later, text, [], false)
+        assert !later.sheet_waits && later.sheet.prims.len() == now.sheet.prims.len() && later.drawn_from == now.drawn_from
+    } catch {
+        LoadError { .. } => assert false,
+    }
+}
