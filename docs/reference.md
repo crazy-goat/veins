@@ -16,7 +16,7 @@ One call with `board_set` sets this: `{"parts_side": "back", "front": "H*,M*"}`.
 
 `veins help json` shows the index; `veins help json start` is the first chapter. The MCP tool `help` gives the same text with the topic `json <chapter>`. Read the chapters to write a board file. This page is the full list of commands and fields.
 
-`veins build script.lua [--out name.board.json]` makes a board file with a Lua 5.1 script. The default file is the script name with `.board.json`. `veins help lua` shows the chapters: start, functions, repeat, traps, errors.
+`veins build script.lua [--out name.board.json]` makes a board file with a Lua 5.1 script. The default file is the script name with `.board.json`. `veins help lua` shows the chapters: start, functions, repeat, traps, errors. The calls `buy` and `also_buy` and the option `have` fill the shopping list; in a script, the field `for` of `also_buy` is named `what_for`, because `for` is a word of Lua.
 
 - The script has no files, network, `os`, `io` or `require`. The limits are 10 million steps, 64 MB and 2000 board calls.
 - Each refused call and each error names the script line. Nothing is written while there is an error.
@@ -363,4 +363,4 @@ A later change locks the later stages again. No file is deleted.
 
 ## veins update
 
-`veins update` puts the newest published build of the same channel (dev or stable) in place of the program files, after a sha256 check. `--check` only looks. `--back` brings the old version back. It runs only when you ask, and sends nothing about you or your project. A build from source says how to update with `git pull` and `bin/install.sh`.
+`veins update` puts the newest published build of the same channel (dev or stable) in place of the program files, after a sha256 check. `--check` only looks. When you have the newest build but not the window, it adds the window. `--back` brings the old version back. It runs only when you ask, and sends nothing about you or your project. A build from source says how to update with `git pull` and `bin/install.sh`.
