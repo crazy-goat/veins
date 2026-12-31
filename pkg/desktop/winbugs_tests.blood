@@ -12,6 +12,9 @@ priv fn win_note(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
     if msg is .Gnd { at } {
         if at == 0 { s.seen_blocks.push("card") }
     }
+    if msg is .Walk { on } {
+        if on { s.seen_blocks.push("walk") }
+    }
     if msg is .TabGo { at } {
         if at == 1 { s.seen_blocks.push("tab") }
     }
@@ -125,4 +128,47 @@ priv fn win_type(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         let _ = ui.TextField.apply_change(mut s.page.query, change)
     }
     cmds
+}
+
+test "the offer to go through the schematic stands at the line of the names, in a short window too" {
+    provide { std.sys.Host } {
+        // At the edge of the window, then under the buttons.
+        for (x, high, there) in [(6.0f32, 800.0f32, false), (150.0f32, 800.0f32, true), (150.0f32, 600.0f32, true)] {
+            let s = routed_viewer()
+            let text = "{\"name\":\"t\",\"width\":30,\"height\":30,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":8,\"y\":8},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":8,\"y\":20}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]},{\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}],\"blocks\":[{\"name\":\"Power\",\"parts\":[\"R1\",\"R2\"]}]}"
+            s.good = model_of(text)
+            if s.good is .Some(m) {
+                let done = m.clone()
+                done.routed = true
+                done.prims = Vec.new<Prim>()
+                s.good = .Some(done)
+            }
+            s.rounding = "round"
+            s.schematic = true
+            s.width = if high < 700.0 { 900.0 } else { 1280.0 }
+            let host = ui.OutlineText {}
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<Msg>(8192u64, s.width, high)
+            w.prefer(.Instant)
+            let _ = w.step_with(s, mut sh, host, win_draw)
+            // The bar at the bottom takes the last 44 points.
+            let y = high - 60.0
+            while y > 200.0 && s.seen_blocks.is_empty() {
+                let _ = w.input_with(mut s, ui.Input.Down { x: x, y: y }, win_draw, win_note)
+                let _ = w.input_with(mut s, ui.Input.Up { x: x, y: y }, win_draw, win_note)
+                y -= 6.0
+            }
+            assert !s.seen_blocks.is_empty() == there
+        }
+    }
+}
+
+test "an empty list of projects does not speak of a search" {
+    assert none_words("") == "No project yet. Start one on the first page."
+    assert none_words("lamp").contains("\"lamp\"")
+}
+
+test "a note in the window names no tool of the agent" {
+    assert person_words("part D2: open pins: D2.1.\nPut each pin in a net with net_add, or mark it with pin_nc.") == "part D2: open pins: D2.1.\nAsk your agent to repair it."
+    assert person_words("GND mark: no room at M36.2.") == "GND mark: no room at M36.2."
 }

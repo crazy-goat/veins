@@ -87,16 +87,19 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     }
     let changed = staged && !s.changes.is_empty()
     let tall = h - if changed { CHANGED_H } else { 0.0 }
-    // The first size in which the yellow button shows without a scroll.
+    // The offer to go through the schematic stands under the buttons.
+    let offered = staged && on_sheet(s) && s.good is .Some(m) && !m.blocks.is_empty()
+    // The first size in which the yellow button and the offer show without a scroll.
     let g = geo(width, 0)
     for size in 0..5u64 {
         g = geo(width, size)
         let text = lines_of(mut v, st.sub, 14.0, ui.FACE_REGULAR, width - g.name - g.edge).len().to_f64() * 21.0
         let second = if st.other.is_empty() { 0.0 } else { 8.0 + g.stop }
+        let offer = if offered { 6.0 + g.stop } else { 0.0 }
         let head = lines_of(mut v, st.head, g.head, ui.FACE_SEMIBOLD, width - g.name - g.edge + 8.0).len().to_f64()
         // Without the vein to the buttons they stand in a column with gaps.
         let gaps = if st.kind == WHO_DONE { 0.0 } else { 20.0 }
-        if title_y(g, optimize_row_h(s, g)) + g.line * std.f64.max(head, 1.0) + 4.0 + text + 14.0 + g.yellow + second + g.below + gaps <= tall {
+        if title_y(g, optimize_row_h(s, g)) + g.line * std.f64.max(head, 1.0) + 4.0 + text + 14.0 + g.yellow + second + offer + g.below + gaps <= tall {
             break
         }
     }
@@ -105,7 +108,7 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     let sign = if working { if s.agent.is_empty() { SIGN_PROGRAM } else { SIGN_AGENT } } else if st.kind == WHO_DONE || st.kind == WHO_YOU { SIGN_YOU } else if st.kind == WHO_AGENT { SIGN_AGENT } else if st.kind == WHO_PROGRAM { SIGN_PROGRAM } else if st.kind == WHO_PROBLEM { SIGN_PROBLEM } else { SIGN_RING }
     let tree = tree_of(s, g, working, sign, lines.len(), sub_h)
     let pri = if staged {
-        let y = yellow.with_pad_xy(14.0, ((g.yellow - 19.0) / 2.0).to_f32()).with_radius(11.0).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center))
+        let y = yellow.with_pad_xy(6.0, ((g.yellow - 19.0) / 2.0).to_f32()).with_radius(11.0).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center))
         v.style(if s.light { y.with_border(1.0, ui.Color.from_rgb(k.you_border, 1.0)) } else { y })
     } else {
         pri
@@ -198,11 +201,22 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
         // The offer to go through the schematic block by block.
         if !blocks && card_of(s).is_empty() && on_sheet(s) && s.good is .Some(m) && !m.blocks.is_empty() {
             let unseen = st.kind == WHO_DONE && s.sign.state != "current" && !s.looked
-            if unseen {
-                block(mut v, "unseen", "You have not looked at the schematic yet.", 12.0, ui.FACE_REGULAR, k.muted, inner)
-            }
-            if unseen || on_sheet(s) && !s.three.open && !s.show_code && !s.manual_tab {
-                v.button_box("walk", "Go through the schematic", ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, Msg.Walk { on: true })
+            let offer = unseen || on_sheet(s) && !s.three.open && !s.show_code && !s.manual_tab
+            // At the line of the names, as the buttons above. A short window
+            // has room for the button only.
+            let wide = if staged { width - g.name - g.edge } else { inner }
+            v.row("offer", ui.Box { w: ui.Sizing.hug(), gap: 0.0 }) { mut v =>
+                if staged {
+                    v.spacer("beside", ui.Sizing.fixed(g.name.to_f32()), ui.Sizing.fixed(1.0))
+                }
+                v.col("o", ui.Box { w: ui.Sizing.fixed(wide.to_f32()), gap: 6.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                    if unseen && h >= 640.0 {
+                        block(mut v, "unseen", "You have not looked at the schematic yet.", 12.0, ui.FACE_REGULAR, k.muted, wide)
+                    }
+                    if offer {
+                        v.button_box("walk", "Go through the schematic", ui.Sizing.fixed(wide.to_f32()), ui.Sizing.Hug, sec, Msg.Walk { on: true })
+                    }
+                }
             }
         }
         let card = card_of(s)
