@@ -377,6 +377,14 @@ pub fn plane_kept(f: BoardFile, b: board.Board) -> bool {
     f.ground_plane != "no" && !b.fills.is_empty()
 }
 
+/// True when the board file asks for the GND copper area.
+pub fn has_plane(path: str) -> bool needs { std.sys.Fs } {
+    match try load(path) {
+        .Ok(f) => plane_on(f),
+        .Err(_) => false,
+    }
+}
+
 /// The way out when GND as tracks cannot be completed. "": not the case.
 pub fn gnd_way_out(path: str, f: BoardFile, open: u64) -> str {
     if open == 0 || plane_on(f) || !plane.possible(to_board(f)) {
@@ -860,6 +868,7 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
             was = .Some(measure("", 0.0, with_copper(f, r.0)))
         }
     }
+    let kept: Option<KeptRun> = if optimizing { keep_run(path, f) } else { .None }
     let mode = kind.clone()
     if kind == "partial" {
         status.stage = "partial"
@@ -923,7 +932,7 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
             let (best, better, moved) = optimize_stage(path, kind, base, f, b, mut status)
             f = moved
             let seconds = ((std.time.wall_ns() - before) / 100000000).to_f64() / 10.0
-            status.results.push(measure(stage, seconds, best))
+            status.results.push(measure(stage, seconds, with_copper(f, best)))
             write_status(base, status)
             // No gain: the files stay as they are.
             if !better { break }
@@ -1004,6 +1013,11 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
             // Nothing is compared with the board before the route.
             StageResult { stage: "", seconds: 0.0, vias: 0, copper_mm: 0.0, missing: Vec.new<Missing>(), verify_errors: Vec.new<VerifyError>() }
         } else if status.results.is_empty() { measure("", 0.0, with_copper(f, prev)) } else { status.results[status.results.len() - 1].clone() }
+        // A later stage that brings a rule fault is cut here, before the
+        // comparison: when this opens a net, the stage is refused.
+        if stage != "route" && !board.drc(b).is_empty() && board.drc(prev).is_empty() {
+            b = plane.cut_faults(b)
+        }
         let now = measure("", 0.0, with_copper(f, b))
         // A stage keeps its good changes and gives back what has the fault.
         if stage != "route" && worse(now, was) {
@@ -1061,9 +1075,58 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
     if gained && was is .Some(before) && status.optimize is .Some(o) {
         status.optimize = .Some(rounded(o, before, measure("", 0.0, with_copper(f, b))))
     }
+    if gained && kept is .Some(k) {
+        let now = measure("", 0.0, with_copper(f, b))
+        if worse(now, k.result) {
+            if !put_back(path, k) {
+                status.state = "failed"
+                status.reason = "cannot put the old tracks back; see veins history"
+                write_status(base, status)
+                return
+            }
+            status.hash = k.hash.clone()
+            if status.optimize is .Some(o) {
+                let same = state_of(k.result, k.result, o.goal, o.percent, 0, 0, NO_BETTER)
+                same.tracks = o.tracks.clone()
+                status.optimize = .Some(same)
+            }
+            status.results = [StageResult { stage: "optimize: ${NO_BETTER}", seconds: 0.0, vias: k.result.vias, copper_mm: k.result.copper_mm, missing: k.result.missing.clone(), verify_errors: k.result.verify_errors.clone() }].to_vec()
+            write_live(base, "optimize", k.board)
+        }
+    }
     status.state = "done"
     status.stage = ""
     write_status(base, status)
+}
+
+const NO_BETTER: str = "no better result, the tracks did not change"
+
+/// The files of a board before an optimize run, and the check of its tracks.
+struct KeptRun {
+    file: str
+    straight: str
+    routed: str
+    hash: str
+    result: StageResult
+    board: board.Board
+}
+
+fn keep_run(path: str, f: BoardFile) -> Option<KeptRun> needs { std.sys.Fs } {
+    let base = run_base(path)
+    let .Some(file) = read_maybe(path) else { return .None }
+    let .Some(straight) = read_maybe("${base}.straight.routed.json") else { return .None }
+    let .Some(routed) = read_maybe("${base}.routed.json") else { return .None }
+    let .Some(r) = read_routed("${base}.routed.json") else { return .None }
+    .Some(KeptRun { file: file, straight: straight, routed: routed, hash: input_hash(f), result: measure("", 0.0, with_copper(f, r.0)), board: r.0.clone() })
+}
+
+/// The board file (the run may have moved parts) and the tracks of before.
+fn put_back(path: str, k: KeptRun) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let base = run_base(path)
+    let file = read_maybe(path) == .Some(k.file.clone()) || write_whole(path, k.file)
+    let straight = write_whole("${base}.straight.routed.json", k.straight)
+    let routed = write_whole("${base}.routed.json", k.routed)
+    file && straight && routed
 }
 
 /// The worker process: take the lock of the board, then work. Returns the

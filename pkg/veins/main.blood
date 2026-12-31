@@ -3,7 +3,7 @@ namespace veins
 // The one command of Veins. Each subcommand calls the same tool that MCP and
 // the window call; there is no second logic here.
 
-const NAMES: [str; 28] = ["update", "clear", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects"]
+const NAMES: [str; 29] = ["update", "clear", "stop", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects"]
 
 const HELP: str = """
 usage: veins <command> [arguments]      veins <board file>   route with the live view
@@ -34,6 +34,7 @@ design to a project: write the JSON into that path, then veins check <id>.
   note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy, first_power, program; a page: title, text, parts, after. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
   lock <board> <net> | <pin> <pin>    keep these tracks: no command moves or changes them [--json]
   unlock <board> <net> | <pin> <pin>  the tracks may move again [--json]
+  stop <board>                        end the run of this board, as Ctrl+C or the button Stop [--json]
   clear <board>                       take the tracks away; locked tracks stay [--json]
   history <board> [--back <n>]        list the changes; --back goes to change n [--json]
   component <file.json|-> [--board <board>] [--user] [--replace]   make a part that no library has: footprint, symbol, 3D body (veins help own-part)
@@ -336,10 +337,13 @@ fn field(v: std.json.Value, key: str) -> str {
 }
 
 /// try with moves: wait for the run and print its answer.
-fn wait_try(path: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn wait_try(path: str, stop: std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
     std.sys.Stdio.eprintln("routing a copy with the moves; this can take minutes")
+    watch_run(path)
     loop {
-        std.sys.Clock.sleep(std.time.millis(500))
+        if stopped(path, stop) {
+            return STOPPED
+        }
         let now = tool("route_status", "\"file\":${std.json.encode(path)}")
         if now.1 {
             return refused(path, now.0)
@@ -356,8 +360,73 @@ fn wait_try(path: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs,
     }
 }
 
+/// The exit status of a command that Ctrl+C or SIGTERM ended.
+const STOPPED: u8 = 130
+
+/// Wait half a second. On Ctrl+C or SIGTERM: end the run as the button Stop
+/// does, and say true.
+fn stopped(path: str, stop: std.sys.SignalWatcher) -> bool needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
+    let got = try {
+        std.sys.Signals.wait(stop, .Some(500000000u64))?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if got is .None {
+        return false
+    }
+    let _ = tool("route_stop", "\"file\":${std.json.encode(path)}")
+    std.sys.Stdio.eprintln("stopped")
+    true
+}
+
+/// The worker has its own session and would work on when this command is
+/// killed (kill -9). A small shell beside it ends it then. The window does not
+/// do this: its workers live on.
+fn watch_run(path: str) needs { std.sys.Fs, std.sys.Process } {
+    let worker = try {
+        let text = std.sys.Fs.read_text("${mcp.run_base(path)}.route-status.json")?
+        std.json.Value.parse(text)?.get_view("pid").and_then({ move v => v.as_u64() }) ?? 0
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+        _ => 0u64,
+    }
+    if worker == 0 {
+        return
+    }
+    // The pause after the owner ends lets a finished worker write its history.
+    let script = "while kill -0 $1 2>/dev/null; do kill -0 $2 2>/dev/null || exit 0; sleep 1; done; sleep 5; ps -p $2 -o command= | grep -q route-worker || exit 0; pkill -9 -P $2; kill -9 $2"
+    let cmd = std.sys.command("sh")
+    for a in ["-c", script, "veins-watch", "${std.sys.Process.pid()}", "${worker}"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left),
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// Do `name` (try or a run) and stop it on Ctrl+C. The watcher is opened
+/// first: a Ctrl+C during the start stops the run too.
+fn run_tracks(path: str, name: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
+    try {
+        let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term].to_vec())?
+        let code = if name == "try" { wait_try(path, stop) } else { tracks_run(path, name, g, stop) }
+        let closed = try std.sys.Signals.close(move stop)
+        let _ = closed.is_ok()
+        code
+    } catch {
+        std.sys.IoError { .. } => refused(path, "cannot watch for Ctrl+C"),
+    }
+}
+
 /// Route or bend: start the run and wait for its end.
-fn run_tracks(path: str, name: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
     let stages: str = if name == "board_optimize" { g.tune.clone() } else { "${if g.fast { ",\"stages\":\"fast\"" } else { "" }}${g.tune}" }
     let finished = name == "board_route" && mcp.rounding(path) == "round"
     if !g.json && mcp.uses_library(read_text_or(path)) && parts.library_missing(parts.default_dir()) {
@@ -379,8 +448,11 @@ fn run_tracks(path: str, name: str, g: Given) -> u8 needs { std.tasks.Tasks, std
     std.sys.Stdio.eprintln("${if name == "board_optimize" { "optimizing" } else { "routing" }} ${path}; this can take minutes")
     let said_at: u64 = 0
     let shown = ""
+    watch_run(path)
     loop {
-        std.sys.Clock.sleep(std.time.millis(500))
+        if stopped(path, stop) {
+            return STOPPED
+        }
         let now = tool("route_status", "\"file\":${std.json.encode(path)}")
         if now.1 {
             return refused(path, now.0)
@@ -440,7 +512,7 @@ fn run_tracks(path: str, name: str, g: Given) -> u8 needs { std.tasks.Tasks, std
                     gnd = gnd || line.starts_with("GND: ")
                     if few.len() < 5 { few.push(if line.len() > 90 { "${line[0..line.find(" at ") ?? 0]} and more" } else { line.clone() }) }
                 }
-                let area: str = if gnd { " The GND area is cut: \"ground_plane\": \"no\" in the board file lays GND as tracks." } else { "" }
+                let area: str = if gnd && mcp.has_plane(path) { " The GND area is cut: \"ground_plane\": \"no\" in the board file lays GND as tracks." } else { "" }
                 say("open: ${std.text.join(few, "; ")}. Helps: more space around these pins, move a part beside them, or a larger board (veins place ${path} --size WxH).${area}")
             }
             say("see: veins check ${path}")
@@ -978,7 +1050,9 @@ fn note_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, st
     let done: u64 = 0
     let lost = Vec.new<str>()
     for body in notes {
-        let answer = tool("manual_note", "\"file\":${std.json.encode(args[0])},${body[1..body.len() - 1]}")
+        let inner: str = body[1..body.len() - 1].trim().clone()
+        let comma = if inner.is_empty() { "" } else { "," }
+        let answer = tool("manual_note", "\"file\":${std.json.encode(args[0])}${comma}${inner}")
         if answer.1 {
             return refused(args[0], "note ${done + 1} of ${notes.len()}: ${answer.0}")
         }
@@ -1077,7 +1151,7 @@ fn component_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
     0
 }
 
-fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
     let args = words.clone()
     if name == "--help" || name == "-h" {
         say(HELP)
@@ -1106,12 +1180,24 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
         return note_command(args)
     }
     let json = args.contains("--json")
-    if name == "clear" || name == "history" || name == "lock" || name == "unlock" {
+    if name == "clear" || name == "stop" || name == "history" || name == "lock" || name == "unlock" {
         let kept = Vec.new<str>()
         for a in args {
             if a != "--json" { kept.push(a.clone()) }
         }
         args = kept
+    }
+    if name == "stop" {
+        if args.len() != 1 {
+            return misuse("veins stop <board>")
+        }
+        let answer = tool("route_stop", "\"file\":${std.json.encode(args[0])}")
+        if answer.1 {
+            std.sys.Stdio.eprintln("veins stop: ${answer.0}")
+            return 1
+        }
+        say(if json { answer.0.clone() } else if answer.0.contains("\"stopped\": true") { "stopped" } else { "no run is active for this board" })
+        return 0
     }
     if name == "clear" {
         if args.len() != 1 {
@@ -1268,7 +1354,7 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
             say(answer.0)
             return 0
         }
-        return wait_try(path)
+        return run_tracks(path, "try", g)
     }
     if name == "open" {
         return open_window(if g.words.is_empty() { "" } else { g.words[0].clone() }, !g.no_focus)
@@ -1483,7 +1569,7 @@ fn placed_said(path: str, answer: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
 }
 
 fn takes_board(name: str) -> bool {
-    ["clear", "history", "finish", "lock", "unlock", "check", "review", "place", "route", "bend", "optimize", "export", "manual", "note", "show", "try", "open", "new"].to_vec().contains(name)
+    ["clear", "stop", "history", "finish", "lock", "unlock", "check", "review", "place", "route", "bend", "optimize", "export", "manual", "note", "show", "try", "open", "new"].to_vec().contains(name)
 }
 
 /// A word that means no file and no project.

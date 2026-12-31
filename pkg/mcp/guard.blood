@@ -159,6 +159,63 @@ fn wrong_key(item: std.json.Value, keys: [str], want: str, at: str) -> Option<st
     .None
 }
 
+/// The first of `keys` whose value is neither of the two types: the program
+/// would leave it out of the file without a word.
+fn wrong_either(item: std.json.Value, keys: [str], want: str, other: str, at: str) -> Option<str> {
+    for key in keys {
+        if wrong_key(item.clone(), [key.clone()], want, at).is_some() && wrong_key(item.clone(), [key.clone()], other, at) is .Some(m) {
+            return .Some(m.replace("must be ${other}", "must be ${want} or ${other}"))
+        }
+    }
+    .None
+}
+
+/// Keys of the top of the file that the program reads with one type only.
+fn lost_top(root: std.json.Value) -> Option<str> {
+    if root.get_view("shape") is .Some(v) && kind_of(v.clone()) != "a text" && kind_of(v.clone()) != "null" {
+        return .Some("\"shape\" must be \"round\" or left out, not ${kind_of(v.clone())}. For another form write \"outline\": [[0,0], [50,0], [50,50]] at the top of the file, beside \"name\" (holes: \"cutouts\")")
+    }
+    if wrong_key(root.clone(), ["about", "clean_side", "place_under", "parts_side", "mounting", "ground_plane", "priorities"], "a text", "") is .Some(m) {
+        return .Some(m)
+    }
+    if wrong_key(root.clone(), ["corner_radius"], "a number", "") is .Some(m) {
+        return .Some(m)
+    }
+    if wrong_key(root.clone(), ["nc", "texts", "zones", "blocks", "notes", "locked", "groups", "accepted", "assembly", "circles", "chains"], "a list", "") is .Some(m) {
+        return .Some(m)
+    }
+    // {} is an empty list of a Lua script.
+    for key in ["outline", "cutouts"] {
+        if root.get_view(key) is .Some(v) && std.json.encode(v.to_owned()) != "{}" && wrong_key(root.clone(), [key.clone()], "a list", "") is .Some(m) {
+            return .Some(m)
+        }
+    }
+    if wrong_either(root.clone(), ["front_names"], "a text", "true or false", "") is .Some(m) {
+        return .Some(m)
+    }
+    wrong_key(root, ["silk", "pin_labels", "overrides", "board_limits", "track_types"], "an object", "")
+}
+
+/// The same for the keys of one part.
+fn lost_part(item: std.json.Value, at: str) -> Option<str> {
+    if wrong_key(item.clone(), ["of", "label", "corner", "note", "why", "take_care", "datasheet", "lcsc", "solder", "find", "pins_source"], "a text", at) is .Some(m) {
+        return .Some(m)
+    }
+    if wrong_key(item.clone(), ["vmax", "inset", "height"], "a number", at) is .Some(m) {
+        return .Some(m)
+    }
+    if wrong_key(item.clone(), ["fixed", "autoplace"], "true or false", at) is .Some(m) {
+        return .Some(m)
+    }
+    if wrong_key(item.clone(), ["near", "module", "pins"], "an object", at) is .Some(m) {
+        return .Some(m)
+    }
+    if wrong_either(item.clone(), ["edge"], "a text", "true or false", at) is .Some(m) {
+        return .Some(m)
+    }
+    wrong_either(item, ["under"], "a number", "true or false", at)
+}
+
 /// True: a file of the router (pads, no parts), not a board design.
 pub fn is_router_file(text: str) -> bool {
     try {
@@ -184,6 +241,9 @@ fn type_fault(root: std.json.Value) -> Option<str> {
     if wrong_key(root, ["parts", "nets", "panel", "rules"], "a list", "") is .Some(m) {
         return .Some(m)
     }
+    if lost_top(root.clone()) is .Some(m) {
+        return .Some(m)
+    }
     if root.get_view("parts") is .Some(list) {
         for i in 0..list.len() {
             if i >= MAX_PARTS {
@@ -200,6 +260,9 @@ fn type_fault(root: std.json.Value) -> Option<str> {
                 return .Some(m)
             }
             if wrong_key(item.clone(), ["x", "y", "cx", "cy", "rotation"], "a number", at) is .Some(m) {
+                return .Some(m)
+            }
+            if lost_part(item.clone(), at) is .Some(m) {
                 return .Some(m)
             }
             let given = text_or(item.clone(), "ref", text_or(item.clone(), "refs", ""))
