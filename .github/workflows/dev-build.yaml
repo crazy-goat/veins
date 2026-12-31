@@ -66,3 +66,46 @@ jobs:
         run: |
           set -euo pipefail
           TAG="v$VERSION" tools/dev-release.sh
+
+  # `veins update` with real releases: the previous dev build updates itself
+  # to the new one and goes back. The release is already published; a failure
+  # here only makes the run red.
+  update:
+    name: Update the previous release
+    needs: [number, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: veins update, then back
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.number.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The newest older dev release with the command (dev.5 was the first).
+          old=$(gh release list --limit 200 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease) | .tagName' |
+            { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$' || true; } |
+            awk -F. -v mine="${VERSION##*.}" '$NF + 0 >= 5 && $NF + 0 < mine + 0 { print $NF, $0 }' |
+            sort -rn | awk 'NR == 1 { print $2 }')
+          if [ -z "$old" ]; then
+            echo "::notice::no older release has veins update; nothing to check"
+            exit 0
+          fi
+          work="$RUNNER_TEMP/update"
+          mkdir -p "$work/unpacked"
+          gh release download "$old" --pattern veins_linux_amd64.tar.gz --dir "$work"
+          tar xzf "$work/veins_linux_amd64.tar.gz" -C "$work/unpacked"
+          veins="$work/unpacked/veins_linux_amd64/bin/veins"
+          has_version() { said=$("$veins" version); echo "$said"; printf '%s \n' "$said" | grep -qF -- " ${1#v} "; }
+          has_version "$old"
+          checked=$("$veins" update --check)
+          echo "$checked"
+          # A newer push may have published meanwhile: take the one it names.
+          new=$(printf '%s\n' "$checked" | sed -n 's/.*the newest is \(v[0-9][0-9a-z.-]*[0-9]\)\..*/\1/p' | head -n 1)
+          [ -n "$new" ]
+          [ "${new##*.}" -ge "${VERSION##*.}" ]
+          "$veins" update
+          has_version "$new"
+          "$veins" update --back
+          has_version "$old"

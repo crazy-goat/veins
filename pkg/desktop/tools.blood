@@ -1,0 +1,273 @@
+namespace desktop
+
+// The tools at the top right: Undo, Redo, Clear the tracks, Copy picture and
+// Move parts (b-spec 8.3). Undo and Redo are one history for all that a person
+// does; a change by the agent starts it again.
+
+/// One step that can be undone: the change to go back to, and its words.
+pub struct UndoStep {
+    id: u64
+    words: str
+}
+
+const TIP_UNDO: u64 = 10
+const TIP_REDO: u64 = 11
+const TIP_CLEAR: u64 = 12
+const TIP_COPY: u64 = 13
+
+const ICON_UNDO: str = "M5.75 2.75 L2.75 5.75 l3 3 M2.75 5.75 h6.75 a3.75 3.75 0 0 1 0 7.5 h-3.25"
+const ICON_REDO: str = "M10.25 2.75 l3 3 l-3 3 M13.25 5.75 h-6.75 a3.75 3.75 0 0 0 0 7.5 h3.25"
+const ICON_CLEAR: str = "M2.88 9.12 L8.12 3.88 a1.25 1.25 0 0 1 1.76 0 L12.62 6.62 a1.25 1.25 0 0 1 0 1.76 L8.25 12.75 H5.25 L2.88 10.38 a0.9 0.9 0 0 1 0 -1.26 z M5.75 6.25 l4.5 4.5 M8.25 12.75 h5"
+const ICON_COPY: str = "M3.5 4.75 h1.6 l1.1 -1.9 h3.6 l1.1 1.9 h1.6 a1.5 1.5 0 0 1 1.5 1.5 v5 a1.5 1.5 0 0 1 -1.5 1.5 h-9 a1.5 1.5 0 0 1 -1.5 -1.5 v-5 a1.5 1.5 0 0 1 1.5 -1.5 z"
+pub const ICON_MINUS: str = "M3.25 8 h9.5"
+pub const ICON_PLUS: str = "M8 3.25 v9.5 M3.25 8 h9.5"
+pub const ICON_ALL: str = "M2.25 5.75 v-2 a1.5 1.5 0 0 1 1.5 -1.5 h2 M10.25 2.25 h2 a1.5 1.5 0 0 1 1.5 1.5 v2 M13.75 10.25 v2 a1.5 1.5 0 0 1 -1.5 1.5 h-2 M5.75 13.75 h-2 a1.5 1.5 0 0 1 -1.5 -1.5 v-2"
+const ICON_DONE: str = "M3.2 8.5 l3.2 3.2 l6.4 -7.2"
+
+/// Keep the two lists in step with the history of the board.
+pub fn sync_undo(mut s: Viewer, entries: Vec<mcp.HistoryEntry>) {
+    if s.hist_file != s.file {
+        s.hist_file = s.file.clone()
+        s.hist_seen = 0
+        s.undo = []
+        s.redo = []
+    }
+    let n = entries.len()
+    if n == 0 || entries[n - 1].id == s.hist_seen {
+        return
+    }
+    if s.hist_seen != 0 {
+        let prev = s.hist_seen
+        for e in entries {
+            if e.id <= s.hist_seen {
+                continue
+            }
+            if e.who == "agent" {
+                s.undo = []
+                s.redo = []
+            } else {
+                s.undo.push(UndoStep { id: prev, words: undo_words(e.text) })
+                s.redo = []
+            }
+            prev = e.id
+        }
+    }
+    s.hist_seen = entries[n - 1].id
+}
+
+/// "Moved R1" after "Undo: " reads "moved R1".
+priv fn undo_words(text: str) -> str {
+    if text.len() == 0 || text.byte(0) < 'A' || text.byte(0) > 'Z' {
+        return text.clone()
+    }
+    let first = "abcdefghijklmnopqrstuvwxyz"
+    let at = (text.byte(0) - 'A').to_u64()
+    "${first[at..at + 1]}${text[1..]}"
+}
+
+fn can_undo(s: Viewer, forward: bool) -> bool {
+    !s.run.running && !s.live.on && if forward { !s.redo.is_empty() } else { !s.undo.is_empty() }
+}
+
+/// One step back, or forward again.
+pub fn step_history(mut s: Viewer, forward: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    record(s.file, "person")
+    sync_undo(mut s, mcp.history(s.file))
+    if !can_undo(s, forward) {
+        return
+    }
+    let none = UndoStep { id: 0, words: "" }
+    let step = if forward { s.redo.pop() ?? none.clone() } else { s.undo.pop() ?? none.clone() }
+    let here = s.hist_seen
+    let why = mcp.history_back(s.file, step.id, "person")
+    if !why.is_empty() {
+        s.notice = why
+        return
+    }
+    let entries = mcp.history(s.file)
+    if entries.len() > 0 {
+        s.hist_seen = entries[entries.len() - 1].id
+    }
+    let other = UndoStep { id: here, words: step.words.clone() }
+    if forward { s.undo.push(other) } else { s.redo.push(other) }
+    let said = "${if forward { "Redone" } else { "Undone" }}: ${step.words}"
+    s.seen_valid = false
+    look(mut s)
+    s.notice = said
+}
+
+/// The words of the label at the pictogram under the mouse; "" for none.
+fn tool_tip(s: Viewer) -> str {
+    let wait = s.run.running || s.live.on
+    if s.zoom_tip == TIP_UNDO {
+        if wait { "Wait: the program works now" } else if s.undo.is_empty() { "Nothing to undo" } else { "Undo: ${s.undo[s.undo.len() - 1].words}   ⌘Z" }
+    } else if s.zoom_tip == TIP_REDO {
+        if wait { "Wait: the program works now" } else if s.redo.is_empty() { "Nothing to redo" } else { "Redo: ${s.redo[s.redo.len() - 1].words}   ⇧⌘Z" }
+    } else if s.zoom_tip == TIP_CLEAR {
+        if s.edit.on { "First press \"Done\"" } else if wait { "Wait: the program works now" } else if !has_tracks(s) { "There are no tracks" } else { "Clear the tracks" }
+    } else if s.zoom_tip == TIP_COPY {
+        if s.edit.on { "First press \"Done\"" } else if s.notice.starts_with("Copied") { "Copied" } else { "Copy picture" }
+    } else {
+        ""
+    }
+}
+
+priv fn has_tracks(s: Viewer) -> bool {
+    s.good is .Some(m) && m.routed
+}
+
+/// The label below the frame of the tools, over the board.
+pub fn draw_tool_tip(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64, side: f64, top: f64) {
+    let words = tool_tip(s)
+    if words.is_empty() {
+        return
+    }
+    let look = v.style(ui.Style.plain().with_pad_xy(10.0, 6.0).with_radius(8.0).with_font(ui.Font.sized(12.5, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    v.row("tip-at", ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.Hug, pad: ui.Insets { top: top.to_f32(), right: side.to_f32() } }) { mut v =>
+        v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+        v.text("tip", words.clone(), look)
+    }
+}
+
+/// A button that is only a pictogram.
+pub fn icon_button(mut v: ui.View<Msg>, s: Viewer, k: Colors, key: str, d: str, dot: bool, on: bool, color: u32, tip: u64, move msg: Msg) {
+    let under = s.zoom_tip == tip
+    let bg = if under && on { k.card } else if tip < 10 { k.back } else { k.column }
+    let ink = if !on { k.off_text } else if under { k.text } else { color }
+    let go: Msg = if on { msg } else { Msg.Tick }
+    v.col(key, ui.Box { w: ui.Sizing.fixed(30.0), h: ui.Sizing.fixed(26.0) }) { mut v =>
+        v.canvas_static("${key}-${bg}-${ink}-${dot}", ui.Size { w: 30.0, h: 26.0 }, { ctx =>
+            let fill = ui.canvas.StrokeStyle { width: 26.0, ink: ui.Color.from_rgb(bg, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 0u32 }
+            ctx.line(ui.canvas.Pt.new(0.0, 13.0), ui.canvas.Pt.new(30.0, 13.0), fill)
+            stroke_path(mut ctx, d, 7.0, 5.0, 1.0, 1.5, ink)
+            if dot {
+                stroke_circle(mut ctx, 15.0, if d == ICON_COPY { 13.6 } else { 13.0 }, if d == ICON_COPY { 2.25 } else { 1.1 }, if d == ICON_COPY { 1.5 } else { 2.2 }, ink)
+            }
+        })
+        v.on_input({ move e =>
+            match e.kind {
+                .Down { .. } => ui.Reply.Send(go.clone()),
+                .Move => if under { ui.Reply.Pass } else { ui.Reply.Send(Msg.ZoomTip { at: tip }) },
+                .Leave => ui.Reply.Send(Msg.ZoomTip { at: 0 }),
+                _ => ui.Reply.Pass,
+            }
+        })
+    }
+}
+
+/// The frame of the tools. In the schematic and in 3D only Copy picture.
+pub fn draw_tools(mut v: ui.View<Msg>, s: Viewer, k: Colors) {
+    let frame = v.style(ui.Style.plain().with_radius(10.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)))
+    let rule = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.line, 1.0)))
+    let full = board_view(s)
+    let free = panel_reason(s, mcp.PLACEMENT).is_empty() && !s.run.running && !s.live.on
+    let move_look = v.style(ui.Style.plain().with_pad_xy(12.0, 5.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_border(1.5, ui.Color.from_rgb(if s.edit.on { k.text } else { k.column }, 1.0)).with_bg(ui.Color.from_rgb(if s.edit.on { k.card } else { k.column }, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(if free { k.text } else { k.off_text }, 1.0)))
+    v.row("tools", ui.Box { style: frame, w: ui.Sizing.hug(), h: ui.Sizing.fixed(32.0), pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0 } }) { mut v =>
+        if full {
+            icon_button(mut v, s, k, "undo", ICON_UNDO, false, can_undo(s, false), k.muted, TIP_UNDO, Msg.Undo { forward: false })
+            icon_button(mut v, s, k, "redo", ICON_REDO, false, can_undo(s, true), k.muted, TIP_REDO, Msg.Undo { forward: true })
+            v.col("r1", ui.Box { w: ui.Sizing.fixed(11.0), pad: ui.Insets { left: 5.0, top: 5.0 } }) { mut v => v.rect("r", ui.Box { style: rule, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(16.0) }) }
+            let can = !s.edit.on && panel_reason(s, mcp.TRACKS).is_empty() && has_tracks(s)
+            icon_button(mut v, s, k, "clear", ICON_CLEAR, false, can, k.muted, TIP_CLEAR, Msg.ClearTracks)
+        }
+        let copied = s.notice.starts_with("Copied")
+        icon_button(mut v, s, k, "copy", if copied { ICON_DONE } else { ICON_COPY }, !copied, !s.edit.on, if copied { k.ok } else { k.muted }, TIP_COPY, Msg.CopyPicture)
+        if full {
+            v.col("r2", ui.Box { w: ui.Sizing.fixed(11.0), pad: ui.Insets { left: 5.0, top: 5.0 } }) { mut v => v.rect("r", ui.Box { style: rule, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(16.0) }) }
+            v.button_styled("move", if s.edit.on { "✓ Done" } else { "Move parts" }, move_look, if free { Msg.EditSwitch } else { Msg.Tick })
+        }
+    }
+}
+
+/// The chosen part or net in the middle: at most 62 % of the width and half of
+/// the height, at most 3.2 times the whole board.
+pub fn show_selected(mut s: Viewer, x: f64, y: f64) {
+    let .Some(m) = s.good else {
+        return
+    }
+    let net = if s.panel.starts_with("net:") { s.panel[4..].clone() } else { "" }
+    let lo = (1.0e9f64, 1.0e9f64)
+    let hi = (0.0f64 - 1.0e9, 0.0f64 - 1.0e9)
+    for p in all_pads(m.board) {
+        if !(!net.is_empty() && p.net == net || !s.picked.is_empty() && std.text.split(p.id, ".")[0] == s.picked) {
+            continue
+        }
+        lo = (std.f64.min(lo.0, p.x - p.w / 2.0), std.f64.min(lo.1, p.y - p.h / 2.0))
+        hi = (std.f64.max(hi.0, p.x + p.w / 2.0), std.f64.max(hi.1, p.y + p.h / 2.0))
+    }
+    if hi.0 < lo.0 {
+        return
+    }
+    let f = fit(m.board.width, m.board.height, 2.0 * x, 2.0 * y, MARGIN)
+    let big = std.f64.min(0.62 * 2.0 * x / ((hi.0 - lo.0) * f.scale), 0.5 * 2.0 * y / ((hi.1 - lo.1) * f.scale))
+    let zoom = std.f64.max(1.0, std.f64.min(3.2, big))
+    let mid = (lo.0 + hi.0) / 2.0
+    let at = if seen_from_back(s) { m.board.width - mid } else { mid }
+    stay(mut s)
+    s.on_block = false
+    s.camera = Camera { zoom: zoom, px: x - zoom * (f.ox + at * f.scale), py: y - zoom * (f.oy + (lo.1 + hi.1) / 2.0 * f.scale) }
+}
+
+/// The picture of the board as it is seen, without the bars, to the clipboard.
+/// The file stays in the history directory of the board.
+pub fn copy_picture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    a.views[a.active].want_picture = false
+    let dir = "${run_base(a.views[a.active].file)}.history"
+    let whole = "${dir}/window.png"
+    let part = "${dir}/picture.png"
+    let done = false
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    let _ = r.with_window(ui.app.MAIN, { win => done = ui.Window.screenshot(win, whole) })
+    let ok = done && crop_and_copy(a.views[a.active], whole, part)
+    try {
+        std.sys.Fs.remove(whole)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+    a.views[a.active].notice = if ok { "Copied the picture." } else { "The picture could not be copied." }
+}
+
+/// A number of four bytes, the high one first.
+priv fn big_end(b: Vec<u8>) -> u64 {
+    b[0].to_u64() * 16777216 + b[1].to_u64() * 65536 + b[2].to_u64() * 256 + b[3].to_u64()
+}
+
+/// Cut the stage without its bars out of the picture of the window, and give
+/// it to the clipboard. Under VEINS_NO_SHOW only the file is made.
+priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        let head = std.sys.Fs.read(whole)?
+        if head.len() < 24 {
+            return false
+        }
+        let w = s.width.to_f64()
+        let scale = big_end(head[16..20].to_vec()).to_f64() / w
+        let column = if w >= 1100.0 { COLUMN_W } else { COLUMN_NARROW }
+        let top = top_rows(s) + VIEWS_H
+        let cw = w - column
+        let high = big_end(head[20..24].to_vec()).to_f64() / scale - top - if board_view(s) { strip_h(cw) } else { ZOOM_H }
+        if scale <= 0.0 || high <= 10.0 {
+            return false
+        }
+        let cut = std.sys.command("/usr/bin/sips")
+        for arg in ["-c", "${(high * scale).to_u64()}", "${(cw * scale).to_u64()}", "--cropOffset", "${(top * scale).to_u64()}", "${(column * scale).to_u64()}", whole.clone(), "--out", part.clone()] {
+            cut.args.push(arg.clone())
+        }
+        let _ = std.sys.Process.run_status(cut)?
+        if std.sys.Env.var("VEINS_NO_SHOW") is .Some(_) {
+            return true
+        }
+        let give = std.sys.command("/usr/bin/osascript")
+        for arg in ["-e", "on run a", "-e", "set the clipboard to (read (POSIX file (item 1 of a)) as «class PNGf»)", "-e", "end run", part.clone()] {
+            give.args.push(arg.clone())
+        }
+        let _ = std.sys.Process.run_status(give)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

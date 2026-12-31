@@ -112,6 +112,10 @@ pub enum Msg {
     ClearTracks
     ClearBack
     EditSwitch
+    Undo { forward: bool }
+    CopyPicture
+    /// The selection in the middle; x and y are the middle of the picture.
+    ShowSelected { x: f64, y: f64 }
     EditPress { x: f64, y: f64, mx: f64, my: f64, scale: f64 }
     EditMove { x: f64, y: f64, mx: f64, my: f64, scale: f64, shift: bool, alt: bool }
     EditRelease
@@ -356,6 +360,13 @@ pub struct Viewer {
     /// The change of the history before a new GND choice routed the board
     /// again (0: none), and the fill file of that moment ("": none).
     gnd_back: u64 = 0
+    /// Undo and Redo of the tools, see tools.blood.
+    undo: Vec<UndoStep> = []
+    redo: Vec<UndoStep> = []
+    hist_seen: u64 = 0
+    hist_file: str = ""
+    /// The picture of the board goes to the clipboard after this turn.
+    want_picture: bool = false
     /// The history change with the tracks that "Clear tracks" took away.
     cleared: u64 = 0
     edit: EditState = EditState {}
@@ -483,7 +494,9 @@ priv fn look_changes(mut s: Viewer) needs { std.sys.Fs, std.sys.Clock } {
         return
     }
     s.changes_seen = now
-    s.changes = change_rows(mcp.history(s.file))
+    let entries = mcp.history(s.file)
+    sync_undo(mut s, entries.clone())
+    s.changes = change_rows(entries)
 }
 
 /// Go back to the chosen change. While an agent has the board, ask it.
@@ -1515,6 +1528,9 @@ pub fn run_window(target: str, front: bool) -> u8 needs { Objc, ObjcData, std.sy
         if a.views[a.active].three.open && a.views[a.active].three.seen != three_key(a.views[a.active]) {
             show_three(mut r, mut a)
         }
+        if a.views[a.active].want_picture {
+            copy_picture(mut r, mut a)
+        }
         // The clipboard needs the window, so the loop does it between two turns.
         if a.views[a.active].clip.clone() is .Some(text) {
             let wrote = false
@@ -1703,6 +1719,9 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         }
         Msg.Gnd { at } => choose_fill(mut s, at),
         Msg.GndBack => gnd_back(mut s),
+        Msg.Undo { forward } => step_history(mut s, forward),
+        Msg.CopyPicture => s.want_picture = true,
+        Msg.ShowSelected { x, y } => show_selected(mut s, x, y),
         Msg.OptMove { at } => tick_move(mut s, at),
         Msg.OptTime { minutes } => {
             s.opt.minutes = minutes

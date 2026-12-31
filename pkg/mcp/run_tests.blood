@@ -376,3 +376,24 @@ test "an open GND connection names the copper area as the way out" {
         assert gnd_open(path) > 0 && load(path)?.ground_plane.is_empty()
     }
 }
+
+test "a pad without a net and with a thin ring keeps tracks from its hole in every step" {
+    let b = board.Board { name: "t", width: 20.0, height: 20.0, clearance: 0.2, nets: ["A"].to_vec(), pads: Vec.new<board.Pad>(), routes: Vec.new<board.Route>(), vias: Vec.new<board.Via>() }
+    b.nonet_pads = [board.Pad { id: "J1.MP", x: 5.0, y: 5.0, w: 3.5, h: 2.0, shape: "oval", side: "through", net: "", hole: 1.0, slot: .Some(2.5) }].to_vec()
+    let got = widened(b, 0.28)
+    assert got.keepouts.len() == 1
+    // The zone reaches the factory distance from the slot, counted as a circle.
+    for q in got.keepouts[0] {
+        assert geom.dist(q, geom.Pt { x: 5.0, y: 5.0 }) >= 1.25 + 0.28
+    }
+    assert got.nonet_pads[0].h == 2.0
+}
+
+test "a drop too close to the hole of a thin ring of another net goes" {
+    let pad = board.Pad { id: "J1.1", x: 5.0, y: 5.0, w: 1.1, h: 1.1, shape: "round", side: "through", net: "B", hole: 1.0 }
+    let near = board.Route { net: "A", width: 0.2, layer: "top", kind: "drop", pieces: [board.Piece { kind: "line", x0: 3.0, y0: 5.85, x1: 7.0, y1: 5.85 }].to_vec() }
+    let far = near.clone()
+    far.pieces = [board.Piece { kind: "line", x0: 3.0, y0: 7.0, x1: 7.0, y1: 7.0 }].to_vec()
+    let b = board.Board { name: "t", width: 20.0, height: 20.0, clearance: 0.2, nets: ["A", "B"].to_vec(), pads: [pad].to_vec(), routes: [near, far].to_vec(), vias: Vec.new<board.Via>() }
+    assert clear_of_holes(b, 0.28).routes.len() == 1
+}

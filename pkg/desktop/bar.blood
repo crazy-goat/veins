@@ -139,10 +139,8 @@ pub fn draw_views_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64) {
             }
             v.rect("grow", ui.Box { h: ui.Sizing.fixed(BAR_ROW.to_f32()) })
             v.on_input({ move e => title_input(e) })
-            if board_view(s) && !s.parts_view {
-                let free = panel_reason(s, mcp.PLACEMENT).is_empty() && !s.run.running && !s.live.on
-                let look = v.style(ui.Style.plain().with_pad_xy(12.0, 6.0).with_radius(8.0).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(if s.edit.on { k.line } else { k.column }, 1.0)).with_color(ui.Color.from_rgb(if free { k.text } else { k.off_text }, 1.0)))
-                v.button_styled("move", if s.edit.on { "✓ Done" } else { "Move parts" }, look, if free { Msg.EditSwitch } else { Msg.Tick })
+            if s.good is .Some(_) && !s.show_code && !s.manual_tab && !s.parts_view && !s.libs.open && (board_view(s) || s.three.open || on_sheet(s)) {
+                draw_tools(mut v, s, k)
             }
             // The tab has the name of the project; here is only its menu.
             if on_start(s) && !s.page.folder.is_empty() {
@@ -352,28 +350,18 @@ pub fn draw_zoom(mut v: ui.View<Msg>, s: Viewer, k: Colors, x: f64, y: f64) {
     }
     // The tooltip stands left of the group: the group ends the row, so its
     // buttons do not move under the pointer.
-    if s.zoom_tip > 0 {
-        let tip: str = if s.zoom_tip == 1 { "Zoom in (+)" } else if s.zoom_tip == 2 { "Zoom out (-)" } else { "Show all (0)" }
+    if s.zoom_tip > 0 && s.zoom_tip < 5 {
+        let tip: str = if s.zoom_tip == 1 { "Zoom in (+)" } else if s.zoom_tip == 2 { "Zoom out (-)" } else if s.zoom_tip == 3 { "Show all (0)" } else { "Show selected" }
         let look = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)))
         v.col("tip", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 9.0 } }) { mut v => v.text("t", tip, look) }
     }
     v.row("zoom", group(l)) { mut v =>
-        zoom_button(mut v, s, "out", " − ", if farther is .Some(_) { l.off } else { grey }, farther ?? Msg.ZoomTip { at: 2 }, 2)
-        zoom_button(mut v, s, "in", " + ", if closer is .Some(_) { l.off } else { grey }, closer ?? Msg.ZoomTip { at: 1 }, 1)
-        zoom_button(mut v, s, "all", "Show all", l.off, all, 3)
-    }
-}
-
-priv fn zoom_button(mut v: ui.View<Msg>, s: Viewer, key: str, label: str, look: ui.StyleId, move msg: Msg, at: u64) {
-    let shown = s.zoom_tip == at
-    v.col(key, ui.Box { w: ui.Sizing.fixed(if at == 3 { 84.0 } else { 34.0 }) }) { mut v =>
-        v.button_styled("b", label, look, move msg)
-        v.on_input({ move e =>
-            match e.kind {
-                .Move => if shown { ui.Reply.Pass } else { ui.Reply.Send(Msg.ZoomTip { at: at }) },
-                .Leave => ui.Reply.Send(Msg.ZoomTip { at: 0 }),
-                _ => ui.Reply.Pass,
-            }
-        })
+        icon_button(mut v, s, k, "out", ICON_MINUS, false, farther is .Some(_), k.muted, 2, farther ?? Msg.Tick)
+        icon_button(mut v, s, k, "in", ICON_PLUS, false, closer is .Some(_), k.muted, 1, closer ?? Msg.Tick)
+        icon_button(mut v, s, k, "all", ICON_ALL, false, true, k.muted, 3, all)
+        if board_view(s) {
+            let some = !s.picked.is_empty() || s.panel.starts_with("net:")
+            icon_button(mut v, s, k, "sel", ICON_ALL, true, some, k.muted, 4, Msg.ShowSelected { x: x, y: y })
+        }
     }
 }

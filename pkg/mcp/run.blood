@@ -653,6 +653,44 @@ fn hole_need(path: str) -> f64 needs { std.sys.Fs } {
     need
 }
 
+/// Drops are made on the true pads, so that no copper stands beside a pad. A
+/// drop that comes too close to the hole of a thin ring of another net goes.
+fn clear_of_holes(from: board.Board, need: f64) -> board.Board {
+    let b = from.clone()
+    let pads = b.pads.clone()
+    for p in b.nonet_pads { pads.push(p.clone()) }
+    let near = Vec.new<board.Pad>()
+    for p in pads {
+        let long = std.f64.max(p.slot ?? p.hole, p.hole)
+        let ring = (std.f64.min(p.w, p.h) - long) / 2.0
+        if p.side == "through" && p.hole > 0.0 && ring + b.clearance < need { near.push(p.clone()) }
+    }
+    if near.is_empty() { return b.clone() }
+    let kept = Vec.new<board.Route>()
+    for r in b.routes {
+        let close = false
+        if r.kind == "drop" {
+            for p in near {
+                if p.net == r.net { continue }
+                let c = geom.Pt { x: p.x, y: p.y }
+                let least = std.f64.max(p.slot ?? p.hole, p.hole) / 2.0 + need + r.width / 2.0
+                for q in r.pieces {
+                    let from = board.piece_start(q)
+                    let to = board.piece_end(q)
+                    for k: u64 in 0..17 {
+                        let t = k.to_f64() / 16.0
+                        let at = if q.kind == "bezier" { geom.bez_pt(from, geom.Pt { x: q.p1x, y: q.p1y }, geom.Pt { x: q.p2x, y: q.p2y }, to, t) } else { geom.Pt { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t } }
+                        if geom.dist(at, c) < least { close = true }
+                    }
+                }
+            }
+        }
+        if !close { kept.push(r.clone()) }
+    }
+    b.routes = kept
+    b.clone()
+}
+
 /// `b` with each through pad at least `need` wider than its hole, clearance included.
 fn widened(b: board.Board, need: f64) -> board.Board {
     let out = b.clone()
@@ -667,6 +705,21 @@ fn widened(b: board.Board, need: f64) -> board.Board {
             out.pads[i].w = p.w + 2.0 * more
             out.pads[i].h = p.h + 2.0 * more
         }
+    }
+    // A pad without a net is a zone of its own size: a thin ring round its hole
+    // needs a wider zone, or a track may come too close to the hole.
+    for p in out.nonet_pads {
+        if p.side != "through" || p.hole <= 0.0 { continue }
+        let r = std.f64.max(p.slot ?? p.hole, p.hole) / 2.0 + need + 0.005
+        if r <= std.f64.min(p.w, p.h) / 2.0 + out.clearance { continue }
+        // Sixteen corners whose sides stay outside the circle.
+        let far = r / std.f64.cos(std.f64.PI / 16.0)
+        let zone = Vec.new<geom.Pt>()
+        for k: u64 in 0..16 {
+            let a = std.f64.PI * k.to_f64() / 8.0
+            zone.push(geom.Pt { x: p.x + far * std.f64.cos(a), y: p.y + far * std.f64.sin(a) })
+        }
+        out.keepouts.push(zone)
     }
     out
 }
@@ -929,6 +982,7 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
                 break
             }
         }
+        if stage == "drops" { b = clear_of_holes(b.clone(), hole_need(path)) }
         // No stage leaves a track that ends in nothing.
         b = router.trim_loose(b)
         let label = stage.clone()
@@ -1718,7 +1772,7 @@ fn reroute_changed(base: str, path: str, f: BoardFile, hash: str) -> Option<(boa
         if drc_clean(f, shaped.clone()) { done = shaped }
         if drops {
             let again = with_copper(f, bent.clone())
-            let round = plane_stage_or_plain("drops", f, mut again, base, 0)
+            let round = clear_of_holes(plane_stage_or_plain("drops", f, mut again, base, 0), hole_need(path))
             let more = done.clone()
             for r in round.routes {
                 if r.kind == "drop" && touched.contains(r.net) { more.routes.push(r.clone()) }
