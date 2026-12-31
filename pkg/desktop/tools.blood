@@ -14,6 +14,8 @@ const TIP_UNDO: u64 = 10
 const TIP_REDO: u64 = 11
 const TIP_CLEAR: u64 = 12
 const TIP_COPY: u64 = 13
+// No label: the labels stand at the right, this pictogram at the left.
+pub const TIP_FIND: u64 = 14
 
 const ICON_UNDO: str = "M5.75 2.75 L2.75 5.75 l3 3 M2.75 5.75 h6.75 a3.75 3.75 0 0 1 0 7.5 h-3.25"
 const ICON_REDO: str = "M10.25 2.75 l3 3 l-3 3 M13.25 5.75 h-6.75 a3.75 3.75 0 0 0 0 7.5 h3.25"
@@ -22,6 +24,8 @@ const ICON_COPY: str = "M3.5 4.75 h1.6 l1.1 -1.9 h3.6 l1.1 1.9 h1.6 a1.5 1.5 0 0
 pub const ICON_MINUS: str = "M3.25 8 h9.5"
 pub const ICON_PLUS: str = "M8 3.25 v9.5 M3.25 8 h9.5"
 pub const ICON_ALL: str = "M2.25 5.75 v-2 a1.5 1.5 0 0 1 1.5 -1.5 h2 M10.25 2.25 h2 a1.5 1.5 0 0 1 1.5 1.5 v2 M13.75 10.25 v2 a1.5 1.5 0 0 1 -1.5 1.5 h-2 M5.75 13.75 h-2 a1.5 1.5 0 0 1 -1.5 -1.5 v-2"
+// Drawn, not a letter: common Linux fonts do not have U+2315.
+pub const ICON_FIND: str = "M11.25 7 a4.25 4.25 0 0 1 -8.5 0 a4.25 4.25 0 0 1 8.5 0 z M10.1 10.1 l3.4 3.4"
 const ICON_DONE: str = "M3.2 8.5 l3.2 3.2 l6.4 -7.2"
 
 /// Keep the two lists in step with the history of the board.
@@ -99,14 +103,16 @@ pub fn step_history(mut s: Viewer, forward: bool) needs { std.sys.Env, std.sys.F
 /// The words of the label at the pictogram under the mouse; "" for none.
 fn tool_tip(s: Viewer) -> str {
     let wait = s.run.running || s.live.on
-    if s.zoom_tip == TIP_UNDO {
+    if s.copied_until != 0 {
+        "Copied the picture."
+    } else if s.zoom_tip == TIP_UNDO {
         if wait { "Wait: the program works now" } else if s.undo.is_empty() { "Nothing to undo" } else { "Undo: ${s.undo[s.undo.len() - 1].words}   ⌘Z" }
     } else if s.zoom_tip == TIP_REDO {
         if wait { "Wait: the program works now" } else if s.redo.is_empty() { "Nothing to redo" } else { "Redo: ${s.redo[s.redo.len() - 1].words}   ⇧⌘Z" }
     } else if s.zoom_tip == TIP_CLEAR {
         if s.edit.on { "First press \"Done\"" } else if wait { "Wait: the program works now" } else if !has_tracks(s) { "There are no tracks" } else { "Clear the tracks" }
     } else if s.zoom_tip == TIP_COPY {
-        if s.edit.on { "First press \"Done\"" } else if s.notice.starts_with("Copied") { "Copied" } else { "Copy picture" }
+        if s.edit.on { "First press \"Done\"" } else { "Copy picture" }
     } else {
         ""
     }
@@ -129,16 +135,31 @@ pub fn draw_tool_tip(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64, side: f6
     }
 }
 
+priv fn bar_of(wide: f64, rgb: u32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: wide.to_f32(), ink: ui.Color.from_rgb(rgb, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 0u32 }
+}
+
+/// The fill under the mouse, with round corners.
+priv fn round_back(mut ctx: ui.canvas.Ctx, w: f64, h: f64, r: f64, rgb: u32) {
+    ctx.line(ui.canvas.Pt.new(0.0, (h / 2.0).to_f32()), ui.canvas.Pt.new(w.to_f32(), (h / 2.0).to_f32()), bar_of(h - 2.0 * r, rgb))
+    ctx.line(ui.canvas.Pt.new(r.to_f32(), (h / 2.0).to_f32()), ui.canvas.Pt.new((w - r).to_f32(), (h / 2.0).to_f32()), bar_of(h, rgb))
+    for at in [(r, r), (w - r, r), (r, h - r), (w - r, h - r)] {
+        stroke_circle(mut ctx, at.0, at.1, r / 2.0, r, rgb)
+    }
+}
+
 /// A button that is only a pictogram.
 pub fn icon_button(mut v: ui.View<Msg>, s: Viewer, k: Colors, key: str, d: str, dot: bool, on: bool, color: u32, tip: u64, move msg: Msg) {
     let under = s.zoom_tip == tip
-    let bg = if under && on { k.card } else if tip < 10 { k.back } else { k.column }
+    let lit = under && on
+    let bg = k.card
     let ink = if !on { k.off_text } else if under { k.text } else { color }
     let go: Msg = if on { msg } else { Msg.Tick }
     v.col(key, ui.Box { w: ui.Sizing.fixed(30.0), h: ui.Sizing.fixed(26.0) }) { mut v =>
-        v.canvas_static("${key}-${bg}-${ink}-${dot}", ui.Size { w: 30.0, h: 26.0 }, { ctx =>
-            let fill = ui.canvas.StrokeStyle { width: 26.0, ink: ui.Color.from_rgb(bg, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 0u32 }
-            ctx.line(ui.canvas.Pt.new(0.0, 13.0), ui.canvas.Pt.new(30.0, 13.0), fill)
+        v.canvas_static("${key}-${lit}-${ink}-${dot}", ui.Size { w: 30.0, h: 26.0 }, { ctx =>
+            if lit {
+                round_back(mut ctx, 30.0, 26.0, 8.0, bg)
+            }
             stroke_path(mut ctx, d, 7.0, 5.0, 1.0, 1.5, ink)
             if dot {
                 stroke_circle(mut ctx, 15.0, if d == ICON_COPY { 13.6 } else { 13.0 }, if d == ICON_COPY { 2.25 } else { 1.1 }, if d == ICON_COPY { 1.5 } else { 2.2 }, ink)
@@ -170,7 +191,7 @@ pub fn draw_tools(mut v: ui.View<Msg>, s: Viewer, k: Colors) {
             let can = !s.edit.on && panel_reason(s, mcp.TRACKS).is_empty() && has_tracks(s)
             icon_button(mut v, s, k, "clear", ICON_CLEAR, false, can, k.muted, TIP_CLEAR, Msg.ClearTracks)
         }
-        let copied = s.notice.starts_with("Copied")
+        let copied = s.copied_until != 0
         icon_button(mut v, s, k, "copy", if copied { ICON_DONE } else { ICON_COPY }, !copied, !s.edit.on, if copied { k.ok } else { k.muted }, TIP_COPY, Msg.CopyPicture)
         if full {
             v.col("r2", ui.Box { w: ui.Sizing.fixed(11.0), pad: ui.Insets { left: 5.0, top: 5.0 } }) { mut v => v.rect("r", ui.Box { style: rule, w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(16.0) }) }
@@ -208,8 +229,42 @@ pub fn show_selected(mut s: Viewer, x: f64, y: f64) {
     s.camera = Camera { zoom: zoom, px: x - zoom * (f.ox + at * f.scale), py: y - zoom * (f.oy + (lo.1 + hi.1) / 2.0 * f.scale) }
 }
 
-/// The picture of the board as it is seen, without the bars, to the clipboard.
-/// The file stays in the history directory of the board.
+/// The space around the board in the copied picture, points.
+const PICTURE_AIR: f64 = 16.0
+
+/// The whole board, as large as the window takes it, for one frame.
+pub fn draw_bare(mut v: ui.View<Msg>, s: Viewer, m: Model, k: Colors, w: f64, h: f64) {
+    let f = fit(m.board.width, m.board.height, w, h, PICTURE_AIR + 8.0)
+    f.back = seen_from_back(s)
+    f.width = m.board.width
+    let light = s.light
+    let back = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 1.0)))
+    v.stack("bare", ui.Box { style: back, w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()) }) { mut v =>
+        let prims = m.prims
+        let pages = page_starts(prims)
+        for n in 0..pages.len() {
+            let from = pages[n]
+            let to = if n + 1 < pages.len() { pages[n + 1] } else { prims.len() }
+            v.canvas_static("bare${n}-${light}-${f.scale}-${prims.len()}", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx => paint_page(mut ctx, prims, from, to, f, light) })
+        }
+        draw_labels(mut v, m, f, w, h, k, "", "")
+    }
+}
+
+/// Draw a few frames, so that the window shows what was just set.
+priv fn frames(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let end = std.perf.now_ns() + 120000000
+    loop {
+        let _ = r.next(mut a, app_shell, app_draw, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
+        if std.perf.now_ns() >= end {
+            break
+        }
+        continue
+    }
+}
+
+/// The picture of the whole board to the clipboard. The file stays in the
+/// history directory of the board.
 pub fn copy_picture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
     a.views[a.active].want_picture = false
     let dir = "${run_base(a.views[a.active].file)}.history"
@@ -221,25 +276,32 @@ pub fn copy_picture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { 
     } catch {
         std.sys.IoError { .. } => {},
     }
+    let _ = r.send(mut a, ui.app.MAIN, Msg.Bare { on: true }, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
+    frames(mut r, mut a)
     let _ = r.with_window(ui.app.MAIN, { win => done = ui.Window.screenshot(win, whole) })
     let said: str = if done { crop_and_copy(a.views[a.active], whole, part) } else { "" }
+    let _ = r.send(mut a, ui.app.MAIN, Msg.Bare { on: false }, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
     try {
         std.sys.Fs.remove(whole)?
     } catch {
         std.sys.IoError { .. } => {},
     }
-    a.views[a.active].notice = if said.is_empty() { "The picture could not be copied." } else { said }
+    if said == COPIED {
+        a.views[a.active].copied_until = std.perf.now_ns() + 2500000000
+    } else {
+        a.views[a.active].notice = if said.is_empty() { "The picture could not be copied." } else { said }
+    }
 }
 
-/// A number of four bytes, the high one first.
-priv fn big_end(b: Vec<u8>) -> u64 {
-    b[0].to_u64() * 16777216 + b[1].to_u64() * 65536 + b[2].to_u64() * 256 + b[3].to_u64()
-}
+const COPIED: str = "copied"
 
-/// Cut the stage without its bars out of the picture of the window, and give
-/// it to the clipboard. Says what happened; "" when it did not work. Under
-/// VEINS_NO_SHOW only the file is made.
+/// Cut the board with its margin out of the picture of the window, and give it
+/// to the clipboard. COPIED when it worked, "" when not, else what to tell.
+/// Under VEINS_NO_SHOW only the file is made.
 priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(m) = s.good else {
+        return ""
+    }
     try {
         let head = std.sys.Fs.read(whole)?
         if head.len() < 24 {
@@ -247,15 +309,17 @@ priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> str needs { std.sys.E
         }
         let w = s.width.to_f64()
         let scale = big_end(head[16..20].to_vec()).to_f64() / w
-        let column = if w >= 1100.0 { COLUMN_W } else { COLUMN_NARROW }
-        let top = top_rows(s) + VIEWS_H
-        let cw = w - column
-        let high = big_end(head[20..24].to_vec()).to_f64() / scale - top - if board_view(s) { strip_h(cw) } else { ZOOM_H }
-        if scale <= 0.0 || high <= 10.0 {
+        if scale <= 0.0 {
             return ""
         }
-        if !std.sys.Fs.exists("/usr/bin/sips")? {
-            let small = cut_png(std.sys.Fs.read(whole)?, (column * scale).to_u64(), (top * scale).to_u64(), (cw * scale).to_u64(), (high * scale).to_u64())
+        let h = big_end(head[20..24].to_vec()).to_f64() / scale
+        let f = fit(m.board.width, m.board.height, w, h, PICTURE_AIR + 8.0)
+        let left = std.f64.max(f.ox - PICTURE_AIR, 0.0)
+        let top = std.f64.max(f.oy - PICTURE_AIR, 0.0)
+        let wide = m.board.width * f.scale + 2.0 * PICTURE_AIR
+        let high = m.board.height * f.scale + 2.0 * PICTURE_AIR
+        if std.os.linux() {
+            let small = cut_png(std.sys.Fs.read(whole)?, (left * scale).to_u64(), (top * scale).to_u64(), (wide * scale).to_u64(), (high * scale).to_u64())
             if small.is_empty() {
                 return ""
             }
@@ -263,19 +327,19 @@ priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> str needs { std.sys.E
             return give_linux(s.file, part, small)?
         }
         let cut = std.sys.command("/usr/bin/sips")
-        for arg in ["-c", "${(high * scale).to_u64()}", "${(cw * scale).to_u64()}", "--cropOffset", "${(top * scale).to_u64()}", "${(column * scale).to_u64()}", whole.clone(), "--out", part.clone()] {
+        for arg in ["-c", "${(high * scale).to_u64()}", "${(wide * scale).to_u64()}", "--cropOffset", "${(top * scale).to_u64()}", "${(left * scale).to_u64()}", whole.clone(), "--out", part.clone()] {
             cut.args.push(arg.clone())
         }
         let _ = std.sys.Process.run_status(cut)?
         if std.sys.Env.var("VEINS_NO_SHOW") is .Some(_) {
-            return "Copied the picture."
+            return COPIED
         }
         let give = std.sys.command("/usr/bin/osascript")
         for arg in ["-e", "on run a", "-e", "set the clipboard to (read (POSIX file (item 1 of a)) as «class PNGf»)", "-e", "end run", part.clone()] {
             give.args.push(arg.clone())
         }
         let _ = std.sys.Process.run_status(give)?
-        "Copied the picture."
+        COPIED
     } catch {
         std.sys.IoError { .. } => "",
     }
@@ -285,7 +349,7 @@ priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> str needs { std.sys.E
 /// it stays as a file beside the board.
 priv fn give_linux(board: str, part: str, data: Vec<u8>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if std.sys.Env.var("VEINS_NO_SHOW") is .Some(_) {
-        return "Copied the picture."
+        return COPIED
     }
     let cmd = std.sys.command("/bin/sh")
     for arg in ["-c", COPY_SCRIPT, "veins", part.clone()] {
@@ -293,9 +357,14 @@ priv fn give_linux(board: str, part: str, data: Vec<u8>) -> str needs { std.sys.
     }
     let out = std.sys.Process.run_status(cmd)?
     if out.status is .Code { code } && code == 0 {
-        return "Copied the picture."
+        return COPIED
     }
     let at = "${run_base(board)}.picture.png"
     std.sys.Fs.write_atomic(at, data.view_of())?
     "No wl-copy or xclip here. The picture is in ${at}"
+}
+
+/// A number of four bytes, the high one first.
+priv fn big_end(b: Vec<u8>) -> u64 {
+    b[0].to_u64() * 16777216 + b[1].to_u64() * 65536 + b[2].to_u64() * 256 + b[3].to_u64()
 }

@@ -16,6 +16,7 @@ Linux (x86_64): every change of `main` that passes the tests makes a `dev` build
 tar xzf veins_linux_amd64.tar.gz
 mkdir -p ~/.local/bin && cp veins_linux_amd64/bin/* ~/.local/bin/
 ~/.local/bin/veins version
+veins_linux_amd64/tools/linux-menu.sh   # optional: Veins in the menu of your desktop
 ```
 
 Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, so that `veins` works. The copy also takes the window (`veins-desktop`) and the library that it draws with (`libwgpu_native.so`, [wgpu-native](https://github.com/gfx-rs/wgpu-native), licence files in the archive).
@@ -43,7 +44,7 @@ cd veins
 bin/install.sh
 ```
 
-`bin/install.sh` puts `veins`, `veins-mcp` and the window into `~/.local/bin`. It uses no `sudo`. If it asks you to, add the line `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. An alias is not enough: your LLM agent runs commands without your aliases.
+`bin/install.sh` puts `veins`, `veins-mcp` and the window into `~/.local/bin`. It works on Linux too; there the window needs some development packages, and the script says which (without them it installs the commands only). It uses no `sudo`. If it asks you to, add the line `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. An alias is not enough: your LLM agent runs commands without your aliases.
 
 A downloaded build updates itself with `veins update` (`veins update --check` only looks, `veins update --back` returns). A build from source updates like this:
 

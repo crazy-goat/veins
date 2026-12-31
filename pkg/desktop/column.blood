@@ -103,6 +103,15 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     } else {
         pri
     }
+    // A chosen part or net: the left side is about it, and nothing else.
+    if s.panel.starts_with("part:") || s.panel.starts_with("net:") {
+        let quiet = v.style(ui.Style.plain().with_pad_xy(8.0, 6.0).with_radius(8.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+        v.col("side", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(h.to_f32()), gap: 10.0, pad: ui.Insets { left: SIDE.to_f32(), top: 14.0, right: SIDE.to_f32() } }) { mut v =>
+            v.button_styled("back", "← Back", quiet, Msg.Panel { what: "" })
+            draw_card(mut v, s, k, s.panel, width - 2.0 * SIDE, std.f64.max(h - 70.0, 160.0))
+        }
+        return
+    }
     v.col("side", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(h.to_f32()), gap: 0.0 }) { mut v =>
     let edges = if staged { 0.0 } else { SIDE }
     v.scroll("column", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(tall.to_f32()), gap: if staged { 0.0 } else { 8.0 }, pad: ui.Insets { left: edges.to_f32(), top: if staged { 0.0 } else { 16.0 }, right: edges.to_f32() } }) { mut v =>
@@ -115,7 +124,8 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
                     vein_piece(mut v, "open", tree, y, g.name, g.before)
                 }
                 let y = if working { y + g.before } else { y }
-                draw_title(mut v, k, tree, y, lines)
+                let below: u8 = if working || st.kind != WHO_DONE || st.next.is_empty() { 0 } else if st.act == "finder" || st.other_act == "manual" { 2 } else { 1 }
+                draw_title(mut v, k, tree, y, lines, below)
                 if working {
                     draw_working(mut v, s, k, tree, y + g.line * lines.len().to_f64(), sub_h, act_msg("stop"))
                 }
@@ -123,6 +133,11 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
         } else {
             block(mut v, "who", st.who, 13.0, ui.FACE_SEMIBOLD, who_color(k, st.kind), inner)
             block(mut v, "head", st.head, 22.0, ui.FACE_SEMIBOLD, k.text, inner)
+        }
+        // Ready: the vein goes on from the yellow node to the two buttons.
+        let branched = staged && !working && st.kind == WHO_DONE && !st.next.is_empty()
+        if branched {
+            draw_branches(mut v, s, k, g, st, pri, sec)
         }
         // Words and buttons stand at the line of the names.
         let inner = if staged { width - g.name - g.edge } else { inner }
@@ -141,18 +156,18 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
                 block(mut v, "open", "${open} ${if open == 1 { "connection is" } else { "connections are" }} still open", 15.0, ui.FACE_SEMIBOLD, k.problem, inner)
             }
         }
-        if !st.sub.is_empty() {
+        if !st.sub.is_empty() && !branched {
             block(mut v, "sub", st.sub, if staged { 14.0 } else { 13.0 }, ui.FACE_REGULAR, k.muted, inner)
         }
         if !s.locked_line.is_empty() {
             block(mut v, "locked", s.locked_line, 13.0, ui.FACE_SEMIBOLD, k.warning, inner)
             v.button_box("unlock", "Go there", ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, Msg.GoUnlock)
         }
-        if !st.next.is_empty() {
+        if !st.next.is_empty() && !branched {
             v.spacer("air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(6.0))
             v.button_box("next", st.next, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, pri, act_msg(st.act))
         }
-        if !st.other.is_empty() {
+        if !st.other.is_empty() && !branched {
             v.button_box("other", st.other, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, act_msg(st.other_act))
         }
         if st.act == "round" {
@@ -214,9 +229,9 @@ priv fn column_note(s: Viewer) -> str {
         return "The window shows what the agent does. Click anywhere to stay here."
     }
     if s.close_armed {
-        key_words("Not saved: Cmd+S saves, close again to discard.", s.ctrl)
+        key_words("Not saved: Cmd+S saves, close again to discard.")
     } else if s.editor.conflict {
-        key_words("The file changed on disk (Cmd+R load, Cmd+S overwrite).", s.ctrl)
+        key_words("The file changed on disk (Cmd+R load, Cmd+S overwrite).")
     } else if dirty(s.editor) {
         "Not saved."
     } else if !s.notice.is_empty() {
@@ -275,4 +290,69 @@ fn open_wires(m: Model) -> u64 {
         }
     }
     n
+}
+
+/// One row beside the branches: the trunk down to `to`, and a branch that
+/// ends with its ring at the left edge of the button (`made` false: grey).
+priv fn branch_canvas(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Geo, h: f64, trunk: bool, branch: bool, made: bool, on: bool) {
+    let light = s.light
+    let copper = tones_of(light).copper
+    let grey = k.off_text
+    let back = k.column
+    v.canvas_static("branch-$light-$h-$trunk-$branch-$made-$on-${g.tx}", ui.Size { w: g.name.to_f32(), h: h.to_f32() }, { ctx =>
+        let line = if on { stroke_of(4.0, copper) } else { stroke_of(1.5, grey) }
+        let x = g.tx
+        let mid = h / 2.0
+        if trunk {
+            ctx.line(point(x, 0.0), point(x, h), line)
+        }
+        if branch {
+            let own = if made { stroke_of(4.0, copper) } else { stroke_of(1.5, grey) }
+            let end = g.name - 7.0
+            ctx.line(point(x, 0.0), point(x, std.f64.max(mid - 14.0, 0.0)), own)
+            ctx.cubic_bezier(point(x, std.f64.max(mid - 14.0, 0.0)), point(x, mid - 2.0), point(x + 6.0, mid), point(end, mid), own)
+            if made {
+                stroke_circle(mut ctx, end, mid, 3.5, 4.0, copper)
+                stroke_circle(mut ctx, end, mid, 1.0, 2.0, back)
+            } else {
+                stroke_circle(mut ctx, end, mid, 4.0, 1.5, grey)
+            }
+        }
+    })
+}
+
+/// The sentence and the two buttons of the ready state, with the vein beside.
+priv fn draw_branches(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Geo, st: Status, pri: ui.StyleId, sec: ui.StyleId) {
+    let files = st.act == "finder"
+    let manual = st.other_act == "manual"
+    let inner = g.width - g.name - g.edge
+    let words = v.style(ui.Style.plain().with_font(ui.Font.sized(14.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let text = lines_of(mut v, st.sub, 14.0, ui.FACE_REGULAR, inner)
+    v.col("ready", ui.Box { w: ui.Sizing.fixed(g.width.to_f32()), gap: 0.0 }) { mut v =>
+        for i in 0..text.len() {
+            v.row_ix(i, ui.Box { h: ui.Sizing.fixed(21.0) }) { mut v =>
+                branch_canvas(mut v, s, k, g, 21.0, true, false, false, files || manual)
+                v.text("t", text[i].clone(), words)
+            }
+        }
+        v.row("air", ui.Box { h: ui.Sizing.fixed(10.0) }) { mut v => branch_canvas(mut v, s, k, g, 10.0, true, false, false, files || manual) }
+        let high = g.yellow
+        // The first branch leaves the trunk, which goes on to the second.
+        v.row("first", ui.Box { h: ui.Sizing.fixed(high.to_f32()) }) { mut v =>
+            v.stack("v", ui.Box { w: ui.Sizing.fixed(g.name.to_f32()), h: ui.Sizing.fixed(high.to_f32()) }) { mut v =>
+                if !st.other.is_empty() {
+                    branch_canvas(mut v, s, k, g, high, true, false, false, manual)
+                }
+                branch_canvas(mut v, s, k, g, high, false, true, files, files)
+            }
+            v.button_box("next", st.next, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.fixed(high.to_f32()), pri, act_msg(st.act))
+        }
+        if !st.other.is_empty() {
+            v.row("gap", ui.Box { h: ui.Sizing.fixed(8.0) }) { mut v => branch_canvas(mut v, s, k, g, 8.0, true, false, false, manual) }
+            v.row("second", ui.Box { h: ui.Sizing.fixed(g.stop.to_f32()) }) { mut v =>
+                branch_canvas(mut v, s, k, g, g.stop, false, true, manual, manual)
+                v.button_box("other", st.other, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.fixed(g.stop.to_f32()), sec, act_msg(st.other_act))
+            }
+        }
+    }
 }

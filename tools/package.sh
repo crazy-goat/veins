@@ -19,6 +19,12 @@ for lib in libwgpu_native libwayland-client libxkbcommon libxcb libharfbuzz libf
 done
 patchelf --set-rpath '$ORIGIN' "out/$root/bin/veins-desktop"
 cp "$wgpu/lib/libwgpu_native.so" "out/$root/bin/"
+# The menu entry: tools/linux-menu.sh in the unpacked archive.
+if [ -f tools/linux-menu.sh ]; then
+    mkdir -p "out/$root/tools" "out/$root/assets"
+    cp tools/linux-menu.sh "out/$root/tools/"
+    cp assets/icon.svg "out/$root/assets/"
+fi
 for l in MIT APACHE; do cp "$wgpu/share/wgpu-native/LICENSE.$l" "out/$root/LICENSE-wgpu-native.$l"; done
 cp -R rules skills LICENSE NOTICE.md README.md "out/$root/"
 tar czf "dist/$root.tar.gz" -C out "$root"

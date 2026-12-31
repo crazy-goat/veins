@@ -427,71 +427,6 @@ priv fn choices(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, grown: f64) 
     }
 }
 
-priv fn projects_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid) {
-    let p = s.page
-    let c_ = tones_of(s.light)
-    let y = g.h - m(g, 160.0, 62.0)
-    let small = small_look(mut v, k)
-    v.col("po", pos(g.left, y + m(g, 46.0, 0.0))) { mut v =>
-        v.col("c", ui.Box { w: ui.Sizing.hug(), gap: m(g, 10.0, 4.0).to_f32() }) { mut v =>
-            note(mut v, "yl", if p.projects.is_empty() { "No projects yet" } else { "Your projects" }, 13.0, ui.FACE_SEMIBOLD, k.text, 120.0)
-            v.button_styled("open", if p.projects.is_empty() { "Open a project…" } else { "Open another…" }, small, Msg.Page { act: "open" })
-            if p.projects.is_empty() {
-                v.button_styled("example", "Look at an example", small, Msg.Page { act: "example" })
-                note(mut v, "ex", "A finished board for a night light", 12.0, ui.FACE_REGULAR, k.muted, 220.0)
-            }
-        }
-    }
-    let x = g.left + m(g, 210.0, 130.0)
-    let room = g.right + g.right_w - x
-    let tw = m(g, THUMB_W, 46.0)
-    let th = m(g, THUMB_H, 36.0)
-    let each = std.f64.max(std.f64.min(room / m(g, 5.0, 4.0), 210.0), m(g, THUMB_W + 12.0, 150.0))
-    let count = least(least(p.cards.len(), std.num.max((room / each).to_u64(), 1)), if g.small { 4 } else { 6 })
-    let front: u32 = if s.light { 0xc24e0a } else { 0xf28c4c }
-    let back: u32 = if s.light { 0x0b5fc0 } else { 0x4fa3ff }
-    let pad: u32 = if s.light { 0xa98737 } else { 0xe9d29a }
-    let edge = c_.edge
-    for i in 0..count {
-        let c = p.cards[i].clone()
-        let letters: u64 = if g.small { 14 } else { 17 }
-        let name: str = if c.name.len() > letters { "${c.name[0..letters - 2]}…" } else { c.name.clone() }
-        let mark: u32 = if c.state == CARD_WORKS { k.agent } else if c.state == CARD_DONE { k.ok } else { k.muted }
-        let said: str = if c.state == CARD_TIME { c.words.clone() } else { "● ${c.words}" }
-        v.col("pr$i", pos(x + i.to_f64() * each, y)) { mut v =>
-            v.row("c", ui.Box { gap: 6.0 }) { mut v =>
-                v.col("p", ui.Box { w: ui.Sizing.fixed(tw.to_f32()), gap: 4.0 }) { mut v =>
-                    let lines = c.lines.clone()
-                    let (width, height) = (c.width, c.height)
-                    // One canvas takes only some hundred marks: several, on top
-                    // of each other.
-                    v.stack("th", ui.Box { w: ui.Sizing.fixed(tw.to_f32()), h: ui.Sizing.fixed(th.to_f32()) }) { mut v =>
-                        for part in 0..std.num.max((lines.len() + THUMB_CHUNK - 1) / THUMB_CHUNK, 1) {
-                            let some = Vec.new<ThumbLine>()
-                            for j in part * THUMB_CHUNK..std.num.min((part + 1) * THUMB_CHUNK, lines.len()) {
-                                some.push(lines[j])
-                            }
-                            v.canvas_static("th-${c.id}-${c.stamp}-${s.light}-$part-$tw", ui.Size { w: tw.to_f32(), h: th.to_f32() }, { ctx => draw_thumb(mut ctx, some, tw, th, width, height, edge, front, back, pad) })
-                        }
-                    }
-                    v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "p$i" }) } else { ui.Reply.Pass } })
-                    if !g.small {
-                        note(mut v, "n", name.clone(), 12.5, ui.FACE_SEMIBOLD, k.text, tw)
-                        note(mut v, "s", said.clone(), 12.0, ui.FACE_REGULAR, mark, tw)
-                    }
-                }
-                if g.small {
-                    v.col("w", ui.Box { w: ui.Sizing.hug(), gap: 2.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
-                        note(mut v, "n", name.clone(), 12.0, ui.FACE_SEMIBOLD, k.text, 100.0)
-                        note(mut v, "s", said.clone(), 11.0, ui.FACE_REGULAR, mark, 100.0)
-                    }
-                    v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "p$i" }) } else { ui.Reply.Pass } })
-                }
-            }
-        }
-    }
-}
-
 /// "New project": the name, the description, the choices and the projects.
 priv fn form_side(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, tall: f64) {
     let p = s.page
@@ -559,7 +494,7 @@ priv fn new_side(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, low: f64, g
     let said: str = if p.notice.is_empty() { "Then paste it into your agent: Claude Code, Codex or another one that can run commands." } else { p.notice.clone() }
     words(mut v, "note", g.right, y + m(g, 56.0, 48.0), said, m(g, 13.0, 12.0), ui.FACE_REGULAR, if p.notice.is_empty() { k.muted } else { k.text }, g.right_w)
     choices(mut v, s, k, g, grown)
-    projects_row(mut v, s, k, g)
+    draw_strip_projects(mut v, s, k, g)
 }
 
 /// The page of a project with no part: copied, later, or the agent works.
@@ -688,7 +623,7 @@ priv fn project_side(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, low: f6
         words(mut v, "t1", tx, one + step_h / 2.0 - m(g, 22.0, 19.0), "Open your agent", title_pt, ui.FACE_SEMIBOLD, step_color, tw)
         words(mut v, "u1", tx, one + step_h / 2.0 + 2.0, "Its app or its terminal. Claude Code, Codex or another one.", text_pt, ui.FACE_REGULAR, k.muted, tw)
         words(mut v, "t2", tx, two + step_h / 2.0 - m(g, 22.0, 19.0), "Paste the text", title_pt, ui.FACE_SEMIBOLD, step_color, tw)
-        words(mut v, "u2", tx, two + step_h / 2.0 + 2.0, key_words("Press Cmd+V, then Return.", s.ctrl), text_pt, ui.FACE_REGULAR, k.muted, tw)
+        words(mut v, "u2", tx, two + step_h / 2.0 + 2.0, key_words("Press Cmd+V, then Return."), text_pt, ui.FACE_REGULAR, k.muted, tw)
     }
     let title: str = if works { "Your agent works" } else if later { "Your board grows here" } else { "Watch your board grow here" }
     let ty = sign_y + m(g, 30.0, 20.0)
@@ -716,6 +651,10 @@ pub fn draw_start(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64, h: f64) {
     let card_y = if waits { at_y(g, 134.0 - 40.0, 110.0 - 40.0) } else { at_y(g, 134.0, 110.0) }
     let keep = if waits { m(g, 176.0, 134.0) } else { m(g, 312.0, 184.0) }
     let room = h + (if waits { 40.0 } else { 0.0 }) - g.top - keep
+    if s.page.list_open && !waits {
+        draw_project_list(mut v, s, k, w, h)
+        return
+    }
     v.col("start", ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()) }) { mut v =>
         v.stack("form", ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()) }) { mut v =>
             let ends = letter(mut v, s, k, shown, card_y, room)

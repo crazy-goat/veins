@@ -242,10 +242,24 @@ pub fn open_libs(mut l: Libs) needs { std.sys.Env, std.sys.Fs } {
     l.top = 0
     l.count = collection_count(l.dir)
     l.rows = lib_rows(l.dir, l.asks.clone())
+    pick_missing(mut l)
     if l.pid == 0 {
         l.said = ""
         l.failed = false
     }
+}
+
+/// Without a library and without a wish of the agent, all of KiCad is checked:
+/// the person pressed "Get the part library".
+pub fn pick_missing(mut l: Libs) {
+    if l.missing && l.asks.is_empty() && !all_picked(l.rows, true) {
+        pick_many(mut l, true)
+    }
+}
+
+/// The words beside a check box do the same as the box.
+fn pressed(e: ui.InputEvent, move msg: Msg) -> ui.Reply<Msg> {
+    if e.kind is .Down { .. } { .Send(msg) } else { .Pass }
 }
 
 pub fn pick_lib(mut l: Libs, name: str) {
@@ -427,16 +441,20 @@ pub fn draw_libs(mut v: ui.View<Msg>, l: Libs, h: f64, k: Colors, active: ui.Sty
                 let mark = if line.on { "☑" } else { "☐" }
                 if line.what == 0u8 {
                     v.button_styled("pick", mark, plain, Msg.PickMany { bundles: false })
-                    v.text("t", line.label.clone(), text)
+                    v.col("label", ui.Box {}) { mut v => v.text("t", line.label.clone(), text) }
+                    v.on_input({ move e => pressed(e, Msg.PickMany { bundles: false }) })
                 } else if line.what == 1u8 {
                     v.button_styled("pick", mark, plain, Msg.PickMany { bundles: true })
-                    v.text("t", line.label.clone(), text)
+                    v.col("label", ui.Box {}) { mut v => v.text("t", line.label.clone(), text) }
+                    v.on_input({ move e => pressed(e, Msg.PickMany { bundles: true }) })
                 } else if line.what == 2u8 {
                     v.button_styled("group", "${if line.on { "▼" } else { "▶" }} ${line.label}", plain, Msg.Group { at: i })
                 } else {
                     let r = l.rows[line.at].clone()
                     v.button_styled("pick", mark, plain, Msg.Pick { at: line.at })
                     v.col("name", ui.Box { w: ui.Sizing.fixed(230.0) }) { mut v => v.text("t", r.name.clone(), if r.asked { asks } else { text }) }
+                    let at = line.at
+                    v.on_input({ move e => pressed(e, Msg.Pick { at: at }) })
                     let what = if !r.asked { r.description.clone() } else if r.reason.is_empty() { "the agent asks for it" } else { "the agent asks: ${r.reason}" }
                     v.col("what", ui.Box { w: ui.Sizing.fixed(300.0) }) { mut v => v.text("t", what, if r.asked { asks } else { text }) }
                     v.col("kind", ui.Box { w: ui.Sizing.fixed(75.0) }) { mut v => v.text("t", r.kind.clone(), dim) }

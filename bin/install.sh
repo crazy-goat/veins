@@ -11,7 +11,17 @@ command -v blood >/dev/null || {
     exit 1
 }
 programs="veins.main:veins mcp.main:veins-mcp"
-if [ "$(uname -s)" = Darwin ]; then programs="$programs desktop.main:veins-desktop"; fi
+window="sudo apt-get install clang-19 libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev && sudo tools/wgpu.sh /usr/local"
+if [ "$(uname -s)" = Darwin ]; then
+    programs="$programs desktop.main:veins-desktop"
+elif [ -e /usr/local/include/webgpu/webgpu.h ] && [ -e /usr/include/wayland-client.h ] && [ -e /usr/include/xcb/xcb.h ]; then
+    programs="$programs desktop.main:veins-desktop"
+    # The drawing code of the window needs #embed: clang 19 or newer.
+    if command -v clang-19 >/dev/null; then export BLOOD_CC="${BLOOD_CC:-clang-19}" BLOOD_RELEASE_CC="${BLOOD_RELEASE_CC:-clang-19}"; fi
+else
+    echo "install: the window is left out, its libraries are missing. For the window run, then this script again:"
+    echo "  $window"
+fi
 dest="$HOME/.local/bin"
 mkdir -p out/install "$dest"
 echo "install: fetching the Blood packages"
