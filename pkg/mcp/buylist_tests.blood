@@ -61,7 +61,7 @@ test "library words become plain words; numbers only from the text" {
     assert volts_said("1A Step-Down Regulator").is_empty()
     assert clean_details("113004U 1130A6S 11300DR 1130A8G Potentiometer, vertical, Alps RK09K Single, https://a.b/c.pdf") == "Potentiometer, vertical, Alps RK09K Single"
     assert clean_details("32-bit microcontroller module") == "32-bit microcontroller module"
-    assert param_words([("mount", "with wire legs, not SMD"), ("case", "TO-220"), ("voltage", "")].to_vec()) == "with wire legs, not SMD; TO-220 case"
+    assert param_words("en", [("mount", "with wire legs, not SMD"), ("case", "TO-220"), ("voltage", "")].to_vec()) == "with wire legs, not SMD; TO-220 case"
 }
 
 test "a holder in other words is one thing; volts come from the file" {
@@ -176,4 +176,41 @@ test "notes of the person do not go into the CSV of the shopping list" {
     }
     assert clean_list("parts_buy", csv.clone())
     assert !clean_list("board_show", csv)
+}
+
+test "the Polish list is Polish, the fuse has one name, the current has its words" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/buy-pl-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/p.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\":\"p\",\"parts\":[{\"ref\":\"J1\",\"from\":\"lib:Barrel_Jack\",\"value\":\"12V 2A\"},{\"ref\":\"D1\",\"type\":\"LED-5mm\",\"value\":\"green\"},{\"ref\":\"F1\",\"from\":\"kicad:Fuse:Fuse_Bourns_MF-RG300\",\"value\":\"MF-RG300 3A\"}],\"nets\":[]}"))
+        robot_call(path, "board_check", "{\"file\":${std.json.encode(path)}}")
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        let pl = buy_table(buy_list(f, "pl"), "", false)
+        let csv = buy_csv(named_lines(buy_list(f, "pl")))
+        let en = buy_table(buy_list(f, "en"), "", false)
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert pl.contains("Przylutuj na płytce") && pl.contains("zielona") && pl.contains("Kup taki, który ma napis 2 A lub więcej")
+        for word in ["Solder", "Qty", "green", "buy ", "legs"] {
+            assert !pl.contains(word)
+        }
+        assert csv.starts_with("ref,value,footprint,quantity") && csv.contains("co_kupić") && !csv.contains("Fuse_Bourns_MF-RG300\"")
+        assert !pl.contains("MF-RG300 (MF-RG300")
+        assert en.contains("Buy one that is marked for 2 A or more")
+    }
+    }
+}
+
+test "a JSON answer without the library stays one object, also with notes" {
+    let o = with_notes(library_said(ToolOut { text: "{\"a\": 1}", is_error: false, image: "" }), [Note { id: 1, time: 0, block: "", text: "hi" }].to_vec())
+    let got: bool = try {
+        let _ = std.json.Value.parse(o.text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert got
 }

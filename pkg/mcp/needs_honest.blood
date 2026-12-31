@@ -57,9 +57,73 @@ fn described(from: str) -> str needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
+/// Continuous current of a part by a data sheet: the lower usual value, of the
+/// weakest usual clone, and the strongest one that a named usual maker sells on
+/// the same footprint (the same number: none read). They win over the library.
+const AMPS: [(str, f64, f64); 26] = [
+    ("D-7.62", 1.0, 1.0), // Vishay 1N4007, average forward current
+    ("Relay-SRD", 7.0, 10.0), // Songle SRD series, 7 A is the lowest contact rating
+    // strong: Songle SRD data sheet, 10 A 28 VDC (SL-C)
+    ("Terminal-3.5", 7.0, 17.5), // Same Sky TB0011-350, UL rating (IEC: 10 A)
+    // strong: Phoenix PT 1,5/3-3,5-H, 1984620
+    ("bornier-2", 10.0, 17.5), // Degson DG128-5.08, UL class D
+    // strong: Phoenix MKDS 1,5/5-5,08, 1715750
+    ("lib:BC547", 0.1, 0.1), // onsemi BC547
+    ("lib:BC557", 0.1, 0.1), // Fairchild BC557
+    ("lib:2N3904", 0.2, 0.2), // onsemi 2N3904
+    ("lib:2N3906", 0.2, 0.2), // Fairchild 2N3906
+    ("lib:PN2222A", 0.6, 0.6), // onsemi PN2222A, IC continuous
+    ("lib:TIP120", 5.0, 5.0), // onsemi TIP120, with a heat sink: see HEAT
+    ("lib:1N5817", 1.0, 1.0), // onsemi 1N5817, average forward current
+    ("lib:1N5819", 1.0, 1.0), // onsemi 1N5819
+    ("lib:1N5822", 3.0, 3.0), // onsemi 1N5822
+    ("lib:1N5408", 3.0, 3.0), // Vishay 1N5408
+    ("lib:AMS1117", 0.8, 0.8), // AMS1117 of the weaker makers (AMS: 1 A)
+    ("0ZRE0055", 0.55, 0.55), // Bel 0ZRE0055, hold current
+    ("MF-RG300", 3.0, 3.0), // Bourns MF-RG300, hold current
+    ("Button-12mm", 0.05, 0.05), // C&K PTS125 and Same Sky MJTP, 12 mm tact switch
+    ("CK_OS102011", 0.1, 0.1), // C&K OS102011, 12 V DC
+    ("PinHeader-", 3.0, 3.0), // Wurth WR-PHD 61300411121
+    ("PinSocket-", 3.0, 3.0), // Wurth WR-PHD socket header
+    ("JST_XH", 3.0, 3.0), // JST XH, AWG 22
+    ("JST_PH", 2.0, 2.0), // JST PH, AWG 24
+    ("lib:Barrel_Jack", 0.5, 8.0), // USAKRO DC-005, the weakest usual clone
+    // strong: Same Sky PJ-063AH, the footprint itself
+    ("lib:USB_B", 1.0, 1.0), // TE 5788336, USB-B (others: 1.5 A)
+    ("USB_C_Receptacle_PowerOnly", 3.0, 3.0), // GCT USB4125, VBUS
+]
+
+/// No data sheet read for these: nothing is said about the current.
+const UNKNOWN_AMPS: [str; 3] = ["lib:USB_A", "lib:USB_B_Micro", "lib:USB_B_Mini"]
+
+/// Amps without a heat sink (TO-220 in free air), from the thermal resistance
+/// of the data sheet.
+const HEAT: [(str, f64); 3] = [
+    ("lib:TIP120", 1.0), // onsemi: 2 W without a heat sink
+    ("lib:L78", 0.3), // ST L78: 50 C/W, 7 V across the regulator
+    ("lib:LM1117T", 0.3), // as L78
+]
+
+/// Watts by a data sheet; 0: none found, say nothing.
+const WATTS: [(str, f64); 8] = [
+    ("R-7.62", 0.25), // Yageo CFR-25
+    ("R-0805", 0.125), // Yageo RC0805
+    ("DIN0309", 0.5), // Yageo MFR-50, 9 x 3.3 mm
+    ("DIN0411", 0.0), // no usual maker found for this body
+    ("DIN0414", 1.0), // Yageo MFR-100, 11.5 x 4.5 mm
+    ("DIN0516", 2.0), // Yageo MFR-200, 15.5 x 5 mm
+    ("R_Axial_Power_L25", 5.0), // Yageo SQP 5 W
+    ("lib:1N47", 1.0), // onsemi 1N4728A series
+]
+
 /// Amps that the part takes; .None: not known.
 fn part_amps(from: str, about: str) -> Option<f64> {
-    for (word, amps) in [("D-7.62", 1.0f64), ("Relay-SRD", 10.0f64), ("Terminal-3.5", 8.0f64), ("lib:BC547", 0.1f64), ("lib:BC557", 0.1f64), ("lib:2N3904", 0.2f64), ("lib:2N3906", 0.2f64), ("lib:1N5817", 1.0f64), ("lib:1N5819", 1.0f64), ("0ZRE0055", 0.55f64), ("MF-RG300", 3.0f64), ("bornier-2", 16.0f64)] {
+    for word in UNKNOWN_AMPS {
+        if from == word {
+            return .None
+        }
+    }
+    for (word, amps, _) in AMPS {
         if from.contains(word) {
             return .Some(amps)
         }
@@ -67,14 +131,88 @@ fn part_amps(from: str, about: str) -> Option<f64> {
     first_rating(about, "a")
 }
 
+/// Amps of the strongest usual part on this footprint.
+fn strong_amps(from: str, about: str) -> Option<f64> {
+    for (word, _, amps) in AMPS {
+        if from.contains(word) {
+            return .Some(amps)
+        }
+    }
+    part_amps(from, about)
+}
+
+/// "buy one that is marked for 2 A or more" when the footprint has a part for
+/// this current and the weakest usual one is not enough; else "".
+fn marked_words(lang: str, from: str, about: str, asked: f64) -> str {
+    let .Some(weak) = part_amps(from, about) else {
+        return ""
+    }
+    if asked <= weak * 1.001 || asked > (strong_amps(from, about) ?? weak) * 1.001 {
+        return ""
+    }
+    if lang == "pl" { "kup taki, który ma napis ${std.text.replace(num(asked), ".", ",")} A lub więcej" } else { "buy one that is marked for ${num(asked)} A or more" }
+}
+
+/// The diodes of the body of D-7.62 that take much less than 1 A.
+fn diode_amps(value: str) -> Option<f64> {
+    let w = lower(value)
+    if w == "1n4148" || w == "1n4448" { return .Some(0.15) }
+    if w == "1n914" { return .Some(0.2) }
+    .None
+}
+
 /// Watts that the part takes; .None: not known.
 fn part_watts(from: str, about: str) -> Option<f64> {
-    for (word, watts) in [("R-7.62", 0.25f64), ("R-0805", 0.125f64), ("DIN0309", 0.5f64), ("DIN0411", 1.0f64), ("DIN0414", 2.0f64), ("R_Axial_Power_L25", 5.0f64), ("lib:1N47", 1.3f64)] {
+    for (word, watts) in WATTS {
         if from.contains(word) {
-            return .Some(watts)
+            return if watts > 0.0 { .Some(watts) } else { .None }
         }
     }
     first_rating(about, "w")
+}
+
+/// The voltage that a fixed regulator gives, from its description:
+/// "Fixed Output 5V", "3.3V fixed output", "3.3V output".
+fn output_volts(about: str) -> Option<f64> {
+    let joined = std.text.replace(std.text.replace(lower(about), ",", " "), "-", " ")
+    let words = joined.split(" ")
+    for i in 0..words.len() {
+        if words[i] != "output" {
+            continue
+        }
+        if i + 1 < words.len() && rated(words[i + 1], "v") is .Some(v) {
+            return .Some(v)
+        }
+        let back: u64 = if i > 1 && words[i - 1] == "fixed" { 2 } else { 1 }
+        if i >= back && rated(words[i - back], "v") is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// The coil of an SRD relay for the voltage of a need: (volts, the type).
+/// Songle SRD has coils of 3, 5, 6, 9, 12, 24 and 48 V; 3.3 V takes 3 V.
+fn relay_coil(need: str) -> Option<(str, str)> {
+    let .Some(v) = first_rating(lower(need), "v") else {
+        return .None
+    }
+    for (volts, coil, code) in [(3.0f64, "3", "03"), (3.3f64, "3", "03"), (5.0f64, "5", "05"), (6.0f64, "6", "06"), (9.0f64, "9", "09"), (12.0f64, "12", "12"), (24.0f64, "24", "24"), (48.0f64, "48", "48")] {
+        if v == volts {
+            return .Some(("${coil}V", "SRD-${code}VDC-SL-C"))
+        }
+    }
+    .None
+}
+
+/// An electrolytic capacitor that does not fit the 6.3 mm body: 470 uF or
+/// more, or 100 uF at 63 V (Panasonic FR and FC: 8 to 10 mm).
+fn wide_capacitor(need: str, value: str) -> bool {
+    let .Some(volts) = first_rating(lower(need), "v") else {
+        return false
+    }
+    let uf = microfarads(value) ?? 0.0
+    uf >= 470.0 || uf * volts >= 6000.0
 }
 
 /// The package that the need names, "do-201" for "DO-201AD"; "": none.
@@ -95,14 +233,28 @@ fn differs(need: str, h: FindHit) -> str needs { std.sys.Fs, std.sys.Env } {
     let low = lower(need)
     let about = described(h.from)
     let out = Vec.new<str>()
-    if first_rating(low, "a") is .Some(asked) && part_amps(h.from, about) is .Some(has) {
+    let small: Option<f64> = if h.from == "D-7.62" { diode_amps(h.value) } else { .None }
+    let has_amps = if small.is_some() { small } else { part_amps(h.from, about) }
+    if first_rating(low, "a") is .Some(asked) && has_amps is .Some(has) {
+        let most = if small.is_some() { has } else { strong_amps(h.from, about) ?? has }
         // A fuse must blow at the asked current, not later.
-        if has < asked * 0.999 || low.contains("fuse") && has > asked * 1.001 {
-            out.push("you asked ${num(asked)} A, this part is for ${num(has)} A")
+        if most < asked * 0.999 || low.contains("fuse") && has > asked * 1.001 {
+            out.push("you asked ${num(asked)} A, this part is for ${num(most)} A")
         }
     }
     if first_rating(low, "w") is .Some(asked) && part_watts(h.from, about) is .Some(has) && has < asked * 0.999 {
         out.push("you asked ${num(asked)} W, this part takes ${num(has)} W")
+    }
+    if low.contains("regulator") {
+        if about.starts_with("Negative") && !low.contains("negative") {
+            out.push("this regulator is for a negative voltage")
+        }
+        if first_rating(low, "v") is .Some(asked) && output_volts(about) is .Some(gives) && !low.contains("${num(gives)}v") && gives != asked {
+            out.push("you asked ${num(asked)} V, this regulator gives ${num(gives)} V")
+        }
+    }
+    if value_warning(need, h.from, h.value).contains("ceramic capacitor") {
+        out.push("a ceramic capacitor of ${h.value} is not a usual part")
     }
     let package = asked_package(low)
     if package.starts_with("dip-") {
@@ -123,10 +275,8 @@ fn differs(need: str, h: FindHit) -> str needs { std.sys.Fs, std.sys.Env } {
         out.push("you asked 5.08 mm between the pins, this terminal has 3.5 mm")
     }
     // A big electrolytic capacitor of a named voltage is wider than 6.3 mm.
-    if h.from == "CP-6.3" || h.from == "C-5.0" && !low.contains("ceramic") {
-        if first_rating(low, "v") is .Some(_) && (microfarads(h.value) ?? 0.0) >= 470.0 {
-            out.push("a part of ${h.value} at this voltage is 10 mm wide or more")
-        }
+    if (h.from == "CP-6.3" || h.from == "C-5.0" && !low.contains("ceramic")) && wide_capacitor(need, h.value) {
+        out.push("a part of ${h.value} at this voltage is 8 mm wide or more")
     }
     std.text.join(out, "; ")
 }
@@ -138,9 +288,13 @@ fn others(need: str) -> Vec<(str, str, str)> {
     let amps = first_rating(low, "a") ?? 0.0
     let watts = first_rating(low, "w") ?? 0.0
     let package = asked_package(low)
-    if low.contains("resistor") {
+    if low.contains("barrel") && amps > (strong_amps("lib:Barrel_Jack", "") ?? 0.0) {
+        out.push(("Terminal-3.5-1x2", "adapter", "the way out: a screw terminal for the wires of the adapter"))
+    } else if (low.contains("1n4148") || low.contains("1n914") || low.contains("1n4448")) && amps > 0.2 && amps <= 1.0 {
+        out.push(("D-7.62", "1N4007", "rectifier diode, 1000 V 1 A"))
+    } else if low.contains("resistor") {
         let value = value_in(need, "R-7.62")
-        for (most, name) in [(0.5f64, "R_Axial_DIN0309_L9.0mm_D3.2mm_P12.70mm_Horizontal"), (1.0f64, "R_Axial_DIN0411_L9.9mm_D3.6mm_P15.24mm_Horizontal"), (2.0f64, "R_Axial_DIN0414_L11.9mm_D4.5mm_P15.24mm_Horizontal"), (5.0f64, "R_Axial_Power_L25.0mm_W9.0mm_P30.48mm")] {
+        for (most, name) in [(0.5f64, "R_Axial_DIN0309_L9.0mm_D3.2mm_P12.70mm_Horizontal"), (1.0f64, "R_Axial_DIN0414_L11.9mm_D4.5mm_P15.24mm_Horizontal"), (2.0f64, "R_Axial_DIN0516_L15.5mm_D5.0mm_P20.32mm_Horizontal"), (5.0f64, "R_Axial_Power_L25.0mm_W9.0mm_P30.48mm")] {
             if out.is_empty() && watts > 0.25 && watts <= most {
                 out.push(("kicad:Resistor_THT:${name}", value.clone(), "resistor of ${num(most)} W with legs"))
             }
@@ -154,7 +308,7 @@ fn others(need: str) -> Vec<(str, str, str)> {
     } else if low.contains("schottky") && amps <= 3.0 && amps > 1.0 {
         out.push(("lib:1N5822", "", "Schottky diode, 40 V 3 A, DO-201AD"))
     } else if low.contains("transistor") && amps > 0.2 && amps <= 5.0 {
-        out.push((if amps <= 1.0 { "lib:PN2222A" } else { "lib:TIP120" }, "", if amps <= 1.0 { "NPN transistor, 1 A, TO-92" } else { "NPN Darlington transistor, 5 A, TO-220" }))
+        out.push((if amps <= 0.6 { "lib:PN2222A" } else { "lib:TIP120" }, "", if amps <= 0.6 { "NPN transistor, 600 mA, TO-92" } else { "NPN Darlington transistor, TO-220: 5 A with a heat sink, about 1 A without" }))
     } else if low.contains("regulator") && amps > 1.5 && amps <= 3.0 {
         for (volts, name) in [("5v", "LM2596T-5"), ("12v", "LM2596T-12"), ("3.3v", "LM2596T-3.3")] {
             if low.contains(" ${volts} ") {
@@ -163,10 +317,10 @@ fn others(need: str) -> Vec<(str, str, str)> {
         }
     } else if low.contains("fuse") && amps > 0.0 {
         out.push(("kicad:Fuse:Fuseholder_Clip-5x20mm_Littelfuse_111_Inline_P20.00x5.00mm_D1.05mm_Horizontal", "", "two clips for a glass fuse 5x20 mm: buy a ${num(amps)} A fuse"))
-    } else if (low.contains("terminal")) && (low.contains("5.08") || amps > 8.0 && amps <= 16.0) {
+    } else if (low.contains("terminal")) && (low.contains("5.08") || amps > 7.0 && amps <= 17.5) {
         out.push(("kicad:TerminalBlock:TerminalBlock_bornier-2_P5.08mm", "", "screw terminal with 5.08 mm between 2 pins"))
-    } else if low.contains("capacitor") && !low.contains("ceramic") {
-        if first_rating(low, "v") is .Some(volts) && (microfarads(value_in(need, "CP-6.3")) ?? 0.0) >= 470.0 {
+    } else if (low.contains("capacitor") || low.contains("electrolytic")) && !low.contains("ceramic") {
+        if first_rating(low, "v") is .Some(volts) && wide_capacitor(need, value_in(need, "CP-6.3")) {
             let value = value_in(need, "CP-6.3")
             let wide = if (microfarads(value) ?? 0.0) >= 1000.0 && volts > 16.0 { "12.5" } else { "10.0" }
             out.push(("kicad:Capacitor_THT:CP_Radial_D${wide}mm_P5.00mm", value, "electrolytic capacitor, ${wide} mm wide; pin 1 is plus"))
@@ -225,9 +379,24 @@ fn honest(need: str, hits: Vec<FindHit>) -> Vec<FindHit> needs { std.sys.Fs, std
     }
     let right = Vec.new<FindHit>()
     let wrong = Vec.new<FindHit>()
-    for h in all {
+    for found in all {
+        let h = found.clone()
+        if h.from == "Relay-SRD" && relay_coil(need) is .Some(coil) {
+            h.value = coil.0.clone()
+            h.why = "buy ${coil.1}, its coil is for ${coil.0}; ${h.why}"
+        }
+        let asked = first_rating(lower(need), "a") ?? 0.0
+        for (word, free) in HEAT {
+            if h.from.starts_with(word) && asked > free {
+                h.why = "needs a heat sink above ${num(free)} A; ${h.why}"
+            }
+        }
         let what = differs(need, h)
         if what.is_empty() {
+            let mark = marked_words("en", h.from, described(h.from), asked)
+            if !mark.is_empty() {
+                h.why = "${mark}; ${h.why}"
+            }
             right.push(h.clone())
         } else {
             let o = h.clone()
@@ -240,7 +409,12 @@ fn honest(need: str, hits: Vec<FindHit>) -> Vec<FindHit> needs { std.sys.Fs, std
         for (from, value, why) in others(need) {
             if hit_of(from, value, why) is .Some(h) {
                 if differs(need, h).is_empty() {
-                    let kept = [h].to_vec()
+                    let mark = marked_words("en", from, "", first_rating(lower(need), "a") ?? 0.0)
+                    let offered = h.clone()
+                    if !mark.is_empty() {
+                        offered.why = "${mark}; ${offered.why}"
+                    }
+                    let kept = [offered].to_vec()
                     for r in right {
                         if r.from != from {
                             kept.push(r.clone())
@@ -252,7 +426,10 @@ fn honest(need: str, hits: Vec<FindHit>) -> Vec<FindHit> needs { std.sys.Fs, std
         }
     }
     for h in wrong {
-        right.push(h.clone())
+        // The same small diode with a right value is offered already.
+        if !(h.from == "D-7.62" && right.any(|r| r.from == h.from)) {
+            right.push(h.clone())
+        }
     }
     right.slice(0, std.num.min(right.len(), FIND_HITS))
 }

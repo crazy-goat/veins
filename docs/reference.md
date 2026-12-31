@@ -48,7 +48,7 @@ bin/veins find BC337                    # a table; --json for machines
 bin/veins parts list                    # a table; --json for machines
 ```
 
-`veins parts buy <project or board> [--all] [--json] [--csv]` is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
+`veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
 
 `place`, `route`, `bend` and `export` need no approval. Incomplete parts, open pins and electrical errors stop them. You can check the schematic in the window; the commands that write refuse when an agent holds the file.
 
@@ -158,7 +158,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `component_show`, `component_create` | see `tools/list` | Show or make a component (symbol and footprint). |
 | `library_list`, `library_request` | `words` or `name` | KiCad libraries. A request waits for the person in the window. |
 | `board_manual`, `manual_note` | `file` | The assembly manual and the texts of the owner. |
-| `parts_buy` | `file`, `format` | The shopping list: table, json or csv. |
+| `parts_buy` | `file`, `format`, `lang` | The shopping list: table, json or csv. |
 | `schematic_show` | `file` | Returns the schematic drawing (parts and connections, no positions). Writes `<name>.schematic.svg` and `.png`. A red circle is an open pin; a cross is a pin in `nc`. |
 | `schematic_note` | `file`, `title`, `text`, `header`, `rows`, `block`, `x`, `y` | A note or a small table on the schematic (field `notes`), in a block or on the sheet. Without `text` and `rows` it is removed. Changes nothing in the circuit. |
 | `block_set` | `file`, `name`, `parts` | Names a block of the schematic drawing (field `blocks`): a frame with a title. Empty `parts` removes it. |
