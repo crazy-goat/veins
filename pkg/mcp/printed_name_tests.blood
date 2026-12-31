@@ -183,3 +183,39 @@ test "the picture draws the names and texts where the factory prints them" {
         assert under.contains(">D1 red</text>")
     }
 }
+
+test "the back view turns the outline and the cutouts over with the parts" {
+    provide { std.sys.Host } {
+        let body = "\"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\", \"x\": XX, \"y\": 28, \"rotation\": RR}], \"nets\": []}"
+        let seen = "{\"name\": \"k\", \"outline\": [[0, 0], [30, 0], {\"arc\": [40, 10], \"r\": 10}, [40, 20], [25, 20], [25, 35], [0, 35]], \"cutouts\": [[[14, 12], [22, 12], [22, 20], [14, 20]]], ${body.replace("XX", "10").replace("RR", "0")}"
+        let turned = "{\"name\": \"k\", \"outline\": [[40, 0], [10, 0], {\"arc\": [0, 10], \"r\": -10}, [0, 20], [15, 20], [15, 35], [40, 35]], \"cutouts\": [[[26, 12], [18, 12], [18, 20], [26, 20]]], ${body.replace("XX", "30").replace("RR", "180")}"
+        let f = read_text_board(seen, Vec.new<(str, str)>())?
+        let g = read_text_board(turned, Vec.new<(str, str)>())?
+        let back = picture_side(f, .None, "back")
+        // The same with the copper of a routed board.
+        let tracks = picture_side(f, .Some(to_board(f)), "back")
+        let want = picture(g, .None)
+        // The outline with the cutout is that of the turned board, with no zone more.
+        let outlines: u64 = 0
+        for item in std.text.split(want, "<path class=\"outline\"") {
+            if item.starts_with(" fill-rule") {
+                outlines += 1
+                assert back.contains(std.text.split(item.clone(), "\"")[3].clone())
+                assert tracks.contains(std.text.split(item.clone(), "\"")[3].clone())
+            }
+        }
+        assert outlines > 0 && std.text.split(back, "<polygon ").len() == std.text.split(want, "<polygon ").len()
+        // The body stands between its pads, as on the turned board.
+        assert type_of(resolved(g).parts[0]) is .Some(_)
+        let .Some(t) = type_of(resolved(g).parts[0]) else { return }
+        let one = place(resolved(g).parts[0], t.x0, t.y0)
+        let two = place(resolved(g).parts[0], t.x1, t.y1)
+        let body = std.text.split(std.text.split(back, "<polygon points=\"")[1].clone(), "\"")[0].clone()
+        assert body.contains(pt(one)) && body.contains(pt(two))
+        // Turned over twice is the board itself.
+        let twice = mirrored(mirrored(to_board(f)))
+        for i in 0..twice.edges.len() {
+            for k in 0..twice.edges[i].len() { assert geom.dist(twice.edges[i][k], to_board(f).edges[i][k]) < 1e-9 }
+        }
+    }
+}
