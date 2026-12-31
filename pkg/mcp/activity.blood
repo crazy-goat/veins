@@ -58,6 +58,11 @@ fn note_activity(board_path: str, name: str, args: std.json.Value, who: str, sta
     if !exists {
         return
     }
+    // A command that only reads leaves no new file, unless a window shows the
+    // board and follows the agent.
+    if only_reads(name) && !file_there("${run_base(board_path)}.activity.json") && !window_shows(board_path) {
+        return
+    }
     let parts = texts(args, "parts")
     if arg_text(args, "ref") is .Some(r) {
         parts.push(r.clone())
@@ -79,4 +84,32 @@ fn note_activity(board_path: str, name: str, args: std.json.Value, who: str, sta
     let now = std.time.wall_ns() / 1000000000
     let a = Activity { time: if now < 0 { 0u64 } else { now.to_u64() }, state: state.clone(), who: who.clone(), kind: d.0.clone(), text: what, parts: parts, session_done: session_done, pid: std.sys.Process.pid().to_u64(), board: full_path(board_path) }
     let _ = write_whole("${run_base(board_path)}.activity.json", std.json.encode(a))
+}
+
+/// True for a tool that only reads the board.
+pub fn only_reads(name: str) -> bool {
+    for n in ["board_check", "board_show", "board_probe", "board_test", "board_measure", "board_history", "help", "review", "schematic_show", "schematic_list", "connections", "track_types", "route_status"] {
+        if n == name { return true }
+    }
+    false
+}
+
+/// True when a living window has a tab of the board. The window keeps its
+/// tabs in "tabs" and a file named after its process in "windows".
+fn window_shows(board_path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(tabs) = read_maybe("${state_dir()}/tabs") else { return false }
+    if !tabs.split("\n").contains(full_path(board_path)) { return false }
+    let entries = try {
+        std.sys.Fs.list("${state_dir()}/windows")?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for e in entries {
+        let pid = std.num.parse_u64(e.name.clone()) ?? 0
+        if pid > 0 && pid <= 2147483647 {
+            let alive = try std.sys.Process.kill(pid, 0)
+            if alive.is_ok() { return true }
+        }
+    }
+    false
 }

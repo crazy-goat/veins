@@ -128,7 +128,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `part_move` | `file`, `ref`, `x`, `y`, optional `rotation`, `side` | Writes the position in `parts` and deletes the generated position of the part. |
 | `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |
 | `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
-| `board_export` | `file`, optional `rules` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. |
+| `board_export` | `file`, optional `rules`, `kicad` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. `kicad: true`: only the KiCad file (below). |
 | `board_test` | `file`, `format` | Runs the tests of the board on its copper: passed, failed or not checked. |
 | `test_add` | `file`, `tests` or `id`, `kind`, `a`, `b`, `amps`, `max_mv`, `max_mohm`, `when`, `why`, `if_wrong` | Adds tests, or changes one with the same `id`. |
 | `test_remove` | `file`, `id`, `reason` | Removes a test; the reason goes into the history. |
@@ -254,6 +254,8 @@ The file can also have `nets` and `zones`, one line for each. A net line has `na
 A zone, a text (`texts`), a hole part (M2, M3, ...) or a cutout (`{"of": "U3", "path": [...]}`) can name the part that it belongs to: `"of": "U3"`. Its points (or `x`, `y`) are then in mm from the origin of the part at rotation 0. It moves, turns and changes side with the part, by every way of moving. The placement keeps other parts out of it. It may leave the board only where the part stands at that edge. A line without `of` has board positions; `check` proposes an owner when a zone or text lies beside one part, and never changes the file.
 
 `board_export` also writes `<name>-F_Silkscreen.gto` (front side only) and `<name>-parts.csv` (ref, value, footprint, quantity, LCSC number, data sheet).
+
+`veins export <board> --kicad` (tool: `kicad: true`) is an extra for a check with a second program. It writes `<name>-kicad/<name>.kicad_pcb` (format of KiCad 8) and `<name>.kicad_pro` with the limits of the factory (`--rules`); `--out dir` chooses the folder. It needs a routed board, and it is written also when the board has errors. It holds the outline, holes, keepouts, parts with pads, the print, nets, tracks, vias and the GND fill with the copper of the factory files. The print is made of board lines, not of footprint items. Surface pads without a net are in the file. Veins does not read back a change that you make in KiCad.
 
 ## Track types
 

@@ -294,7 +294,7 @@ struct Run {
 
 /// Try the lengths len, 0.66 len and 0.33 len on each side and keep what fits.
 /// main < 0 is a pad or via drop.
-fn place(mut run: Run, tracks: [Track], ti: u64, main: i64, c: geom.Pt, rad: f64, square: Option<(f64, f64)>, e: u64, dir: i64, len: f64, sides: [f64]) {
+fn place(mut run: Run, tracks: [Track], ti: u64, main: i64, c: geom.Pt, rad: f64, mid: geom.Pt, square: Option<(f64, f64)>, e: u64, dir: i64, len: f64, sides: [f64]) {
     let got: u64 = 0
     let whole: u64 = 0
     for side in sides {
@@ -303,7 +303,7 @@ fn place(mut run: Run, tracks: [Track], ti: u64, main: i64, c: geom.Pt, rad: f64
         let cornered = false
         if square is .Some(half) {
             for f in [1.5f64, 1.0, 0.66] {
-                let .Some(pieces) = corner_side(tracks[ti], c, half.0, half.1, e, dir, side, len * f) else { continue }
+                let .Some(pieces) = corner_side(tracks[ti], mid, half.0, half.1, e, dir, side, len * f) else { continue }
                 let r = drop_route(tracks[ti], pieces)
                 if verify.fits(run.b, run.check, r) {
                     run.counts.mm = run.counts.mm + board.route_len(r)
@@ -361,6 +361,15 @@ fn tell(run: Run, done: u64, total: u64, last: u64) -> u64 needs { route.Timer }
     now
 }
 
+/// True when p lies on the pad: in the circle of radius rad, or in the
+/// rectangle of a long pad.
+fn in_pad(p: geom.Pt, c: geom.Pt, rad: f64, long: Option<(f64, f64)>) -> bool {
+    if long is .Some(half) {
+        return std.f64.abs(p.x - c.x) < half.0 && std.f64.abs(p.y - c.y) < half.1
+    }
+    geom.dist(p, c) < rad
+}
+
 /// Drops at the pads and vias.
 fn pad_drops(mut run: Run, tracks: [Track]) -> u64 needs { route.Timer } {
     let discs = Vec.new<(geom.Pt, f64, str, str, Option<(f64, f64)>)>()
@@ -399,14 +408,27 @@ fn pad_drops(mut run: Run, tracks: [Track]) -> u64 needs { route.Timer } {
                     i += 1
                 }
                 let last = i - 1
+                // A long pad with a corner (a slot, a tall pin): the drop
+                // starts where the track leaves the rectangle, not the circle
+                // in its middle, which lies well inside the copper.
+                let long: Option<(f64, f64)> = match disc.4 {
+                    .Some(half) => if std.f64.max(half.0, half.1) > 1.25 * std.f64.min(half.0, half.1) { .Some(half) } else { .None },
+                    .None => .None,
+                }
                 // Where the centre line leaves the pad, or the closest point.
                 let lo = close
                 let hi = close
-                if geom.dist(pts[close], c) < rad {
-                    while lo > first && geom.dist(pts[lo - 1], c) < rad { lo -= 1 }
-                    while hi < last && geom.dist(pts[hi + 1], c) < rad { hi += 1 }
+                if in_pad(pts[close], c, rad, long) {
+                    // The rectangle reaches farther than the run of the circle.
+                    let from = if long.is_some() { 0 } else { first }
+                    let to = if long.is_some() { n - 1 } else { last }
+                    while lo > from && in_pad(pts[lo - 1], c, rad, long) { lo -= 1 }
+                    while hi < to && in_pad(pts[hi + 1], c, rad, long) { hi += 1 }
                 }
-                for go in [(lo, -1i64, first > 0), (hi, 1i64, last + 1 < n)] {
+                if hi >= i { i = hi + 1 }
+                let back = if long.is_some() { lo > 0 } else { first > 0 }
+                let on = if long.is_some() { hi + 1 < n } else { last + 1 < n }
+                for go in [(lo, -1i64, back), (hi, 1i64, on)] {
                     if !go.2 { continue }
                     let out = tangent(pts, go.0, go.1)
                     if !fresh(mut seen, pts[go.0], out, tracks[ti].layer) { continue }
@@ -414,17 +436,24 @@ fn pad_drops(mut run: Run, tracks: [Track]) -> u64 needs { route.Timer } {
                         run.counts.wide += 1
                         continue
                     }
+                    // The round end of a long pad that faces the track.
+                    let end = if long is .Some(half) {
+                        let d = sub(pts[go.0], c)
+                        let x = std.f64.max(0.0, half.0 - rad)
+                        let y = std.f64.max(0.0, half.1 - rad)
+                        add(c, pt(std.f64.min(x, std.f64.max(-x, d.x)), std.f64.min(y, std.f64.max(-y, d.y))), 1.0)
+                    } else { c }
                     let sides = Vec.new<f64>()
                     let nv = perp(out)
                     for side in [1.0f64, -1.0] {
                         // The side that has pad copper beyond the track edge.
-                        if rad * std.f64.sin(geom.rad(75.0)) - side * dot(sub(pts[go.0], c), nv) > tracks[ti].width / 2.0 + 0.05 {
+                        if rad * std.f64.sin(geom.rad(75.0)) - side * dot(sub(pts[go.0], end), nv) > tracks[ti].width / 2.0 + 0.05 {
                             sides.push(side)
                         }
                     }
                     if sides.is_empty() { continue }
                     run.counts.pads += 1
-                    place(mut run, tracks, ti, -1, c, rad, disc.4, go.0, go.1, 1.5 * rad, sides.view_of())
+                    place(mut run, tracks, ti, -1, end, rad, c, disc.4, go.0, go.1, 1.5 * rad, sides.view_of())
                 }
             }
         }
@@ -477,7 +506,7 @@ fn join_drops(mut run: Run, tracks: [Track]) {
                 if step_to(mp.len(), q, 1, 0.2).is_none() || step_to(mp.len(), q, -1, 0.2).is_none() { continue }
                 if !fresh(mut seen, mp[q], out, tracks[ti].layer) { continue }
                 run.counts.joins += 1
-                place(mut run, tracks, ti, mi.to_i64(), mp[q], 0.0, .None, i, go.1, 2.0 * tracks[ti].width, [1.0f64, -1.0])
+                place(mut run, tracks, ti, mi.to_i64(), mp[q], 0.0, mp[q], .None, i, go.1, 2.0 * tracks[ti].width, [1.0f64, -1.0])
             }
         }
     }

@@ -15,6 +15,8 @@ pub struct FindHit {
     pub by_hand: bool = false
     /// Body, "a x b mm"; "": not known.
     pub size: str = ""
+    /// True when `veins check` would refuse the part as it is.
+    pub refused: bool = false
 }
 
 /// Most hits of one need.
@@ -36,6 +38,12 @@ fn hit_of(from: str, value: str, why: str) -> Option<FindHit> needs { std.sys.Fs
             .Some(found) => found,
             .None => return .None,
         }
+    }
+    if from.starts_with("kicad:") { c = parts.with_two_pins(c) }
+    // What the board would refuse, said in the search already.
+    let wrong: str = if builtin { "" } else { std.text.join(parts.faults(c), "; ") }
+    if wrong.is_empty() && !builtin && thin_pads(type_from(c).pads) is .Some(r) {
+        wrong = "thin copper ring ${num(tenth(r.0 * 100.0) / 100.0)} mm, the factory limit is ${num(r.1)} mm"
     }
     let numbers = Vec.new<str>()
     for p in c.footprint.pads {
@@ -78,7 +86,8 @@ fn hit_of(from: str, value: str, why: str) -> Option<FindHit> needs { std.sys.Fs
         box = c.footprint.courtyard.clone()
     }
     let size = if box.x1 > box.x0 && box.y1 > box.y0 { "${num(tenth(box.x1 - box.x0))} x ${num(tenth(box.y1 - box.y0))} mm" } else { "" }
-    .Some(FindHit { size: size, from: from.clone(), builtin: builtin, value: value.clone(), why: why.clone(), pins: std.text.join(names, ", "), count: numbers.len(), by_hand: by_hand })
+    let said: str = if wrong.is_empty() { why.clone() } else { "THE BOARD REFUSES IT AS IT IS (${wrong}); take another part; ${why}" }
+    .Some(FindHit { refused: !wrong.is_empty(), size: size, from: from.clone(), builtin: builtin, value: value.clone(), why: said, pins: std.text.join(names, ", "), count: numbers.len(), by_hand: by_hand })
 }
 
 /// "with legs" or "SMD" in a need: (by hand wanted, SMD wanted, the need
@@ -347,6 +356,8 @@ fn ranked_hits(need: str, legs: bool, smd_wanted: bool) -> Vec<FindHit> needs { 
     let taken = Vec.new<str>()
     let near = Vec.new<FindHit>()
     let smd = Vec.new<FindHit>()
+    // Parts that the board would refuse: offered only when nothing else is.
+    let last = Vec.new<FindHit>()
     // The best names, at most 12 of them are read.
     for _ in 0..12 {
         let best: Option<u64> = .None
@@ -365,10 +376,13 @@ fn ranked_hits(need: str, legs: bool, smd_wanted: bool) -> Vec<FindHit> needs { 
             if !fits(h, legs, smd_wanted) {
                 continue
             }
-            if h.by_hand { near.push(h) } else { smd.push(h) }
+            if h.refused { last.push(h) } else if h.by_hand { near.push(h) } else { smd.push(h) }
         }
     }
     for h in smd {
+        near.push(h.clone())
+    }
+    for h in last {
         near.push(h.clone())
     }
     if near.is_empty() {

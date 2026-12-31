@@ -1,0 +1,54 @@
+namespace mcp
+
+test "a ring with holes keeps the area of the copper" {
+    let holes = [square_at(6.0, 6.0, 2.0), square_at(1.0, 1.0, 3.0), square_at(5.0, 2.0, 1.0)].to_vec()
+    let ring = one_ring(square_at(0.0, 0.0, 10.0), holes)
+    assert std.f64.abs(std.f64.abs(ring_turn(ring)) / 2.0 - (100.0 - 4.0 - 9.0 - 1.0)) < 1e-9
+}
+
+test "the KiCad file reads back with the same pads, nets, tracks, vias and outline" {
+    provide { std.sys.Host } {
+        let text = "{\"name\": \"k\", \"width\": 30, \"height\": 20, \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\", \"value\": \"1k\", \"x\": 5, \"y\": 5}, {\"ref\": \"R2\", \"type\": \"R-0805\", \"x\": 20, \"y\": 12, \"side\": \"back\"}, {\"ref\": \"H1\", \"type\": \"M3\", \"x\": 26, \"y\": 4}], \"nets\": [{\"name\": \"A\", \"pins\": [\"R1.1\", \"R2.1\"]}, {\"name\": \"GND\", \"pins\": [\"R1.2\", \"R2.2\"]}]}"
+        try {
+            let f = read_text_board(text, Vec.new<(str, str)>())?
+            let b = to_board(f)
+            b.routes.push(board.Route { net: "A", width: 0.4, layer: "top", pieces: [board.Piece { kind: "line", x0: 5.0, y0: 5.0, x1: 5.0, y1: 12.0 }, board.Piece { kind: "bezier", x0: 5.0, y0: 12.0, p1x: 5.0, p1y: 16.0, p2x: 9.0, p2y: 16.0, x1: 12.0, y1: 16.0 }].to_vec() })
+            b.vias.push(board.Via { net: "A", x: 12.0, y: 16.0 })
+            b.fills.push(board.Fill { net: "GND", side: "bottom", outline: [geom.Pt { x: 1.0, y: 1.0 }, geom.Pt { x: 4.0, y: 1.0 }, geom.Pt { x: 4.0, y: 3.0 }].to_vec() })
+            let rules = built_in_rules("jlcpcb") ?? ""
+            let out = kicad_text(f, b, rules, 0.15)?
+            let root = kicad.parse(out)?
+            let read = kicad.extract(root, "k", 0.3, 0.2)?
+            let back = read.0
+            let _ = kicad.fill_tracks(root, mut back)?
+            assert std.f64.abs(back.width - 30.0) < 0.001 && std.f64.abs(back.height - 20.0) < 0.001
+            assert back.pads.len() == b.pads.len() && back.nets.len() == 2 && back.holes.len() == 1
+            for p in b.pads {
+                let same = false
+                for q in back.pads {
+                    same = same || q.id == p.id && q.net == p.net && q.side == p.side && geom.dist(geom.Pt { x: p.x, y: p.y }, geom.Pt { x: q.x, y: q.y }) < 0.001 && std.f64.abs(p.w - q.w) < 0.001 && std.f64.abs(p.hole - q.hole) < 0.001
+                }
+                assert same
+            }
+            assert back.vias.len() == 1
+            assert std.f64.abs(board.total_len(back) / board.total_len(b) - 1.0) < 0.01
+            assert out.contains("(filled_polygon (layer \"B.Cu\")")
+            // Each item has its own uuid.
+            let seen = Set.new<str>()
+            for piece in std.text.split(out, "(uuid \"") {
+                let id = std.text.split(piece.clone(), "\"")[0].clone()
+                if id.len() == 36 {
+                    assert !seen.contains(id)
+                    seen.insert(id)
+                }
+            }
+            assert seen.len() > 10
+        } catch {
+            _ => { assert false }
+        }
+    }
+}
+
+fn square_at(x: f64, y: f64, s: f64) -> Vec<geom.Pt> {
+    [geom.Pt { x: x, y: y }, geom.Pt { x: x + s, y: y }, geom.Pt { x: x + s, y: y + s }, geom.Pt { x: x, y: y + s }].to_vec()
+}
