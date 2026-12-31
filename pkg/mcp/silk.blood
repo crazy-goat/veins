@@ -1486,7 +1486,7 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
                 done = beside_label(mut s, x.0.ref, x.1, sizes[sizes.len() - 1])
             }
             if !done {
-                none.push("${x.0.ref}: no place for its name on the board; the manual shows where it goes")
+                none.push("${x.0.ref}${NO_ROOM}")
             }
             if !x.0.label.is_empty() && !written.contains(x.0.label) {
                 lost.push((x.0.ref.clone(), x.1, x.0.label.clone()))
@@ -1536,6 +1536,45 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
     let width = (nm(line).to_f64() / 1000000.0)
     let text = "G04 Veins silkscreen*\n%TF.GenerationSoftware,Veins,gerber,0.1*%\n%TF.FileFunction,Legend,${if turn { "Bot" } else { "Top" }}*%\n%TF.FilePolarity,Positive*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n%ADD10C,${num(width)}*%\nD10*\n${s.body}M02*\n"
     (text, none)
+}
+
+/// What `silkscreen` says after the ref of a part whose name has no place.
+const NO_ROOM: str = ": no place for its name on the board"
+
+/// The parts whose name has no place, from the lines of `silkscreen`.
+pub fn unnamed_parts(lost: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in lost {
+        if line.ends_with(NO_ROOM) {
+            out.push(line[..line.len() - NO_ROOM.len()].clone())
+        }
+    }
+    out
+}
+
+/// The error for a part whose name is not in the print.
+pub fn unnamed_problem(ref: str) -> Problem {
+    Problem { location: "part ${ref}", reason: "its name does not fit on the board", hint: "Give the part more room, or make the board larger. To print no names of the front parts: \"front_names\": \"no\"." }
+}
+
+/// The parts of a placed board whose name is not in the print of their side.
+fn unnamed(f: BoardFile, b: board.Board, rules: str) -> Vec<Problem> {
+    if !has_size(f) {
+        return []
+    }
+    for p in resolved(f).parts {
+        if !p.placed {
+            return []
+        }
+    }
+    let limits = silk_limits(rules)
+    let refs = unnamed_parts(silkscreen(f, b, limits.0, limits.1).1)
+    if back_silkscreen(f, b, limits.0, limits.1) is .Some(under) {
+        for ref in unnamed_parts(under.1) {
+            refs.push(ref.clone())
+        }
+    }
+    refs.map(|r: str| unnamed_problem(r))
 }
 
 /// The smallest silkscreen line and text height of the rules; 0: not given.

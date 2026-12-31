@@ -132,6 +132,16 @@ pub fn sheet_key(f: mcp.BoardFile, light: bool) -> str {
     "${copper_key(mcp.format(g), "")}${if light { "l" } else { "d" }}"
 }
 
+/// True for a part with pads: the print gives such a part a name.
+priv fn has_pins(f: mcp.BoardFile, ref: str) -> bool {
+    for p in f.parts {
+        if p.ref == ref && mcp.type_of(p) is .Some(t) {
+            return !t.pads.is_empty()
+        }
+    }
+    false
+}
+
 /// Model of an MCP board file (key parts). The board is derived by mcp.to_board.
 priv fn mcp_model(file: str, text: str, size: u64, mtime_ns: i64, routing: Routing) -> Model fails { LoadError } {
     let f = try {
@@ -179,7 +189,13 @@ priv fn mcp_model(file: str, text: str, size: u64, mtime_ns: i64, routing: Routi
                 names.push(NameLine { ref: n.0.clone(), a: n.1, b: n.2, rgb: silk })
             }
         }
-        lost_names(mut names, labels, on, extra)
+        for ref in lost_names(mut names, labels, on, extra) {
+            // A hole has no printed name: only a part with pins needs one.
+            if unplaced == 0 && mcp.has_size(f) && has_pins(shown, ref) {
+                let p = mcp.unnamed_problem(ref)
+                errors.push("${p.location}: ${p.reason}.\n${p.hint}")
+            }
+        }
     }
     let copper = false
     let hints = Vec.new<str>()

@@ -61,3 +61,34 @@ test "export says that unrounded tracks are not rounded, and not after bend" {
         }
     }
 }
+
+test "a part name without room is an error and stops the factory files" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let home = std.sys.Env.var_non_empty("HOME") ?? "."
+            let dir = "${home}/tmp/veins-mcp/tests/unnamed-${std.sys.Process.pid()}"
+            // A number of an earlier process: its files are not of this test.
+            let _ = try std.sys.Fs.remove_tree(dir)
+            try std.sys.Fs.make_dir_all(dir)
+            let path = "${dir}/n.board.json"
+            let text = "{\"name\":\"n\",\"width\":11,\"height\":6.6,\"mounting\":\"none\",\"parts\":[{\"ref\":\"RES_LONG_NAME1\",\"type\":\"R-7.62\",\"x\":1.7,\"y\":1.7},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":1.7,\"y\":4.9}],\"nets\":[{\"name\":\"A\",\"pins\":[\"RES_LONG_NAME1.1\",\"R2.1\"]},{\"name\":\"B\",\"pins\":[\"RES_LONG_NAME1.2\",\"R2.2\"]}]}"
+            let _ = write_whole(path, text)
+            let said = "its name does not fit on the board"
+            match try std.json.Value.parse("{\"file\":${std.json.encode(path)}}") {
+                .Ok(a) => {
+                    let found = board_check(a).text
+                    assert found.contains("part RES_LONG_NAME1") && found.contains(said) && !found.contains("part R2\", \"reason\": \"its")
+                    assert run_worker(path, "full") == 0
+                    let made = export_now(a)
+                    assert made.is_error && made.text.contains("RES_LONG_NAME1: ${said}")
+                    assert read_maybe("${dir}/n-gerber/n-F_Silkscreen.gto") is .None
+                    // Names that are switched off are no error.
+                    let _ = write_whole(path, std.text.replace(text, "\"mounting\"", "\"front_names\":\"no\",\"mounting\""))
+                    assert !board_check(a).text.contains(said)
+                }
+                .Err(_) => assert false,
+            }
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}

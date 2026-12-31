@@ -62,7 +62,9 @@ Placement and print
 `placement`: parts overlap or leave the board. Remove x, y that you invented,
   `veins place <board>`; if a part has no place, make the board larger.
 `width`: give the net "track": "power".
-`printed-name`, `board-use`, `free-side`, `smaller-board`: optional.
+`printed-name` as an error: a part name does not fit on the board. Give the part
+  more room, or make the board larger. As a warning or a hint it is optional.
+`board-use`, `free-side`, `smaller-board`: optional.
 `connector-inside`, `decoupling-far`, `drill-size`: give "edge" or "near".
 `no_mounting_hole`: add M3 holes, or "mounting": "none". `not_checked`: nothing.
 `text-owner`, `zone-owner`: the hint gives the line with "of".
