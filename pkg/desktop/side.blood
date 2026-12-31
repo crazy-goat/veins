@@ -24,7 +24,7 @@ namespace desktop
     stop: f64
 }
 
-/// The geometry of a column; `size` is 0 (roomy) to 4 (low window).
+/// The geometry of a column; `size` is 0 (roomy) to 5 (low window).
 pub fn geo(width: f64, size: u64) -> Geo {
     let narrow = width < 320.0
     let low = size >= 3
@@ -34,9 +34,9 @@ pub fn geo(width: f64, size: u64) -> Geo {
         pad: if narrow { 74.0 } else { 86.0 },
         name: if narrow { 62.0 } else { 74.0 },
         edge: if narrow { 18.0 } else { 24.0 },
-        stage: if size == 0 { 50.0 } else if size == 1 { 42.0 } else if size == 2 { 36.0 } else if size == 3 { 32.0 } else { 31.0 },
-        step: if size == 0 { 32.0 } else if size == 1 { 28.0 } else if size == 2 { 26.0 } else if size == 3 { 24.0 } else { 23.0 },
-        free: if size == 0 { 34.0 } else if size == 1 { 28.0 } else if size == 2 { 20.0 } else if size == 3 { 13.0 } else { 11.0 },
+        stage: if size == 0 { 50.0 } else if size == 1 { 42.0 } else if size == 2 { 36.0 } else if size == 3 { 32.0 } else if size == 4 { 31.0 } else { 27.0 },
+        step: if size == 0 { 32.0 } else if size == 1 { 28.0 } else if size == 2 { 26.0 } else if size == 3 { 24.0 } else if size == 4 { 23.0 } else { 20.0 },
+        free: if size == 0 { 34.0 } else if size == 1 { 28.0 } else if size == 2 { 20.0 } else if size == 3 { 13.0 } else if size == 4 { 11.0 } else { 8.0 },
         before: if size == 0 { 20.0 } else if size == 1 { 14.0 } else if size == 2 { 10.0 } else if size == 3 { 6.0 } else { 5.0 },
         below: if size == 0 { 30.0 } else if size == 1 { 20.0 } else if size == 2 { 15.0 } else if size == 3 { 10.0 } else { 7.0 },
         head: if low { 21.0 } else { 24.0 },
@@ -302,21 +302,27 @@ pub fn tree_of(s: Viewer, g: Geo, working: bool, sign: u8, lines: u64, sub_h: f6
         let first = top + g.line * lines.to_f64() + sub_h
         let now = working_now(s)
         for i in 0..5u64 {
-            t.at[i] = first + g.step * i.to_f64() + g.step / 2.0
+            t.at[i] = first + step_y(g, i) + g.step / 2.0
             t.pads[i] = if i == now { if s.agent.is_empty() { PAD_PROGRAM } else { PAD_LIVE } } else if i < now { PAD_DONE } else { PAD_TODO }
         }
+        add_sign(mut t, first + g.step + g.stage / 2.0, SIGN_RING)
         // The trunk ends in the branch of the living step.
         t.copper = t.at[now] - std.f64.min(30.0, 0.95 * g.step)
         add_sign(mut t, factory_y(g, lines, sub_h) + g.stage / 2.0, SIGN_RING)
     } else {
         let stages = g.free + g.stage * 4.0
         for i in 0..5u64 {
-            t.at[i] = stages + 2.0 + g.step * i.to_f64() + g.step / 2.0
+            t.at[i] = stages + 2.0 + step_y(g, i) + g.step / 2.0
             t.pads[i] = if done[1] && circles[i].state == DONE { PAD_DONE } else { PAD_TODO }
+        }
+        let finish = stages + 2.0 + g.step + g.stage / 2.0
+        add_sign(mut t, finish, if done[3] { SIGN_CHECK } else { SIGN_RING })
+        if chain {
+            reach = finish
         }
         let y = title_y(g, optimize_row_h(s, g)) + g.line / 2.0
         add_sign(mut t, y, sign)
-        t.copper = if chain { y } else { reach }
+        t.copper = if chain && done[3] { y } else { reach }
         // The copper does not pass the first step that is still empty.
         let todo = 5u64
         for i in 0..5u64 {
@@ -324,26 +330,38 @@ pub fn tree_of(s: Viewer, g: Geo, working: bool, sign: u8, lines: u64, sub_h: f6
                 todo = i
             }
         }
-        if chain && todo < 5 {
+        if chain && todo < 5 && todo != 1 {
             t.copper = t.at[todo] - std.f64.min(30.0, 0.95 * g.step)
         }
     }
     t
 }
 
+/// Where step `i` starts below the first one: the stage "Finish and optimize"
+/// stands between "Connect pins" and the four steps that it holds.
+fn step_y(g: Geo, i: u64) -> f64 {
+    g.step * i.to_f64() + if i > 0 { g.stage + 2.0 } else { 0.0 }
+}
+
+/// The height of the five steps with that stage.
+fn steps_h(g: Geo) -> f64 {
+    step_y(g, 5)
+}
+
 /// Where the headline starts below the steps.
 pub fn title_y(g: Geo, optimize: f64) -> f64 {
-    g.free + g.stage * 4.0 + 2.0 + g.step * 5.0 + optimize + 12.0 + g.before + 14.0
+    g.free + g.stage * 4.0 + 2.0 + steps_h(g) + optimize + 12.0 + g.before + 14.0
 }
 
 /// Where the row "Factory files" starts while the tracks are drawn.
 priv fn factory_y(g: Geo, lines: u64, sub_h: f64) -> f64 {
-    g.free + g.stage * 3.0 + g.before + g.line * lines.to_f64() + sub_h + g.step * 5.0 + 14.0 + g.stop + g.below
+    g.free + g.stage * 3.0 + g.before + g.line * lines.to_f64() + sub_h + steps_h(g) + 14.0 + g.stop + g.below
 }
 
 /// The stages above the present state: parts, schematic, placement, tracks with
-/// their five steps and Optimize. While the tracks are drawn, the headline
-/// takes the place of the tracks.
+/// "Connect pins", then "Finish and optimize" with its four steps and the
+/// longer search. While the tracks are drawn, the headline takes the place of
+/// the tracks.
 pub fn draw_stages(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, working: bool) {
     let .Some(m) = s.good else {
         return
@@ -353,38 +371,16 @@ pub fn draw_stages(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, working: 
     let parts = m.info.len()
     let size: str = if m.board.width > 0.0 && done[1] { "${std.f64.round(m.board.width).to_i64()} x ${std.f64.round(m.board.height).to_i64()} mm" } else { "" }
     let open = if m.routed { open_wires(m) } else { 0u64 }
-    let tracks: str = if !m.routed { "" } else if open > 0 { "$open open" } else if !m.errors.is_empty() { counted(m.errors.len(), "problem") } else if too_near(s) { "too near" } else if s.rounding == "straight" { "not finished" } else { "no problems" }
+    let left = finish_left(s)
+    let tracks: str = if !m.routed { "" } else if open > 0 { "$open open" } else if !m.errors.is_empty() { counted(m.errors.len(), "problem") } else if too_near(s) { "too near" } else { "no problems" }
     let rows = [("Parts", parts > 0, counted(solder_count(m), "part")), ("Schematic", done[0], counted(m.nets.len(), "connection")), ("Placement", done[1], size), ("Tracks", done[2], tracks)]
     vein_piece(mut v, "top", t, 0.0, g.name, g.free)
     let y = g.free
-    let few = font_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
     // The open row says which view is there; every row opens its view.
     let here: u64 = if s.show_code || s.manual_tab { 9 } else if s.parts_view { 0 } else if on_sheet(s) { 1 } else if s.placing_view || s.edit.on { 2 } else { 3 }
     for i in 0..if working { 3u64 } else { 4u64 } {
         let (name, ready, said) = rows[i].clone()
-        let room = wide_of(mut v, said, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 2.0
-        let open = here == i
-        let bg = if open { k.back } else { k.column }
-        let look = v.style(ui.Style.plain().with_pad_xy(12.0, ((g.stage - 14.0 * 1.3) / 2.0).to_f32()).with_radius(9.0).with_bg(ui.Color.from_rgb(bg, 1.0)).with_hover_bg(ui.Color.from_rgb(if open { k.back } else { k.card }, 1.0)).with_color(ui.Color.from_rgb(if ready || open { k.text } else { k.off_text }, 1.0)).with_font(ui.Font.sized(14.0, if ready || open { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })))
-        v.stack("r$i", ui.Box { h: side_w(g.stage), w: side_w(g.width) }) { mut v =>
-            // The button takes the whole row; the value lies on it.
-            v.row("b", ui.Box { h: side_w(g.stage), w: side_w(g.width) }) { mut v =>
-                vein_piece(mut v, "stage", t, y, g.name - 12.0, g.stage)
-                v.button_box("name", name, side_w(g.width - g.name + 12.0 - if open { 0.0 } else { 12.0 }), side_w(g.stage), look, Msg.Row { at: i })
-            }
-            v.row("v", ui.Box { h: side_w(g.stage), w: side_w(g.width) }) { mut v =>
-                // Beside the word "Tracks": the options of the tracks.
-                let gear_at = g.name + wide_of(mut v, name, ui.Font.sized(14.0, ui.FACE_SEMIBOLD)) + 8.0
-                let side = 28.0f64
-                let lead = if i == 3 { gear_at + side } else { 0.0 }
-                if i == 3 {
-                    v.spacer("to-gear", side_w(gear_at), ui.Sizing.fixed(1.0))
-                    gear_button(mut v, s, k, g)
-                }
-                v.spacer("s", side_w(g.width - g.edge - room - lead), ui.Sizing.fixed(1.0))
-                right_words(mut v, "said", said, few, 13.0, ui.FACE_REGULAR, room, g.stage)
-            }
-        }
+        stage_row(mut v, s, k, t, y, i, name, ready, said, here == i)
         y += g.stage
     }
     if working {
@@ -393,7 +389,15 @@ pub fn draw_stages(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, working: 
     vein_piece(mut v, "gap", t, y, g.pad + 14.0, 2.0)
     y += 2.0
     let circles = window_circles(s)
+    let begun = false
+    for i in 1..5u64 {
+        begun = begun || circles[i].state == DONE
+    }
+    let finish: str = if !done[2] || s.rounding == "" { "" } else if !left { "done" } else if begun { "not finished" } else { "not run" }
     for i in 0..5u64 {
+        if i == 1 {
+            y = finish_row(mut v, s, k, t, y, done[2], finish)
+        }
         step_row(mut v, s, k, t, y, i, circles[i].clone())
         y += g.step
     }
@@ -411,6 +415,35 @@ pub fn draw_stages(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, working: 
     vein_piece(mut v, "air", t, y, g.pad + 14.0, 12.0)
     y += 12.0
     vein_piece(mut v, "before", t, y, g.name, g.before + 14.0)
+}
+
+/// One stage of the design; `i` 4 is "Finish and optimize", which belongs to
+/// the view of the tracks. `lit`: its name is not pale.
+priv fn stage_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, y: f64, i: u64, name: str, lit: bool, said: str, open: bool) {
+    let g = t.g
+    let few = font_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
+    let room = wide_of(mut v, said, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 2.0
+    let bg = if open { k.back } else { k.column }
+    let look = v.style(ui.Style.plain().with_pad_xy(12.0, ((g.stage - 14.0 * 1.3) / 2.0).to_f32()).with_radius(9.0).with_bg(ui.Color.from_rgb(bg, 1.0)).with_hover_bg(ui.Color.from_rgb(if open { k.back } else { k.card }, 1.0)).with_color(ui.Color.from_rgb(if lit || open { k.text } else { k.off_text }, 1.0)).with_font(ui.Font.sized(14.0, if lit || open { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })))
+    v.stack("r$i", ui.Box { h: side_w(g.stage), w: side_w(g.width) }) { mut v =>
+        // The button takes the whole row; the value lies on it.
+        v.row("b", ui.Box { h: side_w(g.stage), w: side_w(g.width) }) { mut v =>
+            vein_piece(mut v, "stage", t, y, g.name - 12.0, g.stage)
+            v.button_box("name", name, side_w(g.width - g.name + 12.0 - if open { 0.0 } else { 12.0 }), side_w(g.stage), look, Msg.Row { at: std.num.min(i, 3) })
+        }
+        v.row("v", ui.Box { h: side_w(g.stage), w: side_w(g.width) }) { mut v =>
+            // Beside the word "Tracks": the options of the tracks.
+            let gear_at = g.name + wide_of(mut v, name, ui.Font.sized(14.0, ui.FACE_SEMIBOLD)) + 8.0
+            let side = 28.0f64
+            let lead = if i == 3 { gear_at + side } else { 0.0 }
+            if i == 3 {
+                v.spacer("to-gear", side_w(gear_at), ui.Sizing.fixed(1.0))
+                gear_button(mut v, s, k, g)
+            }
+            v.spacer("s", side_w(g.width - g.edge - room - lead), ui.Sizing.fixed(1.0))
+            right_words(mut v, "said", said, few, 13.0, ui.FACE_REGULAR, room, g.stage)
+        }
+    }
 }
 
 /// The gear of the track options; it waits while parts move.
@@ -492,6 +525,13 @@ pub fn draw_title(mut v: ui.View<Msg>, k: Colors, t: Tree, y0: f64, lines: Vec<s
     }
 }
 
+/// The stage "Finish and optimize" above its steps; returns where they start.
+priv fn finish_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, y: f64, lit: bool, said: str) -> f64 {
+    stage_row(mut v, s, k, t, y, 4, FINISH, lit, said, false)
+    vein_piece(mut v, "finish-gap", t, y + t.g.stage, t.g.pad + 14.0, 2.0)
+    y + t.g.stage + 2.0
+}
+
 /// One of the five steps of the tracks.
 priv fn step_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, y0: f64, i: u64, cir: Circle) {
     let g = t.g
@@ -556,6 +596,9 @@ pub fn draw_working(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, y0: f64,
     let circles = window_circles(s)
     let y = y0 + sub_h
     for i in 0..5u64 {
+        if i == 1 {
+            y = finish_row(mut v, s, k, t, y, working_now(s) > 0, "")
+        }
         step_row(mut v, s, k, t, y, i, circles[i].clone())
         y += g.step
     }
