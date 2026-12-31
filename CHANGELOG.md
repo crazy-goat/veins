@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 ### Fixed
 
 - `veins update` adds the window when it is missing, also when the programs are the newest already.
+- A board with the whole GND net locked can be routed again: a locked track whose copper joins another one no longer counts as "ends on nothing".
 - The router lays no new track across a track that the person locked: a net that cannot get past it stays open and is named.
 - `bin/install.sh` builds the window on Linux too, when what it needs is there; the README tells how.
 - Linux: links, the manual, the folder of a project and the file dialogs open with `xdg-open` and `zenity` (or `kdialog`).
