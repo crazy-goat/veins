@@ -1,0 +1,372 @@
+namespace verify
+
+// The resistance of the copper between two pads: the tracks and vias of the
+// net as a network of resistors, solved exactly. Pads count as perfect
+// copper, a track counts to the point that is nearest to the centre of its
+// pad. Ground areas are not calculated.
+
+/// Copper at 20 degrees, ohm * mm.
+const COPPER_RHO: f64 = 0.00001724
+/// Assumed: the usual board of a cheap factory, all in mm.
+pub const COPPER_THICK: f64 = 0.035
+const PLATING: f64 = 0.018
+const BOARD_THICK: f64 = 1.6
+
+/// The piece of copper that loses the most voltage.
+pub struct Stretch {
+    ohms: f64
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    /// 0 for a via.
+    width: f64
+    layer: str
+}
+
+pub struct Probe {
+    /// Copper leads from one pad to the other, also through a ground area.
+    joined: bool
+    /// None: not joined, or only through a ground area.
+    ohms: Option<f64>
+    /// The net has a ground area, which the resistance does not count.
+    area: bool
+    worst: Option<Stretch>
+}
+
+struct Wire {
+    a: u64
+    b: u64
+    is: Stretch
+}
+
+struct Net {
+    parent: Vec<u64>
+    wires: Vec<Wire>
+}
+
+fn new_node(mut parent: Vec<u64>) -> u64 {
+    let n = parent.len()
+    parent.push(n)
+    n
+}
+
+/// Where a track is nearest to the point: (length from its start, distance).
+fn nearest_on(p: geom.Pt, segs: [Seg]) -> (f64, f64) {
+    let best: (f64, f64) = (0.0, 1.0e30)
+    let gone = 0.0
+    for s in segs {
+        let len = geom.dist(s.a, s.b)
+        let t = if len <= 0.0 { 0.0 } else { std.f64.clamp(((p.x - s.a.x) * (s.b.x - s.a.x) + (p.y - s.a.y) * (s.b.y - s.a.y)) / (len * len), 0.0, 1.0) }
+        let d = geom.dist(p, geom.Pt { x: s.a.x + (s.b.x - s.a.x) * t, y: s.a.y + (s.b.y - s.a.y) * t })
+        if d < best.1 { best = (gone + len * t, d) }
+        gone += len
+    }
+    best
+}
+
+/// The point at a length from the start of a track.
+fn point_at(segs: [Seg], at: f64) -> geom.Pt {
+    let gone = 0.0
+    for s in segs {
+        let len = geom.dist(s.a, s.b)
+        if len > 0.0 && gone + len >= at {
+            let t = std.f64.max(at - gone, 0.0) / len
+            return geom.Pt { x: s.a.x + (s.b.x - s.a.x) * t, y: s.a.y + (s.b.y - s.a.y) * t }
+        }
+        gone += len
+    }
+    segs[segs.len() - 1].b
+}
+
+/// Where the middle lines of two segments cross, or None.
+fn cross_at(p: Seg, q: Seg) -> Option<geom.Pt> {
+    let dx = p.b.x - p.a.x
+    let dy = p.b.y - p.a.y
+    let ex = q.b.x - q.a.x
+    let ey = q.b.y - q.a.y
+    let det = dx * ey - dy * ex
+    if std.f64.abs(det) < 1.0e-12 { return .None }
+    let t = ((q.a.x - p.a.x) * ey - (q.a.y - p.a.y) * ex) / det
+    let u = ((q.a.x - p.a.x) * dy - (q.a.y - p.a.y) * dx) / det
+    if t < 0.0 || t > 1.0 || u < 0.0 || u > 1.0 { return .None }
+    .Some(geom.Pt { x: p.a.x + dx * t, y: p.a.y + dy * t })
+}
+
+/// The points where two tracks of one side join: ends on the other track,
+/// crossings, else the place where they are nearest.
+fn joints(r: RouteInfo, o: RouteInfo) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    let reach = (r.width + o.width) / 2.0 + CONNECT_TOL
+    if boxes_apart(r.bbox, o.bbox, reach + 0.001) { return out }
+    for p in [r.pts[0], r.pts[r.pts.len() - 1]] {
+        if nearest_on(p, o.segs.view_of()).1 <= reach { out.push(p) }
+    }
+    for p in [o.pts[0], o.pts[o.pts.len() - 1]] {
+        if nearest_on(p, r.segs.view_of()).1 <= reach { out.push(p) }
+    }
+    for s in r.segs {
+        for q in o.segs {
+            if cross_at(s, q) is .Some(p) { out.push(p) }
+        }
+    }
+    if !out.is_empty() { return out }
+    let best = 1.0e30
+    let at = r.pts[0]
+    for p in r.pts {
+        let d = nearest_on(p, o.segs.view_of()).1
+        if d < best { best = d; at = p }
+    }
+    for p in o.pts {
+        let d = nearest_on(p, r.segs.view_of()).1
+        if d < best { best = d; at = p }
+    }
+    if best <= reach { out.push(at) }
+    out
+}
+
+/// The network of one net. The first nodes are the pads of `pads`.
+fn network(b: board.Board, net: str, pads: [board.Pad], drops: bool) -> Net {
+    let out = Net { parent: Vec.new<u64>(), wires: Vec.new<Wire>() }
+    for _ in 0..pads.len() {
+        let _ = new_node(mut out.parent)
+    }
+    for i in 0..pads.len() {
+        for j in (i + 1)..pads.len() {
+            if (pads[i].side == "through" || board.pad_on(pads[j].side, pads[i].side)) && pad_pad_gap(pads[i], pads[j]) <= CONNECT_TOL {
+                uf_union(mut out.parent, i, j)
+            }
+        }
+    }
+    // A via has a node on each side and the plated wall between them.
+    let vias = Vec.new<board.Via>()
+    for v in b.vias {
+        if v.net == net { vias.push(v.clone()) }
+    }
+    let tops = Vec.new<u64>()
+    let bottoms = Vec.new<u64>()
+    for i in 0..vias.len() {
+        let v = vias[i]
+        let top = new_node(mut out.parent)
+        let bottom = new_node(mut out.parent)
+        tops.push(top)
+        bottoms.push(bottom)
+        let wall = COPPER_RHO * BOARD_THICK / (std.f64.PI * std.f64.max(v.drill, 0.1) * PLATING)
+        out.wires.push(Wire { a: top, b: bottom, is: Stretch { ohms: wall, x0: v.x, y0: v.y, x1: v.x, y1: v.y, width: 0.0, layer: "" } })
+        let dot = via_pad(v)
+        for k in 0..pads.len() {
+            if pad_pad_gap(dot, pads[k]) > CONNECT_TOL { continue }
+            if board.pad_on(pads[k].side, "top") { uf_union(mut out.parent, k, top) }
+            if board.pad_on(pads[k].side, "bottom") { uf_union(mut out.parent, k, bottom) }
+        }
+        for k in 0..i {
+            if pad_pad_gap(dot, via_pad(vias[k])) <= CONNECT_TOL {
+                uf_union(mut out.parent, tops[k], top)
+                uf_union(mut out.parent, bottoms[k], bottom)
+            }
+        }
+    }
+    let tracks = Vec.new<RouteInfo>()
+    for r in sample_routes(b).0 {
+        if r.net == net && !r.segs.is_empty() && (drops || b.routes[r.index].kind != "drop") { tracks.push(r.clone()) }
+    }
+    // Where something joins a track: (length from its start, node).
+    let stops = Vec.new<Vec<(f64, u64)>>()
+    for r in tracks {
+        let own = Vec.new<(f64, u64)>()
+        let segs = r.segs.view_of()
+        for k in 0..pads.len() {
+            if board.pad_on(pads[k].side, r.layer) && track_pad_gap(segs, r.width, pads[k]) <= CONNECT_TOL {
+                own.push((nearest_on(geom.Pt { x: pads[k].x, y: pads[k].y }, segs).0, k))
+            }
+        }
+        for k in 0..vias.len() {
+            if track_pad_gap(segs, r.width, via_pad(vias[k])) <= CONNECT_TOL {
+                own.push((nearest_on(geom.Pt { x: vias[k].x, y: vias[k].y }, segs).0, if r.layer == "bottom" { bottoms[k] } else { tops[k] }))
+            }
+        }
+        stops.push(own)
+    }
+    for i in 0..tracks.len() {
+        for j in (i + 1)..tracks.len() {
+            if tracks[i].layer != tracks[j].layer { continue }
+            for p in joints(tracks[i], tracks[j]) {
+                let n = new_node(mut out.parent)
+                stops[i].push((nearest_on(p, tracks[i].segs.view_of()).0, n))
+                stops[j].push((nearest_on(p, tracks[j].segs.view_of()).0, n))
+            }
+        }
+    }
+    for i in 0..tracks.len() {
+        let r = tracks[i]
+        let own = stops[i].clone()
+        // Few stops for a track: a plain insertion sort.
+        for k in 1..own.len() {
+            let m = k
+            while m > 0 && own[m].0 < own[m - 1].0 {
+                let t = own[m]
+                own[m] = own[m - 1]
+                own[m - 1] = t
+                m -= 1
+            }
+        }
+        for k in 1..own.len() {
+            let len = own[k].0 - own[k - 1].0
+            if len < 0.000001 {
+                uf_union(mut out.parent, own[k - 1].1, own[k].1)
+                continue
+            }
+            let p = point_at(r.segs.view_of(), own[k - 1].0)
+            let q = point_at(r.segs.view_of(), own[k].0)
+            out.wires.push(Wire { a: own[k - 1].1, b: own[k].1, is: Stretch { ohms: COPPER_RHO * len / (r.width * COPPER_THICK), x0: p.x, y0: p.y, x1: q.x, y1: q.y, width: r.width, layer: r.layer.clone() } })
+        }
+    }
+    out
+}
+
+fn join_wire(mut list: Vec<(u64, f64)>, to: u64, g: f64) {
+    for i in 0..list.len() {
+        if list[i].0 == to {
+            list[i] = (to, list[i].1 + g)
+            return
+        }
+    }
+    list.push((to, g))
+}
+
+/// The resistance between two nodes, and the wire with the largest voltage.
+/// Every other node is taken out, the one with the fewest wires first; its
+/// neighbours get the wires that replace it. This is exact.
+fn solve(net: Net, from: u64, to: u64) -> Option<(f64, Option<Stretch>)> {
+    let parent = net.parent.clone()
+    let a = uf_find(mut parent, from)
+    let z = uf_find(mut parent, to)
+    if a == z { return .Some((0.0, .None)) }
+    let near = Vec.new<Vec<(u64, f64)>>()
+    for _ in 0..parent.len() {
+        near.push(Vec.new<(u64, f64)>())
+    }
+    for w in net.wires {
+        let p = uf_find(mut parent, w.a)
+        let q = uf_find(mut parent, w.b)
+        if p == q { continue }
+        join_wire(mut near[p], q, 1.0 / w.is.ohms)
+        join_wire(mut near[q], p, 1.0 / w.is.ohms)
+    }
+    let left = Vec.new<u64>()
+    for n in 0..parent.len() {
+        if n != a && n != z && !near[n].is_empty() { left.push(n) }
+    }
+    let gone = Vec.new<(u64, Vec<(u64, f64)>)>()
+    while !left.is_empty() {
+        let at: u64 = 0
+        for i in 0..left.len() {
+            if near[left[i]].len() < near[left[at]].len() { at = i }
+        }
+        let n = left[at]
+        let _ = try left.swap_remove(at)
+        let own = near[n].clone()
+        let sum = 0.0
+        for x in own {
+            sum += x.1
+        }
+        for i in 0..own.len() {
+            let kept = Vec.new<(u64, f64)>()
+            for x in near[own[i].0] {
+                if x.0 != n { kept.push(x) }
+            }
+            near[own[i].0] = kept
+        }
+        for i in 0..own.len() {
+            for j in (i + 1)..own.len() {
+                let g = own[i].1 * own[j].1 / sum
+                join_wire(mut near[own[i].0], own[j].0, g)
+                join_wire(mut near[own[j].0], own[i].0, g)
+            }
+        }
+        gone.push((n, own))
+    }
+    let g = 0.0
+    for x in near[a] {
+        if x.0 == z { g += x.1 }
+    }
+    if g <= 0.0 { return .None }
+    // The voltages at 1 A, in the other order.
+    let volts = Vec.filled<f64>(parent.len(), 0.0)
+    volts[a] = 1.0 / g
+    for k in 0..gone.len() {
+        let one = gone[gone.len() - 1 - k].clone()
+        let sum = 0.0
+        let all = 0.0
+        for x in one.1 {
+            sum += x.1
+            all += x.1 * volts[x.0]
+        }
+        if sum > 0.0 { volts[one.0] = all / sum }
+    }
+    let worst: Option<Stretch> = .None
+    let most = 0.0
+    for w in net.wires {
+        let d = std.f64.abs(volts[uf_find(mut parent, w.a)] - volts[uf_find(mut parent, w.b)])
+        if d > most {
+            most = d
+            worst = .Some(w.is.clone())
+        }
+    }
+    .Some((1.0 / g, worst))
+}
+
+/// The copper between two pads of one net, by their places in b.pads.
+pub fn probe(b: board.Board, from: u64, to: u64) -> Probe {
+    let net = b.pads[from].net.clone()
+    let groups = net_groups(b, net)
+    let area = false
+    for f in b.fills {
+        if f.net == net { area = true }
+    }
+    let joined = groups.pads[from] != NO_GROUP && groups.pads[from] == groups.pads[to]
+    let none = Probe { joined: joined, ohms: .None, area: area, worst: .None }
+    if !joined { return none }
+    let pads = Vec.new<board.Pad>()
+    let at: (u64, u64) = (0, 0)
+    for i in 0..b.pads.len() {
+        if b.pads[i].net != net || !usable_pad(b.pads[i]) { continue }
+        if i == from { at.0 = pads.len() }
+        if i == to { at.1 = pads.len() }
+        pads.push(b.pads[i].clone())
+    }
+    // The extra copper of round pads lies over the tracks; it counts only
+    // when nothing else joins the pads.
+    for drops in [false, true] {
+        if solve(network(b, net, pads.view_of(), drops), at.0, at.1) is .Some(got) {
+            return Probe { joined: true, ohms: .Some(got.0), area: area, worst: got.1.clone() }
+        }
+    }
+    none
+}
+
+/// True when copper of the two nets touches: a short circuit.
+pub fn nets_touch(b: board.Board, one: str, other: str) -> bool {
+    let c = b.clone()
+    for i in 0..c.pads.len() {
+        if c.pads[i].net == other { c.pads[i].net = one.clone() }
+    }
+    for i in 0..c.routes.len() {
+        if c.routes[i].net == other { c.routes[i].net = one.clone() }
+    }
+    for i in 0..c.vias.len() {
+        if c.vias[i].net == other { c.vias[i].net = one.clone() }
+    }
+    for i in 0..c.fills.len() {
+        if c.fills[i].net == other { c.fills[i].net = one.clone() }
+    }
+    // A group that has pads of both nets.
+    let groups = net_groups(c, one)
+    for i in 0..b.pads.len() {
+        if b.pads[i].net != one || groups.pads[i] == NO_GROUP { continue }
+        for k in 0..b.pads.len() {
+            if b.pads[k].net == other && groups.pads[k] == groups.pads[i] { return true }
+        }
+    }
+    false
+}

@@ -38,6 +38,7 @@ bin/veins optimize mine.board.json --moves vias,length,parts --minutes 2
 bin/veins try mine.board.json             # picture and the parts that may move
 bin/veins try mine.board.json '[{"ref":"R1","dx":-5,"dy":2}]'   # kept only if better
 bin/veins export mine.board.json --out gerber
+bin/veins probe mine.board.json J1.1 R1.1 --amps 2   # the copper between two pins
 bin/veins show mine.board.json --view 3d
 bin/veins open mine.board.json          # the board window
 bin/veins help
@@ -110,6 +111,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |
 | `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
 | `board_export` | `file`, optional `rules` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. |
+| `board_probe` | `file`, `from`, `to`, optional `amps`, `format` | Two probes on the copper. `from` and `to` are pins (`J1.1`, `U1.VCC`) or whole nets (`net GND`). Two pins of one net: connected or open, the resistance of tracks and vias, the lost voltage at `amps`. Two nets: not connected or a short. Assumed: copper 35 um, wall of a via 18 um, board 1.6 mm, 20 degrees. The resistance through a ground area is not calculated. |
 | `board_measure` | `file` | Numbers: placed parts, airwires, open connections, vias, copper, errors per rule, change since the last different call, stage and `next`. |
 | `board_place` | `file`, optional `all` | Places the parts that have no position (with `all`: all but mounting holes and parts with `"fixed": true`). Screw terminals and parts with `"edge": true` go to a board edge. Writes only `overrides.placement`. |
 | `part_remove` | `file`, `ref` | Removes a part. Its pins stay in the nets. Returns the error list. |

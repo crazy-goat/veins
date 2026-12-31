@@ -1,0 +1,41 @@
+namespace mcp
+
+fn probed(path: str, from: str, to: str, more: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    lock_call("board_probe", "\"file\":${std.json.encode(path)},\"from\":${std.json.encode(from)},\"to\":${std.json.encode(to)}${more}")
+}
+
+test "two probes: connected with its resistance, open, another net, and what cannot be calculated" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("probe"), "")
+        assert probed(path, "R1.2", "R2.1", "").contains("NOT CALCULATED: there are no tracks yet")
+        assert run_kind(path, "fast") == "done"
+        // By hand: 5.538 + 7 + 5.831 mm of 0.5 mm track 18.10, two vias 3.25.
+        let said = probed(path, "R1.2", "R2.1", ",\"amps\":2")
+        assert said.contains("net A  connected") && said.contains("resistance  21.35 mOhm") && said.contains("42.7 mV at 2 A") && !said.contains("NOT CALCULATED")
+        assert probed(path, "R1.2", "R2.1", ",\"format\":\"json\"").contains("milliohm")
+        assert probed(path, "R1.2", "R3.2", "").contains("NOT CONNECTED (nets A and GND are different)")
+        assert probed(path, "net A", "net GND", "").contains("NOT CONNECTED")
+        assert probed(path, "net A", "R1.2", "").contains("Name two pins")
+        assert probed(path, "R1.2", "R2.2", "").contains("R2.2 is in no net")
+        assert probed(path, "R1.2", "R9.1", "").contains("there is no part R9")
+        assert probed(path, "R1.2", "R1.2", "").contains("same pad")
+        assert probed(path, "R1.2", "", "").contains("give from and to")
+        // One track less: open, although the net says that they belong together.
+        let base = run_base(path)
+        let .Some(r) = read_routed("${base}.routed.json") else { assert false; return }
+        let b = r.0.clone()
+        let kept = Vec.new<board.Route>()
+        for t in b.routes {
+            if t.net != "C" { kept.push(t.clone()) }
+        }
+        b.routes = kept
+        assert write_whole("${base}.routed.json", routed_text(b, r.1))
+        let cut = probed(path, "R1.1", "R3.1", "")
+        assert cut.contains("net C  OPEN: no copper path")
+        // A changed board: its tracks are old.
+        assert !lock_call("part_move", "\"file\":${std.json.encode(path)},\"ref\":\"R4\",\"x\":26,\"y\":23").contains("\"isError\":true")
+        assert probed(path, "R1.2", "R2.1", "").contains("the tracks are old")
+    }
+    }
+}
