@@ -1,0 +1,540 @@
+namespace verify
+
+// The resistance through a ground area. All copper of the net (areas, tracks,
+// pads) is laid on a grid of small squares. Two squares side by side join as
+// well as the copper on their common edge: that length is measured, so a thin
+// track gets its real resistance too. Pads and vias are perfect copper, and
+// the walls of the vias join the two sides.
+
+/// Size of the squares (mm). Below the gap round a pad (0.3), so that no
+/// square touches the pad and the area.
+const CELL: f64 = 0.2
+/// More squares than this make them larger.
+const MOST_CELLS: f64 = 800000.0
+/// The calculation ends when the error of the resistance is about this part.
+const EXACT: f64 = 0.000001
+const MOST_ROUNDS: u64 = 500
+
+/// Copper on one side: a rectangle, or all points within r of a segment.
+struct Blob {
+    rect: bool
+    box: (f64, f64, f64, f64)
+    a: geom.Pt
+    b: geom.Pt
+    r: f64
+}
+
+fn pad_blob(p: board.Pad) -> Blob {
+    let c = geom.Pt { x: p.x, y: p.y }
+    let ends = if p.shape == "oval" { oval_core(p) } else { Seg { a: c, b: c } }
+    Blob { rect: p.shape == "rect", box: (p.x - p.w / 2.0, p.y - p.h / 2.0, p.x + p.w / 2.0, p.y + p.h / 2.0), a: ends.a, b: ends.b, r: pad_radius(p) }
+}
+
+fn track_blob(s: Seg, width: f64) -> Blob {
+    let r = width / 2.0
+    Blob { rect: false, box: (std.f64.min(s.a.x, s.b.x) - r, std.f64.min(s.a.y, s.b.y) - r, std.f64.max(s.a.x, s.b.x) + r, std.f64.max(s.a.y, s.b.y) + r), a: s.a, b: s.b, r: r }
+}
+
+/// The same with x and y changed over.
+fn turned(s: Blob) -> Blob {
+    Blob { rect: s.rect, box: (s.box.1, s.box.0, s.box.3, s.box.2), a: geom.Pt { x: s.a.y, y: s.a.x }, b: geom.Pt { x: s.b.y, y: s.b.x }, r: s.r }
+}
+
+fn in_blob(s: Blob, p: geom.Pt) -> bool {
+    if p.x < s.box.0 || p.x > s.box.2 || p.y < s.box.1 || p.y > s.box.3 { return false }
+    s.rect || geom.pt_seg_dist(p, s.a, s.b) <= s.r
+}
+
+/// The part (from y, to y) of the line at x that is in the copper; empty when
+/// the second is not above the first.
+fn cut_blob(s: Blob, x: f64) -> (f64, f64) {
+    if x <= s.box.0 || x >= s.box.2 { return (0.0, 0.0) }
+    if s.rect { return (s.box.1, s.box.3) }
+    let out: (f64, f64) = (1.0e30, -1.0e30)
+    for e in [s.a, s.b] {
+        let d = s.r * s.r - (x - e.x) * (x - e.x)
+        if d > 0.0 {
+            let up = std.f64.sqrt(d)
+            out = (std.f64.min(out.0, e.y - up), std.f64.max(out.1, e.y + up))
+        }
+    }
+    // The straight sides between the two round ends.
+    let len = geom.dist(s.a, s.b)
+    if len > 0.0 {
+        let nx = (s.a.y - s.b.y) / len * s.r
+        let ny = (s.b.x - s.a.x) / len * s.r
+        for k in [1.0f64, -1.0] {
+            let p = geom.Pt { x: s.a.x + nx * k, y: s.a.y + ny * k }
+            let q = geom.Pt { x: s.b.x + nx * k, y: s.b.y + ny * k }
+            if (p.x > x) != (q.x > x) {
+                let y = p.y + (x - p.x) * (q.y - p.y) / (q.x - p.x)
+                out = (std.f64.min(out.0, y), std.f64.max(out.1, y))
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy) struct Squares {
+    x0: f64
+    y0: f64
+    step: f64
+    nx: u64
+    ny: u64
+}
+
+/// The first line (a multiple of the step) at or after a place.
+fn line_after(at: f64, from: f64, step: f64, most: u64) -> u64 {
+    let k = std.f64.ceil((at - from) / step)
+    if k <= 0.0 { 0 } else if k >= most.to_f64() { most } else { k.to_u64() }
+}
+
+/// For the edge after each square in x: the part of it that is copper (0..1).
+/// Squares are counted x first, or y first when `turn` is set.
+fn edges_of(fills: [board.Fill], blobs: [Blob], g: Squares, turn: bool) -> Vec<f64> {
+    let nx = if turn { g.ny } else { g.nx }
+    let ny = if turn { g.nx } else { g.ny }
+    let x0 = if turn { g.y0 } else { g.x0 }
+    let y0 = if turn { g.x0 } else { g.y0 }
+    let cuts = Vec.new<Vec<(f64, f64)>>()
+    for _ in 0..nx {
+        cuts.push(Vec.new<(f64, f64)>())
+    }
+    // Line k is the edge between the squares k and k + 1.
+    let first = x0 + g.step
+    for f in fills {
+        let hits = Vec.new<Vec<f64>>()
+        for _ in 0..nx {
+            hits.push(Vec.new<f64>())
+        }
+        for e in fill_edges(f) {
+            let ax = if turn { e.a.y } else { e.a.x }
+            let ay = if turn { e.a.x } else { e.a.y }
+            let bx = if turn { e.b.y } else { e.b.x }
+            let by = if turn { e.b.x } else { e.b.y }
+            if ax == bx { continue }
+            let low = std.f64.min(ax, bx)
+            let high = std.f64.max(ax, bx)
+            // Half open, so that a corner on a line counts one time.
+            for k in line_after(low, first, g.step, nx)..line_after(high, first, g.step, nx) {
+                hits[k].push(ay + (first + k.to_f64() * g.step - ax) * (by - ay) / (bx - ax))
+            }
+        }
+        for k in 0..nx {
+            sort_up(mut hits[k])
+            let i: u64 = 0
+            while i + 1 < hits[k].len() {
+                cuts[k].push((hits[k][i], hits[k][i + 1]))
+                i += 2
+            }
+        }
+    }
+    for one in blobs {
+        let s = if turn { turned(one) } else { one.clone() }
+        for k in line_after(s.box.0, first, g.step, nx)..line_after(s.box.2, first, g.step, nx) {
+            let c = cut_blob(s, first + k.to_f64() * g.step)
+            if c.1 > c.0 { cuts[k].push(c) }
+        }
+    }
+    let out = Vec.filled<f64>(g.nx * g.ny, 0.0)
+    for k in 0..nx {
+        if k + 1 == nx { continue }
+        // Copper on copper counts one time.
+        let own = cuts[k].clone()
+        sort_pairs(mut own)
+        let done = -1.0e30
+        for c in own {
+            let from = std.f64.max(c.0, done)
+            if c.1 <= from { continue }
+            done = c.1
+            let at = std.f64.max((from - y0) / g.step, 0.0)
+            let to = std.f64.min((c.1 - y0) / g.step, ny.to_f64())
+            let row = at.to_u64()
+            while row < ny && row.to_f64() < to {
+                let part = std.f64.min(to, row.to_f64() + 1.0) - std.f64.max(at, row.to_f64())
+                let cell = if turn { k * g.nx + row } else { row * g.nx + k }
+                if part > 0.0 { out[cell] += part }
+                row += 1
+            }
+        }
+    }
+    out
+}
+
+/// Few numbers for a line: a plain insertion sort.
+fn sort_up(mut v: Vec<f64>) {
+    for k in 1..v.len() {
+        let m = k
+        while m > 0 && v[m] < v[m - 1] {
+            let t = v[m]
+            v[m] = v[m - 1]
+            v[m - 1] = t
+            m -= 1
+        }
+    }
+}
+
+fn sort_pairs(mut v: Vec<(f64, f64)>) {
+    for k in 1..v.len() {
+        let m = k
+        while m > 0 && v[m].0 < v[m - 1].0 {
+            let t = v[m]
+            v[m] = v[m - 1]
+            v[m - 1] = t
+            m -= 1
+        }
+    }
+}
+
+/// A link goes from middle to middle. The half in perfect copper costs nothing.
+fn near_solid(home: [u64], p: u64, q: u64) -> f64 {
+    if (home[p] == p) != (home[q] == q) { 2.0 } else { 1.0 }
+}
+
+@derive(Copy) struct Link {
+    a: u64
+    b: u64
+    g: f64
+}
+
+/// The resistance between two pads of `pads` over all copper of the net, or
+/// None when the grid finds no way.
+fn area_ohms(b: board.Board, net: str, pads: [board.Pad], from: u64, to: u64) -> Option<f64> {
+    let blobs = [Vec.new<Blob>(), Vec.new<Blob>()]
+    let sides = ["top", "bottom"]
+    // Perfect copper: (side, its node, its form). Pads first, then two nodes for each via.
+    let solid = Vec.new<(u64, u64, Blob)>()
+    for i in 0..pads.len() {
+        for s in 0..2u64 {
+            if board.pad_on(pads[i].side, sides[s]) { solid.push((s, i, pad_blob(pads[i]))) }
+        }
+    }
+    let nodes = pads.len()
+    let links = Vec.new<Link>()
+    for v in b.vias {
+        if v.net != net { continue }
+        solid.push((0, nodes, pad_blob(via_pad(v))))
+        solid.push((1, nodes + 1, pad_blob(via_pad(v))))
+        // In squares of the copper sheet, as all links.
+        links.push(Link { a: nodes, b: nodes + 1, g: std.f64.PI * std.f64.max(v.drill, 0.1) * PLATING / (BOARD_THICK * COPPER_THICK) })
+        nodes += 2
+    }
+    for x in solid {
+        blobs[x.0].push(x.2.clone())
+    }
+    for r in sample_routes(b).0 {
+        if r.net != net { continue }
+        for s in r.segs {
+            blobs[if r.layer == "bottom" { 1u64 } else { 0u64 }].push(track_blob(s, r.width))
+        }
+    }
+    let box: (f64, f64, f64, f64) = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+    let fills = [Vec.new<board.Fill>(), Vec.new<board.Fill>()]
+    for f in b.fills {
+        if f.net != net { continue }
+        fills[if f.side == "bottom" { 1u64 } else { 0u64 }].push(f.clone())
+        for p in f.outline {
+            box = (std.f64.min(box.0, p.x), std.f64.min(box.1, p.y), std.f64.max(box.2, p.x), std.f64.max(box.3, p.y))
+        }
+    }
+    for side in blobs {
+        for s in side {
+            box = (std.f64.min(box.0, s.box.0), std.f64.min(box.1, s.box.1), std.f64.max(box.2, s.box.2), std.f64.max(box.3, s.box.3))
+        }
+    }
+    if box.2 <= box.0 || box.3 <= box.1 { return .None }
+    let step = std.f64.max(CELL, std.f64.sqrt((box.2 - box.0) * (box.3 - box.1) * 2.0 / MOST_CELLS))
+    let g = Squares { x0: box.0, y0: box.1, step: step, nx: std.f64.ceil((box.2 - box.0) / step).to_u64() + 1, ny: std.f64.ceil((box.3 - box.1) / step).to_u64() + 1 }
+    let cells = g.nx * g.ny
+    // Nodes: the squares of the top, of the bottom, then pads and vias.
+    let base = 2 * cells
+    for i in 0..links.len() {
+        links[i] = Link { a: links[i].a + base, b: links[i].b + base, g: links[i].g }
+    }
+    let parent = Vec.new<u64>()
+    for _ in 0..(base + nodes) {
+        let _ = new_node(mut parent)
+    }
+    let home = Vec.filled<u64>(base, 0)
+    for i in 0..base {
+        home[i] = i
+    }
+    for x in solid {
+        let s = x.2.clone()
+        let found = false
+        let col = line_after(s.box.0, g.x0 + step / 2.0, step, g.nx)
+        let row = line_after(s.box.1, g.y0 + step / 2.0, step, g.ny)
+        for ix in col..std.num.min(line_after(s.box.2, g.x0 + step / 2.0, step, g.nx) + 1, g.nx) {
+            for iy in row..std.num.min(line_after(s.box.3, g.y0 + step / 2.0, step, g.ny) + 1, g.ny) {
+                let p = geom.Pt { x: g.x0 + (ix.to_f64() + 0.5) * step, y: g.y0 + (iy.to_f64() + 0.5) * step }
+                if !in_blob(s, p) { continue }
+                found = true
+                let cell = x.0 * cells + iy * g.nx + ix
+                // Pads that lie on each other are one.
+                if home[cell] != cell { uf_union(mut parent, home[cell], base + x.1) }
+                home[cell] = base + x.1
+            }
+        }
+        if !found {
+            // Smaller than a square: the square of its middle.
+            let mx = std.num.min(((s.a.x - g.x0) / step).to_u64(), g.nx - 1)
+            let my = std.num.min(((s.a.y - g.y0) / step).to_u64(), g.ny - 1)
+            let cell = x.0 * cells + my * g.nx + mx
+            if home[cell] != cell { uf_union(mut parent, home[cell], base + x.1) }
+            home[cell] = base + x.1
+        }
+    }
+    for s in 0..2u64 {
+        let right = edges_of(fills[s].view_of(), blobs[s].view_of(), g, false)
+        let down = edges_of(fills[s].view_of(), blobs[s].view_of(), g, true)
+        for c in 0..cells {
+            let at = s * cells + c
+            // A touch of copper joins nothing.
+            if right[c] > 0.01 { links.push(Link { a: home[at], b: home[at + 1], g: right[c] * near_solid(home.view_of(), at, at + 1) }) }
+            if down[c] > 0.01 { links.push(Link { a: home[at], b: home[at + g.nx], g: down[c] * near_solid(home.view_of(), at, at + g.nx) }) }
+        }
+    }
+    for i in 0..links.len() {
+        let l = links[i]
+        links[i] = Link { a: uf_find(mut parent, l.a), b: uf_find(mut parent, l.b), g: l.g }
+    }
+    let a = uf_find(mut parent, base + from)
+    let z = uf_find(mut parent, base + to)
+    if a == z { return .Some(0.0) }
+    let .Some(squares) = sheet(links.view_of(), base + nodes, a, z) else { return .None }
+    .Some(squares * COPPER_RHO / COPPER_THICK)
+}
+
+/// A network of nodes: each node has the links in start[i]..start[i + 1].
+struct Mesh {
+    /// The sum of all links of the node, also of those to the end (0 V).
+    diag: Vec<f64>
+    start: Vec<u64>
+    to: Vec<u64>
+    g: Vec<f64>
+    /// The node of the next, coarser mesh that this node belongs to.
+    group: Vec<u64>
+}
+
+/// The mesh of links between `n` nodes. Links of the same two nodes add up.
+fn mesh_of(links: [Link], diag: Vec<f64>) -> Mesh {
+    let n = diag.len()
+    let first = Vec.filled<u64>(n + 1, 0)
+    for l in links {
+        first[l.a + 1] += 1
+        first[l.b + 1] += 1
+    }
+    for i in 0..n {
+        first[i + 1] += first[i]
+    }
+    let next = first.clone()
+    let to = Vec.filled<u64>(2 * links.len(), 0)
+    let g = Vec.filled<f64>(2 * links.len(), 0.0)
+    for l in links {
+        to[next[l.a]] = l.b
+        g[next[l.a]] = l.g
+        next[l.a] += 1
+        to[next[l.b]] = l.a
+        g[next[l.b]] = l.g
+        next[l.b] += 1
+    }
+    let out = Mesh { diag: diag.clone(), start: Vec.with_capacity<u64>(n + 1), to: Vec.new<u64>(), g: Vec.new<f64>(), group: Vec.new<u64>() }
+    // Where the node has its link to another one; old places do not count.
+    let seen = Vec.filled<u64>(n, NO_GROUP)
+    out.start.push(0)
+    for i in 0..n {
+        let from = out.to.len()
+        for k in first[i]..first[i + 1] {
+            let j = to[k]
+            if seen[j] != NO_GROUP && seen[j] >= from {
+                out.g[seen[j]] += g[k]
+            } else {
+                seen[j] = out.to.len()
+                out.to.push(j)
+                out.g.push(g[k])
+            }
+        }
+        out.start.push(out.to.len())
+    }
+    out
+}
+
+/// Put each node together with its near neighbours; the coarser mesh.
+fn coarser(mut m: Mesh) -> Mesh {
+    let n = m.diag.len()
+    let group = Vec.filled<u64>(n, NO_GROUP)
+    let count: u64 = 0
+    // First the nodes whose neighbours are all free, then what is left.
+    for whole in [true, false] {
+        for i in 0..n {
+            if group[i] != NO_GROUP { continue }
+            let most = 0.0
+            let best: u64 = NO_GROUP
+            let free = true
+            for k in m.start[i]..m.start[i + 1] {
+                if m.g[k] > most { most = m.g[k] }
+                if group[m.to[k]] != NO_GROUP { free = false }
+            }
+            if whole && !free { continue }
+            let strong = 0.0
+            for k in m.start[i]..m.start[i + 1] {
+                if group[m.to[k]] != NO_GROUP && m.g[k] > strong {
+                    strong = m.g[k]
+                    best = group[m.to[k]]
+                }
+            }
+            if !whole && best != NO_GROUP && strong >= 0.25 * most {
+                group[i] = best
+                continue
+            }
+            group[i] = count
+            for k in m.start[i]..m.start[i + 1] {
+                if group[m.to[k]] == NO_GROUP && m.g[k] >= 0.25 * most { group[m.to[k]] = count }
+            }
+            count += 1
+        }
+    }
+    let diag = Vec.filled<f64>(count, 0.0)
+    let links = Vec.new<Link>()
+    for i in 0..n {
+        diag[group[i]] += m.diag[i]
+        for k in m.start[i]..m.start[i + 1] {
+            let j = m.to[k]
+            if group[i] == group[j] {
+                diag[group[i]] -= m.g[k]
+            } else if i < j {
+                links.push(Link { a: group[i], b: group[j], g: m.g[k] })
+            }
+        }
+    }
+    m.group = group
+    mesh_of(links.view_of(), diag)
+}
+
+/// One sweep: each node gets the voltage that its neighbours ask for.
+fn sweep(m: Mesh, flow: Vec<f64>, mut volts: Vec<f64>, back: bool) {
+    let n = volts.len()
+    for at in 0..n {
+        let i = if back { n - 1 - at } else { at }
+        let s = flow[i]
+        for k in m.start[i]..m.start[i + 1] {
+            s += m.g[k] * volts[m.to[k]]
+        }
+        volts[i] = s / m.diag[i]
+    }
+}
+
+/// What the voltages leave of the flow.
+fn rest_of(m: Mesh, flow: Vec<f64>, volts: Vec<f64>) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(flow.len())
+    for i in 0..flow.len() {
+        let s = flow[i] - m.diag[i] * volts[i]
+        for k in m.start[i]..m.start[i + 1] {
+            s += m.g[k] * volts[m.to[k]]
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Near voltages for a flow: sweeps here, the far part on the coarser meshes.
+fn guess(all: Vec<Mesh>, at: u64, flow: Vec<f64>) -> Vec<f64> {
+    let volts = Vec.filled<f64>(flow.len(), 0.0)
+    if at + 1 == all.len() {
+        for _ in 0..30u64 {
+            sweep(all[at], flow, mut volts, false)
+            sweep(all[at], flow, mut volts, true)
+        }
+        return volts
+    }
+    sweep(all[at], flow, mut volts, false)
+    // Two times on the small meshes: they cost little and keep the rounds few.
+    for _ in 0..(if at == 0 { 1u64 } else { 2u64 }) {
+        let rest = rest_of(all[at], flow, volts)
+        let sums = Vec.filled<f64>(all[at + 1].diag.len(), 0.0)
+        for i in 0..rest.len() {
+            sums[all[at].group[i]] += rest[i]
+        }
+        let far = guess(all, at + 1, sums)
+        for i in 0..volts.len() {
+            volts[i] += far[all[at].group[i]]
+        }
+    }
+    sweep(all[at], flow, mut volts, true)
+    volts
+}
+
+/// The resistance of a large network between two nodes: conjugate gradients,
+/// with a guess from coarser and coarser meshes in each round.
+fn sheet(links: [Link], nodes: u64, a: u64, z: u64) -> Option<f64> {
+    // Only what hangs together with the start counts.
+    let whole = Vec.new<u64>()
+    for _ in 0..nodes {
+        let _ = new_node(mut whole)
+    }
+    for l in links {
+        uf_union(mut whole, l.a, l.b)
+    }
+    let root = uf_find(mut whole, a)
+    if uf_find(mut whole, z) != root { return .None }
+    // Unknown voltages: all but the end, which has 0.
+    let place = Vec.filled<u64>(nodes, NO_GROUP)
+    let diag = Vec.new<f64>()
+    let own = Vec.new<Link>()
+    for l in links {
+        if l.a == l.b || uf_find(mut whole, l.a) != root { continue }
+        for x in [l.a, l.b] {
+            if x == z { continue }
+            if place[x] == NO_GROUP {
+                place[x] = diag.len()
+                diag.push(0.0)
+            }
+            diag[place[x]] += l.g
+        }
+        if l.a != z && l.b != z { own.push(Link { a: place[l.a], b: place[l.b], g: l.g }) }
+    }
+    let n = diag.len()
+    let all = Vec.new<Mesh>()
+    all.push(mesh_of(own.view_of(), diag))
+    while all[all.len() - 1].diag.len() > 40 && all.len() < 20 {
+        let last = all.len() - 1
+        let next = coarser(mut all[last])
+        all.push(next)
+        if all[last + 1].diag.len() * 10 > all[last].diag.len() * 9 { break }
+    }
+    // 1 A goes in at the start.
+    let volts = Vec.filled<f64>(n, 0.0)
+    let rest = Vec.filled<f64>(n, 0.0)
+    rest[place[a]] = 1.0
+    let way = Vec.filled<f64>(n, 0.0)
+    let none = Vec.filled<f64>(n, 0.0)
+    let old = 0.0
+    let begin = 0.0
+    for turn in 0..MOST_ROUNDS {
+        let near = guess(all, 0, rest)
+        let now = 0.0
+        for i in 0..n {
+            now += rest[i] * near[i]
+        }
+        if turn == 0 { begin = now }
+        if now <= begin * EXACT { return .Some(volts[place[a]]) }
+        let beta = if turn == 0 { 0.0 } else { now / old }
+        old = now
+        for i in 0..n {
+            way[i] = near[i] + beta * way[i]
+        }
+        // The flow that these voltages need, with the sign changed.
+        let flow = rest_of(all[0], none, way)
+        let bend = 0.0
+        for i in 0..n {
+            bend -= way[i] * flow[i]
+        }
+        if bend <= 0.0 { return .None }
+        let go = now / bend
+        for i in 0..n {
+            volts[i] += go * way[i]
+            rest[i] += go * flow[i]
+        }
+    }
+    .None
+}
