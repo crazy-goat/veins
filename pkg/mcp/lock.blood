@@ -1,0 +1,411 @@
+namespace mcp
+
+// Locked tracks: copper that no tool moves or changes. The board file holds
+// them in "locked": a track {net, width, side, pieces} or a path written by
+// hand {net, width, side, points}, and a via {net, via: [x, y]}. They go into
+// every board of the program as routes of kind "lock".
+
+const LOCK: str = "lock"
+
+/// The file field "locked": the tracks, then the vias.
+pub fn locked_of(root: std.json.Value, width: f64) -> (Vec<board.Route>, Vec<board.Via>, Vec<str>) {
+    let routes = Vec.new<board.Route>()
+    let vias = Vec.new<board.Via>()
+    let faults = Vec.new<str>()
+    let .Some(list) = root.get_view("locked") else { return (routes, vias, faults) }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let one = item.to_owned()
+        let net = text_or(one, "net", "")
+        if one.get_view("via") is .Some(at) {
+            if at.len() == 2 && at.at_view(0) is .Some(x) && at.at_view(1) is .Some(y) {
+                if x.as_f64() is .Some(px) && y.as_f64() is .Some(py) {
+                    vias.push(board.Via { net: net.clone(), x: px, y: py, lock: .Some(true) })
+                    continue
+                }
+            }
+            faults.push("locked: write a via as {\"net\": \"A\", \"via\": [x, y]}")
+            continue
+        }
+        let pieces = Vec.new<board.Piece>()
+        if one.get_view("pieces") is .Some(given) {
+            for k in 0..given.len() {
+                let .Some(p) = given.at_view(k) else { continue }
+                try {
+                    pieces.push(std.json.decode<board.Piece>(std.json.Value.encode(p.to_owned()))?)
+                } catch {
+                    std.json.Bad { .. } => faults.push("locked: a piece of net ${net} cannot be read"),
+                }
+            }
+        } else {
+            let path = points(one, "points")
+            for k in 1..path.len() {
+                pieces.push(board.Piece { kind: "line", x0: path[k - 1].x, y0: path[k - 1].y, x1: path[k].x, y1: path[k].y })
+            }
+        }
+        if net.is_empty() || pieces.is_empty() {
+            faults.push("locked: write a track as {\"net\": \"A\", \"side\": \"front\", \"width\": 0.5, \"points\": [[x, y], [x, y]]}")
+            continue
+        }
+        let side = text_or(one, "side", "front")
+        let layer = if side == "back" || side == "bottom" { "bottom" } else { "top" }
+        routes.push(board.Route { net: net, width: num_or(one, "width", width), pieces: pieces, layer: layer, kind: LOCK.clone() })
+    }
+    (routes, vias, faults)
+}
+
+/// The text of the field "locked" for the file, "" without locked copper.
+pub fn locked_text(f: BoardFile) -> str {
+    let out = Vec.new<str>()
+    for r in f.locked {
+        let pieces = Vec.new<str>()
+        for p in r.pieces {
+            pieces.push(std.json.encode(p))
+        }
+        let side = if r.layer == "bottom" { "back" } else { "front" }
+        out.push("    {\"net\": ${std.json.encode(r.net)}, \"side\": \"${side}\", \"width\": ${std.json.encode(r.width)}, \"pieces\": [${std.text.join(pieces, ", ")}]}")
+    }
+    for v in f.locked_vias {
+        out.push("    {\"net\": ${std.json.encode(v.net)}, \"via\": [${std.json.encode(v.x)}, ${std.json.encode(v.y)}]}")
+    }
+    if out.is_empty() { "" } else { ",\n  \"locked\": [\n${std.text.join(out, ",\n")}\n  ]" }
+}
+
+/// The routed board with the locked copper exactly as the file has it: a
+/// stage that moved or removed some of it does not get its way.
+pub fn keep_locked(f: BoardFile, from: board.Board) -> board.Board {
+    let b = from.clone()
+    let routes = Vec.new<board.Route>()
+    for r in f.locked {
+        routes.push(r.clone())
+    }
+    for r in b.routes {
+        if r.kind != LOCK { routes.push(r.clone()) }
+    }
+    b.routes = routes
+    let vias = Vec.new<board.Via>()
+    for v in f.locked_vias {
+        vias.push(v.clone())
+    }
+    for v in b.vias {
+        let own = v.lock is .Some(_)
+        for k in f.locked_vias {
+            if k.net == v.net && std.f64.abs(k.x - v.x) < 0.001 && std.f64.abs(k.y - v.y) < 0.001 { own = true }
+        }
+        if !own { vias.push(v.clone()) }
+    }
+    b.vias = vias
+    b
+}
+
+fn on_box(q: PlacedPad, p: geom.Pt) -> bool {
+    std.f64.abs(p.x - q.at.x) <= q.w / 2.0 + 0.001 && std.f64.abs(p.y - q.at.y) <= q.h / 2.0 + 0.001
+}
+
+fn ends_of(r: board.Route) -> [geom.Pt; 2] {
+    [board.piece_start(r.pieces[0]), board.piece_end(r.pieces[r.pieces.len() - 1])]
+}
+
+/// The net of a locked track that ends on a pad of the part, "" when none does.
+pub fn lock_on(f: BoardFile, ref: str) -> str {
+    if f.locked.is_empty() { return "" }
+    let prefix = "${ref}."
+    for q in placed_pads(f) {
+        if !q.pin.starts_with(prefix) { continue }
+        for r in f.locked {
+            for end in ends_of(r) {
+                if on_box(q, end) { return r.net.clone() }
+            }
+        }
+    }
+    ""
+}
+
+/// What a tool says that would move or remove a part with a locked track.
+pub fn lock_refusal(f: BoardFile, ref: str) -> str {
+    let net = lock_on(f, ref)
+    if net.is_empty() { return "" }
+    "not done: the locked track of net ${net} ends on ${ref}. Unlock it first (veins unlock <board> ${net}, tool track_lock with unlock true) or leave ${ref} where it is."
+}
+
+/// The ends of locked tracks that join nothing: a part moved under them.
+pub fn loose_locks(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    if f.locked.is_empty() { return out }
+    let pads = placed_pads(f)
+    for i in 0..f.locked.len() {
+        for end in ends_of(f.locked[i]) {
+            let joined = false
+            for q in pads {
+                if net_of(f, q.pin) == f.locked[i].net && on_box(q, end) { joined = true }
+            }
+            for v in f.locked_vias {
+                if v.net == f.locked[i].net && geom.dist(end, geom.Pt { x: v.x, y: v.y }) < 0.01 { joined = true }
+            }
+            for k in 0..f.locked.len() {
+                if k == i || f.locked[k].net != f.locked[i].net { continue }
+                if on_track(end, f.locked[k]) { joined = true }
+            }
+            if !joined {
+                out.push("the locked track of net ${f.locked[i].net} ends on nothing at (${num(end.x)}, ${num(end.y)})")
+            }
+        }
+    }
+    out
+}
+
+/// True when the point lies on the track, also in the middle of it.
+fn on_track(at: geom.Pt, r: board.Route) -> bool {
+    for p in r.pieces {
+        if p.kind == "arc" || p.kind == "bezier" {
+            let last = board.piece_start(p)
+            for k: u64 in 1..33 {
+                let t = k.to_f64() / 32.0
+                let next = if p.kind == "arc" { geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * t) } else { geom.bez_pt(geom.Pt { x: p.x0, y: p.y0 }, geom.Pt { x: p.p1x, y: p.p1y }, geom.Pt { x: p.p2x, y: p.p2y }, geom.Pt { x: p.x1, y: p.y1 }, t) }
+                if geom.pt_seg_dist(at, last, next) < 0.01 { return true }
+                last = next
+            }
+        } else if geom.pt_seg_dist(at, board.piece_start(p), board.piece_end(p)) < 0.01 {
+            return true
+        }
+    }
+    false
+}
+
+/// True when an end of one track lies on the other: end to end or a T.
+fn meet(a: board.Route, b: board.Route) -> bool {
+    for end in ends_of(a) {
+        if on_track(end, b) { return true }
+    }
+    for end in ends_of(b) {
+        if on_track(end, a) { return true }
+    }
+    false
+}
+
+/// Why the open net cannot be connected, when a locked track is the reason.
+pub fn lock_blocker(f: BoardFile, routed: board.Board, net: str) -> str {
+    let names = Vec.new<str>()
+    for r in f.locked {
+        if r.net != net && !names.contains(r.net) { names.push(r.net.clone()) }
+    }
+    if names.is_empty() { return "" }
+    let found = Vec.new<str>()
+    for name in names {
+        let b = routed.clone()
+        let routes = Vec.new<board.Route>()
+        for r in b.routes {
+            if !(r.net == name && r.kind == LOCK) { routes.push(r.clone()) }
+        }
+        b.routes = routes
+        let vias = Vec.new<board.Via>()
+        for v in b.vias {
+            if !(v.net == name && v.lock is .Some(_)) { vias.push(v.clone()) }
+        }
+        b.vias = vias
+        if router.route_net_chains(b, net) is .Some(_) {
+            found.push(name.clone())
+            break
+        }
+    }
+    if found.is_empty() { return "" }
+    let part = ""
+    for n in f.nets {
+        if n.name != net { continue }
+        for pin in n.pins {
+            let ref: str = pin.split(".")[0].clone()
+            if part.is_empty() && lock_on(f, ref).is_empty() { part = ref }
+        }
+    }
+    let way: str = if part.is_empty() { "unlock it (veins unlock <board> ${found[0]})" } else { "unlock it (veins unlock <board> ${found[0]}) or move ${part}" }
+    "${net} cannot be connected: the locked track of ${found[0]} is in the way; ${way}."
+}
+
+/// The routes of one net that lead from pin `a` to pin `b`: end to end, or to
+/// a joint in the middle of another track.
+fn path_between(f: BoardFile, routes: [board.Route], a: str, b: str) -> Vec<u64> {
+    let pads = placed_pads(f)
+    let touches = Vec.new<u64>()
+    let from = Vec.filled<u64>(routes.len(), routes.len() + 1)
+    for i in 0..routes.len() {
+        for end in ends_of(routes[i]) {
+            for q in pads {
+                if q.pin == a && on_box(q, end) && from[i] > routes.len() {
+                    from[i] = routes.len()
+                    touches.push(i)
+                }
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < touches.len() {
+        let i = touches[at]
+        at += 1
+        for end in ends_of(routes[i]) {
+            for q in pads {
+                if q.pin == b && on_box(q, end) {
+                    let path = Vec.new<u64>()
+                    let k = i
+                    while k < routes.len() {
+                        path.push(k)
+                        k = from[k]
+                    }
+                    return path
+                }
+            }
+            for n in 0..routes.len() {
+                if from[n] <= routes.len() { continue }
+                if on_track(end, routes[n]) {
+                    from[n] = i
+                    touches.push(n)
+                }
+            }
+        }
+        // A T: another track ends in the middle of this one.
+        for n in 0..routes.len() {
+            if from[n] > routes.len() && meet(routes[i], routes[n]) {
+                from[n] = i
+                touches.push(n)
+            }
+        }
+    }
+    Vec.new<u64>()
+}
+
+/// Lock or unlock the tracks of a net, or of the connection between two pins.
+/// The routed files get the new mark, so the routing stays as it is.
+pub fn track_lock(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let pins = texts(args, "pins")
+    let net = arg_text(args, "net") ?? ""
+    if pins.len() == 2 {
+        net = net_of(f, pins[0])
+        if net.is_empty() || net_of(f, pins[1]) != net {
+            return tool_error("${pins[0]} and ${pins[1]} are not in one net")
+        }
+    }
+    let known = false
+    for n in f.nets {
+        if n.name == net { known = true }
+    }
+    if !known || !pins.is_empty() && pins.len() != 2 {
+        return tool_error("give net (a net of the board) or pins [\"R1.2\", \"J1.1\"]")
+    }
+    let kept = Vec.new<board.Route>()
+    for r in f.locked {
+        if r.net != net { kept.push(r.clone()) }
+    }
+    let kept_vias = Vec.new<board.Via>()
+    for v in f.locked_vias {
+        if v.net != net { kept_vias.push(v.clone()) }
+    }
+    if run_active(run_base(path)) {
+        return tool_error("a run is active: stop it first (route_stop)")
+    }
+    let off = flag(args, "unlock")
+    if off && kept.len() == f.locked.len() && kept_vias.len() == f.locked_vias.len() {
+        return tool_error("net ${net} has no locked track")
+    }
+    let old = input_hash(f)
+    let base = run_base(path)
+    let routed = read_routed("${base}.routed.json")
+    let count: u64 = 0
+    if !off {
+        let .Some(r) = routed else {
+            return tool_error("there are no tracks to lock: route the board first, or write the path in the board file (field locked)")
+        }
+        if r.1 != old {
+            return tool_error("the tracks are older than the board: route it again, then lock")
+        }
+        let own = Vec.new<board.Route>()
+        for t in r.0.routes {
+            if t.net == net && t.kind != "drop" && !t.pieces.is_empty() {
+                let one = t.clone()
+                one.kind = LOCK.clone()
+                one.layer = board.route_layer(r.0, t)
+                own.push(one)
+            }
+        }
+        if pins.len() == 2 {
+            let picked = path_between(f, own.view_of(), pins[0], pins[1])
+            if picked.is_empty() {
+                return tool_error("no single track leads from ${pins[0]} to ${pins[1]}: lock the whole net ${net}")
+            }
+            let some = Vec.new<board.Route>()
+            for i in picked {
+                some.push(own[i].clone())
+            }
+            own = some
+        }
+        if own.is_empty() {
+            return tool_error("net ${net} has no track to lock")
+        }
+        count = own.len()
+        for t in own {
+            kept.push(t.clone())
+        }
+        for v in r.0.vias {
+            if v.net != net { continue }
+            let used = pins.len() != 2
+            for t in own {
+                for end in ends_of(t) {
+                    if geom.dist(end, geom.Pt { x: v.x, y: v.y }) < 0.01 { used = true }
+                }
+            }
+            if used { kept_vias.push(board.Via { net: net.clone(), x: v.x, y: v.y, d: v.d, drill: v.drill, lock: .Some(true) }) }
+        }
+    }
+    f.locked = kept
+    f.locked_vias = kept_vias
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let now = input_hash(f)
+    for file in ["${base}.routed.json", "${base}.straight.routed.json"] {
+        let .Some(r) = read_routed(file) else { continue }
+        if r.1 != old { continue }
+        let b = r.0.clone()
+        for i in 0..b.routes.len() {
+            if b.routes[i].net == net && b.routes[i].kind == LOCK { b.routes[i].kind = "" }
+        }
+        for i in 0..b.vias.len() {
+            if b.vias[i].net == net { b.vias[i].lock = .None }
+        }
+        // The copy that is now locked leaves the free tracks.
+        let free = Vec.new<board.Route>()
+        for t in b.routes {
+            let locked = false
+            for k in f.locked {
+                if k.net == t.net && std.json.encode(k.pieces) == std.json.encode(t.pieces) { locked = true }
+            }
+            if !locked { free.push(t.clone()) }
+        }
+        b.routes = free
+        if !write_whole(file, routed_text(keep_locked(f, b), now)) {
+            return tool_error("cannot write ${file}")
+        }
+    }
+    let said = if off { "unlocked: the tracks of net ${net} may move again" } else { "locked: ${count} tracks of net ${net}; no tool moves them until you unlock" }
+    ToolOut { text: "{\"message\": ${std.json.encode(said)}}", is_error: false, image: "" }
+}
+
+/// Lock or unlock a net for the window. "" when done, else why not.
+pub fn lock_net(path: str, net: str, unlock: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _ = history_record(path, "person", "")
+    let args: Option<std.json.Value> = try { .Some(std.json.Value.parse("{\"file\":${std.json.encode(path)},\"net\":${std.json.encode(net)},\"unlock\":${unlock}}")?) } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = args else { return "cannot lock ${net}" }
+    let done = track_lock(v)
+    if done.is_error { return done.text.clone() }
+    let _ = history_record(path, "person", "${if unlock { "Unlocked" } else { "Locked" }} the tracks of net ${net}")
+    ""
+}

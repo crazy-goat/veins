@@ -1,0 +1,65 @@
+namespace place
+
+/// 12 two-pin parts in a row, each tied by a net to a far one.
+priv fn mixed() -> Problem {
+    let items = Vec.new<Item>()
+    let weights = Vec.new<f64>()
+    for i in 0..12u64 {
+        let shapes = Vec.new<Shape>()
+        for _ in 0..4 {
+            let box = Rect { x0: -2.0, y0: -1.0, x1: 2.0, y1: 1.0 }
+            shapes.push(Shape { box: box, boxes: [box].to_vec(), covers: Vec.new<Rect>(), pins: [Pin { dx: -1.5, dy: 0.0, net: i }, Pin { dx: 1.5, dy: 0.0, net: (i * 5 + 3) % 12 }].to_vec() })
+        }
+        items.push(Item { shapes: shapes, x: 5.0 + 10.0 * (i % 4).to_f64(), y: 5.0 + 8.0 * (i / 4).to_f64() })
+        weights.push(1.0)
+    }
+    Problem { width: 45.0, height: 30.0, items: items, blocks: Vec.new<Rect>(), weights: weights }
+}
+
+priv fn start_of(p: Problem) -> Answer {
+    let spots = Vec.new<Spot>()
+    for it in p.items {
+        spots.push(Spot { x: it.x, y: it.y, turn: it.turn })
+    }
+    Answer { spots: spots, failed: Vec.new<u64>(), cost: 0.0 }
+}
+
+priv fn price_at(p: Problem, a: Answer) -> (f64, f64) {
+    let at = p.clone()
+    for i in 0..at.items.len() {
+        at.items[i].x = a.spots[i].x
+        at.items[i].y = a.spots[i].y
+        at.items[i].turn = a.spots[i].turn
+    }
+    let q = quick_of(at, 1000000)
+    let bad = 0.0
+    for i in 0..at.items.len() {
+        bad += broken(q, i)
+    }
+    (whole(q), bad)
+}
+
+test "the search makes legal places cheaper, breaks no rule and repeats" {
+    let p = mixed()
+    let from = start_of(p)
+    let got = provide { std.tasks.PoolTasks } { lns(p, from, 30) }
+    let again = provide { std.tasks.PoolTasks } { lns(p, from, 30) }
+    let before = price_at(p, from)
+    let after = price_at(p, got)
+    assert before.1 < 1.0e-9
+    assert after.1 < 1.0e-9
+    assert after.0 < before.0 - 1.0
+    for i in 0..got.spots.len() {
+        assert got.spots[i].x == again.spots[i].x && got.spots[i].y == again.spots[i].y && got.spots[i].turn == again.spots[i].turn
+    }
+}
+
+test "a part that may not move stays" {
+    let p = mixed()
+    p.items[0].movable = false
+    p.items[5].movable = false
+    let from = start_of(p)
+    let got = provide { std.tasks.PoolTasks } { lns(p, from, 30) }
+    assert got.spots[0].x == from.spots[0].x && got.spots[0].y == from.spots[0].y
+    assert got.spots[5].x == from.spots[5].x && got.spots[5].y == from.spots[5].y
+}

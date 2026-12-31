@@ -1,0 +1,157 @@
+namespace desktop
+
+// Which parts Edit can move. A part with a set place is grey and has a small
+// lock; a part that the person can move has a thin coloured frame.
+
+/// Parts on one circle count as a group from this number on.
+const RING_MIN: u64 = 6
+
+/// Parts per canvas of the marks.
+const PAGE: u64 = 8
+
+/// The colour of the back side.
+const BACK_EDGE: u32 = 0x3d8bff
+
+/// The parts with a set place; with each, the number of parts of its circle,
+/// 0 when it stands on none. A circle: parts of one kind, all equally far
+/// from their middle.
+pub fn set_places(f: mcp.BoardFile) -> Vec<(str, u64)> {
+    let r = mcp.resolved(f)
+    let out = Vec.new<(str, u64)>()
+    for p in r.parts {
+        if !p.fixed {
+            continue
+        }
+        let n = 0u64
+        let cx = 0.0
+        let cy = 0.0
+        for q in r.parts {
+            if q.fixed && q.kind == p.kind {
+                n += 1
+                cx = cx + q.x
+                cy = cy + q.y
+            }
+        }
+        if n >= RING_MIN {
+            cx = cx / n.to_f64()
+            cy = cy / n.to_f64()
+            let radius = std.f64.sqrt((p.x - cx) * (p.x - cx) + (p.y - cy) * (p.y - cy))
+            for q in r.parts {
+                if q.fixed && q.kind == p.kind && std.f64.abs(std.f64.sqrt((q.x - cx) * (q.x - cx) + (q.y - cy) * (q.y - cy)) - radius) > 0.3 {
+                    n = 0
+                }
+            }
+            if radius < 1.0 { n = 0 }
+        }
+        out.push((p.r#ref.clone(), if n >= RING_MIN { n } else { 0 }))
+    }
+    out
+}
+
+/// The circle of a part with a set place; None when the part can move.
+pub fn set_place(m: Model, ref: str) -> Option<u64> {
+    for p in m.set_places {
+        if p.0 == ref {
+            return .Some(p.1)
+        }
+    }
+    .None
+}
+
+/// "M12 has a set place - part of a circle of 60".
+pub fn place_words(m: Model, ref: str) -> str {
+    match set_place(m, ref) {
+        .Some(n) => if n == 0 { "${ref} has a set place" } else { "${ref} has a set place, part of a circle of ${n}" },
+        .None => if m.backs.contains(ref) { "${ref} can move; it is on the back" } else { "${ref} can move" },
+    }
+}
+
+const TIP_W: f64 = 220.0
+const TIP_H: f64 = 30.0
+
+/// The left top corner of the label of a locked part: right of it, or left
+/// when there is no room, and inside the view.
+pub fn tip_at(f: Fit, b: mcp.OutlineBox, cw: f64, ch: f64) -> (f64, f64) {
+    let sx = span_x(f, b.x0, b.x1)
+    let x = sx.1 + 10.0
+    if x + TIP_W > cw {
+        x = sx.0 - 10.0 - TIP_W
+    }
+    let y = f.oy + (b.y0 + b.y1) / 2.0 * f.scale - TIP_H / 2.0
+    (std.f64.max(0.0, std.f64.min(x, cw - TIP_W)), std.f64.max(0.0, std.f64.min(y, ch - TIP_H)))
+}
+
+/// The grey veil and the locks, and the frames of the parts that can move.
+fn draw_places(mut v: ui.View<Msg>, m: Model, f: Fit, cw: f64, ch: f64, k: Colors) {
+    // One canvas takes only so many shapes: the parts go in small groups.
+    let n = m.outline.boxes.len()
+    for page in 0..(n + PAGE - 1) / PAGE {
+        let shut = Vec.new<(f64, f64, f64, f64)>()
+        let free = Vec.new<(f64, f64, f64, f64)>()
+        let turned = Vec.new<(f64, f64, f64, f64)>()
+        for i in page * PAGE..if (page + 1) * PAGE < n { (page + 1) * PAGE } else { n } {
+            let b = m.outline.boxes[i].clone()
+            let sx = span_x(f, b.x0, b.x1)
+            let r = (sx.0, f.oy + b.y0 * f.scale, sx.1, f.oy + b.y1 * f.scale)
+            if set_place(m, b.ref) is .Some(_) { shut.push(r) } else if m.backs.contains(b.ref) { turned.push(r) } else { free.push(r) }
+        }
+        let grey = k.muted
+        let ink = k.text
+        let paper = k.card
+        let edge = k.ok
+        v.canvas_static("places${page}-${shut.len()}-${free.len()}-${turned.len()}-${f.scale}-${f.ox}-${f.oy}-${f.back}-${k.card}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx =>
+            for r in shut {
+                veil_box(mut ctx, r.0, r.1, r.2, r.3, grey)
+                // The lock: a shackle over a body, at the upper right corner.
+                let s = std.f64.max(3.5, std.f64.min(6.0, (r.2 - r.0) / 4.0))
+                let x = r.2 - s
+                let y = r.1 + s * 0.4
+                fill_box(mut ctx, x - s, y - s * 1.2, x + s, y + s * 1.2, paper)
+                frame_box(mut ctx, x - s * 0.45, y - s * 0.9, x + s * 0.45, y, ink)
+                fill_box(mut ctx, x - s * 0.75, y - s * 0.1, x + s * 0.75, y + s, ink)
+            }
+            for r in free {
+                frame_box(mut ctx, r.0 - 1.0, r.1 - 1.0, r.2 + 1.0, r.3 + 1.0, edge)
+            }
+            // A part on the back side: a double frame in the colour of the back.
+            for r in turned {
+                frame_box(mut ctx, r.0 - 1.0, r.1 - 1.0, r.2 + 1.0, r.3 + 1.0, BACK_EDGE)
+                frame_box(mut ctx, r.0 - 3.0, r.1 - 3.0, r.2 + 3.0, r.3 + 3.0, BACK_EDGE)
+            }
+        })
+    }
+}
+
+/// A half clear fill: the part under it looks pale.
+priv fn veil_box(mut ctx: ui.canvas.Ctx, x0: f64, y0: f64, x1: f64, y1: f64, rgb: u32) {
+    let a = ui.canvas.Pt.new(x0.to_f32(), y0.to_f32())
+    let b = ui.canvas.Pt.new(x1.to_f32(), y0.to_f32())
+    let c = ui.canvas.Pt.new(x1.to_f32(), y1.to_f32())
+    let d = ui.canvas.Pt.new(x0.to_f32(), y1.to_f32())
+    let paint = ui.Color.from_rgb(rgb, 0.5)
+    ctx.tri_solid(a, b, c, paint, 0)
+    ctx.tri_solid(a, c, d, paint, 0)
+}
+
+/// Lock or unlock a part by hand, and keep it for Cmd+Z.
+pub fn set_part_place(mut s: Viewer, fixed: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ref = s.edit.sel.clone()
+    if ref.is_empty() || !write_set_place(mut s, ref, fixed) {
+        return
+    }
+    s.edit.undo.push((ref, .Fixed(!fixed)))
+    s.edit.redo = []
+}
+
+fn write_set_place(mut s: Viewer, ref: str, fixed: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let why = mcp.set_fixed(s.file, ref, fixed)
+    if !why.is_empty() {
+        s.notice = why
+        return false
+    }
+    s.notice = if fixed { "${ref} has a set place now" } else { "${ref} is free now: drag it" }
+    s.live = Live {}
+    s.seen_valid = false
+    look(mut s)
+    true
+}

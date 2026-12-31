@@ -1,0 +1,43 @@
+namespace mcp
+
+fn places_board() -> BoardFile fails { FileError } {
+    parse(r#"{"name":"t","width":40,"height":30,"parts":[{"ref":"R1","type":"R-7.62"},{"ref":"R2","type":"R-7.62"},{"ref":"J1","type":"Terminal-3.5-1x2","x":5,"y":25}],"nets":[{"name":"A","pins":["R1.1","R2.1"]},{"name":"B","pins":["R1.2","J1.1"]},{"name":"C","pins":["R2.2","J1.2"]}],"overrides":{"placement":[{"ref":"R1","x":8,"y":8,"rotation":0},{"ref":"R2","x":24,"y":8,"rotation":0}]}}"#)?
+}
+
+fn one_move(text: str) -> Vec<std.json.Value> fails { std.json.Bad } {
+    [std.json.Value.parse(text)?].to_vec()
+}
+
+test "places_try keeps a cheaper routing and throws away a dearer one" {
+    let was = TryCost { open: 0, wrong: 0, vias: 10, mm: 500.0, signal_mm: 500.0, plane: false }
+    let less = TryCost { open: 0, wrong: 0, vias: 9, mm: 505.0, signal_mm: 505.0, plane: false }
+    let (kept, said) = judge(was, less)
+    assert(kept)
+    assert(said.starts_with("KEPT"))
+    let (back, words) = judge(less, was)
+    assert(!back)
+    assert(words.starts_with("THROWN AWAY"))
+}
+
+test "places_try does not count GND mm when only one board has the plane" {
+    let tracks = TryCost { open: 0, wrong: 0, vias: 10, mm: 700.0, signal_mm: 500.0, plane: false }
+    let plane = TryCost { open: 0, wrong: 0, vias: 10, mm: 510.0, signal_mm: 510.0, plane: true }
+    let (kept, said) = judge(tracks, plane)
+    assert(!kept)
+    assert(said.contains("without GND"))
+}
+
+test "places_try refuses a collision with a free place" {
+    let f = places_board()?
+    assert(movable_count(f) == 2)
+    let fixed = moved_file(f, one_move("{\"ref\":\"J1\",\"dx\":1}")?)
+    assert(fixed is .Err(_))
+    let hit = moved_file(f, one_move("{\"ref\":\"R1\",\"x\":24,\"y\":8}")?)
+    let .Err(why) = hit else {
+        assert(false)
+        return
+    }
+    assert(why.contains("R1 hits R2"))
+    assert(why.contains("free: x "))
+    assert(moved_file(f, one_move("{\"ref\":\"R1\",\"dx\":1,\"dy\":2}")?) is .Ok(_))
+}

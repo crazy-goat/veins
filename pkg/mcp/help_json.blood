@@ -1,0 +1,544 @@
+namespace mcp
+
+// The help about the board JSON, in chapters. The command `veins help json`
+// and the MCP tool `help` give the same text. Each example passes the check.
+
+const JSON_CHAPTERS: [str; 10] = ["start", "parts", "nets", "repeat", "place", "rules", "schematic", "check", "finish", "circuits"]
+
+const JSON_START: str = r#"start: read first: a small lamp from nothing to factory files
+
+Parts first: list all that you need, then ask ONCE:
+  veins parts find "need 1" "need 2" ...
+The answer has the pins; no other search is needed.
+Before nets: copy a ready block, if one fits (help json circuits):
+sensor-light, any-dry, beep, buzzer, mute, motion-light, breathe,
+timer-alarm, ring, power-usb, power-9v, level, level-beep, temperature,
+one-beep, first-press,
+steps-timer, dusk-light, pump,
+crossing-lights, secret-code,
+evening-lantern.
+
+{
+"name": "lamp", "width": 40, "height": 30,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+ {"ref": "R1", "type": "R-7.62", "value": "330"},
+ {"ref": "D1", "type": "LED-5mm", "value": "red"}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "R1.1"], "track": "power"},
+ {"name": "LED_A", "pins": ["R1.2", "D1.A"], "track": "signal"},
+ {"name": "GND", "pins": ["D1.K", "J1.2"], "track": "ground"}
+]
+}
+
+Save it as lamp.board.json. Then, in a shell:
+  veins check lamp.board.json     # repeat: repair, check, until 0 errors
+  veins review lamp.board.json    # the circuit in words: answer its questions
+  veins place lamp.board.json     # gives each part a place
+  veins route lamp.board.json     # connects the pins and waits; look at the picture
+  veins try lamp.board.json       # then look and try better places (json look)
+  veins finish lamp.board.json      # content? fewer vias, shorter, round (optional)
+  veins export lamp.board.json --out gerber     # the factory files
+  veins manual lamp.board.json    # the pages for soldering
+  veins show lamp.board.json      # a picture; veins open: the window
+With MCP the same: board_design (this JSON plus "file"), board_place,
+board_route, route_status, places_look, places_try, board_finish,
+board_factory, board_export. Before board_place: review.
+
+Field        Meaning
+name         the name of the board
+width,height millimetres
+parts        each: ref, type or from, value
+nets         each: name, pins (REF.NAME or REF.NUMBER), track
+nc           pins that stay free
+
+Mistake: "R1.2 has no net" -> add the pin to a net, or list it in nc.
+You can write the JSON with a script. You can mix: edit the file, then use
+single calls; no call loses your fields."#
+
+const JSON_PARTS: str = r#"parts: which parts exist, library parts, own parts
+
+Parts first: list all that you need, then ask ONCE:
+  veins parts find "need 1" "need 2" ...
+The answer has the pins; no other search is needed.
+Give each part "why": what it does here, in words for a beginner (the
+shopping list, veins parts buy, shows it).
+
+{
+"name": "parts", "width": 50, "height": 40,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"},
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "12V"},
+ {"ref": "R1", "type": "R-7.62", "value": "1k"},
+ {"ref": "D1", "type": "D-7.62", "value": "1N4007"},
+ {"ref": "BZ1", "from": "lib:Buzzer", "value": "buzzer"}
+],
+"nets": [
+ {"name": "+12V", "pins": ["J1.1", "D1.A"]},
+ {"name": "VBASE", "pins": ["D1.K", "R1.1"]},
+ {"name": "B", "pins": ["R1.2", "BZ1.1"]},
+ {"name": "GND", "pins": ["J1.2", "BZ1.2"]}
+]
+}
+
+Built-in types (field "type"):
+  M3 (hole)   R-7.62   C-5.0   CP-6.3 (pin 1 +)   D-7.62 (A, K)
+  LED-5mm (A, K)   Button-12mm   Relay-SRD   TO92-Wide   DIP-N
+  Terminal-3.5-1xN   PinHeader-1xN   PinSocket-1xN  (put a number for N)
+A library part has "from": "lib:NAME" (no "type"). Find it and its pins:
+  veins parts find "BC337" "coin cell holder"
+  (MCP: part_search {"needs":["BC337","coin cell holder"]})
+Not sure? Write {"ref":"BT1","find":"coin cell holder"}: check shows
+the choices.
+A transistor or chip is always a library part: its pin names come from it.
+A TO-92 transistor of the library has the wide footprint already:
+  {"ref":"Q1","from":"lib:BC547"}
+An own part (only when no library has it): MCP component_create with the
+data sheet link; then "from": "file:parts/NAME.part.json".
+
+Mistake: "unknown type 'X'" -> the message names near library parts.
+Mistake: pin numbers from memory -> write pin names, never guess."#
+
+const JSON_NETS: str = r#"nets: pins by name, supply, ground, free pins, track types
+(a front without tracks: top of the file "clean_side": "front")
+
+{
+"name": "nets", "width": 50, "height": 30,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+ {"ref": "R1", "type": "R-7.62", "value": "330"},
+ {"ref": "D1", "type": "LED-5mm", "value": "green"},
+ {"ref": "J2", "type": "PinHeader-1x3", "value": "spare"}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "R1.1"], "track": "power"},
+ {"name": "A", "pins": ["R1.2", "D1.A"], "track": "signal"},
+ {"name": "GND", "pins": ["J1.2", "D1.K", "J2.1"], "track": "ground"}
+],
+"nc": ["J2.2", "J2.3"]
+}
+
+A pin is REF.NAME (D1.A, M1.DIN) or REF.NUMBER (J1.1). All pins of one
+name join (all GND pins of a chip).
+Supply: put the supply connector in a net such as +5V, and in GND.
+Each pin must be in a net or in "nc".
+
+track         Use
+signal        data and control lines
+power         supply rails
+ground        ground return
+high_current  motors, heaters
+
+Mistake: "pin Q1.9 does not exist: Q1 has the pins ..." -> use one of them.
+Mistake: a pin in two nets -> the two nets are one net: give one name."#
+
+const JSON_REPEAT: str = r#"repeat: many equal parts: circle, chain, row, numbers
+
+{
+"name": "repeat", "width": 60, "height": 40,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+ {"ref": "D1", "type": "LED-5mm", "x": 20, "y": 10},
+ {"ref": "D2", "type": "LED-5mm", "x": 30, "y": 10},
+ {"ref": "R1-R2", "type": "R-7.62", "value": "330"}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "R1-R2.1"]},
+ {"name": "A1", "pins": ["R1.2", "D1.A"]},
+ {"name": "A2", "pins": ["R2.2", "D2.A"]},
+ {"name": "GND", "pins": ["J1.2", "D1.K", "D2.K"]}
+]
+}
+
+One line can stand for many parts: "ref": "R1-R2" (value, side, near are
+for all; "near": {"pin": "M1-M12.VDD"} gives each its own pin).
+One capacitor at each of 60 lights is 60 small parts by hand; one for
+each 5 lights is a usual saving on hobby boards: ask or tell the person.
+The file (and board_design) can place parts on a circle and chain them:
+  "chains": [{"parts":"M1-M12","from":"DOUT","to":"DIN","name":"D"}]
+A changed circle moves its parts again.
+  "circles": [{"refs":"M1-M12","cx":30,"cy":30,"radius":20}]
+The call board_design (MCP) can repeat for you:
+  "parts":   [{"refs": "M1-M12", "from": "lib:WS2812B-2020"}]
+  "circles": [{"refs": "M1-M12", "cx": 30, "cy": 30, "radius": 20}]
+             the first at 12 o'clock, clockwise; x, y of each is set
+  "chains":  [{"parts": "M1-M12", "from": "DOUT", "to": "DIN", "name": "D"}]
+  "nets":    [{"name": "+5V", "pins": ["M1-M12.VDD"]}]
+A row: give x and y with an equal step, as D1 and D2 above.
+
+Lights and buttons that a person looks at stand together, in this order,
+each group with its printed label: one row at the bottom edge, or with
+"edge":"top" at the top edge, for example for plugs (place does it):
+  "panel": [{"label":"POT 1","parts":["D1","D2"]},{"label":"POT 2","parts":["D3","D4"]}]
+Mistake: a circle by hand with x, y of pin 1 is off centre -> use circles."#
+
+const JSON_PLACE: str = r#"place: where parts go: set places, back side, edges, texts
+
+{
+"name": "place", "width": 50, "height": 40, "front_names": "no",
+"texts": [{"text": "POWER", "x": 25, "y": 35, "size": 2}],
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"},
+ {"ref": "H2", "type": "M3", "corner": "top-right"},
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V", "edge": "left"},
+ {"ref": "R1", "type": "R-7.62", "value": "330", "side": "back"},
+ {"ref": "D1", "type": "LED-5mm", "x": 25, "y": 20}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "R1.1"]},
+ {"name": "A", "pins": ["R1.2", "D1.A"]},
+ {"name": "GND", "pins": ["J1.2", "D1.K"]}
+]
+}
+
+A text in "texts": x, y is its centre, size its height in mm.
+A zone or a text of one part has "of": its points are mm from the origin of
+that part at rotation 0, and it moves and turns with the part. The antenna
+area of the radio module U1 (ESP32-WROOM-32E):
+"zones": [{"name": "antenna", "of": "U1", "points": [[-9,-15.5],[9,-15.5],[9,-9.5],[-9,-9.5]]}]
+"label": "cold" in a part: printed instead of its value, for a person.
+"pin_labels": {"J2": ["common", "low", "full"]}: the words printed beside the
+pins of a plug, in the order of the pins (also in the manual).
+
+Without x, y the program places the part. With x, y (pin 1, mm from
+the top left corner, y down) it stays there.
+
+veins place keeps the places in "overrides" (--all: start new; places that
+you wrote stay). To fix one, write x, y in
+the part; this wins.
+
+x, y is pin 1 (for a hole: its centre); cx, cy is the centre of the body.
+At the top of the file: "color": "black" (or colour). Black hides the
+tracks best; the order note, the 3D view and the window follow it.
+"ground_plane": leave it out: GND is laid as tracks. "yes" only when
+route_status says that GND connections stay open, or the person wants it.
+Front lights with tracks between them: tell the person that the tracks
+stay visible; a clean front copper is not possible then.
+
+field        Meaning
+corner       a hole in a corner: top-left, ... ; "inset" mm (3.5)
+shape        top of the file, "shape": "round": a circle of "width" =
+             "height" mm (else an ellipse). "corner_radius": 3 rounds the
+             corners of a rectangle. Other shapes: help json shape.
+clean_side   top of the file, "front" (a decorative front: only lights
+             and the name): "clean_side": "front". Tracks keep off it.
+             Small parts (SMD) on the clean side need vias.
+edge         left, right, top, bottom: a connector at that edge.
+             Write only "edge", no x, y: the program puts it right.
+side         front or back
+near         {"pin": "U1.VCC", "max": 8}: stays near that pin
+texts        printed words; "r" > 0 puts "1..12" around a circle
+mounting     "none": no mounting holes wanted
+front_names  "no": no part names printed on the front
+silk         the print has a ground symbol beside each GND pad;
+             "silk": {"gnd": false} leaves it out
+
+Mistake: a too small "max" in near -> the part has no place: enlarge it."#
+
+const JSON_SHAPE: str = r#"A board of any shape: "outline" is the edge, once around. "cutouts" are
+holes of any shape inside it (windows, slots). mm, x to the right, y down.
+An L-shaped board with one rounded corner and one window:
+
+{"name": "shape",
+ "outline": [[0,0], [30,0], {"arc":[40,10], "r":10}, [40,20], [25,20],
+             [25,35], [0,35]],
+ "cutouts": [[[14,12], [22,12], [22,20], [14,20]]],
+ "parts": [...], "nets": [...]}
+
+[x, y]                    a straight line to this point
+{"arc": [x, y], "r": mm}  an arc to this point, the short way round; r above 0
+                          turns clockwise on the screen (bulges out on a
+                          clockwise outline), below 0 the other way (dents in).
+                          r is at least half the distance between the points.
+                          The first point may be an arc: from the last point.
+A circle: two arcs with half of the distance as r.
+
+"outline": [] or "cutouts": [] takes them away again; the size stays.
+
+The path closes by itself. The smallest x and the smallest y are 0. Leave
+"width", "height", "shape" and "corner_radius" out. A cutout stays inside and
+touches no edge. The factory mills it: a slot under 0.8 mm is too narrow for some factories (export says which).
+Parts, pads and tracks keep off all edges by themselves. "edge" puts a plug at
+a side of the box around the board: the outline needs a straight piece there."#
+
+const JSON_SCHEMATIC: str = r#"schematic: blocks, notes and texts for the person
+
+{
+"name": "schematic", "about": "A lamp on 5 V.", "width": 40, "height": 30,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+ {"ref": "R1", "type": "R-7.62", "value": "330"},
+ {"ref": "D1", "type": "LED-5mm", "value": "red"}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "R1.1"]},
+ {"name": "A", "pins": ["R1.2", "D1.A"]},
+ {"name": "GND", "pins": ["D1.K", "J1.2"]}
+],
+"blocks": [
+ {"name": "Power", "parts": ["J1"], "about": "5 V comes in here.",
+  "ask": ["Is your supply 5 V?"]},
+ {"name": "Light", "parts": ["R1", "D1"], "about": "The red light."}
+]
+}
+
+field    Meaning
+about    what the board does, in plain words
+blocks   name, parts, about (plain words), ask (what only the person knows)
+
+Write for a person who is not an expert.
+Calls: block_set, schematic_note, schematic_show, veins open."#
+
+const JSON_CHECK: str = r#"check: after each change: the check loop and frequent errors
+
+{
+"name": "checked", "width": 40, "height": 30,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+ {"ref": "R1", "type": "R-7.62", "value": "330"},
+ {"ref": "D1", "type": "LED-5mm", "value": "red"}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "R1.1"], "track": "power"},
+ {"name": "LED_A", "pins": ["R1.2", "D1.A"], "track": "signal"},
+ {"name": "GND", "pins": ["D1.K", "J1.2"], "track": "ground"}
+]
+}
+
+Run: veins check b.board.json   (MCP: board_check). Read the first error,
+repair the file, run again, until 0 errors. A line has the place (file and
+line), the problem and the repair. A warning is for you to decide. A hint is
+advice.
+
+message                              repair
+R1.2 has no net                      add the pin to a net, or to nc
+pin X does not exist: ... pins       use one of the named pins
+unknown type 'X'                     take a type or lib: part from the message
+two parts are called R1              rename one
+outputs of ... are joined            one output in one net
+supply ... no source                 a supply connector in the net and in GND
+pads are too near                    move a part, or remove x, y
+a track width is not set             give the net a "track""#
+
+const JSON_RULES: str = r#"rules: what the person wants from the places; place obeys, check speaks
+
+{
+"name": "rules", "width": 60, "height": 45,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+ {"ref": "SW1", "type": "Button-12mm"},
+ {"ref": "U1", "type": "DIP-8", "value": "NE555"},
+ {"ref": "C1", "type": "C-5.0", "value": "100n"}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "U1.8", "C1.1", "SW1.1"], "track": "power"},
+ {"name": "GND", "pins": ["J1.2", "U1.1", "C1.2"], "track": "ground"},
+ {"name": "IN", "pins": ["SW1.2", "U1.2"]}
+],
+"nc": ["U1.3", "U1.4", "U1.5", "U1.6", "U1.7"],
+"rules": [
+ {"part": "SW1", "edge": "right", "why": "pushed from the right side"},
+ {"part": "C1", "near": "U1.8", "max": 5},
+ {"part": "U1", "area": [0, 0, 40, 45]},
+ {"part": "C1", "not_area": [0, 30, 60, 45], "hard": false},
+ {"part": "J1", "far": "SW1", "min": 15, "hard": false},
+ {"free": "J1", "edge": "left", "height": 5, "why": "room for the wires"}
+]
+}
+
+One rule says one thing. hard true (default): check gives an error, and
+place keeps it or says why not. hard false: a wish and a warning.
+why: the reason, in plain words; check repeats it.
+edge: left, right, top, bottom: the part stands at that edge.
+area, not_area: [x0, y0, x1, y1] in mm, x to the right, y down.
+near: a pad of the part at most max mm (5) from the pin "U2.14".
+far: the middle of the pads at least min mm from a part or a pin.
+free: between this part and that edge stands nothing higher than height
+  mm (a plug, a cable, a finger); depth: how far to look (mm, else all).
+  It does not turn the part: give an edge rule or rotation for that.
+  With a module on the part, the way starts at the end of the module.
+{"parts": ["J5", "J11"], "order": "row"}: one row from left to right
+  ("column": from top to bottom); pitch: mm from middle to middle.
+The fields "edge" and "near" of a part are the same hard rules; write one
+of the two, not both. A set place (x, y) wins; check still speaks."#
+
+const JSON_FINISH: str = r#"finish: tracks, shorter tracks, factory files, manual
+
+{
+"name": "done", "width": 40, "height": 30,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+ {"ref": "R1", "type": "R-7.62", "value": "330"},
+ {"ref": "D1", "type": "LED-5mm", "value": "red"}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "R1.1"], "track": "power"},
+ {"name": "LED_A", "pins": ["R1.2", "D1.A"], "track": "signal"},
+ {"name": "GND", "pins": ["D1.K", "J1.2"], "track": "ground"}
+]
+}
+
+veins place b.board.json
+veins route b.board.json          (connects the pins; enough to make the board)
+veins try b.board.json            (then better places, 1-3 rounds: json look)
+veins finish b.board.json         (when content: fewer vias, shorter, round)
+veins optimize b.board.json --moves vias,length --minutes 2
+veins export b.board.json --out gerber
+veins manual b.board.json --lang en
+The export ends with "Tell the person": answer those points to them.
+MCP: board_route, route_status, places_look, places_try, board_finish,
+board_optimize, board_factory,
+board_export, board_manual, manual_note.
+
+Shopping list: veins parts buy <file> [--json] [--csv] (MCP: parts_buy).
+It shows "why" (what the part does here) and "take_care" of each part.
+
+The factory makes the bare board; you solder every part. Only
+"solder": "factory" in a part asks the factory to solder it (give lcsc).
+Open connections after routing: make the board larger or move the part that
+the message names. Then route again.
+
+Words for the person go in with: veins note <file> '{"ref":"J1","text":"..."}'
+(MCP: manual_note). It keeps the rest of the file. If you write the file by
+hand, ADD "manual" to "overrides" and keep "placement" and "board" there.
+All keys of "overrides": {"manual": {...}}:
+  "first_power": "..."     what to connect, what each light and button does
+  "program": "..."         how to program the chip
+  "also_buy": ["..."]      things to buy that are not on the board; each a text
+                           or {"text": "...", "qty": 2, "for": "..."}
+  "parts": {"J1": {"text": "...", "buy": "...", "own_page": true}}
+  "pages": [{"title": "...", "text": "...", "parts": ["R1"], "after": ""}]"#
+
+const JSON_CIRCUITS: str = r#"circuits: building blocks to copy: capacitor, pull-up, button, LED,
+transistor switch, comparator, buzzer, 555
+Ready blocks with values, each alone: help json circuits <name>
+  sensor-light, any-dry, beep, buzzer, mute, motion-light, breathe,
+  timer-alarm, ring, power-usb, power-9v, level, level-beep, temperature, one-beep, first-press,
+  steps-timer, dusk-light, pump,
+  crossing-lights, secret-code, evening-lantern
+Joined blocks, ready: plant-watch, greenhouse, quiz. How to join: help json circuits joining
+
+{
+"name": "circuits", "width": 60, "height": 40,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+ {"ref": "C1", "type": "C-5.0", "value": "100n"},
+ {"ref": "C2", "type": "CP-6.3", "value": "100u"},
+ {"ref": "R1", "type": "R-7.62", "value": "4.7k"},
+ {"ref": "R2", "type": "R-7.62", "value": "4.7k"},
+ {"ref": "J2", "type": "PinHeader-1x5", "value": "I2C"},
+ {"ref": "SW1", "type": "Button-12mm", "value": "set"},
+ {"ref": "R3", "type": "R-7.62", "value": "330"},
+ {"ref": "D1", "type": "LED-5mm", "value": "red"}
+],
+"nets": [
+ {"name": "+5V", "pins": ["J1.1", "C1.1", "C2.1", "R1.1", "R2.1", "J2.1", "R3.1"]},
+ {"name": "SDA", "pins": ["R1.2", "J2.3"]},
+ {"name": "SCL", "pins": ["R2.2", "J2.4"]},
+ {"name": "BTN", "pins": ["SW1.1", "J2.5"]},
+ {"name": "A", "pins": ["R3.2", "D1.A"]},
+ {"name": "GND", "pins": ["J1.2", "C1.2", "C2.2", "J2.2", "SW1.2", "D1.K"]}
+]
+}
+
+These are examples from data sheets, not rules. Read the data sheet of
+your chip.
+  chip supply:  100n from VCC to GND, near the chip ("near")
+  I2C:          4.7k from SDA and from SCL to the supply
+  button:       between a chip input and GND
+  LED:          a resistor in series (330 at 5 V)
+  crystal:      2 pins of the crystal to the chip, 22p from each to GND
+  WS2812B chain: 100n at each VDD, 330 before the first DIN, DOUT to DIN
+  supply:       a screw terminal or USB connector in +5V and GND
+  clock backup: the coin cell holder + to VBAT, - to GND
+
+  NPN switch (on when IN is high): IN - 4.7k - B; 100k from B to GND;
+                E to GND; load from +5V to C
+  PNP switch (on when IN is low):  E to +5V; IN - 4.7k - B; 100k from B
+                to +5V; load from C to GND
+  comparator with LED (LM339, LM393: open collector output, can only pull
+                down): +5V - 1k - LED A, LED K - OUT (lit when OUT is low)
+  comparator to PNP: OUT - 4.7k - B; 10k from B to +5V
+  active buzzer (needs only power): + to +5V, - to C of an NPN switch
+  passive buzzer (needs a tone signal): the same, the tone to IN, a 1N4148
+                across the buzzer (K to +5V)
+  555 slow pulse: VCC and RESET to +5V; +5V - 10k - DIS - 470k - THR; TRIG
+                to THR; 10u from THR to GND (+ at THR); 10n from CTRL to
+                GND; OUT is on about 3 s and off about 3 s"#
+
+const JSON_LOOK: str = r#"Better places for parts (optional, after the first routing).
+
+  veins try lamp.board.json
+  veins try lamp.board.json '[{"ref":"R1","dx":-5,"dy":2},{"ref":"C2","x":30,"y":40,"rotation":90}]'
+  MCP: places_look {file}, then places_try {file, moves}
+
+The first call shows the picture (mm grid) and the parts that may move, with
+their longest connections. The second moves them on a copy, routes it (about a
+minute; MCP: route_status gives the answer) and keeps it only when it is better: 1000 per open connection, 20 per
+via, plus mm of track. Else nothing changes. A collision is refused and names
+a free place. Parts with x, y in the file or moved by a person never move.
+Up to 6 rounds: move 1 to 3 parts towards the other ends of their long
+connections, or turn them."#
+
+/// The chapter of the topic "json ..." ; "json" alone gives the index.
+fn json_chapter(t: str) -> Option<str> {
+    if t == "json" {
+        return .Some(r#"The board JSON, in chapters (veins help json <chapter>; MCP help topic "json <chapter>"):
+  json start      read first: a small lamp from nothing to factory files
+  json parts      which parts exist, library parts, own parts
+  json nets       pins by name, supply, ground, free pins, track types
+  json repeat     many equal parts: circle, chain, row, numbers
+  json place      where parts go: set places, back side, edges, texts
+  json shape      a board of any shape, with windows and slots
+  json rules      placement rules: edge, area, near, far, free way, row
+  json schematic  blocks, notes and texts for the person
+  json check      after each change: the check loop and frequent errors
+  json look       better places for parts after routing (veins try)
+  json finish     tracks, shorter tracks, factory files, manual
+  json circuits   building blocks to copy: capacitor, pull-up, button, LED"#)
+    }
+    if t == "json start" {
+        return .Some(JSON_START.clone())
+    }
+    if t == "json parts" {
+        return .Some(JSON_PARTS.clone())
+    }
+    if t == "json nets" {
+        return .Some(JSON_NETS.clone())
+    }
+    if t == "json repeat" {
+        return .Some(JSON_REPEAT.clone())
+    }
+    if t == "json place" {
+        return .Some(JSON_PLACE.clone())
+    }
+    if t == "json rules" {
+        return .Some(JSON_RULES.clone())
+    }
+    if t == "json shape" {
+        return .Some(JSON_SHAPE.clone())
+    }
+    if t == "json schematic" {
+        return .Some(JSON_SCHEMATIC.clone())
+    }
+    if t == "json check" {
+        return .Some(JSON_CHECK.clone())
+    }
+    if t == "json look" {
+        return .Some(JSON_LOOK.clone())
+    }
+    if t == "json finish" {
+        return .Some(JSON_FINISH.clone())
+    }
+    if block_topic(t) is .Some(block) {
+        return .Some(block)
+    }
+    if t == "json circuits" {
+        return .Some(JSON_CIRCUITS.clone())
+    }
+    if t.starts_with("json circuits ") || t.starts_with("lua circuits ") {
+        return .Some("no ready block with this name (help json circuits <name> has the ready ones).\n${JSON_CIRCUITS}")
+    }
+    .None
+}

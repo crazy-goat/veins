@@ -1,0 +1,183 @@
+namespace optimize
+
+// Route again only the nets of parts that got a new place. The copper of all
+// other nets stays, except a track that now runs over a pad.
+
+const GND: str = "GND"
+
+/// What a board costs: open connections first, then rule findings, then track
+/// length with each via counted as VIA_MM of it.
+@derive(Copy)
+pub struct Price {
+    pub open: u64
+    pub wrong: u64
+    pub vias: u64
+    pub mm: f64
+}
+
+/// Track length (mm) that one via is worth.
+const VIA_MM: f64 = 20.0
+
+pub fn price(b: board.Board) -> Price {
+    let p = quick_price(b)
+    Price { open: p.open, wrong: verify.verify_board(b).violations.len(), vias: p.vias, mm: p.mm }
+}
+
+/// price without the rule check, which takes most of the time: wrong is 0. A
+/// board that is not cheaper by this can never be cheaper.
+pub fn quick_price(b: board.Board) -> Price {
+    let planar = !b.fills.is_empty()
+    let open: u64 = 0
+    for net in b.nets {
+        open += if planar && net == GND { plane.missing(b) } else { router.net_missing(b, net) }
+    }
+    Price { open: open, wrong: 0, vias: b.vias.len(), mm: board.total_len(b) }
+}
+
+/// True when a is a better board than b, by more than rounding.
+pub fn cheaper(a: Price, b: Price) -> bool {
+    if a.open != b.open { return a.open < b.open }
+    if a.wrong != b.wrong { return a.wrong < b.wrong }
+    a.mm + VIA_MM * a.vias.to_f64() < b.mm + VIA_MM * b.vias.to_f64() - 1.0
+}
+
+fn pad_part(id: str) -> str {
+    id.split(".")[0].clone()
+}
+
+fn ends_on(r: board.Route, p: board.Pad) -> bool {
+    if r.pieces.is_empty() { return false }
+    let at = geom.Pt { x: p.x, y: p.y }
+    geom.dist(board.piece_start(r.pieces[0]), at) < 0.02 || geom.dist(board.piece_end(r.pieces[r.pieces.len() - 1]), at) < 0.02
+}
+
+/// The nets of the pads of the parts, each once.
+pub fn part_nets(b: board.Board, refs: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in b.pads {
+        let name = pad_part(p.id)
+        for r in refs {
+            if r == name && !out.contains(p.net) && b.nets.contains(p.net) {
+                out.push(p.net.clone())
+            }
+        }
+    }
+    out
+}
+
+/// A clearance is never larger than this, mm.
+const NEAR_MM: f64 = 3.0
+
+/// True when the box of a piece of the track comes near a pad.
+fn comes_near(r: board.Route, pads: Vec<board.Pad>) -> bool {
+    for q in r.pieces {
+        let a = board.piece_start(q)
+        let z = board.piece_end(q)
+        // An arc may bulge out of the box of its ends by up to half its chord.
+        let bulge = if q.kind == "line" { 0.0 } else { geom.dist(a, z) }
+        for p in pads {
+            let reach = std.f64.max(p.w, p.h) / 2.0 + r.width / 2.0 + NEAR_MM + bulge
+            if std.f64.min(a.x, z.x) - reach <= p.x && p.x <= std.f64.max(a.x, z.x) + reach && std.f64.min(a.y, z.y) - reach <= p.y && p.y <= std.f64.max(a.y, z.y) + reach {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The routing of `cur` on the board `moved`, which holds the new places of the
+/// parts `refs` and no copper. Only the nets of these parts, and nets with a
+/// track that now breaks a rule, are laid again. A plane board keeps its plane.
+/// A connection that finds no way stays open; price says it.
+pub fn reroute_part(cur: board.Board, moved: board.Board, refs: [str]) -> board.Board {
+    let planar = !cur.fills.is_empty()
+    let ripped = part_nets(cur, refs)
+    let old_pads = Vec.new<board.Pad>()
+    for p in cur.pads {
+        let name = pad_part(p.id)
+        for r in refs {
+            if r == name && p.net == GND { old_pads.push(p.clone()) }
+        }
+    }
+    let out = moved.clone()
+    out.fills = []
+    out.routes = []
+    out.vias = []
+    // Copper of the nets that stay. A plane keeps its GND, but not the stubs
+    // of the pads that moved.
+    let stubs = Vec.new<board.Route>()
+    for r in cur.routes {
+        if planar && r.net == GND {
+            let old = false
+            for p in old_pads {
+                if ends_on(r, p) { old = true }
+            }
+            if old { stubs.push(r.clone()) } else { out.routes.push(r.clone()) }
+        } else if !ripped.contains(r.net) {
+            out.routes.push(r.clone())
+        }
+    }
+    for v in cur.vias {
+        if planar && v.net == GND {
+            let at = geom.Pt { x: v.x, y: v.y }
+            let only_stub = false
+            for s in stubs {
+                if geom.dist(board.piece_start(s.pieces[0]), at) < 0.02 || geom.dist(board.piece_end(s.pieces[s.pieces.len() - 1]), at) < 0.02 { only_stub = true }
+            }
+            for r in out.routes {
+                if r.net == GND && !r.pieces.is_empty() && (geom.dist(board.piece_start(r.pieces[0]), at) < 0.02 || geom.dist(board.piece_end(r.pieces[r.pieces.len() - 1]), at) < 0.02) { only_stub = false }
+            }
+            if !only_stub { out.vias.push(v.clone()) }
+        } else if !ripped.contains(v.net) {
+            out.vias.push(v.clone())
+        }
+    }
+    // Tracks that a moved pad now sits on. Only tracks near such a pad can,
+    // and the check of one track takes long.
+    let new_pads = Vec.new<board.Pad>()
+    for p in out.pads {
+        let name = pad_part(p.id)
+        for r in refs {
+            if r == name { new_pads.push(p.clone()) }
+        }
+    }
+    let c = verify.checker(out)
+    let hit = Vec.new<str>()
+    for r in out.routes {
+        if !(planar && r.net == GND) && !hit.contains(r.net) && comes_near(r, new_pads) && !verify.fits(out, c, r) {
+            hit.push(r.net.clone())
+        }
+    }
+    if !hit.is_empty() {
+        let routes = Vec.new<board.Route>()
+        for r in out.routes {
+            if !hit.contains(r.net) { routes.push(r.clone()) }
+        }
+        let vias = Vec.new<board.Via>()
+        for v in out.vias {
+            if !hit.contains(v.net) { vias.push(v.clone()) }
+        }
+        out.routes = routes
+        out.vias = vias
+        for n in hit {
+            if !ripped.contains(n) { ripped.push(n.clone()) }
+        }
+    }
+    let work = if planar { plane.hide(plane.stitch_parts(out, refs)) } else { out.clone() }
+    for n in ripped {
+        if planar && n == GND { continue }
+        // A net that needed a via before will need one again: one search only.
+        let had_via = false
+        for v in cur.vias {
+            if v.net == n { had_via = true }
+        }
+        if !had_via { work = router.refill_net(work, n, false) }
+        if !router.net_complete(work, n) {
+            work = router.refill_net(work, n, true)
+        }
+    }
+    if !planar {
+        return router.remove_dangling(work)
+    }
+    plane.finish(plane.show(router.remove_dangling(work), out))
+}

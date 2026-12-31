@@ -1,0 +1,394 @@
+/// Where the blocks stand: columns, chosen so that the sheet fills the window
+/// and connected blocks are near each other.
+namespace schematic
+
+/// The shape of the window that shows the whole sheet.
+const PAGE_W: f64 = 1620.0
+const PAGE_H: f64 = 690.0
+
+struct Box_ {
+    w: f64
+    h: f64
+    /// Only small parts: the block may be mirrored.
+    mirrors: bool
+}
+
+/// How many wires of block k start away from the other end, as it is and
+/// when it is mirrored.
+fn facing(at: Vec<(f64, f64)>, size: Vec<Box_>, ties: Vec<Tie>, k: u64) -> (u64, u64) {
+    let plain = 0u64
+    let turned = 0u64
+    for t in ties {
+        if t.a != k && t.b != k {
+            continue
+        }
+        let dx = at[t.b].0 + t.bx - at[t.a].0 - t.ax
+        let toward = if t.a == k { dx * t.adir } else { 0.0 - dx * t.bdir }
+        if toward < 0.0 {
+            plain += 1
+        } else {
+            turned += 1
+        }
+    }
+    (plain, turned)
+}
+
+/// True when no part of the block has more than three pins, and no note.
+fn small_parts(d: Drawing) -> bool {
+    for s in d.spots {
+        if s.ref.starts_with("*") {
+            return false
+        }
+        let pins = 0u64
+        for e in d.ends {
+            if e.pin.starts_with("${s.ref}.") {
+                pins += 1
+            }
+        }
+        if pins > 3 {
+            return false
+        }
+    }
+    true
+}
+
+/// The framed block from right to left. The texts stay readable; the title,
+/// the first text, stays at the left.
+fn mirrored(d: Drawing) -> Drawing {
+    let r = bounds(d)
+    let w = r.0 + r.2
+    let out = Drawing {}
+    for a in d.spots {
+        spot(mut out, a.ref, w - a.x1, a.y0, w - a.x0, a.y1)
+    }
+    for l in d.lines {
+        line(mut out, w - l.x0, l.y0, w - l.x1, l.y1, l.ink)
+    }
+    for c in d.circles {
+        circle(mut out, w - c.x, c.y, c.r, c.filled, c.ink)
+    }
+    for i in 0..d.texts.len() {
+        let t = d.texts[i].clone()
+        let title = i == 0
+        let anchor: u8 = if title { t.anchor } else if t.anchor == 0 { 2 } else if t.anchor == 2 { 0 } else { 1 }
+        out.texts.push(Text { x: if title { t.x } else { w - t.x }, y: t.y, size: t.size, text: t.text.clone(), anchor: anchor, ink: t.ink.clone() })
+    }
+    for t in d.tags {
+        out.tags.push(Tag { net: t.net.clone(), x: w - t.x, y: t.y, dir: 0.0 - t.dir, text: t.text, tail: t.tail })
+    }
+    for e in d.ends {
+        end_of(mut out, e.pin, w - e.x, e.y)
+    }
+    out
+}
+
+/// One wire that the sheet will want: two labels in two blocks, each with its
+/// place in its block and the side to which it faces.
+struct Tie {
+    a: u64
+    b: u64
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+    adir: f64
+    bdir: f64
+}
+
+fn links(blocks: Vec<Drawing>, nets: Vec<Wiring>) -> Vec<Tie> {
+    let out = Vec.new<Tie>()
+    for n in nets {
+        if is_power(n) {
+            continue
+        }
+        let at = Vec.new<(u64, f64, f64, f64)>()
+        for b in 0..blocks.len() {
+            let r = bounds(blocks[b])
+            for t in blocks[b].tags {
+                if t.net == n.name {
+                    at.push((b, t.x - r.0, t.y - r.1, t.dir))
+                    break
+                }
+            }
+        }
+        for k in 1..at.len() {
+            out.push(Tie { a: at[0].0, b: at[k].0, ax: at[0].1, ay: at[0].2, bx: at[k].1, by: at[k].2, adir: at[0].3, bdir: at[k].3 })
+        }
+    }
+    out
+}
+
+/// The corner of each block for columns of blocks, and the size of the sheet.
+fn corners(cols: Vec<Vec<u64>>, size: Vec<Box_>, ties: Vec<Tie>, shelves: bool) -> (Vec<(f64, f64)>, f64, f64) {
+    let col = Vec.new<u64>()
+    let at = Vec.new<(f64, f64)>()
+    for _ in size {
+        col.push(0)
+        at.push((0.0, 0.0))
+    }
+    let wide = Vec.new<f64>()
+    let tall = Vec.new<f64>()
+    let high: f64 = 0.0
+    // In a column the blocks stand one below the other; narrow ones share a
+    // row below a wide one.
+    for c in 0..cols.len() {
+        let w: f64 = 0.0
+        for b in cols[c] {
+            col[b] = c
+            w = std.f64.max(w, size[b].w)
+        }
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        let shelf: f64 = 0.0
+        for b in cols[c] {
+            if x > 0.0 && (!shelves || x + size[b].w > w) {
+                x = 0.0
+                y += shelf + 24.0
+                shelf = 0.0
+            }
+            at[b] = (x, y)
+            x += size[b].w + 40.0
+            shelf = std.f64.max(shelf, size[b].h)
+        }
+        wide.push(w)
+        tall.push(y + shelf)
+        high = std.f64.max(high, y + shelf)
+    }
+    let x: f64 = 16.0
+    for c in 0..cols.len() {
+        let y = 16.0 + (high - tall[c]) / 2.0
+        for b in cols[c] {
+            at[b] = (x + at[b].0, y + at[b].1)
+        }
+        // Room for the wires that pass between this column and the next.
+        let pass = 0u64
+        for t in ties {
+            let lo = std.num.min(col[t.a], col[t.b])
+            let hi = std.num.max(col[t.a], col[t.b])
+            if lo <= c && hi > c {
+                pass += 1
+            }
+        }
+        x += wide[c] + std.f64.min(32.0 + 8.0 * pass.to_f64(), 160.0)
+    }
+    (at, x - 16.0, high + 32.0)
+}
+
+/// Larger is better: the scale in the window, less the way between connected
+/// blocks; supply blocks like the left edge.
+fn worth(cols: Vec<Vec<u64>>, size: Vec<Box_>, ties: Vec<Tie>, supplies: u64, shelves: bool) -> f64 {
+    let (at, w, h) = corners(cols, size, ties, shelves)
+    let scale = std.f64.min(PAGE_W / w, PAGE_H / h)
+    let way: f64 = 0.0
+    for t in ties {
+        let dx = at[t.b].0 + t.bx - at[t.a].0 - t.ax
+        let dy = at[t.b].1 + t.by - at[t.a].1 - t.ay
+        way += std.f64.abs(dx) + std.f64.abs(dy)
+    }
+    // A wire from a pin that faces away must go around its block. A block
+    // of small parts can be mirrored, so its better side counts.
+    for k in 0..size.len() {
+        let (plain, turned) = facing(at, size, ties, k)
+        way += 900.0 * (if size[k].mirrors { std.num.min(plain, turned) } else { plain }).to_f64()
+    }
+    let far: f64 = 0.0
+    for b in 0..supplies {
+        far += at[b].0 + at[b].1 / 2.0
+    }
+    scale * 1000.0 - 0.003 * way - 0.02 * far
+}
+
+/// The columns without block `b`, with it in column `c` before place `p`;
+/// with `fresh` it is a new column before column `c`.
+fn moved(cols: Vec<Vec<u64>>, b: u64, c: u64, p: u64, fresh: bool) -> Vec<Vec<u64>> {
+    let out = Vec.new<Vec<u64>>()
+    for i in 0..cols.len() + 1 {
+        if fresh && i == c {
+            out.push([b].to_vec())
+        }
+        if i == cols.len() {
+            break
+        }
+        let next = Vec.new<u64>()
+        let k = 0u64
+        for x in cols[i] {
+            if x != b {
+                if !fresh && i == c && k == p {
+                    next.push(b)
+                }
+                next.push(x)
+                k += 1
+            }
+        }
+        if !fresh && i == c && p >= k {
+            next.push(b)
+        }
+        if !next.is_empty() {
+            out.push(next)
+        }
+    }
+    out
+}
+
+/// The corners of the blocks: the best columns that moves of one or two
+/// blocks find, then the free room filled.
+fn arranged(size: Vec<Box_>, ties: Vec<Tie>, supplies: u64, shelves: bool) -> Vec<(f64, f64)> {
+    let cols = Vec.new<Vec<u64>>()
+    for b in 0..size.len() {
+        cols.push([b].to_vec())
+    }
+    let best = worth(cols, size, ties, supplies, shelves)
+    for _ in 0..60u64 {
+        let found: Option<Vec<Vec<u64>>> = .None
+        for b in 0..size.len() {
+            for c in 0..cols.len() + 1 {
+                let places = if c < cols.len() { cols[c].len() + 1 } else { 0u64 }
+                for p in 0..places + 1 {
+                    let next = moved(cols, b, c, p, p == places)
+                    let v = worth(next, size, ties, supplies, shelves)
+                    if v > best + 0.01 {
+                        best = v
+                        found = .Some(next)
+                    }
+                }
+            }
+        }
+        // Two blocks change places.
+        for i in 0..size.len() {
+            for j in i + 1..size.len() {
+                let next = Vec.new<Vec<u64>>()
+                for col in cols {
+                    let c = Vec.new<u64>()
+                    for x in col {
+                        c.push(if x == i { j } else if x == j { i } else { x })
+                    }
+                    next.push(c)
+                }
+                let v = worth(next, size, ties, supplies, shelves)
+                if v > best + 0.01 {
+                    best = v
+                    found = .Some(next)
+                }
+            }
+        }
+        match found {
+            .Some(next) => cols = next,
+            .None => break,
+        }
+    }
+    let (at, w, h) = corners(cols, size, ties, shelves)
+    into_holes(at, size, ties).0
+}
+
+/// The sheet with all blocks. The first `supplies` blocks are power inputs.
+fn place(blocks: Vec<Drawing>, nets: Vec<Wiring>, supplies: u64) -> Drawing {
+    let size = Vec.new<Box_>()
+    let offs = Vec.new<(f64, f64)>()
+    for b in 0..blocks.len() {
+        let r = bounds(blocks[b])
+        size.push(Box_ { w: r.2 - r.0, h: r.3 - r.1, mirrors: small_parts(blocks[b]) })
+        offs.push((r.0, r.1))
+    }
+    let ties = links(blocks, nets)
+    // With and without blocks that share a row: the better sheet wins.
+    let one = arranged(size, ties, supplies, true)
+    let two = arranged(size, ties, supplies, false)
+    let first = value(measure(one, size, ties))
+    let at = if value(measure(two, size, ties)) > first { two } else { one }
+    let (wide, high, _) = measure(at, size, ties)
+    let w = wide + 32.0
+    let h = high + 32.0
+    let d = Drawing { width: w, height: h }
+    for b in 0..blocks.len() {
+        let shown = blocks[b].clone()
+        let (plain, turned) = facing(at, size, ties, b)
+        if size[b].mirrors && turned < plain {
+            shown = mirrored(shown)
+        }
+        let r = bounds(shown)
+        put(mut d, shown, at[b].0 - r.0, at[b].1 - r.1)
+        d.frames.push((at[b].0, at[b].1, at[b].0 + size[b].w, at[b].1 + size[b].h))
+    }
+    d
+}
+
+/// The size of the sheet and the sum of the ways of the ties.
+fn measure(at: Vec<(f64, f64)>, size: Vec<Box_>, ties: Vec<Tie>) -> (f64, f64, f64) {
+    if size.is_empty() {
+        return (0.0, 0.0, 0.0)
+    }
+    let x0 = 1e30
+    let y0 = 1e30
+    let x1: f64 = 0.0
+    let y1: f64 = 0.0
+    for b in 0..size.len() {
+        x0 = std.f64.min(x0, at[b].0)
+        y0 = std.f64.min(y0, at[b].1)
+        x1 = std.f64.max(x1, at[b].0 + size[b].w)
+        y1 = std.f64.max(y1, at[b].1 + size[b].h)
+    }
+    let way: f64 = 0.0
+    for t in ties {
+        way += std.f64.abs(at[t.b].0 + t.bx - at[t.a].0 - t.ax) + std.f64.abs(at[t.b].1 + t.by - at[t.a].1 - t.ay)
+    }
+    (x1 - x0, y1 - y0, way)
+}
+
+fn value(m: (f64, f64, f64)) -> f64 {
+    std.f64.min(PAGE_W / (m.0 + 32.0), PAGE_H / (m.1 + 32.0)) * 4000.0 - 0.01 * m.2
+}
+
+/// Move blocks into free room beside or below others while the sheet shows
+/// larger in the window.
+fn into_holes(start: Vec<(f64, f64)>, size: Vec<Box_>, ties: Vec<Tie>) -> (Vec<(f64, f64)>, f64, f64) {
+    let at = start.clone()
+    if size.is_empty() {
+        return (at, 0.0, 32.0)
+    }
+    for _ in 0..20u64 {
+        let best = value(measure(at, size, ties))
+        let found: Option<(u64, f64, f64)> = .None
+        for b in 0..size.len() {
+            for o in 0..size.len() {
+                if o == b {
+                    continue
+                }
+                let places = [(at[o].0 + size[o].w + 40.0, at[o].1), (at[o].0, at[o].1 + size[o].h + 32.0), (at[o].0 + size[o].w + 40.0, at[o].1 + size[o].h - size[b].h)].to_vec()
+                for p in places {
+                    let free = p.1 >= 16.0
+                    for k in 0..size.len() {
+                        if k != b && p.0 < at[k].0 + size[k].w + 24.0 && at[k].0 < p.0 + size[b].w + 24.0 && p.1 < at[k].1 + size[k].h + 24.0 && at[k].1 < p.1 + size[b].h + 24.0 {
+                            free = false
+                        }
+                    }
+                    if !free {
+                        continue
+                    }
+                    let next = at.clone()
+                    next[b] = p
+                    let v = value(measure(next, size, ties))
+                    if v > best + 1.0 {
+                        best = v
+                        found = .Some((b, p.0, p.1))
+                    }
+                }
+            }
+        }
+        match found {
+            .Some(f) => at[f.0] = (f.1, f.2),
+            .None => break,
+        }
+    }
+    // Back to the margin of 16.
+    let x0 = 1e30
+    let y0 = 1e30
+    for p in at {
+        x0 = std.f64.min(x0, p.0)
+        y0 = std.f64.min(y0, p.1)
+    }
+    for b in 0..at.len() {
+        at[b] = (at[b].0 - x0 + 16.0, at[b].1 - y0 + 16.0)
+    }
+    let (w, h, _) = measure(at, size, ties)
+    (at, w + 32.0, h + 32.0)
+}

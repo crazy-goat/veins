@@ -1,0 +1,91 @@
+namespace desktop
+
+// The options of the Board view that change the board, in the left column:
+// edit, the tracks and the GND copper. The strip on the picture keeps only the
+// controls that change the view.
+
+/// What each GND choice makes, in the order of GND_NAMES.
+const GND_SAYS: [str; 4] = ["the normal way", "a little copper around", "more copper around", "if GND tracks do not fit"]
+
+/// Height of the two groups, for the list under them.
+pub const BOARD_PANEL_H: f64 = 540.0
+
+/// Why the options cannot be used now; "" when they can.
+pub fn panel_reason(s: Viewer, level: u64) -> str {
+    if s.run.running { "Wait: the program works now." } else { locked(s, level) }
+}
+
+pub fn draw_board_panel(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64) {
+    if !board_view(s) {
+        return
+    }
+    let head = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let why = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.warning, 1.0)))
+    let base = ui.Style.plain().with_pad_xy(10.0, 5.0).with_radius(7.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0))
+    let free = base.with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0))
+    let plain = v.style(free)
+    let on = v.style(free.with_font(ui.Font.sized(12.0, ui.FACE_BOLD)).with_bg(ui.Color.from_rgb(k.line, 1.0)))
+    let shut = v.style(base.with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.off_text, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)))
+    let wide = ui.Sizing.fixed(width.to_f32())
+    let parts_reason = panel_reason(s, mcp.PLACEMENT)
+    let tracks_reason = panel_reason(s, mcp.TRACKS)
+    let edit_free = parts_reason.is_empty()
+    let tracks_free = tracks_reason.is_empty()
+    v.col("board-panel", ui.Box { w: wide, gap: 4.0 }) { mut v =>
+        v.text("h1", "Board", head)
+        let edit_look = if !edit_free { shut } else if s.edit.on { on } else { plain }
+        v.button_box("edit", if s.edit.on { "✓ Edit: move the parts" } else { "Edit: move the parts" }, wide, ui.Sizing.Hug, edit_look, if edit_free { Msg.EditSwitch } else { Msg.Tick })
+        if s.edit.on {
+            v.text("how", "Press on a part, hold and drag.", head)
+            v.text("how2", "Grey parts with a lock have a set place.", head)
+            if !s.edit.sel.is_empty() && s.good is .Some(m) {
+                let held = set_place(m, s.edit.sel) is .Some(_)
+                block(mut v, "sel", place_words(m, s.edit.sel), 13.0, ui.FACE_SEMIBOLD, if held { k.warning } else { k.text }, width)
+                v.button_box("set-place", if held { "Unlock" } else { "Lock" }, wide, ui.Sizing.Hug, plain, Msg.SetPlace { fixed: !held })
+                v.button_box("flip", "Other side (F)", wide, ui.Sizing.Hug, plain, Msg.FlipPart)
+                if !held {
+                    let one = ui.Sizing.fixed(((width - 8.0) / 3.0).to_f32())
+                    v.row("at-head", ui.Box { w: wide, gap: 4.0 }) { mut v =>
+                        for t in [("hx", "X mm"), ("hy", "Y mm"), ("ha", "Angle")] {
+                            v.col("c${t.0}", ui.Box { w: one }) { mut v => v.text(t.0, t.1, head) }
+                        }
+                    }
+                    let input = v.style(ui.Style.plain().with_pad_xy(6.0, 4.0).with_radius(6.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+                    let spec = ui.FieldSpec { w: one, h: ui.Sizing.fixed(28.0), style: input }
+                    v.row("at", ui.Box { w: wide, gap: 4.0 }) { mut v =>
+                        v.text_field("fx", "X in mm", s.edit.fx, spec, { move change => Msg.Field { at: 0, change: change } })
+                        v.text_field("fy", "Y in mm", s.edit.fy, spec, { move change => Msg.Field { at: 1, change: change } })
+                        v.text_field("fr", "Angle in degrees", s.edit.fr, spec, { move change => Msg.Field { at: 2, change: change } })
+                    }
+                    v.button_box("there", "Move there", wide, ui.Sizing.Hug, plain, Msg.PlaceAt)
+                }
+            }
+        }
+        if s.edit.back != 0 {
+            v.button_box("edit-back", "Back to the previous state", wide, ui.Sizing.Hug, if edit_free { plain } else { shut }, if edit_free { Msg.EditBack } else { Msg.Tick })
+        }
+        let routed = s.good is .Some(m) && m.routed
+        v.button_box("clear", "Clear tracks", wide, ui.Sizing.Hug, if tracks_free && routed { plain } else { shut }, if tracks_free && routed { Msg.ClearTracks } else { Msg.Tick })
+        // One way back: the tracks before the GND choice, or the cleared ones.
+        let back: Msg = if s.gnd_back != 0 { Msg.GndBack } else if s.cleared != 0 && !routed { Msg.ClearBack } else { Msg.Tick }
+        let can = tracks_free && (s.gnd_back != 0 || s.cleared != 0 && !routed)
+        v.button_box("back", "Back to the previous tracks", wide, ui.Sizing.Hug, if can { plain } else { shut }, if can { back } else { Msg.Tick })
+        v.spacer("air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(4.0))
+        v.text("h2", "GND copper", head)
+        let at = gnd_at(s.fill)
+        for i in 0..GND_NAMES.len() {
+            let look = if !tracks_free { shut } else if i == at { on } else { plain }
+            let msg: Msg = if tracks_free { Msg.Gnd { at: i } } else { Msg.Tick }
+            v.button_box("g$i", "${GND_NAMES[i]}: ${GND_SAYS[i]}", wide, ui.Sizing.Hug, look, msg)
+        }
+        if s.gnd_says_auto {
+            v.text("auto1", "The file says \"auto\": the program", head)
+            v.text("auto2", "chooses. Marked: what is active.", head)
+        }
+        if !tracks_free {
+            v.text("why", tracks_reason.clone(), why)
+        } else if !edit_free {
+            v.text("why", parts_reason.clone(), why)
+        }
+    }
+}

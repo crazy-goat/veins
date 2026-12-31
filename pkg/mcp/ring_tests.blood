@@ -1,0 +1,22 @@
+namespace mcp
+
+test "a thin ring is told at once; part_remove of a wired part says what comes next" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let thin = new_file("t", 30.0, 20.0)
+        thin.parts.push(Part { ref: "Q1", kind: "TO92-Wide", x: 5.0, y: 5.0 })
+        assert thin_ring(thin.parts[0]).is_none()
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/ring-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let file = "\"file\":${std.json.encode(path)}"
+        let _ = robot_call(path, "board_new", "{${file},\"name\":\"a\",\"width\":40,\"height\":30}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R1\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"A\",\"pins\":[\"R1.1\",\"R1.2\"]}")
+        let gone = robot_call(path, "part_remove", "{${file},\"ref\":\"R1\"}")
+        assert gone.contains("nets_lost_pins") && block_of(gone).contains("next: call part_add")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

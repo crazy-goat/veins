@@ -1,0 +1,91 @@
+namespace mcp
+
+// Words for the things that are not on the board (the rows: buylist.blood).
+
+/// What belongs to a plug that its words name, or "". No note is needed then.
+fn auto_thing(x: Item) -> str {
+    if !is_plug(x) {
+        return ""
+    }
+    let said = "${x.p.value} ${x.p.label}"
+    let known = outside_part(x.p.value, false)
+    if !known.is_empty() {
+        return known
+    }
+    let words = std.text.replace(std.text.replace(std.text.replace(said.lower(), "-", " "), "_", " "), ",", " ").split(" ")
+    let pins = pins_of(x.p).len()
+    if words.contains("switch") && pins <= 3 {
+        return if pins == 3 { "toggle switch, 2 positions (SPDT), 3 terminals, with wires" } else { "toggle switch, 2 terminals, with wires" }
+    }
+    if words.contains("button") && pins <= 3 {
+        return "push button (normally open) on two wires"
+    }
+    if (words.contains("led") || words.contains("light")) && pins == 2 && !words.contains("strip") && !words.contains("sensor") {
+        for colour in ["green", "red", "yellow", "blue", "white", "orange"] {
+            if words.contains(colour) {
+                return "LED 5 mm, ${colour}, on two wires"
+            }
+        }
+        return "LED 5 mm on two wires"
+    }
+    if words.contains("sensor") {
+        return "the sensor: ${x.p.value}"
+    }
+    if words.contains("pump") {
+        return "water pump for the voltage of the board (read its current on it)"
+    }
+    ""
+}
+
+/// A buy note without the sentences that only count or repeat.
+fn plain_note(note: str) -> str {
+    let kept = Vec.new<str>()
+    for one in std.text.split(note, ". ") {
+        let s = one.trim().clone()
+        while s.ends_with(".") {
+            s = s[0..s.len() - 1].clone()
+        }
+        let low = s.lower()
+        let count: str = std.text.replace(std.text.replace(low, "buy ", ""), " in total", "")
+        let number: Option<u64> = try { .Some(std.num.parse_u64(count)?) } catch { _ => .None }
+        if s.is_empty() || low.starts_with("buy ") && number.is_some() || low.starts_with("not a screw terminal") || low.starts_with("plus ") && low.contains("jumper") {
+            continue
+        }
+        kept.push(s.clone())
+    }
+    std.text.join(kept, ". ")
+}
+
+/// True when the note only names the plug that is on the board already.
+fn names_itself(x: Item, note: str) -> bool {
+    let low = note.lower()
+    (x.kind == "HDR" && (low.starts_with("pin header") || low.starts_with("header"))) || (x.kind == "TERM" && low.starts_with("screw terminal"))
+}
+
+/// The kinds of things that the lines of the plugs cover.
+fn covered(thing: str, mut kinds: Vec<str>) {
+    let low = thing.lower()
+    for (word, kind) in [("switch", "switch"), ("button", "button"), ("led ", "led"), ("jumper", "jumper"), ("battery holder", "battery holder")] {
+        if low.contains(word) && !kinds.contains(kind) {
+            kinds.push(kind.clone())
+        }
+    }
+}
+
+/// True for a free entry ("5 toggle switches") that names a covered thing.
+fn is_repeat(entry: str, kinds: Vec<str>) -> bool {
+    let low = entry.lower()
+    let at: u64 = 0
+    while at < low.len() && (low.byte(at) >= 48 && low.byte(at) <= 57 || low.byte(at) == 32) {
+        at += 1
+    }
+    let head: str = low[at..low.len()].clone()
+    for kind in kinds {
+        let starts = head.starts_with(kind) || kind == "switch" && head.starts_with("toggle switch") || kind == "button" && head.starts_with("push button") || kind == "battery holder" && head.contains("battery holder")
+        // "LEDs 5 mm for the box" is more than the lights of the plugs.
+        if starts && !head.contains(" for ") {
+            return true
+        }
+    }
+    false
+}

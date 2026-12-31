@@ -1,0 +1,90 @@
+namespace desktop
+
+// The person approves the schematic once (mcp.approval, mcp.approve). The
+// agent waits for it: it has shown the schematic (<name>.board.schematic.svg is newer
+// than the board) and there is no current approval.
+
+/// What the window knows about the approval.
+pub struct Sign {
+    /// "" when there is no board, else none, current or outdated.
+    state: str = ""
+    /// When the approval was written.
+    at: str = ""
+    /// True while the agent waits for the person.
+    waiting: bool = false
+    /// What the person must know before the click.
+    facts: Vec<str> = []
+    /// The files and the agent of the last look.
+    seen: str = ""
+}
+
+priv fn stamp_text(path: str) -> str needs { std.sys.Fs } {
+    match stamp_of(path) {
+        .Some(st) => "${st.mtime_ns}:${st.len}",
+        .None => "-",
+    }
+}
+
+/// The approval now. `old` is returned when no file changed.
+pub fn look_sign(path: str, agent: str, old: Sign) -> Sign needs { std.sys.Fs, std.sys.Clock } {
+    let base = run_base(path)
+    let record = "${base}.approved.json"
+    let shown = "${base}.board.schematic.svg"
+    let seen = "${path} ${stamp_text(path)} ${stamp_text(record)} ${stamp_text(shown)} ${agent}"
+    if seen == old.seen {
+        return old.clone()
+    }
+    let f = try {
+        mcp.load(path)?
+    } catch {
+        mcp.FileError { .. } => return Sign { seen: seen },
+    }
+    if f.parts.is_empty() {
+        return Sign { seen: seen }
+    }
+    let state = mcp.approval(f, path).state.clone()
+    let at = match stamp_of(record) {
+        .Some(st) => local_clock(st.mtime_ns),
+        .None => "",
+    }
+    let fresh = match stamp_of(shown) {
+        .Some(svg) => if stamp_of(path) is .Some(board) { svg.mtime_ns >= board.mtime_ns } else { false },
+        .None => false,
+    }
+    let waiting = !agent.is_empty() && state != "current" && fresh
+    Sign { state: state, at: at, waiting: waiting, facts: sign_facts(f), seen: seen }
+}
+
+/// Electrical warnings (the unconfirmed pin orders are among them), accepted
+/// ones with the reason, estimated parts, parts without a data sheet and the
+/// notes of the parts: the data that schematic_show gives.
+pub fn sign_facts(f: mcp.BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in mcp.electrical(f) {
+        out.push("${x.severity} at ${x.at}: ${x.what}; ${x.why}")
+    }
+    for a in f.accepted {
+        out.push("accepted ${a.rule} at ${a.at}: ${a.reason}")
+    }
+    for line in mcp.estimated(f) {
+        out.push("estimated: ${line}")
+    }
+    let bare = mcp.no_datasheet(f)
+    if !bare.is_empty() {
+        out.push("no data sheet: ${std.text.join(bare, ", ")}")
+    }
+    for line in mcp.sheet_notes(f) {
+        out.push("note ${line}")
+    }
+    out
+}
+
+/// The click on "Approve schematic". Returns why it did nothing, or "".
+pub fn sign(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let f = try {
+        mcp.load(path)?
+    } catch {
+        mcp.FileError { .. } => return "the board file cannot be read",
+    }
+    if mcp.approve(f, path, "window", "") { "" } else { "not approved: the schematic is not complete or has errors, or the file cannot be written" }
+}

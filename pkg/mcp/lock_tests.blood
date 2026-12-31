@@ -1,0 +1,265 @@
+namespace mcp
+
+fn locked_copper(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    if read_routed("${run_base(path)}.routed.json") is .Some(r) {
+        for t in r.0.routes {
+            if t.kind == "lock" { out.push(std.json.encode(t)) }
+        }
+    }
+    out
+}
+
+test "a path written in the file is the same after every stage and its part cannot move" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/lock-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/l.board.json"
+        let body = "{\"name\":\"l\",\"width\":40,\"height\":30,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":5,\"y\":8},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":25,\"y\":8},{\"ref\":\"R3\",\"type\":\"R-7.62\",\"x\":5,\"y\":20},{\"ref\":\"R4\",\"type\":\"R-7.62\",\"x\":25,\"y\":20}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.2\",\"R2.1\"]},{\"name\":\"B\",\"pins\":[\"R3.2\",\"R4.1\"]},{\"name\":\"C\",\"pins\":[\"R1.1\",\"R3.1\"]}],\"locked\":[{\"net\":\"A\",\"width\":0.5,\"points\":[[12.62,8],[15,3],[22,3],[25,8]]}]}"
+        try {
+            std.sys.Fs.write(path, bytes_of(body))?
+        } catch {
+            _ => (),
+        }
+        let status = RunStatus { state: "running", pid: 0, stage_started: 0, stage: "", results: Vec.new<StageResult>(), reason: "", hash: "", stages: stage_list("finish") }
+        status.stages = stage_list("finish")
+        work(path, "finish", mut status)
+        assert status.state == "done"
+        let now = locked_copper(path)
+        assert now.len() == 1
+        assert now[0].contains("\"x1\":15")
+        let f = try {
+            load(path)?
+        } catch {
+            FileError { message } => { std.sys.Stdio.eprintln(message); assert false; return },
+        }
+        assert loose_locks(f).is_empty()
+        assert lock_refusal(f, "R1").contains("net A")
+        let unlocked = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"track_lock\",\"arguments\":{\"file\":${std.json.encode(path)},\"net\":\"A\",\"unlock\":true}}}")
+        assert unlocked.contains("may move again")
+        assert locked_copper(path).is_empty()
+        let again = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"track_lock\",\"arguments\":{\"file\":${std.json.encode(path)},\"pins\":[\"R3.2\",\"R4.1\"]}}}")
+        std.sys.Stdio.eprintln(again)
+        assert locked_copper(path).len() >= 1
+        let kept = locked_copper(path)
+        work(path, "finish", mut status)
+        assert locked_copper(path) == kept
+    }
+    }
+}
+
+fn lock_call(name: str, args: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":{${args}}}}")
+}
+
+fn run_kind(path: str, kind: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let status = RunStatus { state: "running", pid: 0, stage_started: 0, stage: "", results: Vec.new<StageResult>(), reason: "", hash: "", stages: stage_list(kind) }
+    work(path, kind, mut status)
+    status.state.clone()
+}
+
+/// The locked tracks and vias of the routed file, as text.
+fn locked_all(path: str) -> str needs { std.sys.Fs } {
+    let out = locked_copper(path)
+    if read_routed("${run_base(path)}.routed.json") is .Some(r) {
+        for v in r.0.vias {
+            if v.lock is .Some(_) { out.push(std.json.encode(v)) }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// A board with the path of net A: front, a via, back, a via, front.
+fn lock_board(dir: str, more: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    try std.sys.Fs.make_dir_all(dir)
+    let path = "${dir}/l.board.json"
+    let body = "{\"name\":\"l\",\"width\":40,\"height\":30,${more}\"nc\":[\"R2.2\",\"R4.2\"],\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":5,\"y\":8},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":25,\"y\":8},{\"ref\":\"R3\",\"type\":\"R-7.62\",\"x\":5,\"y\":20},{\"ref\":\"R4\",\"type\":\"R-7.62\",\"x\":25,\"y\":20}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.2\",\"R2.1\"]},{\"name\":\"GND\",\"pins\":[\"R3.2\",\"R4.1\"]},{\"name\":\"C\",\"pins\":[\"R1.1\",\"R3.1\"]}],\"locked\":[{\"net\":\"A\",\"width\":0.5,\"points\":[[12.62,8],[15,3]]},{\"net\":\"A\",\"via\":[15,3]},{\"net\":\"A\",\"side\":\"back\",\"width\":0.5,\"points\":[[15,3],[22,3]]},{\"net\":\"A\",\"via\":[22,3]},{\"net\":\"A\",\"width\":0.5,\"points\":[[22,3],[25,8]]}]}"
+    try {
+        std.sys.Fs.write(path, bytes_of(body))?
+    } catch {
+        _ => (),
+    }
+    path
+}
+
+fn test_dir(name: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    "${home}/tmp/veins-tests/${name}-${std.sys.Process.pid()}"
+}
+
+test "locked vias and tracks stay through partial routing and placement" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("lock-all"), "")
+        assert run_kind(path, "finish") == "done"
+        let first = locked_all(path)
+        assert first.split("\n").len() == 5
+        // Partial routing: another part moves.
+        assert !lock_call("part_move", "\"file\":${std.json.encode(path)},\"ref\":\"R4\",\"x\":26,\"y\":23").contains("\"isError\":true")
+        assert run_kind(path, "partial") == "done"
+        assert locked_all(path) == first
+        // A part at an end of a locked track is not moved.
+        assert lock_call("part_move", "\"file\":${std.json.encode(path)},\"ref\":\"R2\",\"x\":28,\"y\":12").contains("locked track of net A")
+        let placed = lock_call("board_place", "\"file\":${std.json.encode(path)},\"all\":true")
+        std.sys.Stdio.eprintln(placed)
+        assert !placed.contains("\"isError\":true")
+        let f = try {
+            load(path)?
+        } catch {
+            FileError { .. } => { assert false; return },
+        }
+        for p in f.parts {
+            if p.ref == "R2" { assert p.x == 25.0 && p.y == 8.0 }
+            if p.ref == "R1" { assert p.x == 5.0 && p.y == 8.0 }
+        }
+        assert run_kind(path, "finish") == "done"
+        assert locked_all(path) == first
+    }
+    }
+}
+
+// Two tests: one with all the routings runs past the limit of a test.
+test "locked copper stays in the file through clear tracks and undo" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("lock-clear"), "")
+        assert run_kind(path, "fast") == "done"
+        let first = locked_all(path)
+        assert first.split("\n").len() == 5
+        // Clear tracks keeps them in the file; the way back gives the rest.
+        let cleared = lock_call("tracks_clear", "\"file\":${std.json.encode(path)}")
+        assert cleared.contains("locked tracks stay")
+        let now = try {
+            load(path)?
+        } catch {
+            FileError { .. } => { assert false; return },
+        }
+        assert now.locked.len() == 3 && now.locked_vias.len() == 2
+        assert run_kind(path, "fast") == "done"
+        assert locked_all(path) == first
+        // Undo of an unlock.
+        assert lock_call("track_lock", "\"file\":${std.json.encode(path)},\"net\":\"A\",\"unlock\":true").contains("may move again")
+        let all = read_history(path)
+        assert all.len() > 1
+        assert history_back(path, all[all.len() - 2].id, "person").is_empty()
+        assert locked_all(path) == first
+    }
+    }
+}
+
+test "locked copper stays on a board with the GND plane and its fill" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("lock-gnd"), "\"ground_plane\":\"yes\",")
+        assert run_kind(path, "finish") == "done"
+        let first = locked_all(path)
+        assert first.split("\n").len() == 5
+        assert read_routed("${run_base(path)}.routed.json") is .Some(r) && !r.0.fills.is_empty() && board.drc(r.0).is_empty()
+        assert run_kind(path, "finish") == "done"
+        assert locked_all(path) == first
+    }
+    }
+}
+
+test "a pin to pin lock takes the way through a joint in the middle of a track" {
+    provide { std.sys.Host } {
+        let body = "{\"name\":\"t\",\"width\":40,\"height\":30,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":5,\"y\":10},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":25,\"y\":10},{\"ref\":\"R3\",\"type\":\"R-7.62\",\"x\":15,\"y\":20}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.2\",\"R2.1\",\"R3.1\"]}],\"locked\":[{\"net\":\"A\",\"points\":[[12.62,10],[25,10]]},{\"net\":\"A\",\"points\":[[15,20],[15,10]]}]}"
+        let f = try {
+            read_text_board(body, Vec.new<(str, str)>())?
+        } catch {
+            FileError { .. } => { assert false; return },
+        }
+        assert loose_locks(f).is_empty()
+        assert path_between(f, f.locked.view_of(), "R1.2", "R3.1").len() == 2
+        assert path_between(f, f.locked.view_of(), "R3.1", "R2.1").len() == 2
+    }
+}
+
+test "an open net that a locked track blocks is named with it" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = test_dir("lock-block")
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/b.board.json"
+        // Net MAINS crosses the whole board on both sides between the two pins of IO5.
+        let body = "{\"name\":\"b\",\"width\":40,\"height\":30,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":5,\"y\":8},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":5,\"y\":22}],\"nets\":[{\"name\":\"IO5\",\"pins\":[\"R1.1\",\"R2.1\"]},{\"name\":\"MAINS\",\"pins\":[\"R1.2\",\"R2.2\"]}],\"locked\":[{\"net\":\"MAINS\",\"points\":[[0.6,15],[39.4,15]]},{\"net\":\"MAINS\",\"side\":\"back\",\"points\":[[0.6,15],[39.4,15]]},{\"net\":\"MAINS\",\"via\":[30,15]},{\"net\":\"MAINS\",\"points\":[[12.62,8],[30,15]]},{\"net\":\"MAINS\",\"points\":[[12.62,22],[30,15]]}]}"
+        try {
+            std.sys.Fs.write(path, bytes_of(body))?
+        } catch {
+            _ => (),
+        }
+        assert run_kind(path, "full") == "done"
+        let said = lock_call("route_status", "\"file\":${std.json.encode(path)}")
+        std.sys.Stdio.eprintln(said)
+        assert said.contains("IO5 cannot be connected: the locked track of MAINS is in the way")
+    }
+    }
+}
+
+test "after finish a change lays the near tracks again and finish does the whole board" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("finish-again"), "")
+        assert run_kind(path, "fast") == "done"
+        assert run_kind(path, "rest") == "done"
+        assert rounding(path) == "round"
+        assert !lock_call("part_move", "\"file\":${std.json.encode(path)},\"ref\":\"R4\",\"x\":26,\"y\":23").contains("\"isError\":true")
+        assert run_kind(path, "partial") == "done"
+        assert needs_rest(path)
+        assert run_kind(path, "rest") == "done"
+        assert rounding(path) == "round"
+    }
+    }
+}
+
+test "drops are made on the true pads of a slot with a thin ring" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = test_dir("slot-drops")
+        try std.sys.Fs.make_dir_all("${dir}/parts")
+        let jack = "{\"name\":\"Barrel_Jack\",\"pads\":[{\"number\":\"1\",\"x\":0,\"y\":0,\"w\":4,\"h\":2,\"drill\":1,\"slot\":3,\"shape\":\"rect\"},{\"number\":\"2\",\"x\":0,\"y\":6,\"w\":3.3,\"h\":2,\"drill\":1,\"slot\":2.3,\"shape\":\"oval\"}],\"pins\":[{\"number\":\"1\",\"name\":\"1\"},{\"number\":\"2\",\"name\":\"2\"}],\"body\":[-5,-1,5,12]}"
+        let path = "${dir}/s.board.json"
+        let body = "{\"name\":\"s\",\"width\":40,\"height\":30,\"nc\":[\"J1.2\",\"R1.2\"],\"parts\":[{\"ref\":\"J1\",\"type\":\"Barrel_Jack\",\"from\":\"lib:Barrel_Jack\",\"x\":12,\"y\":14},{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":25,\"y\":22}],\"nets\":[{\"name\":\"+5V\",\"pins\":[\"J1.1\",\"R1.1\"],\"width\":0.55}]}"
+        try {
+            std.sys.Fs.write(path, bytes_of(body))?
+            std.sys.Fs.write("${dir}/parts/lib.Barrel_Jack.part.json", bytes_of(jack))?
+        } catch {
+            _ => (),
+        }
+        assert run_kind(path, "finish") == "done"
+        if read_routed("${run_base(path)}.routed.json") is .Some(saved) {
+            assert saved.0.pads.len() == 2
+            let again = saved.0.clone()
+            let _ = drops.add_drops(mut again)
+            assert std.json.encode(again.routes) == std.json.encode(saved.0.routes)
+        } else {
+            assert false
+        }
+    }
+    }
+}
+
+test "past the time limit the open nets are joined only until the end, and the better board wins" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("limit-steps"), "")
+        let f = try {
+            load(path)?
+        } catch {
+            FileError { .. } => { assert false; return },
+        }
+        let bare = to_board(f)
+        let open = optimize.quick_price(with_copper(f, bare)).open
+        assert open > 0
+        // No time: nothing changes. Time: the steps join the nets.
+        assert optimize.quick_price(with_copper(f, more_steps(path, f, bare, "h", 0))).open == open
+        let joined = more_steps(path, f, bare, "h", 0xFFFFFFFFFFFE)
+        assert optimize.quick_price(with_copper(f, joined)).open < open
+        // Of a torn board and a joined one the joined one is returned.
+        assert fewer_open(f, bare.clone(), joined.clone()).routes.len() == joined.routes.len()
+        assert fewer_open(f, joined.clone(), bare.clone()).routes.len() == joined.routes.len()
+    }
+    }
+}

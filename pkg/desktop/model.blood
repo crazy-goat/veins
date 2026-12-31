@@ -1,0 +1,266 @@
+namespace desktop
+
+/// A board file that cannot be shown. The message is for the owner.
+pub struct LoadError {
+    message: str
+}
+
+/// One board as the window shows it. It is built from one file text.
+pub struct Model {
+    file: str
+    size: u64
+    mtime_ns: i64
+    parts: u64
+    board: board.Board
+    errors: Vec<str>
+    prims: Vec<Prim>
+    pages: Vec<u64>
+    labels: Vec<Label>
+    /// What the routing file says: that the routing is old, or "".
+    routing: str
+    /// Parts without a position.
+    unplaced: u64
+    /// Pins in no net and not marked as not connected.
+    open: u64
+    /// True when board holds the copper of the present routing.
+    routed: bool
+    /// The stage of the design: parts, schematic, board, placement or tracks.
+    stage: str
+    /// Things to look at that are not errors.
+    warnings: Vec<str>
+    /// The schematic; empty for a routed board file.
+    sheet: Sheet
+    /// What the sheet was drawn from (see sheet_key).
+    drawn_from: str = ""
+    /// What the schematic and the places lack (mcp.schematic_missing), "" when
+    /// complete; "" also for a routed board file, which has no locks.
+    schematic_missing: str = ""
+    placement_missing: str = ""
+    /// mcp.part_notes.
+    part_notes: Vec<str> = []
+    nets: Vec<NetInfo> = []
+    info: Vec<PartInfo> = []
+    /// The parts with a set place (see set_places).
+    set_places: Vec<(str, u64)> = []
+    /// The parts on the back side.
+    backs: Vec<str> = []
+    /// The blocks of the schematic: name and refs.
+    groups: Vec<(str, Vec<str>)> = []
+    /// What the approval shows about each block.
+    blocks: Vec<BlockInfo> = []
+    /// The content of the manual, in English and in Polish.
+    outline: mcp.ManualOutline = mcp.ManualOutline {}
+    outline_pl: mcp.ManualOutline = mcp.ManualOutline {}
+    hints: Vec<str> = []
+    /// The solder mask colour of the board file.
+    color: str = ""
+}
+
+/// Model from the parts of a board. It builds the drawing once.
+priv fn finish(move file: str, size: u64, mtime_ns: i64, parts: u64, move b: board.Board, move errors: Vec<str>, move extra: Vec<Prim>, move labels: Vec<Label>, move routing: str) -> Model {
+    let prims = build(b)
+    for p in extra {
+        prims.push(move p)
+    }
+    let pages = page_starts(prims)
+    Model { file: file, size: size, mtime_ns: mtime_ns, parts: parts, board: b, errors: errors, prims: prims, pages: pages, labels: labels, routing: routing, unplaced: 0, open: 0, routed: false, stage: "tracks", warnings: Vec.new<str>(), sheet: Sheet {} }
+}
+
+/// True when the root object of a board file has the key pads (routed format).
+priv fn has_pads(root: std.json.Value) -> bool {
+    match root.get_view("pads") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Number of parts of a routed board: the distinct refs before the dot of each pad id.
+priv fn routed_parts(b: board.Board) -> u64 {
+    let refs = Vec.new<str>()
+    for p in b.pads {
+        let ref = std.text.split(p.id, ".")[0].clone()
+        let known = false
+        for r in refs {
+            if r == ref {
+                known = true
+            }
+        }
+        if !known {
+            refs.push(ref)
+        }
+    }
+    refs.len()
+}
+
+/// Model of a routed board (key pads): the board itself and its validation.
+priv fn routed_model(file: str, text: str, size: u64, mtime_ns: i64) -> Model fails { LoadError } {
+    let b = try {
+        board.parse(text)?
+    } catch {
+        _ => fail LoadError { message: "the routed board is not valid JSON or has a wrong shape" },
+    }
+    let errors = Vec.new<str>()
+    for e in board.validate(b) {
+        errors.push(e.clone())
+    }
+    let parts = routed_parts(b)
+    let wires = Vec.new<Prim>()
+    add_wires(mut wires, missing_wires(b, verify.pad_groups(b)))
+    finish(file.clone(), size, mtime_ns, parts, move b, move errors, move wires, Vec.new<Label>(), "")
+}
+
+/// All of the board file that the schematic shows: not the places.
+pub fn sheet_key(f: mcp.BoardFile, light: bool) -> str {
+    let g = f.clone()
+    g.overrides = []
+    for i in 0..g.parts.len() {
+        g.parts[i].x = 0.0
+        g.parts[i].y = 0.0
+        g.parts[i].rotation = 0.0
+        g.parts[i].side = "both"
+        g.parts[i].placed = true
+        g.parts[i].fixed = false
+    }
+    "${copper_key(mcp.format(g), "")}${if light { "l" } else { "d" }}"
+}
+
+/// Model of an MCP board file (key parts). The board is derived by mcp.to_board.
+priv fn mcp_model(file: str, text: str, size: u64, mtime_ns: i64, routing: Routing) -> Model fails { LoadError } {
+    let f = try {
+        // The same reading as that of the commands.
+        mcp.read_text_board(text, routing.components)?
+    } catch {
+        _ => fail LoadError { message: "the board file is not valid JSON" },
+    }
+    let errors = Vec.new<str>()
+    // A part without a place is the next step, not a fault.
+    for p in mcp.check(f) {
+        if p.reason.starts_with("not placed") {
+            continue
+        }
+        errors.push("${p.location}: ${p.reason}.\n${p.hint}")
+    }
+    let parts = f.parts.len()
+    // Draw the effective positions; a part without a position is not drawn.
+    let shown = mcp.resolved(f)
+    let placed = Vec.new<mcp.Part>()
+    for p in shown.parts {
+        if p.placed {
+            placed.push(p.clone())
+        }
+    }
+    let unplaced = shown.parts.len() - placed.len()
+    shown.parts = placed
+    let extra = mcp_extras(shown)
+    let labels = part_labels(shown)
+    let note = if unplaced == 0 { "" } else { "parts not placed: ${unplaced}" }
+    let b = mcp.to_board(f)
+    // The printed texts: thin lines in the silk colour, the back ones pale.
+    for side in [false, true] {
+        let silk: u32 = if side { 0x6b7280u32 } else if f.silk_color == "black" { 0x8a8a8au32 } else { 0xf4f4f4u32 }
+        for line in mcp.text_strokes(f, b, side) {
+            add_line(mut extra, line.0, line.1, 0.16, 1.0, silk)
+        }
+    }
+    let routed: Option<board.Board> = if routing.routed.is_empty() { .None } else { routed_board(routing.routed, mcp.input_hash(f)) }
+    let copper = false
+    let hints = Vec.new<str>()
+    for x in mcp.hints_of(f, routed) {
+        hints.push("${x.location}: ${x.text}")
+    }
+    if move routed is .Some(r) {
+        copper = true
+        b = r
+        // The fill is a last layer: it moves no track.
+        b.fills = []
+        if routing.filled is .Some(done) {
+            b.fills = done.fills.clone()
+        }
+        if routing.wires {
+            add_wires(mut extra, missing_wires(b, verify.pad_groups(b)))
+        }
+    } else {
+        add_wires(mut extra, mcp.airwires(f))
+        if !routing.routed.is_empty() {
+            note = "routing is out of date ${note}"
+        }
+    }
+    let m = finish(file.clone(), size, mtime_ns, parts, move b, move errors, move extra, move labels, move note)
+    m.unplaced = unplaced
+    m.nets = net_infos(f)
+    m.info = part_infos(f)
+    m.set_places = set_places(f)
+    for p in mcp.resolved(f).parts {
+        if p.side == "back" {
+            m.backs.push(p.r#ref.clone())
+        }
+    }
+    let groups = Vec.new<(str, Vec<str>)>()
+    for b in f.blocks {
+        groups.push((b.name.clone(), b.parts.clone()))
+    }
+    m.groups = groups
+    m.outline = mcp.manual_outline(f, "en")
+    m.outline_pl = mcp.manual_outline(f, "pl")
+    m.hints = hints
+    m.color = f.color.clone()
+    m.routed = copper
+    m.stage = mcp.stage_of(f).name.clone()
+    m.schematic_missing = mcp.schematic_missing(f)
+    m.placement_missing = mcp.placement_missing(f)
+    m.part_notes = mcp.part_notes(f)
+    for o in mcp.open_pins(f) {
+        m.open += o.1.len()
+    }
+    m.drawn_from = sheet_key(f, routing.light)
+    m.sheet = match routing.kept {
+        .Some(k) if k.0 == m.drawn_from => k.1.clone(),
+        _ => sheet_of(mcp.schematic_of(f), !routing.light),
+    }
+    m.blocks = block_infos(f, m.sheet)
+    let notes = mcp.schematic_notes(f)
+    for i in 0..notes.len() {
+        m.warnings.push("[${i + 1}] ${notes[i].1}")
+    }
+    for w in mcp.warnings(f) {
+        m.warnings.push("${w.location}: ${w.reason}.\n${w.hint}")
+    }
+    m
+}
+
+/// Model of the text of a board file. The key pads selects the routed format,
+/// every other file is read as an MCP board file.
+pub fn from_text(file: str, text: str, mtime_ns: i64) -> Model fails { LoadError } {
+    from_files(file, text, mtime_ns, Routing { routed: "", status: "" })?
+}
+
+/// Model of a board file together with the files of its routing run.
+pub fn from_files(file: str, text: str, mtime_ns: i64, routing: Routing) -> Model fails { LoadError } {
+    let size = text.len()
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail LoadError { message: "the file is not valid JSON yet" },
+    }
+    if has_pads(root) {
+        routed_model(file, text, size, mtime_ns)?
+    } else {
+        mcp_model(file, text, size, mtime_ns, routing)?
+    }
+}
+
+/// The colour of tracks that do not fit the board any more.
+const OLD_RGB: u32 = 0x5a6478
+
+priv fn add_old(mut out: Vec<Prim>, text: str) {
+    try {
+        let b = board.parse(text)?
+        for r in b.routes {
+            for p in r.pieces {
+                add_stroke(mut out, piece_pts(p), r.width, 1.0, OLD_RGB, false)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+}

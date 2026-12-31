@@ -1,0 +1,465 @@
+namespace desktop
+
+// The dialog "Libraries". The agent asks for a library; only a click of the
+// person fetches it. A second process of this program downloads, so the window
+// stays alive. It writes its state to <dir>/.window-fetch.
+
+/// The first argument of the process that fetches.
+pub const FETCH_ARG: str = "fetch-worker"
+
+/// One library in the dialog.
+pub struct LibRow {
+    name: str
+    description: str
+    kind: str
+    licence: str
+    licence_url: str
+    /// "" when it is not fetched, else the date and the size.
+    fetched: str
+    /// True when the agent asks for it.
+    asked: bool
+    reason: str
+    picked: bool
+    group: str = ""
+    recommended: bool = false
+    bundle: bool = false
+}
+
+/// One line of the list: a check box for many, a group title or a library.
+pub struct LibLine {
+    /// 0 Recommended, 1 All KiCad, 2 a group, 3 a library.
+    what: u8
+    label: str
+    /// The index of the library in the rows.
+    at: u64
+    /// Checked, or open for a group.
+    on: bool
+}
+
+pub struct Libs {
+    dir: str = ""
+    open: bool = false
+    rows: Vec<LibRow> = []
+    /// The names that the agent asks for.
+    asks: Vec<str> = []
+    /// The process that fetches, 0 when there is none.
+    pid: u64 = 0
+    /// Progress or the result of the last action.
+    said: str = ""
+    failed: bool = false
+    filter: str = ""
+    /// The open groups.
+    groups: Vec<str> = []
+    /// The first line that is drawn.
+    top: u64 = 0
+    /// Components in the collection.
+    count: u64 = 0
+    /// True when the part library is not on this computer (or only a half).
+    missing: bool = false
+}
+
+/// The height of one line of the list.
+pub const LIB_ROW_H: f64 = 30.0
+
+/// The components in the collection: the lines of its index.
+pub fn collection_count(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for line in (text_of_file("${parts.collection_dir(dir)}/index.tsv") ?? "").split("\n") {
+        if !line.is_empty() {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn all_picked(rows: Vec<LibRow>, bundles: bool) -> bool {
+    let any = false
+    for r in rows {
+        if (bundles && r.bundle) || (!bundles && r.recommended && !r.bundle) {
+            if !r.picked {
+                return false
+            }
+            any = true
+        }
+    }
+    any
+}
+
+priv fn library_line(r: LibRow, at: u64) -> LibLine {
+    LibLine { what: 3u8, label: r.name.clone(), at: at, on: r.picked }
+}
+
+/// The lines of the list. With a filter: the matching libraries only. Else the
+/// two check boxes, the asked libraries and the groups.
+pub fn lib_lines(l: Libs) -> Vec<LibLine> {
+    let out = Vec.new<LibLine>()
+    let words = std.text.ascii_lower_str(l.filter)
+    if !words.is_empty() {
+        for i in 0..l.rows.len() {
+            let text = std.text.ascii_lower_str("${l.rows[i].name} ${l.rows[i].description}")
+            if text.contains(words) {
+                out.push(library_line(l.rows[i], i))
+            }
+        }
+        return out
+    }
+    out.push(LibLine { what: 0u8, label: "Recommended", at: 0, on: all_picked(l.rows, false) })
+    out.push(LibLine { what: 1u8, label: "All KiCad (40 MB)", at: 0, on: all_picked(l.rows, true) })
+    let groups = Vec.new<str>()
+    for i in 0..l.rows.len() {
+        let r = l.rows[i].clone()
+        if r.asked {
+            out.push(library_line(r, i))
+        }
+        if !r.bundle && !groups.contains(r.group) {
+            groups.push(r.group.clone())
+        }
+    }
+    groups.sort()
+    for g in groups {
+        let open = l.groups.contains(g)
+        out.push(LibLine { what: 2u8, label: g.clone(), at: 0, on: open })
+        if open {
+            for i in 0..l.rows.len() {
+                if l.rows[i].group == g && !l.rows[i].asked && !l.rows[i].bundle {
+                    out.push(library_line(l.rows[i], i))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Check or clear all recommended libraries, or the two bundles.
+pub fn pick_many(mut l: Libs, bundles: bool) {
+    let on = !all_picked(l.rows, bundles)
+    let out = Vec.new<LibRow>()
+    for r in l.rows {
+        let n = r.clone()
+        if (bundles && n.bundle) || (!bundles && n.recommended && !n.bundle) {
+            n.picked = on
+        }
+        out.push(n)
+    }
+    l.rows = out
+}
+
+pub fn toggle_group(mut l: Libs, at: u64) {
+    let lines = lib_lines(l)
+    if at >= lines.len() || lines[at].what != 2u8 {
+        return
+    }
+    let name = lines[at].label.clone()
+    let keep = Vec.new<str>()
+    for g in l.groups {
+        if g != name {
+            keep.push(g.clone())
+        }
+    }
+    if keep.len() == l.groups.len() {
+        keep.push(name)
+    }
+    l.groups = keep
+}
+
+/// The wheel moves the list by lines.
+pub fn scroll_libs(mut l: Libs, dy: f64) {
+    let n = lib_lines(l).len()
+    let step: u64 = 3
+    if dy > 0.0 {
+        l.top = if l.top + step < n { l.top + step } else { l.top }
+    } else if dy < 0.0 {
+        l.top = if l.top > step { l.top - step } else { 0 }
+    }
+}
+
+/// "1.2 MB", "34 kB" or "12 bytes".
+pub fn size_text(n: u64) -> str {
+    if n >= 1000000 {
+        "${n / 1000000}.${(n / 100000) % 10} MB"
+    } else if n >= 1000 {
+        "${n / 1000} kB"
+    } else {
+        "${n} bytes"
+    }
+}
+
+/// The catalogue as rows, the asked ones first. `picked` names stay checked.
+pub fn lib_rows(dir: str, picked: Vec<str>) -> Vec<LibRow> needs { std.sys.Env, std.sys.Fs } {
+    let wishes = parts.requests(dir)
+    let first = Vec.new<LibRow>()
+    let rest = Vec.new<LibRow>()
+    for l in parts.list(dir, parts.catalog()) {
+        let asked = false
+        let reason = ""
+        for w in wishes {
+            if w.name == l.item.name {
+                asked = true
+                reason = w.reason.clone()
+            }
+        }
+        let fetched = match l.fetched {
+            .Some(r) => "fetched ${r.date}, ${size_text(r.bytes)}",
+            .None => "",
+        }
+        let row = LibRow { name: l.item.name.clone(), description: l.item.description.clone(), kind: l.item.kind.clone(), licence: l.item.licence.clone(), licence_url: l.item.licence_url.clone(), fetched: fetched, asked: asked, reason: reason, picked: picked.contains(l.item.name), group: l.item.group.clone(), recommended: l.item.recommended, bundle: l.item.bundle }
+        if asked { first.push(row) } else { rest.push(row) }
+    }
+    for r in rest {
+        first.push(r.clone())
+    }
+    first
+}
+
+priv fn picked_names(rows: Vec<LibRow>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for r in rows {
+        if r.picked {
+            out.push(r.name.clone())
+        }
+    }
+    out
+}
+
+/// See the requests of the agent. Called at each tick.
+pub fn look_libs(mut l: Libs) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let asks = Vec.new<str>()
+    for w in parts.requests(l.dir) {
+        asks.push(w.name.clone())
+    }
+    let changed = std.text.join(asks, ",") != std.text.join(l.asks, ",")
+    l.asks = asks
+    l.missing = !l.dir.is_empty() && parts.library_missing(l.dir)
+    if l.pid != 0 {
+        follow_fetch(mut l)
+    } else if l.open && changed {
+        l.rows = lib_rows(l.dir, picked_names(l.rows))
+    }
+}
+
+pub fn open_libs(mut l: Libs) needs { std.sys.Env, std.sys.Fs } {
+    l.open = true
+    l.top = 0
+    l.count = collection_count(l.dir)
+    l.rows = lib_rows(l.dir, l.asks.clone())
+    if l.pid == 0 {
+        l.said = ""
+        l.failed = false
+    }
+}
+
+pub fn pick_lib(mut l: Libs, name: str) {
+    let out = Vec.new<LibRow>()
+    for r in l.rows {
+        let n = r.clone()
+        if n.name == name {
+            n.picked = !n.picked
+        }
+        out.push(n)
+    }
+    l.rows = out
+}
+
+/// Cancel stops a running fetch; else it closes the dialog.
+pub fn cancel_libs(mut l: Libs) needs { std.sys.Fs } {
+    if l.pid == 0 {
+        l.open = false
+        return
+    }
+    let _ = try std.sys.Fs.write_atomic("${l.dir}/.window-cancel", std.bytes.of_str("stop").view_of())
+    l.said = "stopping the fetch"
+}
+
+/// Remove the checked libraries, and the requests for the checked ones.
+pub fn remove_libs(mut l: Libs) needs { std.sys.Env, std.sys.Fs } {
+    if l.pid != 0 {
+        return
+    }
+    let names = picked_names(l.rows)
+    l.failed = false
+    l.said = if names.is_empty() { "check a library first" } else { "removed: ${std.text.join(names, ", ")}" }
+    for item in parts.catalog() {
+        if !names.contains(item.name) {
+            continue
+        }
+        try {
+            parts.remove(l.dir, item)?
+            parts.remove_request(l.dir, item.name)?
+        } catch {
+            parts.LibraryError { message } => {
+                l.said = message
+                l.failed = true
+            }
+        }
+    }
+    l.rows = lib_rows(l.dir, Vec.new<str>())
+}
+
+/// Start the fetch of the checked libraries.
+pub fn start_fetch(mut l: Libs) needs { std.sys.Fs, std.sys.Process } {
+    if l.pid != 0 {
+        return
+    }
+    let names = picked_names(l.rows)
+    l.failed = false
+    if names.is_empty() {
+        l.said = "check a library first"
+        return
+    }
+    let _ = try std.sys.Fs.remove("${l.dir}/.window-fetch")
+    let _ = try std.sys.Fs.remove("${l.dir}/.window-cancel")
+    l.pid = spawn_fetch(l.dir, std.text.join(names, ","))
+    l.failed = l.pid == 0
+    l.said = if l.pid == 0 { "cannot start the fetch" } else { "fetching" }
+}
+
+priv fn spawn_fetch(dir: str, names: str) -> u64 needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut cmd, FETCH_ARG)
+        std.sys.arg(mut cmd, dir)
+        std.sys.arg(mut cmd, names)
+        let options = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        }
+        let child = std.sys.spawn_io(cmd, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid.to_u64(),
+            .Err(std.sys.IoDetachError { child: left, .. }) => {
+                std.sys.IoChild.abort(move left)
+                0
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+/// Take the state that the second process wrote.
+priv fn follow_fetch(mut l: Libs) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Ask for the process first: it writes the result before it ends.
+    let alive = try std.sys.Process.kill(l.pid, 0)
+    let text = text_of_file("${l.dir}/.window-fetch") ?? ""
+    let over = text.starts_with("done") || text.starts_with("error")
+    if !over && alive.is_ok() {
+        if !text.is_empty() {
+            l.said = text
+        }
+        return
+    }
+    l.pid = 0
+    l.count = collection_count(l.dir)
+    l.failed = !text.starts_with("done")
+    l.said = if over { text } else { "error: the fetch stopped" }
+    l.rows = lib_rows(l.dir, if l.failed { picked_names(l.rows) } else { Vec.new<str>() })
+}
+
+priv fn tell(dir: str, text: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write_atomic("${dir}/.window-fetch", std.bytes.of_str(text).view_of())
+}
+
+/// The work of the second process: fetch each name, one after the other.
+pub fn run_fetcher(dir: str, names: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let wanted = std.text.split(names, ",")
+    let done = Vec.new<str>()
+    for item in parts.catalog() {
+        if !wanted.contains(item.name) {
+            continue
+        }
+        let name = item.name.clone()
+        try {
+            let r = parts.fetch(dir, item, { n =>
+                tell(dir, "fetching ${name}: ${n} bytes")
+                !(try std.sys.Fs.exists("${dir}/.window-cancel")).unwrap_or(false)
+            })?
+            done.push("${r.name} (${size_text(r.bytes)})")
+        } catch {
+            parts.LibraryError { message } => {
+                tell(dir, "error: ${name}: ${message}")
+                return 1u8
+            }
+        }
+    }
+    // Make the components from what was fetched.
+    tell(dir, "converting")
+    try {
+        let found = parts.migrate(dir)?
+        tell(dir, "done: ${std.text.join(done, ", ")}; ${found.made} components")
+    } catch {
+        parts.LibraryError { message } => {
+            tell(dir, "error: converting: ${message}")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+/// The dialog. It takes the place of the text and the board. Only the lines
+/// that fit are drawn; the wheel moves them.
+pub fn draw_libs(mut v: ui.View<Msg>, l: Libs, h: f64, k: Colors, active: ui.StyleId, plain: ui.StyleId) {
+    let text = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let dim = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let bad = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(k.error, 1.0)))
+    let asks = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(k.warning, 1.0)))
+    let left = ui.Insets { left: 12.0 }
+    v.row("libbar", ui.Box { h: ui.Sizing.fixed(BAR_H.to_f32()), gap: 8.0, pad: left }) { mut v =>
+        v.text("title", "Libraries: ${l.count} parts in the collection", text)
+        v.button_styled("fetch", "Fetch selected", active, Msg.Fetch)
+        v.button_styled("remove", "Remove", plain, Msg.RemoveLibs)
+        v.button_styled("cancel", "Cancel", plain, Msg.CancelLibs)
+        v.col("find", ui.Box { w: ui.Sizing.fixed(220.0) }) { mut v =>
+            v.field("filter", "Filter", l.filter, ui.FieldSpec {}, { move t => Msg.Filter { text: t } })
+        }
+    }
+    v.col("said", ui.Box { pad: left }) { mut v => v.text("t", l.said.clone(), if l.failed { bad } else { asks }) }
+    let lines = lib_lines(l)
+    let fit: u64 = std.f64.max(h / LIB_ROW_H, 1.0).to_u64()
+    let end = std.num.min(l.top + fit, lines.len())
+    v.col("list", ui.Box { h: ui.Sizing.fixed(h.to_f32()), pad: left }) { mut v =>
+        for i in l.top..end {
+            let line = lines[i].clone()
+            v.row("n${i}", ui.Box { h: ui.Sizing.fixed(LIB_ROW_H.to_f32()), gap: 10.0 }) { mut v =>
+                let mark = if line.on { "☑" } else { "☐" }
+                if line.what == 0u8 {
+                    v.button_styled("pick", mark, plain, Msg.PickMany { bundles: false })
+                    v.text("t", line.label.clone(), text)
+                } else if line.what == 1u8 {
+                    v.button_styled("pick", mark, plain, Msg.PickMany { bundles: true })
+                    v.text("t", line.label.clone(), text)
+                } else if line.what == 2u8 {
+                    v.button_styled("group", "${if line.on { "▼" } else { "▶" }} ${line.label}", plain, Msg.Group { at: i })
+                } else {
+                    let r = l.rows[line.at].clone()
+                    v.button_styled("pick", mark, plain, Msg.Pick { at: line.at })
+                    v.col("name", ui.Box { w: ui.Sizing.fixed(230.0) }) { mut v => v.text("t", r.name.clone(), if r.asked { asks } else { text }) }
+                    let what = if !r.asked { r.description.clone() } else if r.reason.is_empty() { "the agent asks for it" } else { "the agent asks: ${r.reason}" }
+                    v.col("what", ui.Box { w: ui.Sizing.fixed(300.0) }) { mut v => v.text("t", what, if r.asked { asks } else { text }) }
+                    v.col("kind", ui.Box { w: ui.Sizing.fixed(75.0) }) { mut v => v.text("t", r.kind.clone(), dim) }
+                    v.button_styled("licence", std.text.split(r.licence, " ")[0].clone(), plain, Msg.Licence { at: line.at })
+                    v.text("state", if r.fetched.is_empty() { "not fetched" } else { r.fetched.clone() }, dim)
+                }
+            }
+        }
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Wheel { dy, .. } => ui.Reply.Send(Msg.LibScroll { dy: dy.to_f64() }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+/// Show the licence page in the browser. Only an https address.
+pub fn open_licence(l: Libs, at: u64) needs { std.sys.Process } {
+    if at >= l.rows.len() || !l.rows[at].licence_url.starts_with("https://") {
+        return
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, l.rows[at].licence_url)
+    let _ = try std.sys.Process.run_status(cmd)
+}

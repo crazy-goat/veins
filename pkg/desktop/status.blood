@@ -1,0 +1,205 @@
+namespace desktop
+
+// The state of the design in words: one sentence, one next step and the five
+// steps. It only reads the window state; column.blood draws it.
+
+/// Who has the next move.
+pub const WHO_NONE: u8 = 0
+pub const WHO_AGENT: u8 = 1
+pub const WHO_YOU: u8 = 2
+pub const WHO_PROGRAM: u8 = 3
+pub const WHO_DONE: u8 = 4
+pub const WHO_PROBLEM: u8 = 5
+
+/// The five steps of a design, and who does each.
+pub const FOUR: [str; 4] = ["Schematic", "Parts on the board", "Tracks", "Factory files"]
+pub const DOER: [str; 4] = ["agent", "program", "program", "you"]
+
+/// The text that "Copy this example" puts on the clipboard.
+pub const EXAMPLE: str = "Use Veins. Make a board that waters two plants. Use an ESP32-C3, two 12 V pumps and two soil sensors."
+
+/// What the column says. A button with an empty label does not show.
+pub struct Status {
+    kind: u8 = WHO_NONE
+    who: str = ""
+    head: str = ""
+    sub: str = ""
+    /// The one yellow button and its action.
+    next: str = ""
+    act: str = ""
+    /// A quiet button and its action.
+    other: str = ""
+    other_act: str = ""
+}
+
+/// For each step: true when done.
+pub fn steps_done(lit: Vec<u8>, made: bool) -> Vec<bool> {
+    let on = lit.len() > 5
+    let schematic = on && lit[1] != GREY && lit[1] != YELLOW
+    let placed = on && lit[2] != GREY && lit[3] != GREY
+    let tracks = placed && lit[4] != GREY && lit[5] != GREY
+    [schematic, placed, tracks, tracks && made].to_vec()
+}
+
+/// The four steps of the window: tracks that wait for the rounding are not done.
+pub fn done_of(s: Viewer) -> Vec<bool> {
+    let done = steps_done(s.lit, s.made)
+    if s.rounding == "straight" {
+        done[2] = false
+        done[3] = false
+    }
+    // One chain: nothing is done after a step that is not.
+    for i in 1..4u64 {
+        done[i] = done[i] && done[i - 1]
+    }
+    done
+}
+
+/// The first step that is not done; 4 when all are done.
+pub fn step_now(done: Vec<bool>) -> u64 {
+    for i in 0..done.len() {
+        if !done[i] {
+            return i
+        }
+    }
+    done.len()
+}
+
+priv fn plain_status(kind: u8, who: str, head: str, sub: str) -> Status {
+    Status { kind: kind, who: who.clone(), head: head.clone(), sub: sub.clone() }
+}
+
+priv fn yours(who: str, head: str, sub: str, next: str, act: str) -> Status {
+    Status { kind: WHO_YOU, who: who.clone(), head: head.clone(), sub: sub.clone(), next: next.clone(), act: act.clone() }
+}
+
+priv fn works(head: str, sub: str) -> Status {
+    let stop: str = if sub.ends_with(".") { "" } else { "." }
+    let rest: str = if sub.is_empty() { "You do not need to do anything." } else { "${sub}${stop} You do not need to do anything." }
+    Status { kind: WHO_PROGRAM, who: "The program works", head: head.clone(), sub: rest, other: "Stop", other_act: "stop" }
+}
+
+priv fn gnd_words(fill: str) -> str {
+    if fill == "off" { "GND as tracks only." } else if fill == "patches" || fill == "small" { "With GND copper: ${if fill == "small" { "small" } else { "medium" }}." } else { "With GND copper: full." }
+}
+
+/// The parts with a pin in a net: mounting holes do not count.
+priv fn wired_parts(m: Model) -> u64 {
+    let count: u64 = 0
+    for p in m.info {
+        let start = "${p.r#ref}."
+        let used = false
+        for n in m.nets {
+            for pin in n.pins {
+                used = used || pin.starts_with(start)
+            }
+        }
+        if used {
+            count += 1
+        }
+    }
+    count
+}
+
+/// The state of the window now.
+pub fn status_of(s: Viewer) -> Status {
+    let st = state_of(s)
+    // A ready board with a remark says so, in the words of `veins check`.
+    if (st.kind == WHO_DONE || st.act == "round") && s.good is .Some(m) && !m.part_notes.is_empty() {
+        let n = m.part_notes.len()
+        if st.kind == WHO_DONE {
+            st.who = if n == 1 { "Ready, with 1 note" } else { "Ready, with ${n} notes" }
+        }
+    }
+    st
+}
+
+priv fn state_of(s: Viewer) -> Status {
+    if s.good is .None && !s.broken {
+        return yours("Your turn", "Tell your agent what you want to build.", "The agent designs the board. This window shows the board when the agent starts.", "Copy this example", "copy")
+    }
+    if s.placing != 0 {
+        return works("It puts the parts on the board.", "")
+    }
+    if optimizing(s) || s.opt.start != 0 {
+        // Its stop is "Stop and keep the best", in the item below.
+        return plain_status(WHO_PROGRAM, "The program works", "It optimizes the board.", "Your board stays complete; the program tries other places.")
+    }
+    if s.run.running || s.live.on {
+        return works("It draws the tracks.", if s.live.on { "${STEPS[s.live.step]}." } else { s.run.now.clone() })
+    }
+    if s.work.gerber != 0 {
+        return works("It writes the factory files.", "")
+    }
+    if s.work.manual != 0 {
+        return works("It makes the manual.", "")
+    }
+    if s.work.check != 0 {
+        return works(if s.fill == "off" { "It checks the copper." } else { "It calculates the GND copper." }, "")
+    }
+    if !s.broken && s.agent.is_empty() && s.good is .Some(m) && !m.schematic_missing.is_empty() {
+        if m.schematic_missing == "there are no parts yet" {
+            return Status { kind: WHO_YOU, who: "Your turn", head: "The board has no parts yet.", sub: "Your agent adds them.", next: "Copy a request for the agent", act: "ask" }
+        }
+        let first = m.schematic_missing[0..1].upper()
+        return Status { kind: WHO_PROBLEM, who: "Your turn", head: "The schematic is not complete.", sub: "${first}${m.schematic_missing[1..]}.", next: "Ask the agent to repair it", act: "ask" }
+    }
+    if !s.busy.is_empty() {
+        return plain_status(WHO_AGENT, "The agent works", "It ${s.busy}.", "You do not need to do anything.")
+    }
+    // For the choice of the words the tracks count as they are.
+    let done = steps_done(s.lit, s.made)
+    let at = step_now(done)
+    let errors = if s.broken { 1u64 } else if s.good is .Some(m) { m.errors.len() } else { 0u64 }
+    if errors > 0 && (s.agent.is_empty() || at > 0) {
+        let first: str = if s.broken { s.message.clone() } else if s.good is .Some(m) { m.errors[0].clone() } else { "" }
+        let head: str = if errors == 1 { "There is 1 problem." } else { "There are ${errors} problems." }
+        return Status { kind: WHO_PROBLEM, who: "Your turn", head: head, sub: first, next: "Ask the agent to repair it", act: "ask", other: "Show all problems", other_act: "errors" }
+    }
+    if at == 0 || s.open > 0 && !s.agent.is_empty() {
+        return if s.agent.is_empty() {
+            plain_status(WHO_NONE, "No schematic yet", "Ask your agent to finish the schematic.", "")
+        } else {
+            plain_status(WHO_AGENT, "The agent works", "It draws the schematic.", "You do not need to do anything.")
+        }
+    }
+    let waiting: u64 = if s.good is .Some(m) { m.unplaced } else { 0u64 }
+    if waiting > 0 {
+        let parts: str = if waiting == 1 { "1 part" } else { "${waiting} parts" }
+        return if s.agent.is_empty() {
+            Status { kind: WHO_YOU, who: "Your turn", head: "${parts} ${if waiting == 1 { "waits" } else { "wait" }} for a place.", sub: "The program can put them on the board.", next: "Put the parts on the board", act: "place", other: "Copy a request for the agent", other_act: "ask" }
+        } else {
+            plain_status(WHO_AGENT, "The agent works", "Next: the agent places ${parts}.", "You do not need to do anything.")
+        }
+    }
+    if !s.agent.is_empty() {
+        return plain_status(WHO_AGENT, "The agent works", "It changes the board.", "You do not need to do anything.")
+    }
+    let outdated = s.good is .Some(m) && m.routing.contains("out of date")
+    if at == 1 {
+        return yours("Your turn", "The parts are ready for the board.", "The program puts them in place.", "Put the parts on the board", "place")
+    }
+    if at == 2 {
+        if outdated {
+            return yours("Your turn", "The tracks are old.", "The board changed after the program drew them.", "Draw the tracks again", "route")
+        }
+        if s.good is .Some(m) && m.routed && s.gnd_open > 0 {
+            return Status { kind: WHO_PROBLEM, who: "Your turn", head: "${s.gnd_open} GND connections are open.", sub: "A GND copper area on the back can connect them: GND copper, Whole back.", next: "Draw the tracks again", act: "route", other: "Ask the agent to repair it", other_act: "ask" }
+        }
+        if s.good is .Some(m) && m.routed {
+            return Status { kind: WHO_PROBLEM, who: "Your turn", head: "Some parts are not connected.", sub: "The copper does not pass each check.", next: "Draw the tracks again", act: "route", other: "Ask the agent to repair it", other_act: "ask" }
+        }
+        return yours("Your turn", "The parts are on the board.", "The program can draw the tracks now.", "Draw the tracks", "route")
+    }
+    let size: str = match s.good {
+        .Some(m) => "${wired_parts(m)} parts, ${std.f64.round(m.board.width).to_i64()} x ${std.f64.round(m.board.height).to_i64()} mm. ",
+        .None => "",
+    }
+    if at >= 3 && s.rounding == "straight" {
+        return Status { kind: WHO_YOU, who: "Your turn", head: "All pins are connected. The finish steps are still possible.", sub: "${size}The board can be made as it is.", next: "Finish the tracks", act: "round", other: "Make the factory files", other_act: "gerber" }
+    }
+    if at == 3 {
+        return Status { kind: WHO_DONE, who: "No problems", head: "Your board is ready.", sub: "A factory makes it from one zip file.", next: "Make the factory files", act: "gerber" }
+    }
+    Status { kind: WHO_DONE, who: "No problems", head: "The factory files are ready.", sub: gnd_words(s.fill), next: "Show the files in Finder", act: "finder", other: "Open the manual", other_act: "manual" }
+}

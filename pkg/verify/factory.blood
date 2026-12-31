@@ -1,0 +1,534 @@
+namespace verify
+
+// DFM check: can the factory make the board? The limits come from a file
+// (rules/*.json). This is separate from the clearances that the board asks for.
+
+@derive(Copy, std.Json) pub struct Limit {
+    /// Under this value: error.
+    min: f64
+    /// Under this value: warning. 0 = no recommended value.
+    recommended: f64 = 0.0
+}
+
+@derive(std.Json) pub struct FactoryRules {
+    factory: str
+    source: str
+    date: str
+    notes: Vec<str> = []
+    track_width: Limit
+    copper_spacing: Limit
+    smd_pad_spacing: Limit
+    via_drill: Limit
+    pad_drill: Limit
+    npth_drill: Limit
+    max_drill: f64
+    via_ring: Limit
+    pad_ring: Limit
+    via_to_via_hole: Limit
+    via_to_pad_hole: Limit
+    pad_to_pad_hole: Limit
+    copper_to_edge: Limit
+    npth_to_copper: Limit
+    /// Edge of a plated pad hole to a track of another net. 0: not checked.
+    pth_to_track: Limit = Limit { min: 0.0 }
+    /// Edge of a via hole to a track of another net. 0: not checked.
+    via_hole_to_track: Limit = Limit { min: 0.0 }
+    board_min_side: f64
+    board_max_long: f64
+    board_max_short: f64
+    board_max_recommended_long: f64
+    board_max_recommended_short: f64
+    /// The narrowest slot that the factory mills. None: not given.
+    min_slot_width: Option<Limit> = .None
+}
+
+@derive(std.Json) pub struct Finding {
+    /// "error" or "warning".
+    level: str
+    rule: str
+    /// Measured value and the limit that it breaks (mm).
+    value: f64
+    limit: f64
+    /// Place on the board (mm).
+    x: f64
+    y: f64
+    item: str
+}
+
+@derive(std.Json) pub struct FactoryReport {
+    ok: bool
+    factory: str
+    source: str
+    date: str
+    errors: u64
+    warnings: u64
+    findings: Vec<Finding>
+}
+
+/// Read a rules file text.
+pub fn parse_rules(text: str) -> FactoryRules fails { std.json.Bad } {
+    std.json.decode<FactoryRules>(text)?
+}
+
+/// Copper or a hole: the segments, grown by r. A rect also has an inside.
+struct Shape {
+    segs: Vec<Seg>
+    r: f64
+    rect: bool
+    cx: f64
+    cy: f64
+    w: f64
+    h: f64
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    top: bool
+    bottom: bool
+    net: str
+    name: str
+    slack: f64
+}
+
+fn make_shape(segs: Vec<Seg>, r: f64, net: str, name: str) -> Shape {
+    let x0 = 1.0e30
+    let y0 = 1.0e30
+    let x1 = -1.0e30
+    let y1 = -1.0e30
+    for s in segs {
+        x0 = std.f64.min(x0, std.f64.min(s.a.x, s.b.x))
+        y0 = std.f64.min(y0, std.f64.min(s.a.y, s.b.y))
+        x1 = std.f64.max(x1, std.f64.max(s.a.x, s.b.x))
+        y1 = std.f64.max(y1, std.f64.max(s.a.y, s.b.y))
+    }
+    Shape {
+        segs: segs.clone(), r: r, rect: false, cx: 0.0, cy: 0.0, w: 0.0, h: 0.0,
+        x0: x0 - r, y0: y0 - r, x1: x1 + r, y1: y1 + r,
+        top: true, bottom: true, net: net.clone(), name: name.clone(), slack: 0.0,
+    }
+}
+
+fn disc(x: f64, y: f64, r: f64, net: str, name: str) -> Shape {
+    let segs = Vec.new<Seg>()
+    let c = geom.Pt { x: x, y: y }
+    segs.push(Seg { a: c, b: c })
+    make_shape(segs, r, net, name)
+}
+
+fn pad_shape_of(p: board.Pad) -> Shape {
+    let name = "pad ${p.id} (net '${p.net}')"
+    let out = disc(p.x, p.y, pad_radius(p), p.net, name)
+    if p.shape == "oval" {
+        let segs = Vec.new<Seg>()
+        segs.push(oval_core(p))
+        out = make_shape(segs, pad_radius(p), p.net, name)
+    } else if p.shape == "rect" {
+        let c0 = geom.Pt { x: p.x - p.w / 2.0, y: p.y - p.h / 2.0 }
+        let c1 = geom.Pt { x: p.x + p.w / 2.0, y: p.y - p.h / 2.0 }
+        let c2 = geom.Pt { x: p.x + p.w / 2.0, y: p.y + p.h / 2.0 }
+        let c3 = geom.Pt { x: p.x - p.w / 2.0, y: p.y + p.h / 2.0 }
+        let segs = Vec.new<Seg>()
+        segs.push(Seg { a: c0, b: c1 })
+        segs.push(Seg { a: c1, b: c2 })
+        segs.push(Seg { a: c2, b: c3 })
+        segs.push(Seg { a: c3, b: c0 })
+        out = make_shape(segs, 0.0, p.net, name)
+        out.rect = true
+        out.cx = p.x
+        out.cy = p.y
+        out.w = p.w
+        out.h = p.h
+    }
+    out.top = p.side != "bottom"
+    out.bottom = p.side != "top"
+    out
+}
+
+/// The point of segment a-b that is nearest to p.
+fn near_on_seg(p: geom.Pt, a: geom.Pt, b: geom.Pt) -> geom.Pt {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 <= 0.0 { return a }
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2
+    let u = std.f64.max(0.0, std.f64.min(1.0, t))
+    geom.Pt { x: a.x + u * dx, y: a.y + u * dy }
+}
+
+/// Edge to edge gap of two shapes, and the middle of the gap.
+/// A gap under 0 means that the shapes overlap.
+fn shape_gap(a: Shape, b: Shape) -> (f64, geom.Pt) {
+    let best = 1.0e30
+    let at = geom.Pt { x: 0.0, y: 0.0 }
+    for s in a.segs {
+        for t in b.segs {
+            // Inside a rect, or crossing segments: distance 0.
+            if b.rect && point_in_rect(s.a, b.cx, b.cy, b.w, b.h) { return (-a.r - b.r, s.a) }
+            if a.rect && point_in_rect(t.a, a.cx, a.cy, a.w, a.h) { return (-a.r - b.r, t.a) }
+            if geom.seg_intersect(s.a, s.b, t.a, t.b) { return (-a.r - b.r, t.a) }
+            let ps = [s.a, s.b, near_on_seg(t.a, s.a, s.b), near_on_seg(t.b, s.a, s.b)]
+            let qs = [near_on_seg(s.a, t.a, t.b), near_on_seg(s.b, t.a, t.b), t.a, t.b]
+            for k in 0..4 {
+                let d = geom.dist(ps[k], qs[k])
+                if d < best {
+                    best = d
+                    // Middle of the free space between the two outlines.
+                    let f = if d <= 0.0 { 0.0 } else { (a.r + (d - a.r - b.r) / 2.0) / d }
+                    at = geom.Pt { x: ps[k].x + (qs[k].x - ps[k].x) * f,
+                                   y: ps[k].y + (qs[k].y - ps[k].y) * f }
+                }
+            }
+        }
+    }
+    (best - a.r - b.r, at)
+}
+
+/// False when the bounding boxes are at least `need` apart.
+fn may_touch(a: Shape, b: Shape, need: f64) -> bool {
+    a.x0 - b.x1 < need && b.x0 - a.x1 < need && a.y0 - b.y1 < need && b.y0 - a.y1 < need
+}
+
+/// The smallest width of a polygon over 180 directions: of its hull, so see
+/// also `narrowest_across`.
+priv fn narrowest(poly: [geom.Pt]) -> f64 {
+    let best = 1e30
+    for k in 0..180u64 {
+        let a = std.f64.PI * k.to_f64() / 180.0
+        let lo = 1e30
+        let hi = -1e30
+        for p in poly {
+            let v = p.x * std.f64.cos(a) + p.y * std.f64.sin(a)
+            lo = std.f64.min(lo, v)
+            hi = std.f64.max(hi, v)
+        }
+        best = std.f64.min(best, hi - lo)
+    }
+    best
+}
+
+/// The loops of an edge that is not the rectangle: none for a rectangle.
+priv fn edge_loops(b: board.Board) -> Vec<Vec<geom.Pt>> {
+    if b.edges.len() > 0 { return b.edges.clone() }
+    let out = Vec.new<Vec<geom.Pt>>()
+    let radii = board.corner_radii(b.shape, b.width, b.height, b.corner_radius)
+    if radii.0 > 0.0 { out.push(board.outline_points(b.width, b.height, radii)) }
+    out
+}
+
+/// The distance of the whole segment a-b from the loops (negative off the
+/// board) and the point of the segment that is nearest.
+priv fn loop_gap(loops: [Vec<geom.Pt>], a: geom.Pt, b: geom.Pt) -> (f64, geom.Pt) {
+    let best = 1.0e30
+    let at = a
+    for ring in loops {
+        let n = ring.len()
+        for i in 0..n {
+            let p = ring[i]
+            let q = ring[(i + 1) % n]
+            let d = geom.seg_seg_dist(a, b, p, q)
+            if d < best {
+                best = d
+                at = a
+                for c in [b, near_on_seg(p, a, b), near_on_seg(q, a, b)] {
+                    if geom.pt_seg_dist(c, p, q) < geom.pt_seg_dist(at, p, q) { at = c }
+                }
+            }
+        }
+    }
+    if loops.len() > 0 && !board.on_board(loops, a) { best = -best }
+    (best, at)
+}
+
+/// The narrowest place of a cutout that is not convex: from points along each
+/// wall straight across to the wall that faces it (within 20 degrees).
+priv fn narrowest_across(poly: [geom.Pt]) -> f64 {
+    let best = 1e30
+    let n = poly.len()
+    // The inner side of a wall depends on the turn of the loop.
+    let turn = 0.0
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        turn += a.x * b.y - b.x * a.y
+    }
+    let side = if turn > 0.0 { 1.0 } else { -1.0 }
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        let len = geom.dist(a, b)
+        if len < 1e-9 { continue }
+        let nx = -(b.y - a.y) / len * side
+        let ny = (b.x - a.x) / len * side
+        let parts = std.f64.ceil(len / 0.2).to_u64()
+        for k in 0..parts {
+            let t = (k.to_f64() + 0.5) / parts.to_f64()
+            let ox = a.x + (b.x - a.x) * t
+            let oy = a.y + (b.y - a.y) * t
+            let near = 1e30
+            let faces = false
+            for j in 0..n {
+                if j == i { continue }
+                let p = poly[j]
+                let q = poly[(j + 1) % n]
+                let ex = q.x - p.x
+                let ey = q.y - p.y
+                let cross = nx * ey - ny * ex
+                if std.f64.abs(cross) < 1e-12 { continue }
+                let u = ((p.x - ox) * ey - (p.y - oy) * ex) / cross
+                let v = ((p.x - ox) * ny - (p.y - oy) * nx) / cross
+                if u <= 1e-9 || u >= near || v < -1e-9 || v > 1.0 + 1e-9 { continue }
+                near = u
+                let l = std.f64.sqrt(ex * ex + ey * ey)
+                faces = (-ey * nx + ex * ny) * side / l < -0.94
+            }
+            if faces { best = std.f64.min(best, near) }
+        }
+    }
+    best
+}
+
+/// Add a finding when the value is under the minimum or the recommended value.
+fn judge(mut out: Vec<Finding>, rule: str, value: f64, slack: f64, lim: Limit,
+         at: geom.Pt, item: str) {
+    let level = "error"
+    let limit = lim.min
+    if value + slack >= lim.min - CLEARANCE_EPS {
+        if value + slack >= lim.recommended - CLEARANCE_EPS { return }
+        level = "warning"
+        limit = lim.recommended
+    }
+    out.push(Finding { level: level.clone(), rule: rule.clone(), value: round4(value),
+                       limit: limit, x: round4(at.x), y: round4(at.y), item: item.clone() })
+}
+
+fn check_spacing(mut out: Vec<Finding>, a: Shape, b: Shape, lim: Limit) {
+    // Pads without a net ("") are all different from each other.
+    if a.net == b.net && !a.net.is_empty() { return }
+    if !((a.top && b.top) || (a.bottom && b.bottom)) { return }
+    let need = std.f64.max(lim.min, lim.recommended)
+    if !may_touch(a, b, need) { return }
+    let g = shape_gap(a, b)
+    judge(mut out, "copper_spacing", g.0, a.slack + b.slack, lim, g.1, "${a.name} - ${b.name}")
+}
+
+fn check_ring(mut out: Vec<Finding>, size: f64, drill: f64, lim: Limit,
+              x: f64, y: f64, item: str) {
+    judge(mut out, "annular_ring", (size - drill) / 2.0, 0.0, lim, geom.Pt { x: x, y: y }, item)
+}
+
+/// A drilled hole. kind: 0 = via, 1 = pad with a hole, 2 = hole without copper.
+struct Drill {
+    kind: u64
+    x: f64
+    y: f64
+    d: f64
+    name: str
+    net: str = ""
+}
+
+/// Check the board against the factory limits.
+pub fn factory_check(b: board.Board, f: FactoryRules) -> FactoryReport {
+    let out = Vec.new<Finding>()
+
+    // Copper: tracks, then vias, then pads.
+    let copper = Vec.new<Shape>()
+    let sampled = sample_routes(b)
+    for r in sampled.0 {
+        if r.segs.is_empty() { continue }
+        let name = "track ${r.index} (net '${r.net}', ${r.layer})"
+        judge(mut out, "track_width", r.width, 0.0, f.track_width, r.pts[0], name)
+        let s = make_shape(r.segs.clone(), r.width / 2.0, r.net, name)
+        s.top = r.layer == "top"
+        s.bottom = r.layer == "bottom"
+        s.slack = r.slack
+        copper.push(s)
+    }
+    let tracks = copper.len()
+
+    let drills = Vec.new<Drill>()
+    for i in 0..b.vias.len() {
+        let v = b.vias[i]
+        let name = "via ${i} (net '${v.net}')"
+        check_ring(mut out, v.d, v.drill, f.via_ring, v.x, v.y, name)
+        copper.push(disc(v.x, v.y, v.d / 2.0, v.net, name))
+        drills.push(Drill { kind: 0, x: v.x, y: v.y, d: v.drill, name: name.clone(), net: v.net.clone() })
+    }
+
+    let pads = Vec.new<board.Pad>()
+    for p in b.pads { pads.push(p.clone()) }
+    for p in b.nonet_pads { pads.push(p.clone()) }
+    let first_pad = copper.len()
+    let smd = Vec.new<bool>()
+    for p in pads {
+        if p.w <= 0.0 || p.h <= 0.0 { continue }
+        let s = pad_shape_of(p)
+        if p.hole > 0.0 {
+            let long = p.slot ?? p.hole
+            let size = std.f64.min(std.f64.min(p.w, p.h), std.f64.max(p.w, p.h) - long + p.hole)
+            // A drill inside a larger pad of its net (a thermal via) has the
+            // copper of that pad around it.
+            for q in pads {
+                if q.hole <= 0.0 && q.net == p.net && !p.net.is_empty() {
+                    let margin = std.f64.min(q.w / 2.0 - std.f64.abs(p.x - q.x), q.h / 2.0 - std.f64.abs(p.y - q.y))
+                    size = std.f64.max(size, 2.0 * margin)
+                }
+            }
+            check_ring(mut out, size, p.hole, f.pad_ring, p.x, p.y, s.name)
+            // A slot counts as a circle of its length, which is on the safe side.
+            drills.push(Drill { kind: 1, x: p.x, y: p.y, d: long, name: s.name.clone(), net: p.net.clone() })
+        }
+        smd.push(p.hole <= 0.0)
+        copper.push(s)
+    }
+    for h in b.holes {
+        drills.push(Drill { kind: 2, x: h.x, y: h.y, d: board.hole_long(h), name: "hole ${h.ref}" })
+    }
+
+    // Copper to copper.
+    for i in 0..copper.len() {
+        for j in (i + 1)..copper.len() {
+            let both_smd = i >= first_pad && j >= first_pad && smd[i - first_pad] && smd[j - first_pad]
+            let lim = if both_smd { f.smd_pad_spacing } else { f.copper_spacing }
+            check_spacing(mut out, copper[i], copper[j], lim)
+        }
+    }
+
+    // Copper to the board edge: the sides of the rectangle, then each edge of
+    // an own shape, its cutouts or rounded corners, over the whole piece.
+    let loops = edge_loops(b)
+    for c in copper {
+        let best = 1.0e30
+        let at = geom.Pt { x: 0.0, y: 0.0 }
+        for s in c.segs {
+            for p in [s.a, s.b] {
+                let d = std.f64.min(std.f64.min(p.x, b.width - p.x),
+                                    std.f64.min(p.y, b.height - p.y)) - c.r
+                if d < best {
+                    best = d
+                    at = p
+                }
+            }
+            let g = loop_gap(loops.view_of(), s.a, s.b)
+            if g.0 - c.r < best {
+                best = g.0 - c.r
+                at = g.1
+            }
+        }
+        // A cutout wholly under a rect pad is far from each of its sides.
+        if c.rect {
+            for ring in loops {
+                if point_in_rect(ring[0], c.cx, c.cy, c.w, c.h) && best > 0.0 {
+                    best = 0.0
+                    at = ring[0]
+                }
+            }
+        }
+        judge(mut out, "copper_to_edge", best, c.slack, f.copper_to_edge, at, c.name)
+    }
+    // The fill, one finding for each area: its outline and its holes.
+    for i in 0..b.fills.len() {
+        let fill = b.fills[i].clone()
+        let best = 1.0e30
+        let at = geom.Pt { x: 0.0, y: 0.0 }
+        let rings = fill.holes.clone()
+        rings.push(fill.outline.clone())
+        for ring in rings {
+            let n = ring.len()
+            for k in 0..n {
+                let p = ring[k]
+                let d = std.f64.min(std.f64.min(p.x, b.width - p.x), std.f64.min(p.y, b.height - p.y))
+                if d < best {
+                    best = d
+                    at = p
+                }
+                let g = loop_gap(loops.view_of(), p, ring[(k + 1) % n])
+                if g.0 < best {
+                    best = g.0
+                    at = g.1
+                }
+            }
+        }
+        judge(mut out, "copper_to_edge", best, 0.0, f.copper_to_edge, at, "fill ${i} (net '${fill.net}', ${fill.side})")
+    }
+
+    // Drill sizes.
+    for d in drills {
+        let at = geom.Pt { x: d.x, y: d.y }
+        let lim = if d.kind == 0 { f.via_drill } else if d.kind == 1 { f.pad_drill } else { f.npth_drill }
+        judge(mut out, "min_drill", d.d, 0.0, lim, at, d.name)
+        if d.d > f.max_drill + CLEARANCE_EPS {
+            out.push(Finding { level: "warning", rule: "max_drill", value: round4(d.d),
+                               limit: f.max_drill, x: round4(d.x), y: round4(d.y), item: d.name.clone() })
+        }
+    }
+
+    // Hole to hole.
+    for i in 0..drills.len() {
+        for j in (i + 1)..drills.len() {
+            let a = drills[i]
+            let c = drills[j]
+            let lim = if a.kind == 0 && c.kind == 0 { f.via_to_via_hole }
+                      else if a.kind == 0 || c.kind == 0 { f.via_to_pad_hole }
+                      else { f.pad_to_pad_hole }
+            let g = shape_gap(disc(a.x, a.y, a.d / 2.0, "", a.name), disc(c.x, c.y, c.d / 2.0, "", c.name))
+            judge(mut out, "hole_to_hole", g.0, 0.0, lim, g.1, "${a.name} - ${c.name}")
+        }
+    }
+
+    // Plated hole to a track of another net.
+    for d in drills {
+        if d.kind == 2 { continue }
+        let lim = if d.kind == 0 { f.via_hole_to_track } else { f.pth_to_track }
+        if lim.min <= 0.0 { continue }
+        let rule = if d.kind == 0 { "via_hole_to_track" } else { "pth_to_track" }
+        let hole = disc(d.x, d.y, d.d / 2.0, "", d.name)
+        for i in 0..tracks {
+            let c = copper[i]
+            if (c.net == d.net && !d.net.is_empty()) || !may_touch(hole, c, lim.min) { continue }
+            let g = shape_gap(hole, c)
+            judge(mut out, rule, g.0, c.slack, lim, g.1, "${d.name} - ${c.name}")
+        }
+    }
+
+    // Hole without copper to copper.
+    for h in b.holes {
+        let hole = disc(h.x, h.y, board.hole_long(h) / 2.0, "", "hole ${h.ref}")
+        for c in copper {
+            if !may_touch(hole, c, f.npth_to_copper.min) { continue }
+            let g = shape_gap(hole, c)
+            judge(mut out, "hole_to_copper", g.0, c.slack, f.npth_to_copper, g.1, "${hole.name} - ${c.name}")
+        }
+    }
+
+    // A cutout is milled: it must be as wide as the tool.
+    if f.min_slot_width is .Some(lim) {
+        for i in 1..b.edges.len() {
+            judge(mut out, "min_slot_width", std.f64.min(narrowest(b.edges[i].view_of()), narrowest_across(b.edges[i].view_of())), 0.001, lim, b.edges[i][0], "cutout ${i}")
+        }
+    }
+
+    // Board size, in any orientation.
+    let long = std.f64.max(b.width, b.height)
+    let short = std.f64.min(b.width, b.height)
+    let mid = geom.Pt { x: b.width / 2.0, y: b.height / 2.0 }
+    judge(mut out, "board_min_size", short, 0.0, Limit { min: f.board_min_side }, mid, "board")
+    let over = long > f.board_max_long || short > f.board_max_short
+    if over || long > f.board_max_recommended_long || short > f.board_max_recommended_short {
+        let max_long = if over { f.board_max_long } else { f.board_max_recommended_long }
+        let max_short = if over { f.board_max_short } else { f.board_max_recommended_short }
+        let use_long = long > max_long
+        out.push(Finding { level: if over { "error" } else { "warning" }, rule: "board_max_size",
+                           value: round4(if use_long { long } else { short }),
+                           limit: if use_long { max_long } else { max_short },
+                           x: round4(mid.x), y: round4(mid.y), item: "board" })
+    }
+
+    let errors: u64 = 0
+    for x in out {
+        if x.level == "error" { errors = errors + 1 }
+    }
+    FactoryReport {
+        ok: errors == 0, factory: f.factory.clone(), source: f.source.clone(), date: f.date.clone(),
+        errors: errors, warnings: out.len() - errors, findings: out.clone(),
+    }
+}

@@ -1,0 +1,485 @@
+namespace parts
+
+// The library manager. A fetched library is a directory <file>.pretty or a
+// file <file>.kicad_sym in the library directory. The files are data only.
+// Nothing is fetched without a request of the person: only the window calls
+// fetch_start.
+
+/// Largest download, in bytes.
+pub const SIZE_LIMIT: u64 = 52428800
+
+/// One library of the catalogue.
+@derive(std.Json) pub struct Item {
+    pub name: str
+    pub description: str = ""
+    /// footprints or symbols.
+    pub kind: str
+    pub url: str
+    pub version: str = ""
+    pub licence: str
+    pub licence_url: str = ""
+    /// Name on disk and in "kicad:<Library>:<Name>". Empty: the name.
+    pub file: str = ""
+    /// The group of the dialog, for example Sensor.
+    pub group: str = ""
+    /// True: useful for most hobby boards.
+    pub recommended: bool = false
+    /// True: one archive with all libraries of its kind.
+    pub bundle: bool = false
+}
+
+/// The record of a fetch.
+@derive(std.Json) pub struct Record {
+    pub name: str
+    pub url: str
+    pub version: str
+    /// Day of the fetch, for example 2026-12-30.
+    pub date: str
+    pub bytes: u64
+    pub licence: str
+    pub licence_url: str = ""
+}
+
+/// One line of the list: a library and its record when it is fetched.
+pub struct Listed {
+    pub item: Item
+    pub fetched: Option<Record>
+}
+
+/// A wish of the model that the window shows to the person.
+@derive(std.Json) pub struct Request {
+    pub name: str
+    pub reason: str = ""
+}
+
+pub struct LibraryError {
+    pub message: str
+}
+
+/// A directory of Veins: the variable when set, else the usual place of the
+/// system (macOS under ~/Library, else the XDG directory).
+fn place_of(variable: str, mac: str, xdg: str, fallback: str, leaf: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty(variable) is .Some(dir) {
+        return dir
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let apple: bool = std.sys.Fs.exists("${home}/Library/Caches") catch { _ => false }
+    if apple {
+        return "${home}/Library/${mac}/veins/${leaf}"
+    }
+    "${std.sys.Env.var_non_empty(xdg) ?? "${home}/${fallback}"}/veins/${leaf}"
+}
+
+/// The own components that all projects share. VEINS_PARTS overrides it.
+pub fn user_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    place_of("VEINS_PARTS", "Application Support", "XDG_DATA_HOME", ".local/share", "parts")
+}
+
+/// The cache of fetched libraries. VEINS_LIBRARIES overrides it.
+pub fn default_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    place_of("VEINS_LIBRARIES", "Caches", "XDG_CACHE_HOME", ".cache", "libraries")
+}
+
+fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { LibraryError } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail LibraryError { message: "cannot write ${path}" },
+    }
+}
+
+/// The items of a catalogue text. Items with an unsafe name are left out.
+pub fn catalog_of(text: str) -> Vec<Item> {
+    let all: Option<Vec<Item>> = try { .Some(std.json.decode<Vec<Item>>(text)?) } catch { _ => .None }
+    let out = Vec.new<Item>()
+    for item in all ?? Vec.new<Item>() {
+        let i = item.clone()
+        if i.file.is_empty() {
+            i.file = i.name.clone()
+        }
+        if safe_name(i.name) && safe_name(i.file) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// The catalogue: the file of VEINS_CATALOG, else the built-in one.
+pub fn catalog() -> Vec<Item> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("VEINS_CATALOG") is .Some(path) {
+        return catalog_of(read_opt(path) ?? "[]")
+    }
+    catalog_of(CATALOG)
+}
+
+pub fn records(dir: str) -> Vec<Record> needs { std.sys.Fs } {
+    let text = read_opt("${dir}/fetched.json") ?? "[]"
+    let all: Option<Vec<Record>> = try { .Some(std.json.decode<Vec<Record>>(text)?) } catch { _ => .None }
+    all ?? Vec.new<Record>()
+}
+
+/// The record of the fetched library with this disk name and kind.
+pub fn record_of(dir: str, items: Vec<Item>, file: str, kind: str) -> Option<Record> needs { std.sys.Fs } {
+    for i in items {
+        if i.file == file && i.kind == kind {
+            for r in records(dir) {
+                if r.name == i.name {
+                    return .Some(r.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The catalogue with the record of each fetched library.
+pub fn list(dir: str, items: Vec<Item>) -> Vec<Listed> needs { std.sys.Fs } {
+    let done = records(dir)
+    let out = Vec.new<Listed>()
+    for i in items {
+        let fetched: Option<Record> = .None
+        for r in done {
+            if r.name == i.name {
+                fetched = .Some(r.clone())
+            }
+        }
+        out.push(Listed { item: i.clone(), fetched: fetched })
+    }
+    out
+}
+
+pub fn requests(dir: str) -> Vec<Request> needs { std.sys.Fs } {
+    let text = read_opt("${dir}/requests.json") ?? "[]"
+    let all: Option<Vec<Request>> = try { .Some(std.json.decode<Vec<Request>>(text)?) } catch { _ => .None }
+    all ?? Vec.new<Request>()
+}
+
+/// Keep the requests of other libraries, and add `new` when given.
+fn set_requests(dir: str, name: str, new: Option<Request>) needs { std.sys.Fs } fails { LibraryError } {
+    let keep = Vec.new<Request>()
+    for r in requests(dir) {
+        if r.name != name {
+            keep.push(r.clone())
+        }
+    }
+    if new is .Some(r) {
+        keep.push(r.clone())
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail LibraryError { message: "cannot make ${dir}" },
+    }
+    put("${dir}/requests.json", std.json.encode(keep))?
+}
+
+pub fn add_request(dir: str, name: str, reason: str) needs { std.sys.Fs } fails { LibraryError } {
+    set_requests(dir, name, .Some(Request { name: name.clone(), reason: reason.clone() }))?
+}
+
+/// The window calls this when the person accepts or refuses a request.
+pub fn remove_request(dir: str, name: str) needs { std.sys.Fs } fails { LibraryError } {
+    set_requests(dir, name, .None)?
+}
+
+/// https only. A server on this computer may use http (tests).
+fn allowed_url(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://127.0.0.1:")
+}
+
+/// A download that runs. End it with fetch_finish or fetch_cancel.
+pub linear struct Fetch {
+    pub dir: str
+    pub item: Item
+    /// The temporary file of the download.
+    pub part: str
+    child: std.sys.IoChild
+}
+
+/// Bytes that have arrived.
+pub fn fetch_bytes(f: Fetch) -> u64 needs { std.sys.Fs } {
+    let n: Option<u64> = try {
+        .Some(std.sys.Fs.stat("${f.part}")?.len)
+    } catch {
+        _ => .None
+    }
+    n ?? 0
+}
+
+/// Start a download with the system curl. Only for a request of the person.
+pub fn fetch_start(dir: str, item: Item) -> Fetch needs { std.sys.Fs, std.sys.Process } fails { LibraryError } {
+    if !allowed_url(item.url) {
+        fail LibraryError { message: "the address is not https: ${item.url}" }
+    }
+    if !safe_name(item.file) || !safe_name(item.name) {
+        fail LibraryError { message: "the library name is not safe" }
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail LibraryError { message: "cannot make ${dir}" },
+    }
+    let part = "${dir}/.${item.file}.${item.kind}.download"
+    let proto = if item.url.starts_with("https://") { "=https" } else { "=http" }
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "-L", "--max-redirs", "0", "--fail", "--proto", proto.clone(), "--proto-redir", proto.clone(), "--max-filesize", "${SIZE_LIMIT}", "--max-time", "600", "-o", part.clone(), "--", item.url.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true }
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { .. } => fail LibraryError { message: "cannot start curl" },
+    }
+    Fetch { dir: dir.clone(), item: item.clone(), part: part, child: child }
+}
+
+/// None while the download runs, else true when curl ended well.
+pub fn fetch_poll(mut f: Fetch) -> Option<bool> needs { std.sys.Fs } {
+    let too_big = fetch_bytes(f) > SIZE_LIMIT
+    if too_big {
+        return .Some(false)
+    }
+    let state: Option<Option<std.sys.Exit>> = try { .Some(f.child.try_wait()?) } catch { _ => .None }
+    let .Some(exit) = state else {
+        return .Some(false)
+    }
+    match exit {
+        .Some(e) => .Some(match e {
+            std.sys.Exit.Code { code } => code == 0,
+            _ => false,
+        }),
+        .None => .None,
+    }
+}
+
+/// Stop the download and remove the temporary file.
+pub fn fetch_cancel(move f: Fetch) needs { std.sys.Fs, std.sys.Process } {
+    let Fetch { child, part, .. } = move f
+    std.sys.IoChild.abort(move child)
+    drop_file(part)
+}
+
+fn drop_file(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+fn drop_tree(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+/// The one lock of the library directory: only one process unpacks or converts.
+fn lock_file(dir: str) -> str {
+    "${dir}/.convert"
+}
+
+/// Take the lock; wait while another process converts.
+fn wait_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { LibraryError } {
+    loop {
+        try {
+            if std.sys.Fs.try_lock_path(lock_file(dir))? is .Some(lock) {
+                return lock
+            }
+        } catch {
+            std.sys.IoError { .. } => fail LibraryError { message: "cannot lock ${lock_file(dir)}" },
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+/// Install a download that fetch_poll reported as good, and record it.
+pub fn fetch_finish(move f: Fetch) -> Record needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { LibraryError } {
+    let bytes = fetch_bytes(f)
+    let Fetch { dir, item, part, child } = move f
+    std.sys.IoChild.abort(move child)
+    defer drop_file(part)
+    let lock = wait_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if bytes == 0 || bytes > SIZE_LIMIT {
+        fail LibraryError { message: "the download is empty or too large" }
+    }
+    let got = Vec.new<str>()
+    if item.kind == "symbols" && !item.bundle {
+        if symbol_library(read_opt(part) ?? "") is .None {
+            fail LibraryError { message: "the file is not a KiCad symbol library" }
+        }
+        try {
+            std.sys.Fs.rename(part, "${dir}/${item.file}.kicad_sym")?
+        } catch {
+            std.sys.IoError { .. } => fail LibraryError { message: "cannot write the library file" },
+        }
+        got.push(item.file.clone())
+    } else {
+        got = unpack(dir, item.file, part, item.kind == "symbols")?
+    }
+    // The archives of all libraries are kept: a newer converter reads them again.
+    if item.bundle {
+        try {
+            std.sys.Fs.make_dir_all("${dir}/archives")?
+            std.sys.Fs.rename(part, "${dir}/archives/${item.file}.tar.gz")?
+        } catch {
+            std.sys.IoError { .. } => fail LibraryError { message: "cannot keep the downloaded archive" },
+        }
+    }
+    let r = Record { name: item.name.clone(), url: item.url.clone(), version: item.version.clone(), date: day_of(std.time.wall_ns()), bytes: bytes, licence: item.licence.clone(), licence_url: item.licence_url.clone() }
+    // A bundle also records each library that it brought.
+    let added = [r.clone()].to_vec()
+    if item.bundle {
+        for i in catalog_of(CATALOG) {
+            if i.kind == item.kind && !i.bundle && got.contains(i.file) {
+                let one = r.clone()
+                one.name = i.name.clone()
+                one.bytes = 0
+                added.push(one)
+            }
+        }
+    }
+    let names = Set.new<str>()
+    for a in added {
+        names.insert(a.name.clone())
+    }
+    let keep = Vec.new<Record>()
+    for old in records(dir) {
+        if !names.contains(old.name) {
+            keep.push(old.clone())
+        }
+    }
+    for a in added {
+        keep.push(a.clone())
+    }
+    put("${dir}/fetched.json", std.json.encode(keep))?
+    set_requests(dir, item.name, .None)?
+    r
+}
+
+/// Run a program and give its output, or fail.
+fn run_tool(words: Vec<str>) -> str needs { std.sys.Process } fails { LibraryError } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() {
+        std.sys.arg(mut cmd, words[i])
+    }
+    let out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
+    let .Some(o) = out else {
+        fail LibraryError { message: "cannot run ${words[0]}" }
+    }
+    match o.status {
+        std.sys.Exit.Code { code } => if code != 0 { fail LibraryError { message: "${words[0]} failed: ${o.stderr}" } },
+        _ => fail LibraryError { message: "${words[0]} did not finish" },
+    }
+    o.stdout.clone()
+}
+
+/// Unpack an archive. Only plain files and directories with safe paths are
+/// accepted. Kept are the .kicad_mod files of <name>.pretty directories, or
+/// the .kicad_sym files. Returns the names of the libraries.
+fn unpack(dir: str, file: str, archive: str, symbols: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { LibraryError } {
+    let names = run_tool(["tar", "-tzf", archive.clone()].to_vec())?
+    for name in names.split("\n") {
+        if name.starts_with("/") || name.split("/").contains("..") {
+            fail LibraryError { message: "the archive has an unsafe path: ${name}" }
+        }
+    }
+    let kinds = run_tool(["tar", "-tvzf", archive.clone()].to_vec())?
+    for line in kinds.split("\n") {
+        if !line.is_empty() && !line.starts_with("-") && !line.starts_with("d") {
+            fail LibraryError { message: "the archive has a link or a special file" }
+        }
+    }
+    let work = "${dir}/.${file}.unpack"
+    drop_tree(work)
+    defer drop_tree(work)
+    try {
+        std.sys.Fs.make_dir_all("${work}/all")?
+    } catch {
+        std.sys.IoError { .. } => fail LibraryError { message: "cannot make ${work}" },
+    }
+    let _ = run_tool(["tar", "-xzf", archive.clone(), "-C", "${work}/all"].to_vec())?
+    let found = Vec.new<str>()
+    let open = ["${work}/all"].to_vec()
+    while !open.is_empty() {
+        let at = open.pop() catch { _ => "" }
+        try {
+            for e in std.sys.Fs.list(at)? {
+                let path = "${at}/${e.name}"
+                let inside = std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir
+                if symbols && !inside && e.name.ends_with(".kicad_sym") && safe_name(e.name) {
+                    std.sys.Fs.rename(path, "${dir}/${e.name}")?
+                    found.push(e.name[0..e.name.len() - ".kicad_sym".len()].clone())
+                } else if !symbols && inside && e.name.ends_with(".pretty") && safe_name(e.name) {
+                    let target = "${dir}/${e.name}"
+                    std.sys.Fs.remove_tree(target)?
+                    std.sys.Fs.rename(path, target)?
+                    found.push(e.name[0..e.name.len() - ".pretty".len()].clone())
+                } else if inside {
+                    open.push(path)
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => fail LibraryError { message: "cannot read the unpacked files" },
+        }
+    }
+    if found.is_empty() {
+        fail LibraryError { message: "the archive has no library" }
+    }
+    found
+}
+
+/// Fetch one library and wait for it. `progress` gets the bytes so far; when it
+/// returns false, the download stops.
+pub fn fetch(dir: str, item: Item, progress: (u64) -> bool) -> Record needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { LibraryError } {
+    let f = fetch_start(dir, item)?
+    loop {
+        match fetch_poll(mut f) {
+            .Some(true) => return fetch_finish(move f)?,
+            .Some(false) => {
+                fetch_cancel(move f)
+                fail LibraryError { message: "cannot download ${item.url}" }
+            }
+            .None => (),
+        }
+        if !progress(fetch_bytes(f)) {
+            fetch_cancel(move f)
+            fail LibraryError { message: "the download was cancelled" }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Remove a fetched library and its record.
+pub fn remove(dir: str, item: Item) needs { std.sys.Fs } fails { LibraryError } {
+    if !safe_name(item.file) {
+        fail LibraryError { message: "the library name is not safe" }
+    }
+    if item.kind == "symbols" {
+        drop_file("${dir}/${item.file}.kicad_sym")
+    } else {
+        drop_tree("${dir}/${item.file}.pretty")
+    }
+    let keep = Vec.new<Record>()
+    for r in records(dir) {
+        if r.name != item.name {
+            keep.push(r.clone())
+        }
+    }
+    put("${dir}/fetched.json", std.json.encode(keep))?
+    forget(dir, item.file, item.kind)?
+}
+
+/// The UTC day of a time in ns since 1970, as 2026-12-30.
+fn day_of(ns: i64) -> str {
+    let z = ns / 86400000000000 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "${y}-${if m < 10 { "0" } else { "" }}${m}-${if d < 10 { "0" } else { "" }}${d}"
+}

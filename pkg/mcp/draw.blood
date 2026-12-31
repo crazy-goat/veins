@@ -1,0 +1,479 @@
+namespace mcp
+
+const BODY_COL: str = "#e8eef8"
+const AIR_COL: str = "#f2e27a"
+const ZONE_COL: str = "#ff9f43"
+
+fn esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+fn pt(p: geom.Pt) -> str {
+    "${render.fmt3(p.x)},${render.fmt3(p.y)}"
+}
+
+/// Half width of a character, as a part of the font size.
+const CHAR_W: f64 = 0.62
+
+/// An upright rectangle: a pad, or the place of a label.
+@derive(Copy)
+pub struct Area {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+pub fn areas_meet(a: Area, b: Area) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+fn meets_any(a: Area, list: Vec<Area>) -> bool {
+    for c in list {
+        if areas_meet(a, c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Copper and holes that no label may cover.
+pub fn pad_areas(f: BoardFile) -> Vec<Area> {
+    let out = Vec.new<Area>()
+    for p in placed_pads(f) {
+        out.push(Area { x0: p.at.x - p.w / 2.0, y0: p.at.y - p.h / 2.0, x1: p.at.x + p.w / 2.0, y1: p.at.y + p.h / 2.0 })
+    }
+    for p in f.parts {
+        if type_of(p) is .Some(t) {
+            let r = t.drill / 2.0
+            if r > 0.0 {
+                out.push(Area { x0: p.x - r, y0: p.y - r, x1: p.x + r, y1: p.y + r })
+            }
+        }
+    }
+    out
+}
+
+/// A label: its text, its place, its font size and if it runs up the board.
+pub struct Label {
+    text: str
+    pub area: Area
+    size: f64
+    upright: bool
+}
+
+/// The first place for the text near the body that covers no pad and no used
+/// label place. The middle of the body comes first, then places farther out.
+fn find_place(body: Area, text: str, size: f64, f: BoardFile, edges: [Vec<geom.Pt>], pads: Vec<Area>, used: Vec<Area>) -> Option<Label> {
+    let wide = body.x1 - body.x0 >= body.y1 - body.y0
+    let mx = (body.x0 + body.x1) / 2.0
+    let my = (body.y0 + body.y1) / 2.0
+    let long = if wide { body.x1 - body.x0 } else { body.y1 - body.y0 }
+    let half = text.len().to_f64() * size * CHAR_W / 2.0
+    let slack = std.f64.max(0.0, long / 2.0 - half)
+    for step: u64 in 0..24 {
+        let off = ((step + 1) / 2).to_f64() * 0.4
+        let across = if step % 2 == 0 { off } else { 0.0 - off }
+        for along in [0.0f64, 0.0 - slack / 2.0, slack / 2.0, 0.0 - slack, slack] {
+            let cx = if wide { mx + along } else { mx + across }
+            let cy = if wide { my + across } else { my + along }
+            let hx = if wide { half } else { size / 2.0 }
+            let hy = if wide { size / 2.0 } else { half }
+            let a = Area { x0: cx - hx, y0: cy - hy, x1: cx + hx, y1: cy + hy }
+            if !board.box_inside(f.width, f.height, radii_of(f), edges, geom.Pt { x: a.x0, y: a.y0 }, geom.Pt { x: a.x1, y: a.y1 }, 0.0) {
+                continue
+            }
+            if !meets_any(a, pads) && !meets_any(a, used) {
+                return .Some(Label { text: text.clone(), area: a, size: size, upright: !wide })
+            }
+        }
+    }
+    .None
+}
+
+/// Labels of all parts with pads. A label may cover another body, but never a
+/// pad. A part with no free place even for its ref gets no label.
+pub fn part_labels(source: BoardFile) -> Vec<Label> {
+    labels_clear_of(source, Vec.new<Area>())
+}
+
+/// `part_labels` that also keeps off the areas in `taken`.
+fn labels_clear_of(source: BoardFile, taken: Vec<Area>) -> Vec<Label> {
+    let f = resolved(source)
+    let pads = pad_areas(f)
+    for a in taken { pads.push(a) }
+    let edges = edges_of(f)
+    let used = Vec.new<Area>()
+    let out = Vec.new<Label>()
+    for p in f.parts {
+        if !p.placed || p.side == "front" && front_names_off(f) {
+            continue
+        }
+        let t = match type_of(p) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if t.pads.is_empty() {
+            continue
+        }
+        let a = place(p, t.x0, t.y0)
+        let c = place(p, t.x1, t.y1)
+        let body = Area { x0: std.f64.min(a.x, c.x), y0: std.f64.min(a.y, c.y), x1: std.f64.max(a.x, c.x), y1: std.f64.max(a.y, c.y) }
+        let value = shown_words(source, p)
+        let full = if value.is_empty() { p.ref.clone() } else { "${p.ref} ${value}" }
+        // The type stays when the words of the value do not fit.
+        let typed: str = if value.contains(" (") { "${p.ref} ${value.split(" (")[0]}" } else { full.clone() }
+        let found: Option<Label> = .None
+        for text in [full, typed, p.ref.clone()] {
+            for size in [1.3f64, 1.1, 0.9, 0.8] {
+                if found.is_none() {
+                    found = find_place(body, text, size, f, edges.view_of(), pads, used)
+                }
+            }
+        }
+        match move found {
+            .Some(label) => {
+                used.push(label.area)
+                out.push(label)
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+fn body_svg(p: Part, t: PartType) -> str {
+    let a = place(p, t.x0, t.y0)
+    let b = place(p, t.x1, t.y0)
+    let c = place(p, t.x1, t.y1)
+    let d = place(p, t.x0, t.y1)
+    "<polygon points=\"${pt(a)} ${pt(b)} ${pt(c)} ${pt(d)}\" fill=\"none\" stroke=\"$BODY_COL\" stroke-width=\"0.15\"/>"
+}
+
+fn label_text_svg(l: Label) -> str {
+    let mx = (l.area.x0 + l.area.x1) / 2.0
+    let my = (l.area.y0 + l.area.y1) / 2.0
+    let turn = if l.upright { " transform=\"rotate(-90 ${render.fmt3(mx)} ${render.fmt3(my)})\"" } else { "" }
+    "<text x=\"${render.fmt3(mx)}\" y=\"${render.fmt3(my + l.size * 0.35)}\" font-size=\"${render.fmt3(l.size)}\" font-family=\"Helvetica,Arial,sans-serif\" font-weight=\"bold\" fill=\"$BODY_COL\" stroke=\"#0b1220\" stroke-width=\"0.25\" paint-order=\"stroke\" text-anchor=\"middle\"${turn}>${esc(l.text)}</text>"
+}
+
+/// True when the copper of the routed board joins two pads of one net. The
+/// other pads of the net act as vias, so the router's own rule decides.
+fn joined(b: board.Board, net: str, i: u64, j: u64) -> bool {
+    let pair = Vec.new<board.Pad>()
+    let vias = b.vias.clone()
+    for k in 0..b.pads.len() {
+        if b.pads[k].net != net {
+            continue
+        }
+        if k == i || k == j {
+            pair.push(b.pads[k].clone())
+        } else {
+            vias.push(board.Via { net: net.clone(), x: b.pads[k].x, y: b.pads[k].y, d: std.f64.min(b.pads[k].w, b.pads[k].h), drill: b.pads[k].hole })
+        }
+    }
+    let two = b.clone()
+    two.pads = pair
+    two.vias = vias
+    router.net_missing(two, net) == 0
+}
+
+/// The connections of a routed board that have no copper: for each net, the
+/// shortest links between its groups.
+pub fn open_wires(b: board.Board) -> Vec<(geom.Pt, geom.Pt)> {
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
+    for net in b.nets {
+        if router.net_missing(b, net) == 0 || net == "GND" && !b.fills.is_empty() && plane.missing(b) == 0 {
+            continue
+        }
+        let rest = Vec.new<u64>()
+        for k in 0..b.pads.len() {
+            if b.pads[k].net == net {
+                rest.push(k)
+            }
+        }
+        // One pad of each group stands for it, then all pads join its group.
+        let groups = Vec.new<Vec<u64>>()
+        for k in rest {
+            let at: Option<u64> = .None
+            for g in 0..groups.len() {
+                if at.is_none() && joined(b, net, groups[g][0], k) {
+                    at = .Some(g)
+                }
+            }
+            match at {
+                .Some(g) => groups[g].push(k),
+                .None => {
+                    let g = Vec.new<u64>()
+                    g.push(k)
+                    groups.push(g)
+                }
+            }
+        }
+        if groups.len() < 2 {
+            continue
+        }
+        let done = groups[0].clone()
+        let used = Vec.filled<bool>(groups.len(), false)
+        used[0] = true
+        for _ in 1..groups.len() {
+            let best = 1e30
+            let from = done[0]
+            let to = done[0]
+            let next: u64 = 0
+            for g in 0..groups.len() {
+                if used[g] {
+                    continue
+                }
+                for k in groups[g] {
+                    for m in done {
+                        let d = geom.dist(geom.Pt { x: b.pads[m].x, y: b.pads[m].y }, geom.Pt { x: b.pads[k].x, y: b.pads[k].y })
+                        if d < best {
+                            best = d
+                            from = m
+                            to = k
+                            next = g
+                        }
+                    }
+                }
+            }
+            used[next] = true
+            for k in groups[next] {
+                done.push(k)
+            }
+            out.push((geom.Pt { x: b.pads[from].x, y: b.pads[from].y }, geom.Pt { x: b.pads[to].x, y: b.pads[to].y }))
+        }
+    }
+    out
+}
+
+/// A zone: a dashed outline with its name along the long side.
+fn zone_svg(z: Zone) -> str {
+    let pts = Vec.new<str>()
+    let lo = z.points[0]
+    let hi = z.points[0]
+    for p in z.points {
+        pts.push(pt(p))
+        lo = geom.Pt { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+        hi = geom.Pt { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+    }
+    let mx = (lo.x + hi.x) / 2.0
+    let my = (lo.y + hi.y) / 2.0
+    let turn = if hi.x - lo.x >= hi.y - lo.y { "" } else { " transform=\"rotate(-90 ${render.fmt3(mx)} ${render.fmt3(my)})\"" }
+    let s = "<polygon points=\"${std.text.join(pts, " ")}\" fill=\"$ZONE_COL\" fill-opacity=\"0.15\" stroke=\"$ZONE_COL\" stroke-width=\"0.2\" stroke-dasharray=\"1 0.6\"/>"
+    s.push("<text x=\"${render.fmt3(mx)}\" y=\"${render.fmt3(my + 0.45)}\" font-size=\"1.3\" font-family=\"Helvetica,Arial,sans-serif\" fill=\"$ZONE_COL\" text-anchor=\"middle\"${turn}>${esc(z.name)}</text>")
+    s
+}
+
+/// The picture of a board file: the board, the part bodies and labels, the
+/// copper of the routed board when there is one, and as dashed lines the
+/// connections that have no copper.
+/// The picture with one side strong and the other pale. "back" is the board
+/// turned over (left to right): mirrored, with readable names.
+pub fn picture_side(source: BoardFile, routed: Option<board.Board>, side: str) -> str {
+    let f = resolved(source)
+    let turn = side == "back"
+    let b = match routed {
+        .Some(r) => r.clone(),
+        .None => to_board(f),
+    }
+    let pale = Vec.new<str>()
+    for p in f.parts {
+        if p.placed && type_of(p) is .Some(t) && !t.pads.is_empty() && p.side != side && p.side != "both" {
+            pale.push(p.ref.clone())
+        }
+    }
+    if turn {
+        b = mirrored(b)
+        for i in 0..f.parts.len() {
+            f.parts[i].x = f.width - f.parts[i].x
+            f.parts[i].rotation = 0.0 - f.parts[i].rotation
+            if f.parts[i].side != "both" { f.parts[i].side = if f.parts[i].side == "back" { "front" } else { "back" } }
+        }
+        for i in 0..f.zones.len() {
+            f.zones[i].of = ""
+            for k in 0..f.zones[i].points.len() {
+                f.zones[i].points[k].x = f.width - f.zones[i].points[k].x
+            }
+        }
+        // The back texts are the ones in sight, at their mirrored places.
+        let seen = Vec.new<SilkText>()
+        for t in f.silk_texts {
+            if t.side == "back" {
+                let u = t.clone()
+                u.of = ""
+                u.x = f.width - u.x
+                u.side = "front"
+                seen.push(u)
+            }
+        }
+        f.silk_texts = seen
+        // The names of the parts seen now must stay.
+        f.front_names = "yes"
+        f.overrides = Vec.new<Placement>()
+        f.groups = Vec.new<Group>()
+    }
+    let s = picture(f, if routed is .Some(_) { .Some(b) } else { .None })
+    // Copper of the other side in a pale tone.
+    let other = if turn { ("#e03131", "#45202c") } else { ("#1c7ed6", "#14345a") }
+    let lines = Vec.new<str>()
+    for line in s.split("\n") {
+        lines.push(line.replace(other.0, other.1))
+    }
+    s = std.text.join(lines, "\n")
+    for p in f.parts {
+        if pale.contains(p.ref) && type_of(p) is .Some(t) {
+            let body = body_svg(p, t)
+            s = s.replace(body, body.replace(BODY_COL, "#3c4a66"))
+        }
+    }
+    s
+}
+
+/// The board seen from the other side: x becomes width - x.
+fn mirrored(source: board.Board) -> board.Board {
+    let b = source.clone()
+    let w = b.width
+    for i in 0..b.pads.len() { b.pads[i].x = w - b.pads[i].x }
+    for i in 0..b.nonet_pads.len() { b.nonet_pads[i].x = w - b.nonet_pads[i].x }
+    for i in 0..b.vias.len() { b.vias[i].x = w - b.vias[i].x }
+    for i in 0..b.holes.len() { b.holes[i].x = w - b.holes[i].x }
+    for i in 0..b.keepouts.len() {
+        for k in 0..b.keepouts[i].len() { b.keepouts[i][k].x = w - b.keepouts[i][k].x }
+    }
+    for i in 0..b.fills.len() {
+        for k in 0..b.fills[i].outline.len() { b.fills[i].outline[k].x = w - b.fills[i].outline[k].x }
+        for h in 0..b.fills[i].holes.len() {
+            for k in 0..b.fills[i].holes[h].len() { b.fills[i].holes[h][k].x = w - b.fills[i].holes[h][k].x }
+        }
+    }
+    for i in 0..b.routes.len() {
+        for k in 0..b.routes[i].pieces.len() {
+            let p = b.routes[i].pieces[k].clone()
+            p.x0 = w - p.x0
+            p.x1 = w - p.x1
+            p.p1x = w - p.p1x
+            p.p2x = w - p.p2x
+            p.cx = w - p.cx
+            p.a0 = 180.0 - p.a0
+            p.sweep = 0.0 - p.sweep
+            b.routes[i].pieces[k] = p
+        }
+    }
+    b
+}
+
+/// The strokes of the printed texts and ground marks of one side, as the factory file has them
+/// (the back ones are mirrored when seen from the front).
+pub fn text_strokes(source: BoardFile, b: board.Board, back: bool) -> Vec<(geom.Pt, geom.Pt)> {
+    printed_strokes(source, b, back, true)
+}
+
+/// The ground symbols and ground words alone, where the whole print has them.
+fn ground_strokes(source: BoardFile, b: board.Board, back: bool) -> Vec<(geom.Pt, geom.Pt)> {
+    printed_strokes(source, b, back, false)
+}
+
+fn printed_strokes(source: BoardFile, b: board.Board, back: bool, texts: bool) -> Vec<(geom.Pt, geom.Pt)> {
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
+    // The parts stay: the print of the factory goes around them.
+    let f = source.clone()
+    let text = if back {
+        match back_silkscreen(f, b, 0.0, 0.0) {
+            .Some(s) => s.0,
+            .None => return out,
+        }
+    } else {
+        silkscreen(f, b, 0.0, 0.0).0
+    }
+    let from = geom.Pt { x: 0.0, y: 0.0 }
+    let own = false
+    for line in text.split("\n") {
+        if texts && line == "G04 own texts*" || line == "G04 ground marks*" || line == "G04 ground word*" {
+            own = true
+        } else if line == "G04 end of own texts*" || line == "G04 end of ground marks*" || line == "G04 end of ground word*" {
+            own = false
+        }
+        if !own || !line.starts_with("X") {
+            continue
+        }
+        let body: str = line[1..line.len() - 4].clone()
+        let xy = body.split("Y")
+        if xy.len() != 2 {
+            continue
+        }
+        let to = geom.Pt { x: (std.num.parse_f64(xy[0]) ?? 0.0) / 1000000.0, y: b.height - (std.num.parse_f64(xy[1]) ?? 0.0) / 1000000.0 }
+        if line.ends_with("D01*") {
+            out.push((from, to))
+        }
+        from = to
+    }
+    out
+}
+
+pub fn picture(source: BoardFile, routed: Option<board.Board>) -> str {
+    let f = resolved(source)
+    let wires = match routed {
+        .Some(b) => open_wires(b),
+        .None => airwires(f),
+    }
+    let base = match routed {
+        .Some(b) => render.static_svg(b),
+        .None => render.static_svg(to_board(f)),
+    }
+    let s = base[0..base.len() - "</svg>".len()].clone()
+    for z in f.zones {
+        if z.points.len() >= 3 {
+            s.push(zone_svg(z))
+        }
+    }
+    for w in wires {
+        s.push("<line x1=\"${render.fmt3(w.0.x)}\" y1=\"${render.fmt3(w.0.y)}\" x2=\"${render.fmt3(w.1.x)}\" y2=\"${render.fmt3(w.1.y)}\" stroke=\"$AIR_COL\" stroke-width=\"0.15\" stroke-dasharray=\"0.8 0.5\"/>")
+    }
+    for p in f.parts {
+        if !p.placed {
+            continue
+        }
+        match type_of(p) {
+            .Some(t) => {
+                if !t.pads.is_empty() {
+                    s.push(body_svg(p, t))
+                }
+            }
+            .None => (),
+        }
+    }
+    for p in f.parts {
+        if p.placed && type_of(p) is .Some(t) && module_box(p, t) is .Some(c) {
+            s.push("<rect x=\"${render.fmt3(c.x0)}\" y=\"${render.fmt3(c.y0)}\" width=\"${render.fmt3(c.x1 - c.x0)}\" height=\"${render.fmt3(c.y1 - c.y0)}\" fill=\"none\" stroke=\"#6ea8d8\" stroke-width=\"0.3\" stroke-dasharray=\"1.2 0.8\"/>")
+        }
+    }
+    let shown = match routed {
+        .Some(b) => render.pad_name_boxes(b),
+        .None => render.pad_name_boxes(to_board(f)),
+    }
+    let names = Vec.new<Area>()
+    for n in shown { names.push(Area { x0: n.0, y0: n.1, x1: n.2, y1: n.3 }) }
+    for l in labels_clear_of(f, names) {
+        s.push(label_text_svg(l))
+    }
+    if !f.silk_texts.is_empty() || !f.no_gnd_marks {
+        let silk = if f.silk_color == "black" { "#8a8a8a" } else { "#f4f4f4" }
+        // The routed board has the vias that the print goes around.
+        let b = match routed {
+            .Some(r) => r.clone(),
+            .None => to_board(f),
+        }
+        // The ground marks of the back are pale, seen through the board.
+        if !f.no_gnd_marks {
+            for line in ground_strokes(f, b, true) {
+                s.push("<line x1=\"${render.fmt3(line.0.x)}\" y1=\"${render.fmt3(line.0.y)}\" x2=\"${render.fmt3(line.1.x)}\" y2=\"${render.fmt3(line.1.y)}\" stroke=\"#6b7280\" stroke-width=\"0.16\" stroke-linecap=\"round\"/>")
+            }
+        }
+        for line in text_strokes(f, b, false) {
+            s.push("<line x1=\"${render.fmt3(line.0.x)}\" y1=\"${render.fmt3(line.0.y)}\" x2=\"${render.fmt3(line.1.x)}\" y2=\"${render.fmt3(line.1.y)}\" stroke=\"$silk\" stroke-width=\"0.16\" stroke-linecap=\"round\"/>")
+        }
+    }
+    s.push("</svg>")
+    s
+}

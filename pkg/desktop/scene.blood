@@ -1,0 +1,449 @@
+namespace desktop
+
+/// One drawing item in mm. A triangle (tri) uses a, b and c. A line uses a and b
+/// and has the width of width_mm, but at least min_px points on the canvas.
+pub struct Prim {
+    tri: bool
+    a: geom.Pt
+    b: geom.Pt
+    c: geom.Pt
+    width_mm: f64
+    min_px: f64
+    rgb: u32
+    /// Dashed line (airwire). Only for lines.
+    dash: bool
+    /// Edge flags of a triangle (EDGE_*). Only for triangles.
+    edges: u32
+}
+
+/// Canvas flags that make one triangle edge hard: no soft border, so two
+/// triangles with a common edge leave no seam. The edges are a-b, b-c and c-a.
+pub const EDGE_AB: u32 = 8u32
+pub const EDGE_BC: u32 = 16u32
+pub const EDGE_CA: u32 = 32u32
+
+/// Triangles and strokes that one canvas box may hold. The canvas drops more.
+pub const TRI_PER_PAGE: u64 = 120
+pub const STROKE_PER_PAGE: u64 = 230
+
+/// Flat colours of the board. They are the same as in pkg/render.
+pub const BG_RGB: u32 = 0x0b1220
+pub const BOARD_RGB: u32 = 0x0f1d33
+pub const EDGE_RGB: u32 = 0x3b527a
+pub const FRONT_RGB: u32 = 0xe03131
+pub const BACK_RGB: u32 = 0x1c7ed6
+pub const THROUGH_RGB: u32 = 0xd4a72c
+pub const NONET_RGB: u32 = 0x85702f
+pub const VIA_RGB: u32 = 0xc9d6ea
+pub const KEEPOUT_RGB: u32 = 0x8fa3c4
+
+/// Segments of one circle in the drawing.
+const CIRCLE_SEGMENTS: u64 = 24
+
+priv fn add_tri(mut out: Vec<Prim>, a: geom.Pt, b: geom.Pt, c: geom.Pt, rgb: u32, edges: u32) {
+    out.push(Prim { tri: true, a: a, b: b, c: c, width_mm: 0.0, min_px: 0.0, rgb: rgb, dash: false, edges: edges })
+}
+
+fn add_line(mut out: Vec<Prim>, a: geom.Pt, b: geom.Pt, width_mm: f64, min_px: f64, rgb: u32) {
+    out.push(Prim { tri: false, a: a, b: b, c: a, width_mm: width_mm, min_px: min_px, rgb: rgb, dash: false, edges: 0u32 })
+}
+
+/// Twice the area of the triangle a, b, c, with its sign.
+priv fn turn(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// The triangles of a simple polygon, as numbers of its corners (ear
+/// clipping). A convex polygon gives a fan from its first corner.
+priv fn triangles(pts: Vec<geom.Pt>) -> Vec<(u64, u64, u64)> {
+    let out = Vec.new<(u64, u64, u64)>()
+    let n = pts.len()
+    let area = 0.0
+    for i in 1..n - 1 {
+        area += turn(pts[0], pts[i], pts[i + 1])
+    }
+    let way = if area < 0.0 { -1.0 } else { 1.0 }
+    let convex = true
+    for i in 0..n {
+        convex = convex && turn(pts[i], pts[(i + 1) % n], pts[(i + 2) % n]) * way >= -0.000000001
+    }
+    if convex {
+        for i in 1..n - 1 {
+            out.push((0u64, i, i + 1))
+        }
+        return out
+    }
+    let left = Vec.new<u64>()
+    for i in 0..n {
+        left.push(i)
+    }
+    while left.len() > 3 {
+        let m = left.len()
+        // Without an ear (a polygon that crosses itself) one corner goes.
+        let ear: u64 = 1
+        for i in 0..m {
+            let (p, q, r) = (left[(i + m - 1) % m], left[i], left[(i + 1) % m])
+            if turn(pts[p], pts[q], pts[r]) * way <= 0.000000001 {
+                continue
+            }
+            let empty = true
+            for x in left {
+                if x == p || x == q || x == r {
+                    continue
+                }
+                let at = pts[x]
+                empty = empty && !(turn(pts[p], pts[q], at) * way > 0.000000001 && turn(pts[q], pts[r], at) * way > 0.000000001 && turn(pts[r], pts[p], at) * way > -0.000000001)
+            }
+            if empty {
+                ear = i
+                break
+            }
+        }
+        out.push((left[(ear + m - 1) % m], left[ear], left[(ear + 1) % m]))
+        let rest = Vec.new<u64>()
+        for i in 0..m {
+            if i != ear {
+                rest.push(left[i])
+            }
+        }
+        left = rest
+    }
+    out.push((left[0], left[1], left[2]))
+    out
+}
+
+/// The hard flag of the side i-j of a triangle: none on the outline.
+priv fn inner(n: u64, i: u64, j: u64, bit: u32) -> u32 {
+    if (i + 1) % n == j || (j + 1) % n == i { 0u32 } else { bit }
+}
+
+/// Fill a polygon, convex or not, with triangles.
+fn add_fill(mut out: Vec<Prim>, pts: Vec<geom.Pt>, rgb: u32) {
+    if pts.len() < 3 {
+        return
+    }
+    let n = pts.len()
+    // Only the inner edges are hard; the outline stays smooth.
+    for (a, b, c) in triangles(pts) {
+        let edges: u32 = inner(n, a, b, EDGE_AB) | inner(n, b, c, EDGE_BC) | inner(n, c, a, EDGE_CA)
+        add_tri(mut out, pts[a], pts[b], pts[c], rgb, edges)
+    }
+}
+
+/// Bit of a colour that is drawn half transparent.
+pub const SEE_THROUGH: u32 = 0x01000000
+
+/// Height of the strips of an area, in mm.
+const STRIP: f64 = 0.25
+
+/// A round hole, or a slot as discs along its path.
+fn add_slot(mut out: Vec<Prim>, a: geom.Pt, b: geom.Pt, r: f64) {
+    let n: u64 = if a.x == b.x && a.y == b.y { 0 } else { 8 }
+    for i in 0..n + 1 {
+        let t = i.to_f64() / 8.0
+        add_fill(mut out, circle_pts(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, r), BG_RGB)
+    }
+}
+
+/// Fill a polygon with holes as horizontal strips: in each strip, the parts
+/// that are inside at its middle line.
+pub fn add_area(mut out: Vec<Prim>, outline: Vec<geom.Pt>, holes: Vec<Vec<geom.Pt>>, rgb: u32) {
+    if outline.len() < 3 {
+        return
+    }
+    let low = outline[0].y
+    let high = outline[0].y
+    for p in outline {
+        low = std.f64.min(low, p.y)
+        high = std.f64.max(high, p.y)
+    }
+    let rings = holes.clone()
+    rings.push(outline.clone())
+    let first = (low / STRIP).to_u64()
+    for row in first..(high / STRIP).to_u64() + 1 {
+        let top = row.to_f64() * STRIP
+        let mid = top + STRIP / 2.0
+        let xs = crossings(rings, mid)
+        // Slanted sides where the strip has the same edges at its top and
+        // bottom: no stairs.
+        let above = crossings(rings, top + STRIP / 50.0)
+        let below = crossings(rings, top + STRIP - STRIP / 50.0)
+        if above.len() != xs.len() || below.len() != xs.len() {
+            above = xs.clone()
+            below = xs.clone()
+        }
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            let a = geom.Pt { x: above[k], y: top }
+            let b = geom.Pt { x: above[k + 1], y: top }
+            let c = geom.Pt { x: below[k + 1], y: top + STRIP }
+            let d = geom.Pt { x: below[k], y: top + STRIP }
+            // The top, the bottom and the diagonal are hard, the sides soft.
+            add_tri(mut out, a, b, c, rgb, EDGE_AB | EDGE_CA)
+            add_tri(mut out, a, c, d, rgb, EDGE_AB | EDGE_BC)
+            k += 2
+        }
+    }
+}
+
+/// Where the line y cuts the rings, sorted.
+priv fn crossings(rings: Vec<Vec<geom.Pt>>, y: f64) -> Vec<f64> {
+    let xs = Vec.new<f64>()
+    for ring in rings {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            if (a.y <= y) != (b.y <= y) {
+                let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+                xs.push(x)
+                let k = xs.len() - 1
+                while k > 0 && xs[k - 1] > x {
+                    xs[k] = xs[k - 1]
+                    k -= 1
+                }
+                xs[k] = x
+            }
+        }
+    }
+    xs
+}
+
+/// Stroke a polyline. A closed polyline has the last segment back to the first point.
+fn add_stroke(mut out: Vec<Prim>, pts: Vec<geom.Pt>, width_mm: f64, min_px: f64, rgb: u32, closed: bool) {
+    let n = pts.len()
+    if n < 2 {
+        return
+    }
+    for i in 0..n - 1 {
+        add_line(mut out, pts[i], pts[i + 1], width_mm, min_px, rgb)
+    }
+    if closed {
+        add_line(mut out, pts[n - 1], pts[0], width_mm, min_px, rgb)
+    }
+}
+
+/// A track: each segment reaches a little over its ends, so that two short
+/// pieces leave no seam between them.
+fn add_track(mut out: Vec<Prim>, pts: Vec<geom.Pt>, width_mm: f64, rgb: u32) {
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let len = geom.dist(a, b)
+        let over = if len > 0.0 { std.f64.min(width_mm * 0.2, 0.25) / len } else { 0.0 }
+        let dx = (b.x - a.x) * over
+        let dy = (b.y - a.y) * over
+        add_line(mut out, geom.Pt { x: a.x - dx, y: a.y - dy }, geom.Pt { x: b.x + dx, y: b.y + dy }, width_mm, 1.0, rgb)
+    }
+}
+
+/// Points of a circle in mm.
+pub fn circle_pts(cx: f64, cy: f64, r: f64) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for k: u64 in 0..CIRCLE_SEGMENTS {
+        out.push(geom.arc_pt(cx, cy, r, 360.0 * k.to_f64() / CIRCLE_SEGMENTS.to_f64()))
+    }
+    out
+}
+
+/// Points of an ellipse with radii rx and ry in mm.
+pub fn ellipse_pts(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for k: u64 in 0..CIRCLE_SEGMENTS {
+        let a = geom.rad(360.0 * k.to_f64() / CIRCLE_SEGMENTS.to_f64())
+        out.push(geom.Pt { x: cx + rx * std.f64.cos(a), y: cy + ry * std.f64.sin(a) })
+    }
+    out
+}
+
+/// Rectangle corners in mm, centred on (cx, cy).
+pub fn rect_pts(cx: f64, cy: f64, w: f64, h: f64) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    out.push(geom.Pt { x: cx - w / 2.0, y: cy - h / 2.0 })
+    out.push(geom.Pt { x: cx + w / 2.0, y: cy - h / 2.0 })
+    out.push(geom.Pt { x: cx + w / 2.0, y: cy + h / 2.0 })
+    out.push(geom.Pt { x: cx - w / 2.0, y: cy + h / 2.0 })
+    out
+}
+
+/// Points of a track piece in mm. Lines are two points; arcs and Beziers are
+/// cut into short segments.
+priv fn piece_pts(p: board.Piece) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    if p.kind == "arc" {
+        let n: u64 = 4 + (std.f64.abs(p.sweep) / 10.0).to_u64()
+        for k: u64 in 0..n + 1 {
+            let deg = p.a0 + p.sweep * k.to_f64() / n.to_f64()
+            out.push(geom.arc_pt(p.cx, p.cy, p.r, deg))
+        }
+    } else if p.kind == "bezier" {
+        for k: u64 in 0..17 {
+            let t = k.to_f64() / 16.0
+            out.push(geom.bez_pt(geom.Pt { x: p.x0, y: p.y0 }, geom.Pt { x: p.p1x, y: p.p1y }, geom.Pt { x: p.p2x, y: p.p2y }, geom.Pt { x: p.x1, y: p.y1 }, t))
+        }
+    } else {
+        out.push(geom.Pt { x: p.x0, y: p.y0 })
+        out.push(geom.Pt { x: p.x1, y: p.y1 })
+    }
+    out
+}
+
+/// All drawing items of a board, back to front: outline, keepouts, tracks
+/// (back, then front), pads with their drills, holes, and vias.
+pub fn build(b: board.Board) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    let outline = board.outline_points(b.width, b.height, board.corner_radii(b.shape, b.width, b.height, b.corner_radius))
+    if b.edges.is_empty() {
+        add_fill(mut out, outline.clone(), BOARD_RGB)
+        add_stroke(mut out, outline, 0.0, 2.0, EDGE_RGB, true)
+    } else {
+        // The outline, then each cutout as a hole in it.
+        for i in 0..b.edges.len() {
+            add_fill(mut out, b.edges[i].clone(), if i == 0 { BOARD_RGB } else { BG_RGB })
+            add_stroke(mut out, b.edges[i].clone(), 0.0, 2.0, EDGE_RGB, true)
+        }
+    }
+
+    for k in b.keepouts {
+        if !render.pad_keepout(b, k) && !render.outline_keepout(b, k) {
+            add_stroke(mut out, k, 0.0, 1.0, KEEPOUT_RGB, true)
+        }
+    }
+
+    // The GND fill is half transparent and lies under the tracks.
+    for side in ["bottom", "top"] {
+        let rgb = SEE_THROUGH | (if side == "top" { FRONT_RGB } else { BACK_RGB })
+        for f in b.fills {
+            if f.side == side {
+                add_area(mut out, f.outline, f.holes, rgb)
+            }
+        }
+    }
+
+    for side in 0..2 {
+        let layer = if side == 0 { "bottom" } else { "top" }
+        let rgb = if side == 0 { BACK_RGB } else { FRONT_RGB }
+        for r in b.routes {
+            if board.route_layer(b, r) == layer {
+                for p in r.pieces {
+                    add_track(mut out, piece_pts(p), r.width, rgb)
+                }
+            }
+        }
+    }
+
+    // Locked tracks: a white dashed middle line.
+    for r in b.routes {
+        if r.kind != "lock" { continue }
+        for p in r.pieces {
+            let pts = piece_pts(p)
+            for i in 1..pts.len() {
+                let a = pts[i - 1]
+                let z = pts[i]
+                let n: u64 = 1 + (geom.dist(a, z) / 1.6).to_u64()
+                for k in 0..n {
+                    let t0 = k.to_f64() / n.to_f64()
+                    let t1 = t0 + 0.5 / n.to_f64()
+                    add_track(mut out, [geom.Pt { x: a.x + (z.x - a.x) * t0, y: a.y + (z.y - a.y) * t0 }, geom.Pt { x: a.x + (z.x - a.x) * t1, y: a.y + (z.y - a.y) * t1 }].to_vec(), r.width / 3.0, 0xffffff)
+                }
+            }
+        }
+    }
+
+    let all = b.pads.clone()
+    for p in b.nonet_pads {
+        all.push(p.clone())
+    }
+    for p in all {
+        let rgb = if p.side == "top" {
+            FRONT_RGB
+        } else if p.side == "bottom" {
+            BACK_RGB
+        } else if p.net.is_empty() {
+            NONET_RGB
+        } else {
+            THROUGH_RGB
+        }
+        if p.shape == "rect" {
+            add_fill(mut out, rect_pts(p.x, p.y, p.w, p.h), rgb)
+        } else if p.shape == "oval" {
+            add_fill(mut out, ellipse_pts(p.x, p.y, p.w / 2.0, p.h / 2.0), rgb)
+        } else {
+            add_fill(mut out, circle_pts(p.x, p.y, p.w / 2.0), rgb)
+        }
+        if p.hole > 0.0 {
+            let e = board.drill_ends(p)
+            add_slot(mut out, e.0, e.1, p.hole / 2.0)
+        }
+    }
+
+    for h in b.holes {
+        let e = board.hole_ends(h)
+        add_slot(mut out, e.0, e.1, h.drill / 2.0)
+    }
+
+    for v in b.vias {
+        add_fill(mut out, circle_pts(v.x, v.y, v.d / 2.0), VIA_RGB)
+        add_fill(mut out, circle_pts(v.x, v.y, v.drill / 2.0), BG_RGB)
+    }
+    out
+}
+
+/// Start index of each canvas page. A page holds at most TRI_PER_PAGE triangles
+/// and STROKE_PER_PAGE strokes, so the canvas draws all of them.
+pub fn page_starts(ps: Vec<Prim>) -> Vec<u64> {
+    let starts = Vec.new<u64>()
+    let tris: u64 = 0
+    let strokes: u64 = 0
+    for i in 0..ps.len() {
+        let is_tri: u64 = if ps[i].tri { 1 } else { 0 }
+        let is_stroke: u64 = 1 - is_tri
+        // A veil covers what is under it, lines too: it starts a canvas.
+        let veil = i > 0 && (ps[i].rgb & VEIL != 0) != (ps[i - 1].rgb & VEIL != 0)
+        if i == 0 || veil || tris + is_tri > TRI_PER_PAGE || strokes + is_stroke > STROKE_PER_PAGE {
+            starts.push(i)
+            tris = 0
+            strokes = 0
+        }
+        tris += is_tri
+        strokes += is_stroke
+    }
+    starts
+}
+
+/// Colour of part bodies and of airwires.
+pub const BODY_RGB: u32 = 0xc9d6ea
+pub const AIRWIRE_RGB: u32 = 0x7486a8
+/// Bodies of parts on the back: it looks like BODY_RGB, one step apart.
+pub const BODY_BACK_RGB: u32 = 0xc9d6e9
+
+/// Draw connections without copper as thin dashed lines.
+pub fn add_wires(mut out: Vec<Prim>, wires: Vec<(geom.Pt, geom.Pt)>) {
+    for w in wires {
+        out.push(Prim { tri: false, a: w.0, b: w.1, c: w.0, width_mm: 0.0, min_px: 1.0, rgb: AIRWIRE_RGB, dash: true, edges: 0u32 })
+    }
+}
+
+/// Items that only the MCP board file has: part bodies and zones without copper.
+pub fn mcp_extras(f: mcp.BoardFile) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    for z in f.zones {
+        add_stroke(mut out, z.points, 0.0, 1.0, KEEPOUT_RGB, true)
+    }
+    for p in f.parts {
+        match mcp.type_of(p) {
+            .Some(t) => {
+                if t.x1 > t.x0 && t.y1 > t.y0 {
+                    let a = mcp.place(p, t.x0, t.y0)
+                    let b = mcp.place(p, t.x1, t.y1)
+                    let x0 = std.f64.min(a.x, b.x)
+                    let y0 = std.f64.min(a.y, b.y)
+                    let x1 = std.f64.max(a.x, b.x)
+                    let y1 = std.f64.max(a.y, b.y)
+                    add_stroke(mut out, rect_pts((x0 + x1) / 2.0, (y0 + y1) / 2.0, x1 - x0, y1 - y0), 0.0, 1.0, if p.side == "back" { BODY_BACK_RGB } else { BODY_RGB }, true)
+                }
+            }
+            .None => (),
+        }
+    }
+    out
+}

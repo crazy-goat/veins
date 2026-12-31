@@ -1,0 +1,455 @@
+namespace smooth
+
+/// Per-corner fillet state. Angles are radians, positive means clockwise on screen.
+@derive(Copy) struct Corner {
+    active: bool
+    theta: f64
+    t: f64
+}
+
+priv fn push_line(mut out: Vec<board.Piece>, a: geom.Pt, b: geom.Pt) {
+    if geom.dist(a, b) > 1e-9 {
+        out.push(board.Piece { kind: "line", x0: a.x, y0: a.y, x1: b.x, y1: b.y })
+    }
+}
+
+/// Flatten pieces to a point list: arcs at 30 degree steps, beziers at 16 steps.
+pub fn sample(pieces: Vec<board.Piece>) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for p in pieces {
+        push_point(mut out, board.piece_start(p))
+        if p.kind == "arc" {
+            let nf = std.f64.ceil(std.f64.abs(p.sweep) * 12.0 / 360.0)
+            let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+            for i in 1..n {
+                push_point(mut out, geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * i.to_f64() / n.to_f64()))
+            }
+        } else if p.kind == "bezier" {
+            let p0 = geom.Pt { x: p.x0, y: p.y0 }
+            let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+            let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+            let p3 = geom.Pt { x: p.x1, y: p.y1 }
+            for i in 1..16u64 {
+                push_point(mut out, geom.bez_pt(p0, p1, p2, p3, i.to_f64() / 16.0))
+            }
+        }
+        push_point(mut out, board.piece_end(p))
+    }
+    out
+}
+
+fn push_point(mut out: Vec<geom.Pt>, p: geom.Pt) {
+    if out.is_empty() || geom.dist(out[out.len() - 1], p) > 1e-7 {
+        out.push(p)
+    }
+}
+
+/// True when two non-adjacent segments of the point list cross or touch.
+fn points_intersect(pts: Vec<geom.Pt>) -> bool {
+    let n = pts.len()
+    if n < 4 {
+        return false
+    }
+    let closed = geom.dist(pts[0], pts[n - 1]) <= 1e-6
+    for i in 0..(n - 3) {
+        let a = pts[i]
+        let c = pts[i + 1]
+        let lox = std.f64.min(a.x, c.x) - 1e-6
+        let hix = std.f64.max(a.x, c.x) + 1e-6
+        let loy = std.f64.min(a.y, c.y) - 1e-6
+        let hiy = std.f64.max(a.y, c.y) + 1e-6
+        for j in (i + 2)..(n - 1) {
+            let d = pts[j]
+            let e = pts[j + 1]
+            if (d.x < lox && e.x < lox) || (d.x > hix && e.x > hix) {
+                continue
+            }
+            if (d.y < loy && e.y < loy) || (d.y > hiy && e.y > hiy) {
+                continue
+            }
+            if closed && i == 0 && j == n - 2 {
+                continue
+            }
+            if geom.seg_seg_dist(a, c, d, e) <= 1e-6 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when the sampled curve crosses or touches itself (adjacent segments ignored).
+pub fn self_intersects(pieces: Vec<board.Piece>) -> bool {
+    points_intersect(sample(pieces))
+}
+
+fn polyline_len(pts: [geom.Pt]) -> f64 {
+    let total = 0.0
+    for i in 1..pts.len() {
+        total = total + geom.dist(pts[i - 1], pts[i])
+    }
+    total
+}
+
+/// True when the curve built from the polyline pts does not loop or wind: no
+/// self-intersection, at most 30% longer than pts, and, when it is more than
+/// 10% longer than pts, within the detour limit (3.0 times the endpoint
+/// distance, 2.0 for chains shorter than 10 mm).
+pub fn sane(pts: [geom.Pt], pieces: Vec<board.Piece>) -> bool {
+    let flat = sample(pieces)
+    if flat.len() < 2 {
+        return polyline_len(pts) <= 1e-6
+    }
+    let len = polyline_len(flat.view_of())
+    let base = polyline_len(pts)
+    if len > base * 1.3 + 1e-6 {
+        return false
+    }
+    let chord = geom.dist(pts[0], pts[pts.len() - 1])
+    let limit = if base < 10.0 { 2.0 } else { 3.0 }
+    if len > chord * limit && len > base * 1.1 + 1e-6 {
+        return false
+    }
+    !points_intersect(flat)
+}
+
+/// Cut every loop out of a polyline: where it crosses itself, jump straight to
+/// the last crossing. Endpoints stay exact and no new copper is added.
+pub fn deloop(pts: [geom.Pt]) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    let n = pts.len()
+    if n == 0 {
+        return out
+    }
+    out.push(pts[0])
+    let closed = geom.dist(pts[0], pts[n - 1]) <= 1e-6
+    let cur = pts[0]
+    let i: u64 = 0
+    while i + 1 < n {
+        let b = pts[i + 1]
+        let jump = false
+        let j = n - 2
+        while j >= i + 2 && !jump {
+            let c = pts[j]
+            let d = pts[j + 1]
+            if !(closed && i == 0 && j == n - 2) && geom.seg_seg_dist(cur, b, c, d) <= 1e-6 {
+                let rx = b.x - cur.x
+                let ry = b.y - cur.y
+                let sx = d.x - c.x
+                let sy = d.y - c.y
+                let den = rx * sy - ry * sx
+                let x = if std.f64.abs(den) > 1e-12 {
+                    let t = std.f64.clamp(((c.x - cur.x) * sy - (c.y - cur.y) * sx) / den, 0.0, 1.0)
+                    geom.Pt { x: cur.x + rx * t, y: cur.y + ry * t }
+                } else if geom.pt_seg_dist(c, cur, b) <= 1e-6 {
+                    c
+                } else {
+                    b
+                }
+                push_point(mut out, x)
+                cur = x
+                i = j
+                jump = true
+            } else {
+                j = j - 1
+            }
+        }
+        if !jump {
+            push_point(mut out, b)
+            cur = b
+            i = i + 1
+        }
+    }
+    // Keep the exact last endpoint even when it was within the merge distance.
+    out[out.len() - 1] = pts[n - 1]
+    out
+}
+
+/// Straight line pieces along the points.
+fn chords(pts: [geom.Pt]) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    for i in 1..pts.len() {
+        push_line(mut out, pts[i - 1], pts[i])
+    }
+    out
+}
+
+/// Return curve when it is sane for pts, else a fillet, else the loop-free polyline.
+fn guarded(pts: [geom.Pt], curve: Vec<board.Piece>, radius: f64) -> Vec<board.Piece> {
+    let clean = deloop(pts)
+    if sane(clean.view_of(), curve) {
+        return curve.clone()
+    }
+    let fil = fillet_raw(clean.view_of(), radius, 0.0)
+    if sane(clean.view_of(), fil) {
+        return fil
+    }
+    chords(clean.view_of())
+}
+
+/// Replace every interior corner of a polyline by a tangent circular arc.
+/// radius is the desired fillet radius in mm. min_seg is the minimum length
+/// in mm kept on each straight piece between fillets. Radius is reduced when
+/// adjacent segments are too short, and a corner falls back to a sharp joint
+/// when no tangent arc fits. Loops in the polyline are cut out.
+pub fn fillet(pts: [geom.Pt], radius: f64, min_seg: f64) -> Vec<board.Piece> {
+    let clean = deloop(pts)
+    let fil = fillet_raw(clean.view_of(), radius, min_seg)
+    if sane(clean.view_of(), fil) {
+        return fil
+    }
+    chords(clean.view_of())
+}
+
+fn fillet_raw(pts: [geom.Pt], radius: f64, min_seg: f64) -> Vec<board.Piece> {    let out = Vec.new<board.Piece>()
+    let n = pts.len()
+    if n < 2 {
+        return out
+    }
+    let min_len = if min_seg < 0.0 { 0.0 } else { min_seg }
+    let r_des = if radius < 0.0 { 0.0 } else { radius }
+
+    // Build corner records for interior vertices 1 .. n-2.
+    let corners = Vec.new<Corner>()
+    for i in 1..(n - 1) {
+        let prev = pts[i - 1]
+        let p = pts[i]
+        let next = pts[i + 1]
+        let l1 = geom.dist(prev, p)
+        let l2 = geom.dist(p, next)
+        if l1 <= 1e-9 || l2 <= 1e-9 || r_des <= 1e-9 {
+            corners.push(Corner { active: false, theta: 0.0, t: 0.0 })
+        } else {
+            let ux = (p.x - prev.x) / l1
+            let uy = (p.y - prev.y) / l1
+            let vx = (next.x - p.x) / l2
+            let vy = (next.y - p.y) / l2
+            let cross = ux * vy - uy * vx
+            let dot = ux * vx + uy * vy
+            let theta = std.f64.atan2(cross, dot)
+            let at = std.f64.abs(theta)
+            if at < 1e-6 || at > std.f64.PI - 1e-4 {
+                corners.push(Corner { active: false, theta: theta, t: 0.0 })
+            } else {
+                let t = r_des * std.f64.tan(at / 2.0)
+                corners.push(Corner { active: t > 1e-9, theta: theta, t: t })
+            }
+        }
+    }
+
+    // Clamp tangent offsets so both ends of each segment fit with min_seg slack.
+    let seg_lens = Vec.new<f64>()
+    for j in 0..(n - 1) {
+        seg_lens.push(geom.dist(pts[j], pts[j + 1]))
+    }
+    let iter: u64 = 0
+    while iter < 8 {
+        let j: u64 = 0
+        while j < (n - 1) {
+            let avail = seg_lens[j] - min_len
+            let has_l = j > 0
+            let has_r = j + 2 < n
+            let tl = if has_l { corners[j - 1].t } else { 0.0 }
+            let tr = if has_r { corners[j].t } else { 0.0 }
+            if avail <= 1e-9 {
+                if has_l && tl > 0.0 {
+                    let c = corners[j - 1]
+                    corners[j - 1] = Corner { active: false, theta: c.theta, t: 0.0 }
+                }
+                if has_r && tr > 0.0 {
+                    let c = corners[j]
+                    corners[j] = Corner { active: false, theta: c.theta, t: 0.0 }
+                }
+            } else if tl + tr > avail && tl + tr > 0.0 {
+                let k = avail / (tl + tr)
+                if has_l {
+                    let c = corners[j - 1]
+                    corners[j - 1] = Corner { active: c.active, theta: c.theta, t: c.t * k }
+                }
+                if has_r {
+                    let c = corners[j]
+                    corners[j] = Corner { active: c.active, theta: c.theta, t: c.t * k }
+                }
+            }
+            j = j + 1
+        }
+        iter = iter + 1
+    }
+
+    let cur = pts[0]
+    for i in 1..(n - 1) {
+        let c = corners[i - 1]
+        let p = pts[i]
+        if c.active && c.t > 1e-9 {
+            let prev = pts[i - 1]
+            let next = pts[i + 1]
+            let l1 = geom.dist(prev, p)
+            let l2 = geom.dist(p, next)
+            let ux = (p.x - prev.x) / l1
+            let uy = (p.y - prev.y) / l1
+            let vx = (next.x - p.x) / l2
+            let vy = (next.y - p.y) / l2
+            let at = std.f64.abs(c.theta)
+            let r = c.t / std.f64.tan(at / 2.0)
+            if r > 1e-9 {
+                let a = geom.Pt { x: p.x - ux * c.t, y: p.y - uy * c.t }
+                let b = geom.Pt { x: p.x + vx * c.t, y: p.y + vy * c.t }
+                push_line(mut out, cur, a)
+                let sgn = if c.theta > 0.0 { 1.0 } else { -1.0 }
+                let nx = -uy * sgn
+                let ny = ux * sgn
+                let cx = a.x + r * nx
+                let cy = a.y + r * ny
+                let a0 = std.f64.atan2(a.y - cy, a.x - cx) * 180.0 / std.f64.PI
+                let sweep = c.theta * 180.0 / std.f64.PI
+                out.push(board.Piece {
+                    kind: "arc",
+                    cx: cx, cy: cy, r: r,
+                    a0: a0, sweep: sweep,
+                })
+                cur = b
+            } else {
+                push_line(mut out, cur, p)
+                cur = p
+            }
+        } else {
+            push_line(mut out, cur, p)
+            cur = p
+        }
+    }
+    push_line(mut out, cur, pts[n - 1])
+    out
+}
+
+/// Catmull-Rom style cubic Bezier chain through the points.
+/// Tangents are continuous at every interior point.
+pub fn smooth_bezier(pts: [geom.Pt]) -> Vec<board.Piece> {
+    spline_bezier(pts, 1.0)
+}
+
+/// Catmull-Rom control handle scaled to tangent m, at most a third of the chord.
+fn handle(mx: f64, my: f64, tension: f64, chord: f64) -> geom.Pt {
+    let hx = mx * tension / 3.0
+    let hy = my * tension / 3.0
+    let l = std.f64.hypot(hx, hy)
+    let k = if l > chord / 3.0 { chord / 3.0 / l } else { 1.0 }
+    geom.Pt { x: hx * k, y: hy * k }
+}
+
+/// Convert a polyline into analytic pieces. style is "fillet" or "bezier".
+pub fn smooth(pts: [geom.Pt], radius: f64, style: str) -> Vec<board.Piece> {
+    if style == "bezier" {
+        smooth_bezier(pts)
+    } else {
+        fillet(pts, radius, 0.0)
+    }
+}
+
+
+/// Greedy Douglas-Peucker style simplification: keep points where the path
+/// deviates from the chord by more than tol mm.
+pub fn simplify(pts: [geom.Pt], tol: f64) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    let n = pts.len()
+    if n == 0 {
+        return out
+    }
+    out.push(pts[0])
+    let i = 0
+    while i < n - 1 {
+        let best = i + 1
+        let j = n - 1
+        let found = false
+        while j > i + 1 && !found {
+            let ok = true
+            let k = i + 1
+            while k < j {
+                if geom.pt_seg_dist(pts[k], pts[i], pts[j]) > tol {
+                    ok = false
+                }
+                k = k + 1
+            }
+            if ok {
+                best = j
+                found = true
+            } else {
+                j = j - 1
+            }
+        }
+        out.push(pts[best])
+        i = best
+    }
+    out
+}
+
+fn spline_raw(pts: [geom.Pt], tension: f64) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    let n = pts.len()
+    if n < 2 {
+        return out
+    }
+    for i in 0..(n - 1) {
+        let p0 = pts[i]
+        let p3 = pts[i + 1]
+        if geom.dist(p0, p3) <= 1e-9 {
+            continue
+        }
+        let m0x = if i == 0 {
+            p3.x - p0.x
+        } else {
+            let pm = pts[i - 1]
+            let pn = pts[i + 1]
+            (pn.x - pm.x) / 2.0
+        }
+        let m0y = if i == 0 {
+            p3.y - p0.y
+        } else {
+            let pm = pts[i - 1]
+            let pn = pts[i + 1]
+            (pn.y - pm.y) / 2.0
+        }
+        let m1x = if i + 1 == n - 1 {
+            p3.x - p0.x
+        } else {
+            let pn = pts[i + 2]
+            (pn.x - p0.x) / 2.0
+        }
+        let m1y = if i + 1 == n - 1 {
+            p3.y - p0.y
+        } else {
+            let pn = pts[i + 2]
+            (pn.y - p0.y) / 2.0
+        }
+        let chord = geom.dist(p0, p3)
+        let h0 = handle(m0x, m0y, tension, chord)
+        let h1 = handle(m1x, m1y, tension, chord)
+        out.push(board.Piece {
+            kind: "bezier",
+            x0: p0.x, y0: p0.y,
+            p1x: p0.x + h0.x, p1y: p0.y + h0.y,
+            p2x: p3.x - h1.x, p2y: p3.y - h1.y,
+            x1: p3.x, y1: p3.y,
+        })
+    }
+    out
+}
+
+/// Catmull-Rom Bezier chain with tension control (1.0 = standard, 0 = straight chords).
+/// Falls back to a fillet, then the polyline, when the spline would loop.
+pub fn spline_bezier(pts: [geom.Pt], tension: f64) -> Vec<board.Piece> {
+    if pts.len() < 2 {
+        return Vec.new<board.Piece>()
+    }
+    let clean = deloop(pts)
+    guarded(clean.view_of(), spline_raw(clean.view_of(), tension), 0.4)
+}
+
+/// Organic vein curve: simplify the polyline, then a smooth Catmull-Rom Bezier through the corners.
+pub fn organic(pts: [geom.Pt], tol: f64, tension: f64) -> Vec<board.Piece> {
+    if pts.len() < 2 {
+        return Vec.new<board.Piece>()
+    }
+    let clean = deloop(pts)
+    let simple = simplify(clean.view_of(), tol)
+    guarded(clean.view_of(), spline_raw(simple.view_of(), tension), 0.4)
+}

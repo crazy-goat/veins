@@ -1,0 +1,215 @@
+namespace desktop
+
+// What a click selects: a net (track, pad or net name) or a part. The side
+// panel shows it, and the board highlights it.
+
+pub struct NetInfo {
+    name: str
+    track: str
+    width: f64
+    pins: Vec<str>
+}
+
+pub struct PartInfo {
+    ref: str
+    value: str
+    kind: str
+    origin: str
+    datasheet: str
+}
+
+/// The selection colour of a net and of a part.
+const PICK_RGB: u32 = 0x40ff80
+
+pub fn net_infos(f: mcp.BoardFile) -> Vec<NetInfo> {
+    let out = Vec.new<NetInfo>()
+    for n in f.nets {
+        let track: str = if n.width > 0.0 { "own width" } else if n.track.is_empty() { "default" } else { n.track.clone() }
+        out.push(NetInfo { name: n.name.clone(), track: track, width: mcp.net_width_of(f, n), pins: n.pins.clone() })
+    }
+    out
+}
+
+pub fn part_infos(f: mcp.BoardFile) -> Vec<PartInfo> {
+    let out = Vec.new<PartInfo>()
+    for p in f.parts {
+        out.push(PartInfo { ref: p.r#ref.clone(), value: p.value.clone(), kind: p.kind.clone(), origin: p.origin.clone(), datasheet: p.datasheet.clone() })
+    }
+    out
+}
+
+priv fn near_segment(x: f64, y: f64, a: geom.Pt, b: geom.Pt) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = dx * dx + dy * dy
+    let t = if len > 0.0 { std.f64.max(0.0, std.f64.min(1.0, ((x - a.x) * dx + (y - a.y) * dy) / len)) } else { 0.0 }
+    geom.dist(geom.Pt { x: x, y: y }, geom.Pt { x: a.x + t * dx, y: a.y + t * dy })
+}
+
+/// The net of the pad or the track at (x, y) in mm.
+pub fn net_at_point(b: board.Board, x: f64, y: f64) -> Option<str> {
+    for p in b.pads {
+        if !p.net.is_empty() && std.f64.abs(x - p.x) <= p.w / 2.0 && std.f64.abs(y - p.y) <= p.h / 2.0 {
+            return .Some(p.net.clone())
+        }
+    }
+    for r in b.routes {
+        for p in r.pieces {
+            let pts = piece_pts(p)
+            for i in 1..pts.len() {
+                if near_segment(x, y, pts[i - 1], pts[i]) <= r.width / 2.0 + 0.3 {
+                    return .Some(r.net.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The copper of a net, drawn over the board.
+pub fn net_frame(b: board.Board, net: str) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    for r in b.routes {
+        if r.net == net {
+            for p in r.pieces {
+                add_track(mut out, piece_pts(p), r.width * 0.6, PICK_RGB)
+            }
+        }
+    }
+    for p in b.pads {
+        if p.net == net {
+            add_stroke(mut out, rect_pts(p.x, p.y, p.w + 0.4, p.h + 0.4), 0.25, 2.0, PICK_RGB, true)
+        }
+    }
+    for v in b.vias {
+        if v.net == net {
+            add_stroke(mut out, circle_pts(v.x, v.y, v.d / 2.0 + 0.2), 0.25, 2.0, PICK_RGB, true)
+        }
+    }
+    out
+}
+
+/// The length of the tracks of a net, without the drops: as the total.
+pub fn net_copper(b: board.Board, net: str) -> f64 {
+    let len = 0.0
+    for r in b.routes {
+        if r.net == net && r.kind != "drop" {
+            len += board.route_len(r)
+        }
+    }
+    len
+}
+
+pub fn by_part(pins: Vec<str>) -> Vec<(str, Vec<str>)> {
+    let out = Vec.new<(str, Vec<str>)>()
+    for pin in pins {
+        let cut = std.text.split(pin, ".")
+        if cut.len() < 2 {
+            continue
+        }
+        let found = false
+        for i in 0..out.len() {
+            if out[i].0 == cut[0] {
+                out[i].1.push(cut[1].clone())
+                found = true
+            }
+        }
+        if !found {
+            out.push((cut[0].clone(), [cut[1].clone()].to_vec()))
+        }
+    }
+    out
+}
+
+/// The lines of the panel for a net.
+pub fn net_lines(m: Model, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("Net ${name}")
+    for n in m.nets {
+        if n.name == name {
+            out.push("${name}: ${std.text.join(n.pins, " - ")}")
+        }
+    }
+    let pins = Vec.new<str>()
+    for n in m.nets {
+        if n.name == name {
+            out.push("type\t${n.track}")
+            out.push("width\t${tenth(n.width)} mm")
+            pins = n.pins.clone()
+        }
+    }
+    if m.routed {
+        out.push("copper\t${tenth(net_copper(m.board, name))} mm")
+        let vias: u64 = 0
+        for v in m.board.vias {
+            if v.net == name {
+                vias += 1
+            }
+        }
+        out.push("vias\t${vias}")
+    } else {
+        out.push("no tracks yet")
+    }
+    out.push("pins (${pins.len()})")
+    // One line for each part.
+    for group in by_part(pins) {
+        out.push("${group.0}\t${std.text.join(group.1, ", ")}")
+    }
+    out
+}
+
+/// The lines of the panel for a part.
+pub fn part_lines(m: Model, ref: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("Part ${ref}")
+    for p in m.info {
+        if p.r#ref == ref {
+            if !p.value.is_empty() {
+                out.push("value\t${p.value}")
+            }
+            out.push("component\t${p.kind}")
+            out.push("from\t${if p.origin.is_empty() { "built in" } else { p.origin.clone() }}")
+        }
+    }
+    let nets = Vec.new<str>()
+    for n in m.nets {
+        for pin in n.pins {
+            if pin.starts_with("${ref}.") {
+                nets.push("${pin[ref.len() + 1..]} ${n.name}")
+            }
+        }
+    }
+    if !nets.is_empty() {
+        out.push("pins")
+        for net in nets {
+            let cut = std.text.split(net, " ")
+            out.push("${cut[0]}\t${cut[1]}")
+        }
+    }
+    out
+}
+
+/// The data sheet link of a part, "" when there is none.
+pub fn sheet_link(m: Model, ref: str) -> str {
+    for p in m.info {
+        if p.r#ref == ref && p.datasheet.starts_with("https://") {
+            return p.datasheet.clone()
+        }
+    }
+    ""
+}
+
+/// True when the text names `word` as a whole word.
+pub fn names_word(text: str, word: str) -> bool {
+    for raw in std.text.split(text.replace(":", " ").replace(",", " ").replace("\n", " "), " ") {
+        if raw == word || raw.starts_with("${word}.") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tenth(v: f64) -> str {
+    let n = std.f64.floor(v * 10.0 + 0.5).to_i64()
+    "${n / 10}.${n % 10}"
+}

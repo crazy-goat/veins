@@ -1,0 +1,225 @@
+namespace mcp
+
+// Geometry rules that copper clearance does not see. An error stops the
+// factory files; a warning is shown.
+
+/// Smallest width of a supply or relay contact track, and the width below
+/// which there is a warning.
+const WIDTH_ERROR: f64 = 0.25
+const WIDTH_WARNING: f64 = 0.5
+
+/// (has a relay contact, has a connector pin) for a net.
+fn net_load(f: BoardFile, n: Net) -> (bool, bool) {
+    let contact = false
+    let connector = false
+    let switched = false
+    for pin in n.pins {
+        let bits = pin.split(".")
+        if bits.len() < 2 {
+            continue
+        }
+        for p in f.parts {
+            if p.ref != bits[0] {
+                continue
+            }
+            if p.kind.starts_with("Relay") && (bits[1] == "1" || bits[1] == "3" || bits[1] == "4") {
+                contact = true
+            }
+            if has_names(p, ["g", "d", "s"].to_vec()) && named_net(f, p, "d") == n.name || has_names(p, ["b", "c", "e"].to_vec()) && named_net(f, p, "c") == n.name {
+                switched = true
+            }
+            if is_connector(p.kind) {
+                connector = true
+            }
+        }
+    }
+    // A load that a transistor switches and that leaves the board.
+    (contact || switched && connector, connector)
+}
+
+/// The call that gives a net the width it needs.
+fn width_call(name: str, contact: bool) -> str {
+    let kind = if contact { "relay_contact" } else { "power" }
+    "call net_set with name ${std.json.encode(name)} and track ${std.json.encode(kind)} (net ${name}: set track ${kind})"
+}
+
+/// The first net that needs a width, as a sentence for `next`, or "".
+fn width_hint(f: BoardFile) -> str {
+    for w in geometry(f).1 {
+        if w.starts_with("net ") {
+            return "First fix the width: ${w}. "
+        }
+    }
+    ""
+}
+
+/// Errors and warnings of the geometry.
+fn geometry(f: BoardFile) -> (Vec<Problem>, Vec<str>) {
+    let errors = Vec.new<Problem>()
+    let warnings = Vec.new<str>()
+    check_track_types(f, mut errors, mut warnings)
+    check_rules(f, mut errors, mut warnings)
+    for n in f.nets {
+        let own = net_width_of(f, n)
+        let width = if own > 0.0 { own } else { f.track_width }
+        if width >= WIDTH_WARNING {
+            continue
+        }
+        let load = net_load(f, n)
+        if !load.0 && !is_supply(n.name) {
+            continue
+        }
+        if own > 0.0 && width < WIDTH_ERROR && (load.0 || load.1) {
+            errors.push(Problem { location: "net ${n.name}", reason: "the track width ${num(width)} mm is too small for a supply or relay contact net; the minimum is ${num(WIDTH_ERROR)} mm", hint: width_call(n.name, load.0) })
+        } else {
+            let now = if width > 0.0 { "is ${num(width)} mm" } else { "is not set" }
+            warnings.push("net ${n.name}: the track width ${now}, small for a supply or relay contact net; ${width_call(n.name, load.0)}")
+        }
+    }
+    if !has_size(f) {
+        return (errors, warnings)
+    }
+    let loose = Vec.new<str>()
+    for p in f.parts {
+        let looked = p.kind.starts_with("LED-") || p.kind.starts_with("Button-") || p.kind.starts_with("SW_")
+        let written = p.placed
+        if looked && !written {
+            loose.push(p.ref.clone())
+        }
+    }
+    if f.panel.is_empty() && f.circles.is_empty() && loose.len() >= 2 {
+        warnings.push("hint: ${loose[0]}, ${loose[1]} and other lights or buttons have no places: to keep them together with a label, write \"panel\": [{\"label\":\"NAME\",\"parts\":[\"${loose[0]}\",\"${loose[1]}\"]}]")
+    }
+    for edge in ["bottom", "top"] {
+        // A row that did not fit leaves its parts at different heights.
+        let low: f64 = 1e30
+        let high: f64 = -1e30
+        for g in f.panel {
+            if (g.edge == "top") != (edge == "top") {
+                continue
+            }
+            for p in f.parts {
+                if g.parts.contains(p.ref) && !(jumper(f, p) && g.edge.is_empty()) && p.placed && body_box(p) is .Some(box) {
+                    let mid = (box.0.y + box.1.y) / 2.0
+                    low = std.f64.min(low, mid)
+                    high = std.f64.max(high, mid)
+                }
+            }
+        }
+        if high - low > 1.0 {
+            warnings.push("panel: the ${edge} row does not stand in one line (it does not fit there, or parts have own places); make the board wider or name fewer parts")
+        }
+    }
+    let space = space_text(f)
+    if !space.is_empty() {
+        warnings.push(space.clone())
+    }
+    for p in f.parts {
+        if !p.placed {
+            continue
+        }
+        if p.kind.starts_with("Relay") && p.side == "back" {
+            warnings.push("part ${p.ref}: a relay on the back side")
+        }
+        let .Some(box) = body_box(p) else {
+            continue
+        }
+        let a = box.0
+        let b = box.1
+        // The antenna end of a module may lie over the edge.
+        if type_of(p) is .Some(t) && antenna_side(t) is .Some(_) {
+            let body = on_board_body(t)
+            let c = place(p, body.x0, body.y0)
+            let d = place(p, body.x1, body.y1)
+            a = geom.Pt { x: std.f64.min(c.x, d.x), y: std.f64.min(c.y, d.y) }
+            b = geom.Pt { x: std.f64.max(c.x, d.x), y: std.f64.max(c.y, d.y) }
+        }
+        // The opening of a USB connector may hang over the edge.
+        let over = [0.1f64, 0.1, 0.1, 0.1].to_vec()
+        if type_of(p) is .Some(t) && is_usb(t) && mouth_side(t) is .Some(base) {
+            over[face_of(p, base)] = USB_OVER
+        }
+        if a.x < -over[3] || a.y < -over[2] || b.x > f.width + over[1] || b.y > f.height + over[0] {
+            let ways = Vec.new<str>()
+            for (d, word) in [(-a.x, "right"), (b.x - f.width, "left"), (-a.y, "down"), (b.y - f.height, "up")] {
+                if d > 0.0 {
+                    ways.push("${num(std.f64.floor(d * 10.0 + 0.999) / 10.0)} mm ${word}")
+                }
+            }
+            errors.push(Problem { location: "part ${p.ref}", reason: "the body of the part goes over the board edge", hint: "Move ${p.ref} at least ${std.text.join(ways, " and ")} (part_move, or change x, y)." })
+        }
+        // A round outline cuts the corners; a plug may stand over it.
+        let radii = radii_of(f)
+        let plug = type_of(p) is .Some(t) && (mouth_side(t) is .Some(_) || !p.edge_side.is_empty() || (p.edge ?? false))
+        let edges = edges_of(f)
+        if (radii.0 > 0.0 || !edges.is_empty()) && !plug {
+            let out = !board.box_inside(f.width, f.height, radii, edges.view_of(), a, b, -0.1)
+            if out {
+                errors.push(Problem { location: "part ${p.ref}", reason: "the body of the part goes over the board edge", hint: "Move ${p.ref} toward the middle of the board (part_move, or change x, y)." })
+            }
+        }
+        // A plug may hang over the box of the board, but not over a notch, a
+        // cutout or a curve of an own shape: its place needs a straight edge.
+        if plug && !edges.is_empty() && (!f.outline.is_empty() || radii.0 <= 0.0) {
+            let lo = geom.Pt { x: std.f64.max(a.x, 0.0), y: std.f64.max(a.y, 0.0) }
+            let hi = geom.Pt { x: std.f64.min(b.x, f.width), y: std.f64.min(b.y, f.height) }
+            if !board.box_inside(f.width, f.height, radii, edges.view_of(), lo, hi, -0.1) {
+                errors.push(Problem { location: "part ${p.ref}", reason: "the plug goes over a notch, a cutout or a curve of the board edge", hint: "Move ${p.ref} to a straight edge that is at least as long as the plug (part_move, or change x, y or \"edge\")." })
+            }
+        }
+        if type_of(p) is .Some(t) && mouth_side(t) is .None && !p.edge_side.is_empty() {
+            // A connector without a known mouth: the body must be at that edge.
+            let face = edge_want(p.edge_side) - 1
+            let gap = if face == 0 { f.height - b.y } else if face == 1 { f.width - b.x } else if face == 2 { a.y } else { a.x }
+            if gap > 5.0 {
+                errors.push(Problem { location: "part ${p.ref}", reason: "it has \"edge\": \"${p.edge_side}\" but stands ${num(std.f64.floor(gap * 100.0 + 0.5) / 100.0)} mm away from that edge", hint: edge_fix(f, p) })
+            }
+        }
+        if type_of(p) is .Some(t) && mouth_side(t) is .Some(base) {
+            // The faces in turn order: down, right, up, left.
+            let face = face_of(p, base)
+            let gap = if face == 0 { f.height - b.y } else if face == 1 { f.width - b.x } else if face == 2 { a.y } else { a.x }
+            let limit: f64 = if is_usb(t) { 0.5 } else { 5.0 }
+            let wanted = edge_want(p.edge_side)
+            if wanted > 0 && face != wanted - 1 {
+                errors.push(Problem { location: "part ${p.ref}", reason: "it has \"edge\": \"${p.edge_side}\" but its cable side does not look at that edge", hint: "${edge_fix(f, p)} Or write \"rotation\": ${turn_for(p, base, wanted - 1)} in part ${p.ref} of \"parts\"." })
+            } else if gap > limit && (wanted > 0 || (p.edge ?? false)) {
+                errors.push(Problem { location: "part ${p.ref}", reason: "it has \"edge\" but its cable side stands ${num(std.f64.floor(gap * 100.0 + 0.5) / 100.0)} mm inside the board, so no cable reaches it", hint: edge_fix(f, p) })
+            } else if gap > limit {
+                let side = if face == 0 { "bottom" } else if face == 1 { "right" } else if face == 2 { "top" } else { "left" }
+                let what: str = if p.value.is_empty() { "" } else { " (${p.value})" }
+                warnings.push("part ${p.ref}${what}: the wires come out toward the ${side}, but that edge is ${num(std.f64.floor(gap * 10.0 + 0.5) / 10.0)} mm away. Turn it to the nearest edge.")
+            }
+        }
+    }
+    (errors, warnings)
+}
+
+/// The rotation that turns the side `base` of a part to the face `want`.
+fn turn_for(p: Part, base: u64, want: u64) -> str {
+    let own = if p.side == "back" && base % 2 == 1 { 4 - base } else { base }
+    let q = (want + 4 - own) % 4
+    if q == 3 { "-90" } else if q == 2 { "180" } else if q == 1 { "90" } else { "0" }
+}
+
+/// How to mend a part that misses its "edge": it depends on where its place is
+/// written.
+fn edge_fix(f: BoardFile, p: Part) -> str {
+    for o in f.overrides {
+        if o.ref == p.ref {
+            return if o.by_hand { "Its place was set by hand (\"by_hand\" in \"overrides\"): delete the entry of ${p.ref} there and run board_place (veins place)." } else { "Its place is in \"overrides\" of the file, from an earlier place: run board_place (veins place) and it is placed again." }
+        }
+    }
+    "Remove x, y and rotation of ${p.ref} in \"parts\" and run board_place (veins place)."
+}
+
+/// True when a polygon has no area.
+fn no_area(pts: Vec<geom.Pt>) -> bool {
+    let twice = 0.0
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len()]
+        twice += a.x * b.y - b.x * a.y
+    }
+    std.f64.abs(twice) < 0.02
+}

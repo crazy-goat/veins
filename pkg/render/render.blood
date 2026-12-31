@@ -1,0 +1,484 @@
+namespace render
+
+pub fn fmt3(v: f64) -> str {
+    // Not a number or too large for an integer: no trap.
+    let v = if v >= -1.0e12 && v <= 1.0e12 { v } else if v > 0.0 { 1.0e12 } else if v < 0.0 { -1.0e12 } else { 0.0 }
+    let n = (v * 1000.0).round().to_i64()
+    let neg = n < 0
+    let a = if neg { -n } else { n }
+    let whole = a / 1000
+    let frac = a % 1000
+    let s = ""
+    if neg { s.push("-") }
+    std.text.push_i64(mut s, whole)
+    s.push(".")
+    if frac < 10 { s.push("00") } else if frac < 100 { s.push("0") }
+    std.text.push_i64(mut s, frac)
+    s
+}
+
+/// SVG path data from analytic pieces: lines (L), circular arcs (A), cubic Beziers (C).
+pub fn path_d(r: board.Route) -> str {
+    let d = ""
+    if r.pieces.is_empty() { return d }
+    let first = r.pieces[0]
+    let s0 = board.piece_start(first)
+    d.push("M ${fmt3(s0.x)} ${fmt3(s0.y)}")
+    for p in r.pieces {
+        if p.kind == "arc" {
+            let e = board.piece_end(p)
+            let large = if std.f64.abs(p.sweep) > 180.0 { "1" } else { "0" }
+            let sw = if p.sweep > 0.0 { "1" } else { "0" }
+            d.push(" A ${fmt3(p.r)} ${fmt3(p.r)} 0 $large $sw ${fmt3(e.x)} ${fmt3(e.y)}")
+        } else if p.kind == "bezier" {
+            d.push(" C ${fmt3(p.p1x)} ${fmt3(p.p1y)} ${fmt3(p.p2x)} ${fmt3(p.p2y)} ${fmt3(p.x1)} ${fmt3(p.y1)}")
+        } else {
+            d.push(" L ${fmt3(p.x1)} ${fmt3(p.y1)}")
+        }
+    }
+    d
+}
+
+fn esc(s: str) -> str {
+    let o = s.replace("&", "&amp;")
+    o = o.replace("<", "&lt;")
+    o = o.replace(">", "&gt;")
+    o = o.replace("\"", "&quot;")
+    o
+}
+
+// Colour means copper side, not net: 0 = front, 1 = back.
+fn side_k(layer: str) -> u64 {
+    if layer == "top" { 0 } else { 1 }
+}
+
+/// One opaque colour per side: red for the front, blue for the back.
+fn copper_col(k: u64) -> str {
+    if k == 0 { return "#e03131" }
+    "#1c7ed6"
+}
+
+@derive(Copy) struct LabelBox {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+const BOARD_FILL: str = "#0f1d33"
+const BOARD_EDGE: str = "#3b527a"
+const BG_FILL: str = "#0b1220"
+const LABEL_FILL: str = "#dfe7f5"
+const CAP_FILL: str = "#8fa3c4"
+const VIA_FILL: str = "#c9d6ea"
+const THROUGH_FILL: str = "#d4a72c"
+const SELECT_FILL: str = "#ffffff"
+
+fn kind_count(b: board.Board, kind: str) -> u64 {
+    let n: u64 = 0
+    for r in b.routes {
+        for p in r.pieces {
+            if p.kind == kind { n = n + 1 }
+        }
+    }
+    n
+}
+
+fn route_counts(r: board.Route) -> str {
+    let l: u64 = 0
+    let a: u64 = 0
+    let c: u64 = 0
+    for p in r.pieces {
+        if p.kind == "arc" { a = a + 1 } else if p.kind == "bezier" { c = c + 1 } else { l = l + 1 }
+    }
+    "${l}L ${a}A ${c}B"
+}
+
+fn ring_d(ring: Vec<geom.Pt>) -> str {
+    let d = ""
+    for i in 0..ring.len() {
+        let cmd = if i == 0 { "M" } else { "L" }
+        d.push("$cmd ${fmt3(ring[i].x)} ${fmt3(ring[i].y)} ")
+    }
+    d.push("Z ")
+    d
+}
+
+/// Fill copper: a pale tone of its side, so that the tracks stand out.
+fn fill_svg(f: board.Fill, k: u64) -> str {
+    let d = ring_d(f.outline)
+    for h in f.holes {
+        d.push(ring_d(h))
+    }
+    "<path class=\"fill\" d=\"$d\" fill=\"${copper_col(k)}\" fill-opacity=\"${if k == 0 { "0.14" } else { "0.2" }}\" fill-rule=\"evenodd\"/>"
+}
+
+/// A thin white outline (hidden until the net is picked) and the copper of one route.
+fn route_svg(r: board.Route, k: u64) -> str {
+    let d = path_d(r)
+    let s = "<path class=\"hl\" data-net=\"${esc(r.net)}\" d=\"$d\" fill=\"none\" stroke=\"$SELECT_FILL\" stroke-width=\"${fmt3(r.width + 0.4)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" style=\"display:none\"/>"
+    s.push("<path class=\"trace\" data-net=\"${esc(r.net)}\" d=\"$d\" fill=\"none\" stroke=\"${copper_col(k)}\" stroke-width=\"${fmt3(r.width)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+    s
+}
+
+/// A through-hole pad that has no net: the pad colour at 60 % on the board.
+const NONET_FILL: str = "#85702f"
+
+/// The copper of one pad with its true size. A square round pad is a circle,
+/// an oval is a stadium, a rect pad is a rectangle.
+fn pad_body(p: board.Pad, fill: str, cls: str) -> str {
+    let x = fmt3(p.x - p.w / 2.0)
+    let y = fmt3(p.y - p.h / 2.0)
+    let w = fmt3(p.w)
+    let h = fmt3(p.h)
+    if p.shape == "rect" {
+        return "<rect class=\"$cls\" x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\" fill=\"$fill\"/>"
+    }
+    if std.f64.abs(p.w - p.h) < 1e-6 {
+        return "<circle class=\"$cls\" cx=\"${fmt3(p.x)}\" cy=\"${fmt3(p.y)}\" r=\"${fmt3(p.w / 2.0)}\" fill=\"$fill\"/>"
+    }
+    let rx = fmt3(std.f64.min(p.w, p.h) / 2.0)
+    "<rect class=\"$cls\" x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\" rx=\"$rx\" fill=\"$fill\"/>"
+}
+
+/// A plated pad with its drill. A through-hole pad is gold; an SMD pad is
+/// the copper of its side.
+/// The drill of a plated pad: a circle, or a line with round ends for a slot.
+fn drill_svg(p: board.Pad) -> str {
+    let e = board.drill_ends(p)
+    if e.0.x == e.1.x && e.0.y == e.1.y {
+        return "<circle class=\"drill\" cx=\"${fmt3(p.x)}\" cy=\"${fmt3(p.y)}\" r=\"${fmt3(p.hole / 2.0)}\" fill=\"$BG_FILL\"/>"
+    }
+    "<line class=\"drill\" x1=\"${fmt3(e.0.x)}\" y1=\"${fmt3(e.0.y)}\" x2=\"${fmt3(e.1.x)}\" y2=\"${fmt3(e.1.y)}\" stroke=\"$BG_FILL\" stroke-width=\"${fmt3(p.hole)}\" stroke-linecap=\"round\"/>"
+}
+
+fn pad_svg(p: board.Pad) -> str {
+    if p.side == "through" {
+        let s = pad_body(p, THROUGH_FILL, "pad")
+        if p.slot is .Some(_) {
+            s.push(drill_svg(p))
+        } else {
+            s.push("<circle cx=\"${fmt3(p.x)}\" cy=\"${fmt3(p.y)}\" r=\"${fmt3(p.hole / 2.0)}\" fill=\"$BG_FILL\"/>")
+        }
+        return s
+    }
+    pad_body(p, copper_col(side_k(p.side)), "pad")
+}
+
+/// A through-hole pad without a net. It is drawn in a muted colour, with its drill.
+fn nonet_svg(p: board.Pad) -> str {
+    let s = pad_body(p, NONET_FILL, "pad nonet")
+    s.push(drill_svg(p))
+    s
+}
+
+/// A plated hole: a light ring with a dark drill. It belongs to both sides.
+fn via_svg(v: board.Via) -> str {
+    let s = "<g class=\"via\" data-net=\"${esc(v.net)}\">"
+    s.push("<circle cx=\"${fmt3(v.x)}\" cy=\"${fmt3(v.y)}\" r=\"${fmt3(v.d / 2.0)}\" fill=\"$VIA_FILL\"/>")
+    s.push("<circle cx=\"${fmt3(v.x)}\" cy=\"${fmt3(v.y)}\" r=\"${fmt3(v.drill / 2.0)}\" fill=\"$BG_FILL\"/></g>")
+    s
+}
+
+fn fit_box(cx: f64, cy: f64, w: f64, h: f64, b: board.Board) -> bool {
+    cx - w / 2.0 >= 0.25 && cx + w / 2.0 <= b.width - 0.25 && cy - h / 2.0 >= 0.25 && cy + h / 2.0 <= b.height - 0.25
+}
+
+fn text_w(id: str, fs: f64) -> f64 {
+    id.len().to_f64() * fs * 0.62
+}
+
+fn box_hit(a: LabelBox, boxes: Vec<LabelBox>) -> bool {
+    for c in boxes {
+        if a.x0 <= c.x1 && c.x0 <= a.x1 && a.y0 <= c.y1 && c.y0 <= a.y1 {
+            return true
+        }
+    }
+    false
+}
+
+fn pad_box(p: board.Pad) -> LabelBox {
+    if p.side == "through" {
+        let rr = p.w / 2.0 + 0.42
+        return LabelBox { x0: p.x - rr, y0: p.y - rr, x1: p.x + rr, y1: p.y + rr }
+    }
+    if p.shape == "round" {
+        let rr = p.w / 2.0 + 0.22
+        return LabelBox { x0: p.x - rr, y0: p.y - rr, x1: p.x + rr, y1: p.y + rr }
+    }
+    LabelBox { x0: p.x - p.w / 2.0 - 0.2, y0: p.y - p.h / 2.0 - 0.2, x1: p.x + p.w / 2.0 + 0.2, y1: p.y + p.h / 2.0 + 0.2 }
+}
+
+/// Pad id next to its pad, at the first free candidate place inside the board.
+fn label_svg(b: board.Board, p: board.Pad, fs: f64, mut boxes: Vec<LabelBox>) -> str {
+    let tw = text_w(p.id, fs) + 0.16
+    let th = fs * 1.05
+    let gap = if p.side == "through" { 0.48 } else { 0.30 }
+    let pw = p.w
+    let ph = if p.shape == "round" || p.side == "through" { p.w } else { p.h }
+    let cand = Vec.new<LabelBox>()
+    cand.push(LabelBox { x0: p.x - tw / 2.0, y0: p.y + ph / 2.0 + gap, x1: p.x + tw / 2.0, y1: p.y + ph / 2.0 + gap + th })
+    cand.push(LabelBox { x0: p.x - tw / 2.0, y0: p.y - ph / 2.0 - gap - th, x1: p.x + tw / 2.0, y1: p.y - ph / 2.0 - gap })
+    cand.push(LabelBox { x0: p.x + pw / 2.0 + gap, y0: p.y - th / 2.0, x1: p.x + pw / 2.0 + gap + tw, y1: p.y + th / 2.0 })
+    cand.push(LabelBox { x0: p.x - pw / 2.0 - gap - tw, y0: p.y - th / 2.0, x1: p.x - pw / 2.0 - gap, y1: p.y + th / 2.0 })
+    for c in cand {
+        let cx = (c.x0 + c.x1) / 2.0
+        let cy = (c.y0 + c.y1) / 2.0
+        if !fit_box(cx, cy, tw, th, b) { continue }
+        if !b.edges.is_empty() && !board.box_inside(b.width, b.height, (0.0, 0.0), b.edges.view_of(), geom.Pt { x: c.x0, y: c.y0 }, geom.Pt { x: c.x1, y: c.y1 }, 0.0) { continue }
+        if box_hit(c, boxes) { continue }
+        boxes.push(c)
+        let baseline = cy + fs * 0.34
+        return "<text x=\"${fmt3(cx)}\" y=\"${fmt3(baseline)}\" text-anchor=\"middle\" class=\"pad-id\">${esc(p.id)}</text>"
+    }
+    ""
+}
+
+/// The places of the pad names in the picture, as (x0, y0, x1, y1).
+pub fn pad_name_boxes(b: board.Board) -> Vec<(f64, f64, f64, f64)> {
+    let out = Vec.new<(f64, f64, f64, f64)>()
+    if b.pads.len() > 40 { return out }
+    let fs = label_fs(b)
+    let boxes = Vec.new<LabelBox>()
+    for p in b.pads { boxes.push(pad_box(p)) }
+    for p in b.pads { let _ = label_svg(b, p, fs, mut boxes) }
+    for i in b.pads.len()..boxes.len() {
+        out.push((boxes[i].x0, boxes[i].y0, boxes[i].x1, boxes[i].y1))
+    }
+    out
+}
+
+fn label_fs(b: board.Board) -> f64 {
+    std.f64.clamp(11.0 * (b.width + 6.0) / 1100.0, 0.30, 1.6)
+}
+
+fn cap_fs(b: board.Board) -> f64 {
+    std.f64.clamp(12.0 * (b.width + 6.0) / 1100.0, 0.35, 1.9)
+}
+
+fn svg_css(b: board.Board) -> str {
+    let fs = label_fs(b)
+    let cf = cap_fs(b)
+    ".trace{fill:none}.pad-id{font:600 ${fmt3(fs)}px ui-sans-serif,system-ui,-apple-system,sans-serif;fill:$LABEL_FILL;paint-order:stroke;stroke:$BG_FILL;stroke-width:${fmt3(fs * 0.34)};stroke-linejoin:round}.board-cap{font:600 ${fmt3(cf)}px ui-monospace,Menlo,monospace;fill:$CAP_FILL}"
+}
+
+const OUTLINE_FILL: str = "#c9d6ea"
+const KEEPOUT_FILL: str = "#8fa3c4"
+
+/// Hatch pattern for keepouts. It is opaque lines on the board colour.
+fn defs_svg() -> str {
+    "<defs><pattern id=\"keepout-hatch\" width=\"1.2\" height=\"1.2\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(45)\"><rect width=\"1.2\" height=\"1.2\" fill=\"$BOARD_FILL\"/><path d=\"M 0 0 L 0 1.2\" stroke=\"$KEEPOUT_FILL\" stroke-width=\"0.25\"/></pattern></defs>"
+}
+
+/// A keepout area: hatched, with a solid edge, so a detour makes sense.
+fn keepout_svg(poly: Vec<geom.Pt>) -> str {
+    let pts = ""
+    for p in poly {
+        pts.push("${fmt3(p.x)},${fmt3(p.y)} ")
+    }
+    "<polygon class=\"keepout\" points=\"$pts\" fill=\"url(#keepout-hatch)\" stroke=\"$KEEPOUT_FILL\" stroke-width=\"0.12\"/>"
+}
+
+/// True for the keepout around a pad without a net: the pad is its centre. It
+/// is not drawn, so that the pad looks like a pad with a hole.
+pub fn pad_keepout(b: board.Board, poly: Vec<geom.Pt>) -> bool {
+    if poly.is_empty() {
+        return false
+    }
+    let x = 0.0
+    let y = 0.0
+    for p in poly {
+        x += p.x
+        y += p.y
+    }
+    x = x / poly.len().to_f64()
+    y = y / poly.len().to_f64()
+    for p in b.nonet_pads {
+        if std.f64.abs(p.x - x) < 0.01 && std.f64.abs(p.y - y) < 0.01 {
+            return true
+        }
+    }
+    false
+}
+
+/// A zone that only says what the round outline cuts off: it is not drawn.
+pub fn outline_keepout(b: board.Board, k: Vec<geom.Pt>) -> bool {
+    if b.shape.is_empty() && b.corner_radius <= 0.0 && b.edges.is_empty() || k.is_empty() { return false }
+    if !b.edges.is_empty() {
+        for p in k {
+            if board.edge_room(b.edges.view_of(), p) > b.edge_clearance + 0.1 { return false }
+        }
+        return true
+    }
+    (std.f64.abs(k[0].x) < 1e-9 || std.f64.abs(k[0].x - b.width) < 1e-9) && (std.f64.abs(k[0].y) < 1e-9 || std.f64.abs(k[0].y - b.height) < 1e-9)
+}
+
+/// Board outline, then the copper, pads, vias and labels. Back copper is drawn
+/// first, so the front copper lies above it. Each side has its own group.
+fn svg_inner(b: board.Board) -> str {
+    let s = ""
+    s.push(defs_svg())
+    if b.shape.is_empty() && b.corner_radius <= 0.0 && b.edges.is_empty() {
+        s.push("<rect x=\"0\" y=\"0\" width=\"${fmt3(b.width)}\" height=\"${fmt3(b.height)}\" fill=\"$BOARD_FILL\"/>")
+    } else {
+        s.push("<path fill-rule=\"evenodd\" d=\"${board.svg_path(b.width, b.height, board.corner_radii(b.shape, b.width, b.height, b.corner_radius), b.edges.view_of())}\" fill=\"$BOARD_FILL\"/>")
+    }
+    for k in b.keepouts {
+        if !pad_keepout(b, k) && !outline_keepout(b, k) {
+            s.push(keepout_svg(k))
+        }
+    }
+    if b.shape.is_empty() && b.corner_radius <= 0.0 && b.edges.is_empty() {
+        s.push("<rect class=\"outline\" x=\"0\" y=\"0\" width=\"${fmt3(b.width)}\" height=\"${fmt3(b.height)}\" fill=\"none\" stroke=\"$OUTLINE_FILL\" stroke-width=\"0.2\"/>")
+    } else {
+        s.push("<path class=\"outline\" fill-rule=\"evenodd\" d=\"${board.svg_path(b.width, b.height, board.corner_radii(b.shape, b.width, b.height, b.corner_radius), b.edges.view_of())}\" fill=\"none\" stroke=\"$OUTLINE_FILL\" stroke-width=\"0.2\"/>")
+    }
+    for side in ["bottom", "top"] {
+        let k = side_k(side)
+        s.push("<g id=\"layer-$side\" data-layer=\"$side\">")
+        for f in b.fills {
+            if f.side == side { s.push(fill_svg(f, k)) }
+        }
+        for r in b.routes {
+            if board.route_layer(b, r) == side {
+                s.push(route_svg(r, k))
+            }
+        }
+        s.push("</g>")
+    }
+    for p in b.pads {
+        s.push(pad_svg(p))
+    }
+    for p in b.nonet_pads {
+        s.push(nonet_svg(p))
+    }
+    for v in b.vias {
+        s.push(via_svg(v))
+    }
+    // Locked tracks: a white dashed middle line and one small lock for each net.
+    let marked = Vec.new<str>()
+    for r in b.routes {
+        if r.kind != "lock" { continue }
+        s.push("<path class=\"locked\" d=\"${path_d(r)}\" fill=\"none\" stroke=\"#ffffff\" stroke-width=\"${fmt3(r.width / 3.0)}\" stroke-dasharray=\"0.8 0.8\"/>")
+        if !marked.contains(r.net) {
+            marked.push(r.net.clone())
+            let p = r.pieces[r.pieces.len() / 2]
+            let a = board.piece_start(p)
+            let z = board.piece_end(p)
+            s.push(lock_svg((a.x + z.x) / 2.0, (a.y + z.y) / 2.0))
+        }
+    }
+    for h in b.holes {
+        if h.slot is .Some(_) {
+            let e = board.hole_ends(h)
+            s.push("<line class=\"mount-hole\" x1=\"${fmt3(e.0.x)}\" y1=\"${fmt3(e.0.y)}\" x2=\"${fmt3(e.1.x)}\" y2=\"${fmt3(e.1.y)}\" stroke=\"$BG_FILL\" stroke-width=\"${fmt3(h.drill)}\" stroke-linecap=\"round\"/>")
+            continue
+        }
+        s.push("<circle class=\"mount-hole\" cx=\"${fmt3(h.x)}\" cy=\"${fmt3(h.y)}\" r=\"${fmt3(h.drill / 2.0)}\" fill=\"$BG_FILL\" stroke=\"$OUTLINE_FILL\" stroke-width=\"0.15\"/>")
+    }
+    if b.pads.len() <= 40 {
+        let fs = label_fs(b)
+        let boxes = Vec.new<LabelBox>()
+        for p in b.pads {
+            boxes.push(pad_box(p))
+        }
+        for p in b.pads {
+            s.push(label_svg(b, p, fs, mut boxes))
+        }
+    }
+    s
+}
+
+/// A small padlock at (x, y), 1.8 mm wide.
+fn lock_svg(x: f64, y: f64) -> str {
+    "<circle class=\"lock-mark\" cx=\"${fmt3(x)}\" cy=\"${fmt3(y)}\" r=\"1.300\" fill=\"#ffffff\"/><path d=\"M ${fmt3(x - 0.45)} ${fmt3(y)} V ${fmt3(y - 0.45)} A 0.450 0.450 0 0 1 ${fmt3(x + 0.45)} ${fmt3(y - 0.45)} V ${fmt3(y)}\" fill=\"none\" stroke=\"#101828\" stroke-width=\"0.250\"/><rect x=\"${fmt3(x - 0.7)}\" y=\"${fmt3(y - 0.1)}\" width=\"1.400\" height=\"0.950\" rx=\"0.150\" fill=\"#101828\"/>"
+}
+
+fn svg_open(b: board.Board) -> str {
+    let vb = "-3.000 -3.000 ${fmt3(b.width + 6.0)} ${fmt3(b.height + 6.0)}"
+    "<svg id=\"board\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$vb\" width=\"1100\" class=\"board\">"
+}
+
+fn caption_svg(b: board.Board) -> str {
+    "<text x=\"0\" y=\"${fmt3(b.height + 2.0)}\" text-anchor=\"start\" class=\"board-cap\">${esc(b.name)} · ${fmt3(b.width)} × ${fmt3(b.height)} mm</text>"
+}
+
+/// Key under the board: the two copper colours and the via.
+fn legend_svg(b: board.Board) -> str {
+    let fs = cap_fs(b)
+    let y = b.height + 2.0
+    let x = b.width - fs * 17.0
+    let s = "<g class=\"side-legend\">"
+    s.push("<rect x=\"${fmt3(x)}\" y=\"${fmt3(y - fs * 0.5)}\" width=\"${fmt3(fs * 1.4)}\" height=\"${fmt3(fs * 0.35)}\" fill=\"${copper_col(0)}\"/><text x=\"${fmt3(x + fs * 1.7)}\" y=\"${fmt3(y)}\" class=\"board-cap\">front</text>")
+    s.push("<rect x=\"${fmt3(x + fs * 6.0)}\" y=\"${fmt3(y - fs * 0.5)}\" width=\"${fmt3(fs * 1.4)}\" height=\"${fmt3(fs * 0.35)}\" fill=\"${copper_col(1)}\"/><text x=\"${fmt3(x + fs * 7.7)}\" y=\"${fmt3(y)}\" class=\"board-cap\">back</text>")
+    s.push("<circle cx=\"${fmt3(x + fs * 12.0)}\" cy=\"${fmt3(y - fs * 0.33)}\" r=\"${fmt3(fs * 0.42)}\" fill=\"$VIA_FILL\"/><text x=\"${fmt3(x + fs * 12.8)}\" y=\"${fmt3(y)}\" class=\"board-cap\">via</text></g>")
+    s
+}
+
+pub fn static_svg(b: board.Board) -> str {
+    let s = ""
+    s.push(svg_open(b))
+    s.push("<style>${svg_css(b)}</style>")
+    s.push("<rect x=\"-3.000\" y=\"-3.000\" width=\"${fmt3(b.width + 6.0)}\" height=\"${fmt3(b.height + 6.0)}\" fill=\"$BG_FILL\"/>")
+    s.push(svg_inner(b))
+    s.push(caption_svg(b))
+    s.push(legend_svg(b))
+    s.push("</svg>")
+    s
+}
+
+/// The final view: a flat, static HTML page. It has no animation. The
+/// front and back checkboxes show or hide one side. A click on a route
+/// or on a net row picks that net and outlines its copper in white.
+pub fn board_html(b: board.Board) -> str {
+    let s = ""
+    s.push("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Veins — ${esc(b.name)}</title>\n<style>\n")
+    s.push("body{margin:0;background:$BG_FILL;color:$LABEL_FILL;font-family:ui-sans-serif,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:24px 20px 32px;gap:16px}")
+    s.push("header{width:min(1120px,100%);display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}.brand{font-weight:800;letter-spacing:.2em;font-size:15px}.sub{color:$CAP_FILL;font-size:13px}")
+    s.push("main{width:min(1120px,100%);display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:16px}@media(max-width:900px){main{grid-template-columns:1fr}}")
+    s.push("figure{margin:0;background:$BOARD_FILL;border:1px solid $BOARD_EDGE;border-radius:8px;padding:8px}svg.board{display:block;width:100%;height:auto}")
+    s.push("aside{display:flex;flex-direction:column;gap:10px;min-width:0}.box{background:$BOARD_FILL;border:1px solid $BOARD_EDGE;border-radius:8px;padding:10px 12px;font-size:13px}.box h2{margin:0 0 6px;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:$CAP_FILL;font-weight:600}")
+    s.push(".k{display:flex;justify-content:space-between;padding:2px 0}.routes{max-height:340px;overflow:auto}.rt{display:flex;align-items:center;gap:8px;padding:4px 6px;cursor:pointer;border-radius:4px}.rt:hover{background:#15243f}.rt.on{background:#24375c}.rt .sw{width:10px;height:10px;border-radius:2px;flex:0 0 auto}.rt .n{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rt .m{color:$CAP_FILL;font-variant-numeric:tabular-nums}")
+    s.push("label{display:flex;align-items:center;gap:8px;padding:2px 0;cursor:pointer}.hint{color:$CAP_FILL;font-size:12px;margin:0}")
+    s.push("</style>\n</head>\n<body>\n")
+    s.push("<header><div class=\"brand\">VEINS</div><div class=\"sub\">board <b>${esc(b.name)}</b> · ${fmt3(b.width)} × ${fmt3(b.height)} mm · two copper layers</div></header>\n")
+    s.push("<main>\n<figure>")
+    s.push(svg_open(b))
+    s.push(svg_css_block(b))
+    s.push(svg_inner(b))
+    s.push(caption_svg(b))
+    s.push(legend_svg(b))
+    s.push("</svg></figure>\n<aside>\n")
+    s.push("<div class=\"box\"><h2>board</h2><div class=\"k\"><span>nets</span><span>${b.nets.len()}</span></div><div class=\"k\"><span>routes</span><span>${b.routes.len()}</span></div><div class=\"k\"><span>vias</span><span>${b.vias.len()}</span></div><div class=\"k\"><span>copper</span><span>${fmt3(board.total_len(b))} mm</span></div><div class=\"k\"><span>pieces</span><span>${board.piece_count(b)}</span></div><div class=\"k\"><span>lines · arcs · beziers</span><span>${kind_count(b, "line")} · ${kind_count(b, "arc")} · ${kind_count(b, "bezier")}</span></div></div>\n")
+    s.push("<div class=\"box\"><h2>copper side</h2><label><input type=\"checkbox\" id=\"front\" checked> front (red)</label><label><input type=\"checkbox\" id=\"back\" checked> back (blue)</label></div>\n")
+    s.push("<div class=\"box routes\"><h2>routes · ${b.routes.len()}</h2>")
+    for r in b.routes {
+        let col = copper_col(side_k(board.route_layer(b, r)))
+        s.push("<div class=\"rt\" data-net=\"${esc(r.net)}\"><span class=\"sw\" style=\"background:$col\"></span><span class=\"n\">${esc(r.net)}</span><span class=\"m\">${fmt3(board.route_len(r))} mm · ${route_counts(r)}</span></div>")
+    }
+    if b.routes.is_empty() {
+        s.push("<div class=\"rt\"><span class=\"m\">no routes yet</span></div>")
+    }
+    s.push("</div>\n<p class=\"hint\">Click a route or a net row to outline that net.</p>\n")
+    s.push("</aside>\n</main>\n")
+    s.push(script_js())
+    s.push("</body>\n</html>\n")
+    s
+}
+
+fn svg_css_block(b: board.Board) -> str {
+    "<style>${svg_css(b)}</style>"
+}
+
+fn script_js() -> str {
+    let s = "<script>\n"
+    s.push("var svg=document.getElementById('board');var sel='';\n")
+    s.push("function layer(id,on){var g=document.getElementById(id);if(g){g.style.display=on?'inline':'none';}}\n")
+    s.push("document.getElementById('front').addEventListener('change',function(e){layer('layer-top',e.target.checked);});\n")
+    s.push("document.getElementById('back').addEventListener('change',function(e){layer('layer-bottom',e.target.checked);});\n")
+    s.push("function pick(net){sel=(sel===net)?'':net;var hs=svg.querySelectorAll('path.hl');for(var i=0;i<hs.length;i++){hs[i].style.display=(sel!==''&&hs[i].getAttribute('data-net')===sel)?'inline':'none';}var rows=document.querySelectorAll('.rt');for(var j=0;j<rows.length;j++){rows[j].classList.toggle('on',sel!==''&&rows[j].getAttribute('data-net')===sel);}}\n")
+    s.push("svg.addEventListener('click',function(e){var n=e.target.getAttribute?e.target.getAttribute('data-net'):null;if(n){pick(n);}});\n")
+    s.push("var rows=document.querySelectorAll('.rt');for(var k=0;k<rows.length;k++){var n=rows[k].getAttribute('data-net');if(n){rows[k].addEventListener('click',function(ev){pick(ev.currentTarget.getAttribute('data-net'));});}}\n")
+    s.push("</script>\n")
+    s
+}

@@ -1,0 +1,182 @@
+namespace mcp
+
+// part_find: real parts from the web, with the link of the data sheet, joined
+// with the complete components that Veins has.
+
+/// Results of part_find: usual and most.
+const FIND_DEFAULT: u64 = 5
+const FIND_MOST: u64 = 10
+
+/// The names to look for in Veins: the part number, then its base names
+/// (BC337-25 -> BC337, NE555P -> NE555). All lower case.
+fn base_names(number: str) -> Vec<str> {
+    let full = lower(number)
+    let out = [full.clone()].to_vec()
+    let base = full.clone()
+    for mark in ["(", "-", "+", "/", " ", ","] {
+        base = base.split(mark)[0].clone()
+    }
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) >= 'a' && base.byte(end - 1) <= 'z' {
+        end -= 1
+    }
+    for n in [base.clone(), base[0..end].clone()] {
+        if n.len() >= 4 && !out.contains(n) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// The letters and digits of a text, lower case.
+fn plain(s: str) -> str {
+    let low = lower(s)
+    let out = Vec.new<u8>()
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8(out) catch { _ => low.clone() }
+}
+
+/// One word with a dash and a digit is a part number, for example
+/// TYPE-C-31-M-17. A search by words is not.
+fn is_part_number(words: str) -> bool {
+    if words.len() < 6 || words.contains(" ") || !words.contains("-") {
+        return false
+    }
+    let text = plain(words)
+    let digit = false
+    for i in 0..text.len() {
+        if text.byte(i) >= '0' && text.byte(i) <= '9' {
+            digit = true
+        }
+    }
+    digit
+}
+
+/// How near a found number is to the asked one: 0 the same, 1 one holds the
+/// other, 2 it is another part.
+fn nearness(found: str, asked: str) -> u64 {
+    let a = plain(found)
+    let b = plain(asked)
+    if a == b {
+        0
+    } else if a.len() >= 5 && (a.contains(b) || b.contains(a)) {
+        1
+    } else {
+        2
+    }
+}
+
+/// (name, from) of the components that Veins has: parts/ beside the board, the
+/// user directory and the index of the part collection.
+fn veins_entries(words: Vec<str>, board: Option<str>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let texts = Vec.new<str>()
+    if board is .Some(path) {
+        search_own("${dir_of(path)}/parts", "file:parts/", words, mut texts)
+    }
+    search_own(parts.user_dir(), "user:", words, mut texts)
+    let out = Vec.new<(str, str)>()
+    for t in texts {
+        let value: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(t)?) } catch { _ => .None }
+        if value is .Some(e) {
+            out.push((text_or(e, "name", ""), text_or(e, "from", "")))
+        }
+    }
+    for e in parts.search_index(parts.default_dir(), words, 500) {
+        out.push((e.name.clone(), "lib:${e.name}"))
+    }
+    out
+}
+
+/// The from text of a complete component of this part number, and whether the
+/// name is the same ("exact") or only the base name ("uncertain").
+fn local_component(number: str, board: Option<str>) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let full = lower(number)
+    for name in base_names(number) {
+        for (found, from) in veins_entries([name.clone()].to_vec(), board) {
+            if lower(found) != name {
+                continue
+            }
+            if base_of(from, board ?? "x.board.json") is .Some(c) && parts.faults(c).is_empty() {
+                return .Some((from.clone(), if name == full { "exact" } else { "uncertain" }))
+            }
+        }
+    }
+    .None
+}
+
+fn component_field(local: Option<(str, str)>) -> str {
+    match local {
+        .Some(c) => "\"component\": ${std.json.encode(c.0)}, \"match\": ${std.json.encode(c.1)}",
+        .None => "\"component\": null",
+    }
+}
+
+/// Search real parts: part number, maker, package, parameters, PDF link, LCSC
+/// number, stock and the local component.
+pub fn part_find(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let words = match arg_text(args, "words") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if words.is_empty() || words.len() > 100 {
+        return tool_error("give words (at most 100 characters), for example \"BC337\"")
+    }
+    let package = arg_text(args, "package") ?? ""
+    let asked = arg_num(args, "limit") ?? FIND_DEFAULT.to_f64()
+    let limit = if asked >= 1.0 && asked <= FIND_MOST.to_f64() { asked.to_u64() } else { FIND_DEFAULT }
+    let board = arg_text(args, "file")
+    let dir = "${parts.default_dir()}/.find"
+    let web = partweb.find(partweb.sources(dir), words, package, limit)
+    let out = Vec.new<str>()
+    let number = is_part_number(words)
+    let ordered = Vec.new<partweb.WebPart>()
+    for rank in [0u64, 1, 2] {
+        for p in web.parts {
+            let near = if number { nearness(p.number, words) } else { 0 }
+            if near == rank && near < 2 {
+                ordered.push(p.clone())
+            }
+        }
+    }
+    for p in ordered {
+        let sheet = !p.pdf.is_empty() || !p.maker.is_empty()
+        // Without the database: the page of the data sheet at LCSC, for the first hits.
+        let built = p.pdf.is_empty() && out.len() < 3
+        let pdf = if built { std.json.encode("https://www.lcsc.com/datasheet/C${p.lcsc}.pdf") } else if p.pdf.is_empty() { "null" } else { std.json.encode(p.pdf) }
+        // Some links give a web page, not the file.
+        let web_page = built || p.pdf.contains(".htm") || p.pdf.contains("/product-detail/") || p.pdf.contains("lcsc.com/datasheet/")
+        let page = if web_page { ", \"page\": true, \"pdf_note\": \"this link opens a web page, not the PDF file\"" } else { "" }
+        let parameters = if p.parameters.is_empty() { p.description.clone() } else { p.parameters.clone() }
+        let from_db = if sheet { ", \"maker, pdf, parameters\": \"jlcpcb-parts-database, ${p.db_date}\"" } else { "" }
+        let local = local_component(p.number, board)
+        // The component often has the link of the maker's own PDF.
+        let maker_link = ""
+        if local is .Some(l) && l.1 == "exact" && base_of(l.0, board ?? "x.board.json") is .Some(c) && c.datasheet.starts_with("http") && c.datasheet.contains(".pdf") {
+            maker_link = ", \"maker_pdf\": ${std.json.encode(c.datasheet)}"
+        }
+        out.push("{\"part_number\": ${std.json.encode(p.number)}, \"maker\": ${std.json.encode(p.maker)}, \"package\": ${std.json.encode(p.package)}, \"parameters\": ${std.json.encode(parameters)}, \"pdf\": ${pdf}${page}, \"lcsc\": \"C${p.lcsc}\", \"stock\": ${p.stock}, \"price_usd\": ${num(p.price)}, ${component_field(local)}${maker_link}, \"sources\": {\"part_number, package, lcsc, stock, price\": \"jlcsearch, ${p.search_date}\"${from_db}, \"component\": \"veins\"}}")
+    }
+    // The search did not answer: give what Veins has for the words.
+    let own = Vec.new<str>()
+    if ordered.is_empty() {
+        let query = Vec.new<str>()
+        for w in lower(words).split(" ") {
+            if !w.is_empty() {
+                query.push(w.clone())
+            }
+        }
+        for (name, from) in veins_entries(query, board) {
+            if own.len() < limit {
+                own.push("{\"name\": ${std.json.encode(name)}, \"component\": ${std.json.encode(from)}}")
+            }
+        }
+    }
+    let none = if number && ordered.is_empty() { ", \"nothing_found\": \"no part with this number\"" } else { "" }
+    let local = if own.is_empty() { "" } else { ", \"veins_only\": [${std.text.join(own, ", ")}]" }
+    ToolOut { text: "{\"found\": [${std.text.join(out, ", ")}]${none}${local}, \"not_answered\": ${std.json.encode(web.failed)}, \"note\": \"data of the web: check the data sheet; stock is of JLCPCB/LCSC\"}", is_error: false, image: "" }
+}

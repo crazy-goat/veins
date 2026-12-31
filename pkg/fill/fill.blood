@@ -1,0 +1,688 @@
+namespace fill
+
+// Ground fill on a grid, as a last step after routing: it moves no track.
+// Each node holds the free room to foreign items. The fill is that room near
+// the copper of the net, rounded by an opening, then traced by marching squares.
+
+/// Grid step (mm).
+const H: f64 = 0.1
+/// Extra distance for the grid and the outline errors (mm).
+const MARGIN: f64 = 0.03
+/// Largest error of the simplified outline (mm).
+const SIMPLIFY: f64 = 0.008
+/// Smallest radius of the corners of a patch (mm).
+const ROUND: f64 = 0.25
+/// Near patches join when the gap is below about two times this (mm).
+const JOIN: f64 = 0.8
+const THERMAL_GAP: f64 = 0.3
+const SPOKE: f64 = 0.5
+/// Areas smaller than this are slivers (mm2).
+const MIN_AREA: f64 = 0.4
+/// Distances above this do not matter (mm).
+const FAR: f64 = 2.0
+const INF: f64 = 1e30
+const NONE: u64 = 0xffffffff
+/// A node that a track or a via of the net touches.
+const COPPER: u64 = 0xfffffffe
+
+pub struct Options {
+    net: str = "GND"
+    size: f64 = 0.35
+    min_width: f64 = 0.25
+}
+
+@derive(Copy) priv struct Grid {
+    nx: u64
+    ny: u64
+}
+
+/// A capsule (kind 0: segment a-b with radius r), a rectangle (kind 1: centre
+/// a, half sizes b) or a polygon (kind 2).
+priv struct Shape {
+    kind: u64
+    a: geom.Pt
+    b: geom.Pt
+    r: f64 = 0.0
+    poly: Vec<geom.Pt> = []
+}
+
+priv fn capsule(a: geom.Pt, b: geom.Pt, r: f64) -> Shape {
+    Shape { kind: 0, a: a, b: b, r: r }
+}
+
+priv fn rect(c: geom.Pt, hw: f64, hh: f64) -> Shape {
+    Shape { kind: 1, a: c, b: geom.Pt { x: hw, y: hh } }
+}
+
+priv fn pad_shape(p: board.Pad) -> Shape {
+    let c = geom.Pt { x: p.x, y: p.y }
+    if p.shape == "rect" { return rect(c, p.w / 2.0, p.h / 2.0) }
+    let r = std.f64.min(p.w, p.h) / 2.0
+    if p.shape == "round" { return capsule(c, c, r) }
+    let ex = p.w / 2.0 - r
+    let ey = p.h / 2.0 - r
+    capsule(geom.Pt { x: p.x - ex, y: p.y - ey }, geom.Pt { x: p.x + ex, y: p.y + ey }, r)
+}
+
+/// Signed distance: negative inside the shape.
+priv fn dist_to(s: Shape, p: geom.Pt) -> f64 {
+    if s.kind == 0 { return geom.pt_seg_dist(p, s.a, s.b) - s.r }
+    if s.kind == 1 {
+        let dx = std.f64.abs(p.x - s.a.x) - s.b.x
+        let dy = std.f64.abs(p.y - s.a.y) - s.b.y
+        let out = std.f64.hypot(std.f64.max(dx, 0.0), std.f64.max(dy, 0.0))
+        return out + std.f64.min(std.f64.max(dx, dy), 0.0)
+    }
+    let best = INF
+    let n = s.poly.len()
+    for i in 0..n {
+        best = std.f64.min(best, geom.pt_seg_dist(p, s.poly[i], s.poly[(i + 1) % n]))
+    }
+    if board.point_in_poly(p, s.poly) { -best } else { best }
+}
+
+priv fn node(g: u64, v: f64) -> u64 {
+    if v <= 0.0 { return 0 }
+    std.num.min((v / H).to_u64(), g - 1)
+}
+
+priv fn pt(i: u64, j: u64) -> geom.Pt {
+    geom.Pt { x: i.to_f64() * H, y: j.to_f64() * H }
+}
+
+/// field = min(field, distance to the shape - need) near the shape.
+priv fn stamp(mut field: Vec<f64>, g: Grid, s: Shape, need: f64, reach: f64) {
+    let x0 = 0.0
+    let y0 = 0.0
+    let x1 = 0.0
+    let y1 = 0.0
+    if s.kind == 0 {
+        x0 = std.f64.min(s.a.x, s.b.x) - s.r
+        x1 = std.f64.max(s.a.x, s.b.x) + s.r
+        y0 = std.f64.min(s.a.y, s.b.y) - s.r
+        y1 = std.f64.max(s.a.y, s.b.y) + s.r
+    } else if s.kind == 1 {
+        x0 = s.a.x - s.b.x
+        x1 = s.a.x + s.b.x
+        y0 = s.a.y - s.b.y
+        y1 = s.a.y + s.b.y
+    } else {
+        x0 = INF
+        y0 = INF
+        x1 = -INF
+        y1 = -INF
+        for p in s.poly {
+            x0 = std.f64.min(x0, p.x)
+            x1 = std.f64.max(x1, p.x)
+            y0 = std.f64.min(y0, p.y)
+            y1 = std.f64.max(y1, p.y)
+        }
+    }
+    let e = need + reach
+    for j in node(g.ny, y0 - e)..node(g.ny, y1 + e + H) + 1 {
+        for i in node(g.nx, x0 - e)..node(g.nx, x1 + e + H) + 1 {
+            let k = j * g.nx + i
+            let d = dist_to(s, pt(i, j)) - need
+            if d < field[k] { field[k] = d }
+        }
+    }
+}
+
+/// One pass of the exact distance transform (squared, in grid units).
+priv fn edt_line(mut d: Vec<f64>, start: u64, step: u64, n: u64, mut f: Vec<f64>, mut v: Vec<u64>, mut z: Vec<f64>) {
+    for q in 0..n {
+        f[q] = d[start + q * step]
+    }
+    let k: u64 = 0
+    v[0] = 0
+    z[0] = -INF
+    z[1] = INF
+    for q in 1..n {
+        let fq = f[q] + (q * q).to_f64()
+        let s = 0.0
+        loop {
+            let p = v[k]
+            s = (fq - f[p] - (p * p).to_f64()) / (2.0 * (q.to_f64() - p.to_f64()))
+            if s > z[k] { break }
+            k -= 1
+        }
+        k += 1
+        v[k] = q
+        z[k] = s
+        z[k + 1] = INF
+    }
+    k = 0
+    for q in 0..n {
+        while z[k + 1] < q.to_f64() {
+            k += 1
+        }
+        let dx = q.to_f64() - v[k].to_f64()
+        d[start + q * step] = dx * dx + f[v[k]]
+    }
+}
+
+/// Distance (mm) from each node to the nearest node that is in the set.
+priv fn distance(set: Vec<bool>, g: Grid) -> Vec<f64> {
+    let d = Vec.with_capacity<f64>(set.len())
+    for x in set {
+        d.push(if x { 0.0 } else { 1e12 })
+    }
+    let m = std.num.max(g.nx, g.ny)
+    let f = Vec.filled<f64>(m, 0.0)
+    let v = Vec.filled<u64>(m, 0)
+    let z = Vec.filled<f64>(m + 1, 0.0)
+    for i in 0..g.nx {
+        edt_line(mut d, i, g.nx, g.ny, mut f, mut v, mut z)
+    }
+    for j in 0..g.ny {
+        edt_line(mut d, j * g.nx, 1, g.nx, mut f, mut v, mut z)
+    }
+    for k in 0..d.len() {
+        d[k] = d[k].sqrt() * H
+    }
+    d
+}
+
+priv fn blur(src: Vec<f64>, g: Grid) -> Vec<f64> {
+    let out = src.clone()
+    for j in 1..g.ny - 1 {
+        for i in 1..g.nx - 1 {
+            let k = j * g.nx + i
+            out[k] = (4.0 * src[k] + 2.0 * (src[k - 1] + src[k + 1] + src[k - g.nx] + src[k + g.nx]) +
+                src[k - g.nx - 1] + src[k - g.nx + 1] + src[k + g.nx - 1] + src[k + g.nx + 1]) / 16.0
+        }
+    }
+    out
+}
+
+/// The field of the fill of one side (positive inside); for each node the copper
+/// of the net that it touches (NONE, COPPER, or the pad of a spoke); and for
+/// each spoke its pad and the node at its end. A pad in `banned` gets no spoke.
+priv struct Field {
+    v: Vec<f64>
+    touch: Vec<u64>
+    spokes: Vec<(u64, u64)>
+}
+
+priv fn field_of(b: board.Board, side: str, o: Options, g: Grid, banned: Vec<bool>) -> Field {
+    let n = g.nx * g.ny
+    let own = board.net_clearance(b, o.net)
+    // Room to everything that the fill must keep away from.
+    let room = Vec.with_capacity<f64>(n)
+    for j in 0..g.ny {
+        for i in 0..g.nx {
+            let p = pt(i, j)
+            let edge = std.f64.min(std.f64.min(p.x, b.width - p.x), std.f64.min(p.y, b.height - p.y))
+            room.push(std.f64.min(edge - b.edge_clearance, FAR))
+        }
+    }
+    // Distance to the copper of the net.
+    let near = Vec.filled<f64>(n, INF)
+    let reach = if o.size >= 1.0 { FAR } else { 0.8 + 6.0 * o.size + JOIN + FAR }
+    let pads = b.pads.clone()
+    for p in b.nonet_pads {
+        pads.push(p.clone())
+    }
+    for p in pads {
+        if !board.pad_on(p.side, side) { continue }
+        if p.net == o.net {
+            stamp(mut near, g, pad_shape(p), 0.0, reach)
+        } else {
+            stamp(mut room, g, pad_shape(p), std.f64.max(own, board.net_clearance(b, p.net)), FAR)
+        }
+    }
+    for v in b.vias {
+        let c = geom.Pt { x: v.x, y: v.y }
+        if v.net == o.net {
+            stamp(mut near, g, capsule(c, c, v.d / 2.0), 0.0, reach)
+        } else {
+            stamp(mut room, g, capsule(c, c, v.d / 2.0), std.f64.max(own, board.net_clearance(b, v.net)), FAR)
+        }
+    }
+    for r in b.routes {
+        if board.route_layer(b, r) != side { continue }
+        let need = std.f64.max(own, board.net_clearance(b, r.net))
+        for piece in r.pieces {
+            let pts = piece_points(piece)
+            for i in 1..pts.len() {
+                let s = capsule(pts[i - 1], pts[i], r.width / 2.0)
+                if r.net == o.net {
+                    stamp(mut near, g, s, 0.0, reach)
+                } else {
+                    stamp(mut room, g, s, need, FAR)
+                }
+            }
+        }
+    }
+    for h in b.holes {
+        let c = geom.Pt { x: h.x, y: h.y }
+        let e = board.hole_ends(h)
+        stamp(mut room, g, capsule(e.0, e.1, h.drill / 2.0), own, FAR)
+    }
+    for k in b.keepouts {
+        if k.len() < 3 { continue }
+        stamp(mut room, g, Shape { kind: 2, a: k[0], b: k[0], poly: k.clone() }, MARGIN, FAR)
+    }
+    for k in 0..n {
+        room[k] = room[k] - MARGIN
+    }
+    // Thermal gap around the pads of the net.
+    let cut = room.clone()
+    for p in b.pads {
+        if p.net == o.net && board.pad_on(p.side, side) {
+            stamp(mut cut, g, pad_shape(p), THERMAL_GAP, FAR)
+        }
+    }
+
+    // The patch: all nodes near the copper of the net, with soft joins.
+    let patch = Vec.filled<bool>(n, true)
+    if o.size < 1.0 {
+        let d = 0.8 + 6.0 * o.size
+        let outside = Vec.with_capacity<bool>(n)
+        for k in 0..n {
+            outside.push(near[k] > d + JOIN)
+        }
+        let inner = distance(outside, g)
+        for k in 0..n {
+            patch[k] = inner[k] > JOIN
+        }
+    }
+    // Opening: shrink, then grow. It removes necks and rounds the corners.
+    let radius = std.f64.max(o.min_width / 2.0, ROUND)
+    let empty = Vec.with_capacity<bool>(n)
+    for k in 0..n {
+        empty.push(!(patch[k] && cut[k] > 0.0))
+    }
+    let depth = distance(empty, g)
+    let core = Vec.with_capacity<bool>(n)
+    for k in 0..n {
+        core.push(depth[k] > radius)
+    }
+    let away = distance(core, g)
+    let raw = Vec.with_capacity<f64>(n)
+    for k in 0..n {
+        raw.push(std.f64.max(radius - away[k], -FAR))
+    }
+    // Five passes remove the steps of the grid from the outline.
+    let v = raw.clone()
+    for _ in 0..5 {
+        v = blur(v, g)
+    }
+    for k in 0..n {
+        v[k] = std.f64.min(v[k], cut[k])
+    }
+
+    // Spokes of the thermal pads: at least two, or none.
+    let spoke = Vec.filled<u64>(n, NONE)
+    let ends = Vec.new<(u64, u64)>()
+    let base = v.clone()
+    for at in 0..b.pads.len() {
+        let p = b.pads[at].clone()
+        if p.net != o.net || !board.pad_on(p.side, side) || banned[at] { continue }
+        let good = Vec.new<Shape>()
+        let tips = Vec.new<u64>()
+        for dir in 0..4u64 {
+            let ux = if dir == 0 { 1.0 } else if dir == 1 { -1.0 } else { 0.0 }
+            let uy = if dir == 2 { 1.0 } else if dir == 3 { -1.0 } else { 0.0 }
+            let half = if dir < 2 { p.w / 2.0 } else { p.h / 2.0 }
+            let tip = half + THERMAL_GAP + 0.15
+            let free = true
+            for step in 0..9u64 {
+                let t = half + (tip - half) * step.to_f64() / 8.0
+                for lane in 0..3u64 {
+                    let w = (lane.to_f64() - 1.0) * SPOKE / 2.0
+                    let x = p.x + ux * t - uy * w
+                    let y = p.y + uy * t + ux * w
+                    let k = node(g.ny, y + H / 2.0) * g.nx + node(g.nx, x + H / 2.0)
+                    if room[k] <= 0.0 { free = false }
+                }
+            }
+            let ex = p.x + ux * tip
+            let ey = p.y + uy * tip
+            if !free || base[node(g.ny, ey + H / 2.0) * g.nx + node(g.nx, ex + H / 2.0)] <= 0.0 { continue }
+            let len = tip + 0.1
+            let c = geom.Pt { x: p.x + ux * len / 2.0, y: p.y + uy * len / 2.0 }
+            let hw = if dir < 2 { len / 2.0 } else { SPOKE / 2.0 }
+            let hh = if dir < 2 { SPOKE / 2.0 } else { len / 2.0 }
+            good.push(rect(c, hw, hh))
+            tips.push(node(g.ny, ey + H / 2.0) * g.nx + node(g.nx, ex + H / 2.0))
+        }
+        if good.len() < 2 { continue }
+        for t in tips {
+            ends.push((at, t))
+        }
+        for s in good {
+            for j in node(g.ny, s.a.y - s.b.y - H)..node(g.ny, s.a.y + s.b.y + 2.0 * H) + 1 {
+                for i in node(g.nx, s.a.x - s.b.x - H)..node(g.nx, s.a.x + s.b.x + 2.0 * H) + 1 {
+                    let k = j * g.nx + i
+                    let inside = std.f64.min(-dist_to(s, pt(i, j)), room[k])
+                    if inside > v[k] { v[k] = inside }
+                    if inside > 0.0 { spoke[k] = at }
+                }
+            }
+        }
+    }
+    // Copper of the net that an area can connect to: tracks, vias and spokes.
+    let copper = Vec.filled<f64>(n, INF)
+    for r in b.routes {
+        if r.net != o.net || board.route_layer(b, r) != side { continue }
+        for piece in r.pieces {
+            let pts = piece_points(piece)
+            for i in 1..pts.len() {
+                stamp(mut copper, g, capsule(pts[i - 1], pts[i], r.width / 2.0), 0.0, H)
+            }
+        }
+    }
+    for via in b.vias {
+        if via.net != o.net { continue }
+        let c = geom.Pt { x: via.x, y: via.y }
+        stamp(mut copper, g, capsule(c, c, via.d / 2.0), 0.0, H)
+    }
+    let touch = Vec.with_capacity<u64>(n)
+    for k in 0..n {
+        touch.push(if copper[k] < -0.02 { COPPER } else { spoke[k] })
+    }
+    Field { v: v, touch: touch, spokes: ends }
+}
+
+priv fn piece_points(p: board.Piece) -> Vec<geom.Pt> {
+    let start = board.piece_start(p)
+    let end = board.piece_end(p)
+    if p.kind == "bezier" {
+        return geom.bez_flat(start, geom.Pt { x: p.p1x, y: p.p1y }, geom.Pt { x: p.p2x, y: p.p2y }, end, 0.002)
+    }
+    let out = Vec.new<geom.Pt>()
+    if p.kind == "arc" {
+        let n = std.f64.ceil(std.f64.abs(p.sweep) / 3.0).to_u64() + 1
+        for i in 0..n + 1 {
+            out.push(geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * i.to_f64() / n.to_f64()))
+        }
+        return out
+    }
+    out.push(start)
+    out.push(end)
+    out
+}
+
+/// Label the areas of positive nodes (4 neighbours).
+priv fn components(v: Vec<f64>, g: Grid) -> (Vec<u64>, u64) {
+    let label = Vec.filled<u64>(v.len(), NONE)
+    let count: u64 = 0
+    let stack = Vec.new<u64>()
+    for s in 0..v.len() {
+        if v[s] <= 0.0 || label[s] != NONE { continue }
+        label[s] = count
+        stack.push(s)
+        while !stack.is_empty() {
+            let k = stack.pop() ?? 0
+            // Border nodes are never positive, so all four neighbours exist.
+            for d in 0..4u64 {
+                let m = if d == 0 { k - 1 } else if d == 1 { k + 1 } else if d == 2 { k - g.nx } else { k + g.nx }
+                if v[m] > 0.0 && label[m] == NONE {
+                    label[m] = count
+                    stack.push(m)
+                }
+            }
+        }
+        count += 1
+    }
+    (label, count)
+}
+
+priv fn simplify_part(ring: Vec<geom.Pt>, from: u64, to: u64, mut keep: Vec<bool>) {
+    let n = ring.len()
+    let todo = Vec.new<(u64, u64)>()
+    todo.push((from, to))
+    while !todo.is_empty() {
+        let part = todo.pop() ?? (0, 0)
+        let a = part.0
+        let z = part.1
+        let worst = SIMPLIFY
+        let at = z
+        for i in a + 1..z {
+            let d = geom.pt_seg_dist(ring[i % n], ring[a % n], ring[z % n])
+            if d > worst {
+                worst = d
+                at = i
+            }
+        }
+        if at != z {
+            keep[at % n] = true
+            todo.push((a, at))
+            todo.push((at, z))
+        }
+    }
+}
+
+/// Douglas-Peucker on a closed ring.
+priv fn simplify(ring: Vec<geom.Pt>) -> Vec<geom.Pt> {
+    let n = ring.len()
+    let far: u64 = 0
+    for i in 1..n {
+        if geom.dist(ring[0], ring[i]) > geom.dist(ring[0], ring[far]) { far = i }
+    }
+    let keep = Vec.filled<bool>(n, false)
+    keep[0] = true
+    keep[far] = true
+    simplify_part(ring, 0, far, mut keep)
+    simplify_part(ring, far, n, mut keep)
+    let out = Vec.new<geom.Pt>()
+    for i in 0..n {
+        if keep[i] {
+            out.push(geom.Pt { x: (ring[i].x * 10000.0).round() / 10000.0, y: (ring[i].y * 10000.0).round() / 10000.0 })
+        }
+    }
+    out
+}
+
+/// Signed area of a ring (mm2).
+pub fn area(ring: Vec<geom.Pt>) -> f64 {
+    let sum = 0.0
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let c = ring[(i + 1) % ring.len()]
+        sum += a.x * c.y - c.x * a.y
+    }
+    sum / 2.0
+}
+
+/// Marching squares. Each ring goes with the label of the area it bounds.
+priv fn rings(v: Vec<f64>, g: Grid, label: Vec<u64>) -> Vec<(u64, Vec<geom.Pt>)> {
+    // Edge id: 2 * node for the edge to the right, 2 * node + 1 for the edge down.
+    let next = Vec.filled<u64>(2 * v.len(), NONE)
+    let of = Vec.filled<u64>(2 * v.len(), NONE)
+    let starts = Vec.new<u64>()
+    for j in 0..g.ny - 1 {
+        for i in 0..g.nx - 1 {
+            let k = j * g.nx + i
+            let c = [k, k + 1, k + g.nx + 1, k + g.nx]
+            let e = [2 * k, 2 * (k + 1) + 1, 2 * (k + g.nx), 2 * k + 1]
+            for s in 0..4u64 {
+                if !(v[c[s]] > 0.0 && v[c[(s + 1) % 4]] <= 0.0) { continue }
+                for back in 1..4u64 {
+                    let m = (s + 4 - back) % 4
+                    if v[c[m]] <= 0.0 && v[c[(m + 1) % 4]] > 0.0 {
+                        next[e[s]] = e[m]
+                        of[e[s]] = label[c[s]]
+                        starts.push(e[s])
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let out = Vec.new<(u64, Vec<geom.Pt>)>()
+    for s in starts {
+        if next[s] == NONE { continue }
+        let ring = Vec.new<geom.Pt>()
+        let at = s
+        while next[at] != NONE {
+            let k = at / 2
+            let m = if at % 2 == 0 { k + 1 } else { k + g.nx }
+            let t = v[k] / (v[k] - v[m])
+            let p = pt(k % g.nx, k / g.nx)
+            if at % 2 == 0 {
+                ring.push(geom.Pt { x: p.x + t * H, y: p.y })
+            } else {
+                ring.push(geom.Pt { x: p.x, y: p.y + t * H })
+            }
+            let to = next[at]
+            next[at] = NONE
+            at = to
+        }
+        if ring.len() >= 3 { out.push((of[s], ring)) }
+    }
+    out
+}
+
+/// The fill areas of one side ("top" or "bottom").
+pub fn fill_side(b: board.Board, side: str, o: Options) -> Vec<board.Fill> {
+    let g = Grid { nx: (b.width / H).to_u64() + 2, ny: (b.height / H).to_u64() + 2 }
+    // An area of a full fill that only one pad touches is an island: it joins
+    // nothing, and KiCad counts its spokes as missing. A pad that is left with
+    // one spoke gets none (KiCad wants two): a track must connect it.
+    let full = o.size >= 1.0
+    let banned = Vec.filled<bool>(b.pads.len(), false)
+    let v = Vec.new<f64>()
+    let label = Vec.new<u64>()
+    let count: u64 = 0
+    let live = Vec.new<bool>()
+    for turn in 0..4u64 {
+        let made = field_of(b, side, o, g, banned)
+        v = made.v.clone()
+        let comps = components(v, g)
+        label = comps.0.clone()
+        count = comps.1
+        live = Vec.filled<bool>(count, false)
+        let first = Vec.filled<u64>(count, NONE)
+        for k in 0..v.len() {
+            let c = label[k]
+            let t = made.touch[k]
+            if c == NONE || t == NONE { continue }
+            if !full || t == COPPER || first[c] != NONE && first[c] != t { live[c] = true }
+            first[c] = t
+        }
+        if !full || turn == 3 { break }
+        let spokes = Vec.filled<u64>(b.pads.len(), 0)
+        let reach = Vec.filled<u64>(b.pads.len(), 0)
+        for s in made.spokes {
+            spokes[s.0] = spokes[s.0] + 1
+            if label[s.1] != NONE && live[label[s.1]] { reach[s.0] = reach[s.0] + 1 }
+        }
+        let changed = false
+        for i in 0..b.pads.len() {
+            if spokes[i] > 0 && reach[i] == 1 {
+                banned[i] = true
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let outer = Vec.new<Vec<geom.Pt>>()
+    let holes = Vec.new<Vec<Vec<geom.Pt>>>()
+    for _ in 0..count {
+        outer.push(Vec.new<geom.Pt>())
+        holes.push(Vec.new<Vec<geom.Pt>>())
+    }
+    for r in rings(v, g, label) {
+        let c = r.0
+        if !live[c] { continue }
+        let ring = simplify(r.1)
+        if ring.len() < 3 { continue }
+        // The outer ring turns clockwise on the screen (positive area).
+        if area(ring) > 0.0 {
+            outer[c] = ring
+        } else {
+            holes[c].push(ring)
+        }
+    }
+    let out = Vec.new<board.Fill>()
+    for c in 0..count {
+        if outer[c].len() < 3 || area(outer[c]) < MIN_AREA { continue }
+        out.push(board.Fill { net: o.net.clone(), side: side.clone(), outline: outer[c].clone(), holes: holes[c].clone() })
+    }
+    out
+}
+
+/// Replace the fills of the net on the given sides.
+pub fn apply(mut b: board.Board, sides: [str], o: Options) {
+    let fills = Vec.new<board.Fill>()
+    for f in b.fills {
+        let chosen = false
+        for s in sides {
+            if s == f.side { chosen = true }
+        }
+        if f.net != o.net || !chosen { fills.push(f.clone()) }
+    }
+    b.fills = fills
+    for side in sides {
+        let made = fill_side(b, side, o)
+        for f in made {
+            b.fills.push(f.clone())
+        }
+    }
+}
+
+priv fn usage() needs { std.sys.Stdio } fails { std.Malformed } {
+    std.sys.Stdio.eprintln("usage: fill.main -- <routed.json> <out.json> [--net GND] [--side front|back|both] [--size 0..1] [--min-width 0.25]")
+    fail std.Malformed { at: 0 }
+}
+
+/// Command line entry. Write the board with the fill, and its picture (SVG).
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() % 2 != 0 { usage()? }
+        let net = "GND"
+        let side = "both"
+        let size = 0.35
+        let min_width = 0.25
+        let i: u64 = 2
+        while i < args.len() {
+            let value = args[i + 1].clone()
+            if args[i] == "--net" {
+                net = value
+            } else if args[i] == "--side" {
+                side = value
+            } else if args[i] == "--size" {
+                size = std.num.parse_f64(value) ?? -1.0
+            } else if args[i] == "--min-width" {
+                min_width = std.num.parse_f64(value) ?? -1.0
+            } else {
+                usage()?
+            }
+            i += 2
+        }
+        if !(size >= 0.0 && size <= 1.0 && min_width > 0.0) || (side != "front" && side != "back" && side != "both") { usage()? }
+        let b = board.parse(std.sys.Fs.read_text(args[0])?)?
+        if !b.nets.contains(net) {
+            std.sys.Stdio.eprintln("the board has no net '${net}'")
+            fail std.Malformed { at: 0 }
+        }
+        let sides = Vec.new<str>()
+        if side != "back" { sides.push("top") }
+        if side != "front" { sides.push("bottom") }
+        let o = Options { net: net.clone(), size: size, min_width: min_width }
+        apply(mut b, sides.view_of(), o)
+        std.sys.write_text(args[1], "${std.json.encode_pretty(b)}\n")?
+        std.sys.write_text("${args[1]}.svg", render.static_svg(b))?
+        for s in sides {
+            let islands: u64 = 0
+            let total = 0.0
+            for f in b.fills {
+                if f.side != s || f.net != net { continue }
+                islands += 1
+                total += area(f.outline)
+                for h in f.holes {
+                    total += area(h)
+                }
+            }
+            std.sys.Stdio.write_out("${s}: ${islands} islands, ${render.fmt3(total)} mm2, ${render.fmt3(100.0 * total / (b.width * b.height))} %\n")?
+        }
+        let report = verify.verify_board(b)
+        std.sys.Stdio.write_out("verify ok=${report.ok} violations=${report.violations.len()} unrouted=${report.metrics.routed_metrics.nets_unrouted}\n")?
+        for v in report.violations {
+            std.sys.Stdio.write_out("  ${v.rule}: ${v.detail}\n")?
+        }
+    }
+}

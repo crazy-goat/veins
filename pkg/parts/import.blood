@@ -1,0 +1,410 @@
+namespace parts
+
+// Importers for .kicad_mod (footprint) and .kicad_sym (symbol library).
+
+/// Licence of the official KiCad libraries.
+pub const KICAD_LICENCE: str = "CC-BY-SA-4.0 with the KiCad library exception"
+pub const KICAD_LICENCE_URL: str = "https://kicad.org/libraries/license/"
+
+/// The record of a converted KiCad element. It stays in the component file.
+fn kicad_origin(library: str, element: str, version: str) -> Origin {
+    Origin { source: "kicad", library: library.clone(), element: element.clone(), version: version.clone(), licence: KICAD_LICENCE, licence_url: KICAD_LICENCE_URL, changes: "converted to the Veins format" }
+}
+
+fn head(n: kicad.Node) -> str {
+    if n.is_list && !n.items.is_empty() { n.items[0].atom.clone() } else { "" }
+}
+
+fn word(n: kicad.Node, i: u64) -> str {
+    if i < n.items.len() { n.items[i].atom.clone() } else { "" }
+}
+
+fn number(n: kicad.Node, i: u64) -> f64 {
+    std.num.parse_f64(word(n, i)) ?? 0.0
+}
+
+/// Number i of the child list `name`, or 0.
+fn value(n: kicad.Node, name: str, i: u64) -> f64 {
+    for c in n.items {
+        if head(c) == name {
+            return number(c, i)
+        }
+    }
+    0.0
+}
+
+/// Word i of the child list `name`, or "".
+fn text_of(n: kicad.Node, name: str, i: u64) -> str {
+    for c in n.items {
+        if head(c) == name {
+            return word(c, i)
+        }
+    }
+    ""
+}
+
+fn property(n: kicad.Node, name: str) -> str {
+    for c in n.items {
+        if head(c) == "property" && word(c, 1) == name {
+            return word(c, 2)
+        }
+    }
+    ""
+}
+
+fn grow(mut b: Box, mut any: bool, x: f64, y: f64) {
+    if !any {
+        b = Box { x0: x, y0: y, x1: x, y1: y }
+        any = true
+        return
+    }
+    b.x0 = std.f64.min(b.x0, x)
+    b.y0 = std.f64.min(b.y0, y)
+    b.x1 = std.f64.max(b.x1, x)
+    b.y1 = std.f64.max(b.y1, y)
+}
+
+fn grow_graphic(mut b: Box, mut any: bool, g: kicad.Node) {
+    if head(g) == "fp_circle" {
+        let cx = value(g, "center", 1)
+        let cy = value(g, "center", 2)
+        let dx = value(g, "end", 1) - cx
+        let dy = value(g, "end", 2) - cy
+        let r = std.f64.sqrt(dx * dx + dy * dy)
+        grow(mut b, mut any, cx - r, cy - r)
+        grow(mut b, mut any, cx + r, cy + r)
+        return
+    }
+    for c in g.items {
+        let h = head(c)
+        if h == "start" || h == "mid" || h == "end" {
+            grow(mut b, mut any, number(c, 1), number(c, 2))
+        }
+        if h == "pts" {
+            for p in c.items {
+                if head(p) == "xy" {
+                    grow(mut b, mut any, number(p, 1), number(p, 2))
+                }
+            }
+        }
+    }
+}
+
+fn layers_of(pad: kicad.Node) -> (bool, bool) {
+    let front = false
+    let back = false
+    for c in pad.items {
+        if head(c) == "layers" {
+            for l in c.items {
+                if l.atom == "F.Cu" || l.atom == "*.Cu" || l.atom == "F&B.Cu" {
+                    front = true
+                }
+                if l.atom == "B.Cu" || l.atom == "*.Cu" || l.atom == "F&B.Cu" {
+                    back = true
+                }
+            }
+        }
+    }
+    (front, back)
+}
+
+/// Width and height of an oval drill before the rotation; zeros for a round one.
+fn oval_size(pad: kicad.Node) -> (f64, f64) {
+    for c in pad.items {
+        if head(c) == "drill" && word(c, 1) == "oval" && number(c, 2) != number(c, 3) {
+            return (number(c, 2), number(c, 3))
+        }
+    }
+    (0.0, 0.0)
+}
+
+/// A rule area of the footprint that forbids tracks or fill, for example under
+/// an antenna: its bounding box grows the copper-free area of the part.
+fn keep_out(mut f: Footprint, zone: kicad.Node) {
+    let forbids = false
+    for c in zone.items {
+        if head(c) == "keepout" {
+            forbids = text_of(c, "tracks", 1) == "not_allowed" || text_of(c, "copperpour", 1) == "not_allowed"
+        }
+    }
+    if !forbids {
+        return
+    }
+    let any = f.keepout.x1 > f.keepout.x0
+    for c in zone.items {
+        if head(c) != "polygon" {
+            continue
+        }
+        for pts in c.items {
+            if head(pts) != "pts" {
+                continue
+            }
+            for p in pts.items {
+                if head(p) == "xy" {
+                    grow(mut f.keepout, mut any, number(p, 1), number(p, 2))
+                }
+            }
+        }
+    }
+}
+
+/// The long side of a slot hole, or 0 for a round one.
+fn slot_of(pad: kicad.Node) -> f64 {
+    for c in pad.items {
+        if head(c) == "drill" && word(c, 1) == "oval" && number(c, 2) != number(c, 3) {
+            return std.f64.max(number(c, 2), number(c, 3))
+        }
+    }
+    0.0
+}
+
+/// Drill of a pad. For a slot, the smaller of the two sizes.
+fn drill_of(pad: kicad.Node) -> f64 {
+    for c in pad.items {
+        if head(c) == "drill" {
+            if word(c, 1) == "oval" {
+                return std.f64.min(number(c, 2), number(c, 3))
+            }
+            return number(c, 1)
+        }
+    }
+    0.0
+}
+
+/// One footprint of a .kicad_mod text, or None when the text is not one.
+pub fn footprint_of(text: str, library: str) -> Option<Component> {
+    let root: Option<kicad.Node> = try { .Some(kicad.parse(text)?) } catch { _ => .None }
+    let .Some(n) = root else {
+        return .None
+    }
+    if head(n) != "footprint" && head(n) != "module" {
+        return .None
+    }
+    let full = word(n, 1)
+    let name = if full.contains(":") { full.split(":")[1].clone() } else { full.clone() }
+    let f = Footprint { converter: CONVERTER }
+    let has_body = false
+    let has_court = false
+    for c in n.items {
+        let h = head(c)
+        if h.starts_with("fp_") && h != "fp_text" {
+            let layer = text_of(c, "layer", 1)
+            if layer.ends_with(".Fab") {
+                grow_graphic(mut f.body, mut has_body, c)
+            }
+            if layer.ends_with(".CrtYd") {
+                grow_graphic(mut f.courtyard, mut has_court, c)
+            }
+        }
+        if h == "zone" {
+            keep_out(mut f, c)
+        }
+        if h != "pad" {
+            continue
+        }
+        let x = value(c, "at", 1)
+        let y = value(c, "at", 2)
+        let drill = drill_of(c)
+        let kind = word(c, 2)
+        if kind == "np_thru_hole" {
+            let size = oval_size(c)
+            let swap = kicad.is_quarter_turn(value(c, "at", 3))
+            f.holes.push(CHole { x: x, y: y, drill: drill, w: if swap { size.1 } else { size.0 }, h: if swap { size.0 } else { size.1 } })
+            continue
+        }
+        let on = layers_of(c)
+        if !on.0 && !on.1 {
+            continue
+        }
+        let w = value(c, "size", 1)
+        let v = value(c, "size", 2)
+        let turned = kicad.is_quarter_turn(value(c, "at", 3))
+        let shape = word(c, 3)
+        let pin = word(c, 1)
+        if shape != "circle" && shape != "oval" && shape != "rect" && shape != "roundrect" {
+            f.notes.push("pad ${pin} has a ${shape} shape in the source and is a rectangle here")
+        }
+        f.pads.push(CPad {
+            slot: slot_of(c),
+            number: if pin.is_empty() { "MP" } else { pin },
+            x: x,
+            y: y,
+            w: if turned { v } else { w },
+            h: if turned { w } else { v },
+            drill: if kind == "smd" { 0.0 } else { drill },
+            shape: if shape == "circle" { "round" } else if shape == "oval" { "oval" } else { "rect" },
+            side: if on.0 && on.1 { "both" } else if on.0 { "front" } else { "back" },
+        })
+    }
+    .Some(Component { name: name, description: text_of(n, "descr", 1), footprint: f, origin: kicad_origin(library, name, text_of(n, "version", 1)) })
+}
+
+fn shape_of(g: kicad.Node) -> Option<Shape> {
+    let h = head(g)
+    let pts = Vec.new<f64>()
+    if h == "polyline" {
+        for c in g.items {
+            if head(c) == "pts" {
+                for p in c.items {
+                    if head(p) == "xy" {
+                        pts.push(number(p, 1))
+                        pts.push(number(p, 2))
+                    }
+                }
+            }
+        }
+        return .Some(Shape { kind: "line", points: pts })
+    }
+    if h == "rectangle" {
+        return .Some(Shape { kind: "rect", points: [value(g, "start", 1), value(g, "start", 2), value(g, "end", 1), value(g, "end", 2)].to_vec() })
+    }
+    if h == "circle" {
+        return .Some(Shape { kind: "circle", points: [value(g, "center", 1), value(g, "center", 2), value(g, "radius", 1)].to_vec() })
+    }
+    if h == "arc" {
+        return .Some(Shape { kind: "arc", points: [value(g, "start", 1), value(g, "start", 2), value(g, "mid", 1), value(g, "mid", 2), value(g, "end", 1), value(g, "end", 2)].to_vec() })
+    }
+    .None
+}
+
+fn pin_of(c: kicad.Node) -> SymPin {
+    let hidden = false
+    for x in c.items {
+        if x.atom == "hide" || (head(x) == "hide" && word(x, 1) == "yes") {
+            hidden = true
+        }
+    }
+    let name = text_of(c, "name", 1)
+    SymPin {
+        number: text_of(c, "number", 1),
+        name: if name == "~" || name.is_empty() { text_of(c, "number", 1) } else { name },
+        electrical: word(c, 1),
+        x: value(c, "at", 1),
+        y: value(c, "at", 2),
+        angle: value(c, "at", 3),
+        length: value(c, "length", 1),
+        hidden: hidden,
+    }
+}
+
+/// The units of one symbol node. Sub symbols have names NAME_unit_style; the
+/// alternative body style (2 and above) is left out.
+fn units_of(sym: kicad.Node) -> Vec<Unit> {
+    let out = Vec.new<Unit>()
+    for s in sym.items {
+        if head(s) != "symbol" {
+            continue
+        }
+        let words = word(s, 1).split("_")
+        if words.len() < 3 {
+            continue
+        }
+        let unit = std.num.parse_u64(words[words.len() - 2]) ?? 0
+        let style = std.num.parse_u64(words[words.len() - 1]) ?? 0
+        if style > 1 {
+            continue
+        }
+        let at = out.len()
+        for i in 0..out.len() {
+            if out[i].unit == unit {
+                at = i
+            }
+        }
+        if at == out.len() {
+            out.push(Unit { unit: unit })
+        }
+        for c in s.items {
+            if head(c) == "pin" {
+                out[at].pins.push(pin_of(c))
+            } else if shape_of(c) is .Some(shape) {
+                out[at].shapes.push(shape)
+            }
+        }
+    }
+    out
+}
+
+fn find_symbol(lib: kicad.Node, name: str) -> Option<u64> {
+    for i in 0..lib.items.len() {
+        if head(lib.items[i]) == "symbol" && word(lib.items[i], 1) == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The parsed tree of a .kicad_sym text, or None.
+pub fn symbol_library(text: str) -> Option<kicad.Node> {
+    let root: Option<kicad.Node> = try { .Some(kicad.parse(text)?) } catch { _ => .None }
+    let .Some(n) = root else {
+        return .None
+    }
+    if head(n) != "kicad_symbol_lib" {
+        return .None
+    }
+    .Some(n)
+}
+
+/// Names of the symbols of a library with their descriptions.
+pub fn symbol_names(lib: kicad.Node) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for s in lib.items {
+        if head(s) == "symbol" {
+            let d = property(s, "Description")
+            out.push((word(s, 1), if d.is_empty() { property(s, "ki_description") } else { d }))
+        }
+    }
+    out
+}
+
+/// A symbol and the footprint that it names ("Lib:Name" or "").
+pub struct Found {
+    pub component: Component
+    pub footprint: str
+    /// ki_fp_filters: patterns of fitting footprints.
+    pub filters: str
+}
+
+/// One symbol of a library, with `extends` followed to its parent.
+pub fn symbol_of(lib: kicad.Node, name: str, library: str) -> Option<Found> {
+    let .Some(i) = find_symbol(lib, name) else {
+        return .None
+    }
+    let base = i
+    for _ in 0..8 {
+        let parent = text_of(lib.items[base], "extends", 1)
+        if parent.is_empty() {
+            break
+        }
+        let .Some(p) = find_symbol(lib, parent) else {
+            return .None
+        }
+        base = p
+    }
+    let footprint = property(lib.items[i], "Footprint")
+    if footprint.is_empty() {
+        footprint = property(lib.items[base], "Footprint")
+    }
+    let description = property(lib.items[i], "Description")
+    if description.is_empty() {
+        description = property(lib.items[i], "ki_description")
+    }
+    let version = text_of(lib, "version", 1)
+    let c = Component { name: name.clone(), description: description, symbol: Symbol { units: units_of(lib.items[base]) }, origin: kicad_origin(library, name, version) }
+    let sheet = property(lib.items[i], "Datasheet")
+    if sheet.is_empty() {
+        sheet = property(lib.items[base], "Datasheet")
+    }
+    c.datasheet = if sheet == "~" { "" } else { sheet }
+    let words = property(lib.items[i], "ki_keywords")
+    if words.is_empty() {
+        words = property(lib.items[base], "ki_keywords")
+    }
+    c.keywords = words
+    c.polarity = if name == "LED" { "led" } else if name == "D" { "diode" } else if name == "C_Polarized" { "capacitor" } else { "" }
+    let filters = property(lib.items[i], "ki_fp_filters")
+    if filters.is_empty() {
+        filters = property(lib.items[base], "ki_fp_filters")
+    }
+    .Some(Found { component: c, footprint: footprint, filters: filters })
+}

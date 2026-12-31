@@ -1,0 +1,351 @@
+/// A small read-only reader of a remote SQLite file: one row by rowid, with a
+/// few range requests (system curl). Interior pages are kept on disk, under the
+/// Last-Modified of the file.
+namespace sqlite_read
+
+/// Largest value of one row, in bytes.
+const PAYLOAD_LIMIT: u64 = 65536
+/// Seconds for one request.
+const TIME_LIMIT: u64 = 4
+
+pub struct SqlError {
+    pub message: str
+}
+
+pub struct Db {
+    pub url: str
+    /// Cache directory of this file.
+    pub dir: str
+    page_size: u64
+    usable: u64
+    /// Range requests made.
+    pub reads: u64 = 0
+    /// Wall time in ns after which no request starts (0: no limit).
+    pub deadline: i64 = 0
+}
+
+/// The seconds one curl may take before the deadline, as curl reads them.
+fn seconds_left(deadline: i64) -> str needs { std.sys.Clock } fails { SqlError } {
+    if deadline == 0 {
+        return "${TIME_LIMIT}"
+    }
+    let ms = (deadline - std.time.wall_ns()) / 1000000
+    if ms < 100 {
+        fail SqlError { message: "no answer within the time limit" }
+    }
+    let ms = if ms > 4000 { 4000 } else { ms }
+    "${ms / 1000}.${(ms % 1000) / 100}"
+}
+
+pub struct Row {
+    pub names: Vec<str>
+    pub values: Vec<str>
+}
+
+pub fn Row.get(r: Row, name: str) -> str {
+    for i in 0..r.names.len() {
+        if r.names[i] == name {
+            return r.values[i].clone()
+        }
+    }
+    ""
+}
+
+fn allowed(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://127.0.0.1:")
+}
+
+/// The bytes first..first+len of the file; headers go to `head` when not empty.
+fn range(url: str, dir: str, first: u64, len: u64, head: str, deadline: i64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SqlError } {
+    if !allowed(url) {
+        fail SqlError { message: "the address is not https" }
+    }
+    let out = "${dir}/.range-${std.sys.Process.pid()}"
+    let proto = if url.starts_with("https://") { "=https" } else { "=http" }
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "--fail", "--proto", proto, "--max-time", seconds_left(deadline)?, "--retry", if deadline == 0 { "2" } else { "0" }, "--max-filesize", "${len}", "-r", "${first}-${first + len - 1}", "-o", out.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    if !head.is_empty() {
+        std.sys.arg(mut cmd, "-D")
+        std.sys.arg(mut cmd, head)
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    let done: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
+    let .Some(o) = done else {
+        fail SqlError { message: "cannot run curl" }
+    }
+    let good = match o.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(out)
+    let _ = try std.sys.Fs.remove(out)
+    let .Some(bytes) = data else {
+        fail SqlError { message: "no data from the server" }
+    }
+    if !good || bytes.len() != len {
+        fail SqlError { message: "the server did not give the range: ${o.stderr.trim()}" }
+    }
+    bytes
+}
+
+/// The number of n bytes at `at`, big end first.
+@overflow(wrap)
+fn be(b: Vec<u8>, at: u64, n: u64) -> u64 fails { SqlError } {
+    if at + n > b.len() {
+        fail SqlError { message: "the database file is damaged" }
+    }
+    let v: u64 = 0
+    for i in 0..n {
+        v = (v << 8) | b[at + i].to_u64()
+    }
+    v
+}
+
+/// A SQLite varint: the value and the place after it.
+@overflow(wrap)
+fn varint(b: Vec<u8>, at: u64) -> (u64, u64) fails { SqlError } {
+    let v: u64 = 0
+    for i: u64 in 0..8 {
+        let c = be(b, at + i, 1)?
+        v = (v << 7) | (c & 127)
+        if c < 128 {
+            return (v, at + i + 1)
+        }
+    }
+    ((v << 8) | be(b, at + 8, 1)?, at + 9)
+}
+
+/// Open the file: one request for the header. Pages of an older file are removed.
+pub fn open(url: str, dir: str) -> Db needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SqlError } {
+    open_until(url, dir, 0)?
+}
+
+/// As open, but each request ends at the wall time `deadline` (ns).
+pub fn open_until(url: str, dir: str, deadline: i64) -> Db needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SqlError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail SqlError { message: "cannot make ${dir}" },
+    }
+    let head = "${dir}/.head-${std.sys.Process.pid()}"
+    let h = range(url, dir, 0, 100, head, deadline)?
+    let text: Option<str> = try std.sys.Fs.read_text(head)
+    let _ = try std.sys.Fs.remove(head)
+    let stamp = ""
+    for line in (text ?? "").split("\n") {
+        if line.starts_with("last-modified:") || line.starts_with("Last-Modified:") {
+            stamp = line[14..line.len()].trim().clone()
+        }
+    }
+    let size = be(h, 16, 2)?
+    let size = if size == 1 { 65536 } else { size }
+    let spare = be(h, 20, 1)?
+    if size < 512 || size > 65536 || spare >= size / 2 {
+        fail SqlError { message: "not a SQLite file" }
+    }
+    let kept: Option<str> = try std.sys.Fs.read_text("${dir}/stamp")
+    if stamp.is_empty() || (kept ?? "") != stamp {
+        let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        for e in list ?? Vec.new<std.sys.DirEntry>() {
+            if e.name.starts_with("page-") {
+                let _ = try std.sys.Fs.remove("${dir}/${e.name}")
+            }
+        }
+        let _ = try std.sys.Fs.write_atomic("${dir}/stamp", std.bytes.of_str(stamp).view_of())
+    }
+    Db { url: url.clone(), dir: dir.clone(), page_size: size, usable: size - spare, reads: 1, deadline: deadline }
+}
+
+/// Page n (from 1). Interior pages and page 1 are kept.
+fn page(mut db: Db, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SqlError } {
+    if n == 0 {
+        fail SqlError { message: "the database file is damaged" }
+    }
+    let path = "${db.dir}/page-${n}"
+    let kept: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if kept is .Some(b) && b.len() == db.page_size {
+        return b.clone()
+    }
+    let b = range(db.url, db.dir, (n - 1) * db.page_size, db.page_size, "", db.deadline)?
+    db.reads += 1
+    let kind = be(b, if n == 1 { 100 } else { 0 }, 1)?
+    if n == 1 || kind == 5 || kind == 2 {
+        let _ = try std.sys.Fs.write_atomic(path, b.view_of())
+    }
+    b
+}
+
+/// The whole payload of a table leaf cell whose local part starts at `at`.
+fn payload(mut db: Db, b: Vec<u8>, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SqlError } {
+    if size > PAYLOAD_LIMIT {
+        fail SqlError { message: "a row is too long" }
+    }
+    let max = db.usable - 35
+    let local = size
+    if size > max {
+        let min = (db.usable - 12) * 32 / 255 - 23
+        let k = min + (size - min) % (db.usable - 4)
+        local = if k <= max { k } else { min }
+    }
+    if at + local > b.len() {
+        fail SqlError { message: "the database file is damaged" }
+    }
+    let out = Vec.new<u8>()
+    for i in 0..local {
+        out.push(b[at + i])
+    }
+    if local < size {
+        let next = be(b, at + local, 4)?
+        while out.len() < size {
+            let over = page(mut db, next)?
+            next = be(over, 0, 4)?
+            let take = std.num.min(size - out.len(), db.usable - 4)
+            for i in 0..take {
+                out.push(over[4 + i])
+            }
+        }
+    }
+    out
+}
+
+/// The columns of a record as texts (NULL, a float and a blob are "").
+fn record(d: Vec<u8>) -> Vec<str> fails { SqlError } {
+    let (head, at) = varint(d, 0)?
+    let types = Vec.new<u64>()
+    while at < head {
+        let (t, next) = varint(d, at)?
+        types.push(t)
+        at = next
+    }
+    let q = head
+    let out = Vec.new<str>()
+    for t in types {
+        let sizes: [u64; 10] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0]
+        let n = if t < 10 { sizes[t] } else { (t - 12) / 2 }
+        if q + n > d.len() {
+            fail SqlError { message: "the database file is damaged" }
+        }
+        if t >= 1 && t <= 6 {
+            // The columns that are read are not negative.
+            out.push("${be(d, q, n)?}")
+        } else if t == 9 {
+            out.push("1")
+        } else if t == 8 {
+            out.push("0")
+        } else if t >= 13 && t % 2 == 1 {
+            let text = Vec.new<u8>()
+            for i in 0..n {
+                text.push(d[q + i])
+            }
+            out.push(std.text.from_utf8(text) catch { _ => "" })
+        } else {
+            out.push("")
+        }
+        q += n
+    }
+    out
+}
+
+/// The record with this rowid in the table with root page `root`.
+fn find(mut db: Db, root: u64, rowid: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SqlError } {
+    let n = root
+    for _ in 0..20 {
+        let b = page(mut db, n)?
+        let off: u64 = if n == 1 { 100 } else { 0 }
+        let kind = be(b, off, 1)?
+        let count = be(b, off + 3, 2)?
+        if kind == 5 {
+            let next = be(b, off + 8, 4)?
+            for i in 0..count {
+                let cell = be(b, off + 12 + 2 * i, 2)?
+                let (key, _) = varint(b, cell + 4)?
+                if rowid <= key {
+                    next = be(b, cell, 4)?
+                    break
+                }
+            }
+            n = next
+        } else if kind == 13 {
+            for i in 0..count {
+                let cell = be(b, off + 8 + 2 * i, 2)?
+                let (size, at) = varint(b, cell)?
+                let (key, start) = varint(b, at)?
+                if key == rowid {
+                    let data = payload(mut db, b, start, size)?
+                    return .Some(record(data)?)
+                }
+            }
+            return .None
+        } else {
+            fail SqlError { message: "not a rowid table" }
+        }
+    }
+    fail SqlError { message: "the database file is damaged" }
+}
+
+/// The column names of a CREATE TABLE text with one column on a line.
+fn columns(sql: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let open = false
+    for line in sql.split("\n") {
+        let l = line.trim()
+        if open && !l.is_empty() && !l.starts_with(")") {
+            let words = Vec.new<str>()
+            for w in l.split(" ") {
+                words.push(w.clone())
+                break
+            }
+            out.push(words[0].clone())
+        }
+        if l.ends_with("(") {
+            open = true
+        }
+    }
+    out
+}
+
+/// The root page and the columns of a table: the schema is on page 1 and the
+/// pages below it.
+fn table_of(mut db: Db, root: u64, table: str, depth: u64) -> Option<(u64, Vec<str>)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SqlError } {
+    let b = page(mut db, root)?
+    let off: u64 = if root == 1 { 100 } else { 0 }
+    let kind = be(b, off, 1)?
+    let count = be(b, off + 3, 2)?
+    if kind == 5 && depth < 4 {
+        for i in 0..count {
+            let cell = be(b, off + 12 + 2 * i, 2)?
+            if table_of(mut db, be(b, cell, 4)?, table, depth + 1)? is .Some(t) {
+                return .Some(t)
+            }
+        }
+        return table_of(mut db, be(b, off + 8, 4)?, table, depth + 1)?
+    }
+    if kind != 13 {
+        return .None
+    }
+    for i in 0..count {
+        let cell = be(b, off + 8 + 2 * i, 2)?
+        let (size, at) = varint(b, cell)?
+        let (_, start) = varint(b, at)?
+        let r = record(payload(mut db, b, start, size)?)?
+        if r.len() == 5 && r[0] == "table" && r[1] == table {
+            let page_no = std.json.decode<u64>(r[3]) catch { _ => 0 }
+            return .Some((page_no, columns(r[4])))
+        }
+    }
+    .None
+}
+
+/// One row of a table by its rowid. A column that is the rowid reads as "".
+pub fn row(mut db: Db, table: str, rowid: u64) -> Option<Row> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SqlError } {
+    let .Some(t) = table_of(mut db, 1, table, 0)? else {
+        fail SqlError { message: "the database has no table ${table}" }
+    }
+    let .Some(values) = find(mut db, t.0, rowid)? else {
+        return .None
+    }
+    .Some(Row { names: t.1.clone(), values: values })
+}

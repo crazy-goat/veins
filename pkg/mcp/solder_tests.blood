@@ -1,0 +1,45 @@
+namespace mcp
+
+test "the person solders every part unless the file asks the factory" {
+    let flat = new_file("t", 40.0, 30.0)
+    flat.parts.push(Part { ref: "C1", kind: "C-0603", x: 5.0, y: 5.0, placed: true })
+    assert factory_refs(flat).is_empty() && parts_csv(flat).contains("C1") && parts_csv(flat).contains("hot air")
+    assert manual_html(flat, "en").0.contains("hot air") && !manual_html(flat, "en").0.contains("PCB Assembly")
+    assert split_ref("M12").1 == 12
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 5.0, y: 5.0, placed: true })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 5.0, y: 15.0, placed: true, solder: "factory" })
+    assert factory_refs(f) == ["R2"].to_vec()
+    assert parts_csv(f).starts_with("Comment,Designator,Footprint") && !parts_csv(f).contains("R1")
+    assert positions_csv(f).contains("Designator,Mid X,Mid Y,Layer,Rotation") && positions_csv(f).contains("R2,")
+    assert manual_html(f, "en").0.contains("The factory solders these") && manual_html(f, "en").0.contains("PCB Assembly") && manual_html(f, "en").0.contains("NOT READY TO ORDER")
+}
+
+test "a circle in one call; a pin number of a named pin is told" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/circle-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let file = "\"file\":${std.json.encode(path)}"
+        let _ = robot_call(path, "board_new", "{${file},\"name\":\"a\",\"width\":80,\"height\":80}")
+        for i in 1..5 {
+            let _ = robot_call(path, "part_add", "{${file},\"ref\":\"D${i}\",\"type\":\"LED-5mm\"}")
+        }
+        assert robot_call(path, "part_move", "{${file},\"refs\":\"D1-D4\",\"cx\":40,\"cy\":40,\"radius\":20}").contains("on the circle")
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        let top = centre_offset(f.parts[0], f.parts[0].rotation)
+        assert std.f64.abs(f.parts[0].x + top.x - 40.0) < 0.01 && std.f64.abs(f.parts[0].y + top.y - 20.0) < 0.01 && f.parts[0].fixed
+        assert robot_call(path, "net_add", "{${file},\"name\":\"A\",\"pins\":[\"D1.1\"]}").contains("D1.1 is ")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
+
+test "also_buy leaves out parts of the board" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", value: "330R", x: 5.0, y: 5.0 })
+    let split = not_on_board(f, [AlsoBuy { text: "13 resistors 330R" }, AlsoBuy { text: "USB cable" }, AlsoBuy { text: "programmer for the chip" }].to_vec())
+    assert split.0.len() == 2 && split.1.len() == 1
+}

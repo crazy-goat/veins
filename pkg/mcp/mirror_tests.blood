@@ -1,0 +1,57 @@
+namespace mcp
+
+// The place of a part on both sides, against the rule of KiCad: a back
+// footprint is stored with y negated and the angle plus 180 degrees.
+
+priv fn kicad(px: f64, py: f64, angle: f64, x: f64, y: f64) -> geom.Pt {
+    let a = geom.rad(angle)
+    geom.Pt { x: px + x * std.f64.cos(a) + y * std.f64.sin(a), y: py - x * std.f64.sin(a) + y * std.f64.cos(a) }
+}
+
+priv fn same(a: geom.Pt, b: geom.Pt) -> bool {
+    geom.dist(a, b) < 1e-9
+}
+
+test "pads of asymmetric footprints follow the KiCad rule at all turns and sides" {
+    // Pin 1 of SOIC-8, SOT-23, TO-92 and a USB shield pad.
+    for q in [(-2.475f64, -1.905f64), (-0.95, 1.0), (-1.27, 0.0), (4.32, -3.1)] {
+        for turn: u64 in 0..4 {
+            let r = 90.0 * turn.to_f64()
+            let front = Part { ref: "U1", kind: "TO92", x: 20.0, y: 30.0, rotation: r }
+            assert same(place(front, q.0, q.1), kicad(20.0, 30.0, r, q.0, q.1))
+            let back = front.clone()
+            back.side = "back"
+            assert same(place(back, q.0, q.1), kicad(20.0, 30.0, r + 180.0, q.0, 0.0 - q.1))
+        }
+    }
+}
+
+test "board data, checks, 3D and the manual use the mirrored places" {
+    for kind in ["TO92", "DIP-8"] {
+        for turn: u64 in 0..4 {
+            for side in ["front", "back"] {
+                let f = new_file("m", 60.0, 60.0)
+                f.parts.push(Part { ref: "U1", kind: kind.clone(), x: 30.0, y: 30.0, rotation: 90.0 * turn.to_f64(), side: side.clone() })
+                let p = f.parts[0].clone()
+                let .Some(t) = type_of(p) else { continue }
+                let back = side == "back"
+                let pads = placed_pads(f)
+                let routed = to_board(f)
+                for i in 0..t.pads.len() {
+                    let x = t.pads[i].x
+                    let y = t.pads[i].y
+                    let want = kicad(30.0, 30.0, p.rotation + (if back { 180.0 } else { 0.0 }), x, if back { 0.0 - y } else { y })
+                    assert same(pads[i].at, want)
+                    assert same(geom.Pt { x: routed.nonet_pads[i].x, y: routed.nonet_pads[i].y }, want)
+                    let v = world(p, x, y, 1.0)
+                    assert same(geom.Pt { x: v.x, y: 0.0 - v.y }, want)
+                    assert (v.z < 0.0) == back
+                    if back {
+                        let seen = place(turned_over(p, 60.0), x, y)
+                        assert same(seen, geom.Pt { x: 60.0 - want.x, y: want.y })
+                    }
+                }
+            }
+        }
+    }
+}

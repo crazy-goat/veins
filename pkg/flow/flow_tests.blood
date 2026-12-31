@@ -1,0 +1,210 @@
+namespace flow
+
+fn board_of(routes: [board.Route], pads: [board.Pad]) -> board.Board {
+    let rs = Vec.new<board.Route>()
+    for r in routes {
+        rs.push(r.clone())
+    }
+    let ps = Vec.new<board.Pad>()
+    for p in pads {
+        ps.push(p.clone())
+    }
+    board.Board { name: "flow", width: 100.0, height: 100.0, pads: ps, nets: ["A", "B"], routes: rs }
+}
+
+fn line_route(net: str, x0: f64, y0: f64, x1: f64, y1: f64) -> board.Route {
+    let ps = Vec.new<board.Piece>()
+    ps.push(board.Piece { kind: "line", x0: x0, y0: y0, x1: x1, y1: y1 })
+    board.Route { net: net.clone(), width: 0.3, pieces: ps, layer: "top" }
+}
+
+/// A stiff L: (10,10) to (50,10) to (50,50), two straight lines and a sharp corner.
+fn stiff_l() -> board.Route {
+    let ps = Vec.new<board.Piece>()
+    ps.push(board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 50.0, y1: 10.0 })
+    ps.push(board.Piece { kind: "line", x0: 50.0, y0: 10.0, x1: 50.0, y1: 50.0 })
+    board.Route { net: "A", width: 0.3, pieces: ps, layer: "top" }
+}
+
+/// Smallest distance from p to the copper of the route, sampled densely.
+fn dist_to_copper(r: board.Route, p: geom.Pt) -> f64 {
+    let best = 1e9
+    for q in smooth.sample(r.pieces) {
+        best = std.f64.min(best, geom.dist(p, q))
+    }
+    best
+}
+
+/// True when some piece end of the route is p (within 1e-6 mm).
+fn has_knot(r: board.Route, p: geom.Pt) -> bool {
+    for q in r.pieces {
+        if geom.dist(board.piece_start(q), p) < 1e-6 || geom.dist(board.piece_end(q), p) < 1e-6 {
+            return true
+        }
+    }
+    false
+}
+
+test "stiff L track becomes a soft curve" {
+    let b = board_of([stiff_l()], [])
+    run_board(mut b, 8, 6.0)
+    let r = b.routes[0]
+    // The corner (50, 10) is rounded: the copper keeps a clear gap of more than 1 mm to it.
+    assert dist_to_copper(r, geom.Pt { x: 50.0, y: 10.0 }) > 1.0
+    // Ends stay where they were.
+    assert geom.dist(board.piece_start(r.pieces[0]), geom.Pt { x: 10.0, y: 10.0 }) < 1e-6
+    assert geom.dist(board.piece_end(r.pieces[r.pieces.len() - 1]), geom.Pt { x: 50.0, y: 50.0 }) < 1e-6
+    // The copper is a chain of Beziers, not a polyline of tiny lines.
+    let n_bez: u64 = 0
+    for q in r.pieces {
+        if q.kind == "bezier" {
+            n_bez += 1
+        }
+    }
+    assert n_bez > 0
+    assert r.pieces.len() < 40
+    assert verify.verify_board(b).ok
+}
+
+test "track in a narrow gap stays legal" {
+    // Foreign track 0.5 mm above the route, parallel, from x 20 to x 40.
+    let other = line_route("B", 20.0, 10.5, 40.0, 10.5)
+    let b = board_of([line_route("A", 10.0, 10.0, 50.0, 10.0), other], [])
+    run_board(mut b, 8, 6.0)
+    assert board.drc(b).len() == 0
+    assert verify.verify_board(b).ok
+    // Centre lines of two 0.3 mm tracks need 0.3 + 0.2 (clearance) = 0.5 mm.
+    let r = b.routes[0]
+    for q in smooth.sample(r.pieces) {
+        if q.x >= 20.0 && q.x <= 40.0 {
+            assert geom.pt_seg_dist(q, geom.Pt { x: 20.0, y: 10.5 }, geom.Pt { x: 40.0, y: 10.5 }) >= 0.5 - 1e-6
+        }
+    }
+}
+
+test "ends and same-net joints do not move" {
+    // A same-net stub touches the route at (30, 10). The stub end is a joint.
+    let stub = line_route("A", 30.0, 10.0, 30.0, 25.0)
+    let b = board_of([stiff_l(), stub], [])
+    run_board(mut b, 8, 6.0)
+    let r = b.routes[0]
+    assert has_knot(r, geom.Pt { x: 30.0, y: 10.0 }) || dist_to_copper(r, geom.Pt { x: 30.0, y: 10.0 }) < 1e-6
+    assert geom.dist(board.piece_start(r.pieces[0]), geom.Pt { x: 10.0, y: 10.0 }) < 1e-6
+    assert geom.dist(board.piece_end(r.pieces[r.pieces.len() - 1]), geom.Pt { x: 50.0, y: 50.0 }) < 1e-6
+    assert geom.dist(board.piece_end(b.routes[1].pieces[0]), geom.Pt { x: 30.0, y: 25.0 }) < 1e-6
+    assert verify.verify_board(b).ok
+}
+
+test "handles stay between zero and a third of the chord" {
+    // The second knot pair comes back to its start, so the plain Catmull-Rom handle is zero.
+    let knots = [geom.Pt { x: 10.0, y: 10.0 }, geom.Pt { x: 11.0, y: 10.0 }, geom.Pt { x: 10.0, y: 10.0 }, geom.Pt { x: 10.0, y: 30.0 }]
+    for q in catmull(knots) {
+        let p0 = geom.Pt { x: q.x0, y: q.y0 }
+        let p3 = geom.Pt { x: q.x1, y: q.y1 }
+        let third = geom.dist(p0, p3) / 3.0 + 1e-9
+        let h1 = geom.dist(p0, geom.Pt { x: q.p1x, y: q.p1y })
+        let h2 = geom.dist(p3, geom.Pt { x: q.p2x, y: q.p2y })
+        assert h1 > 1e-6 && h1 <= third
+        assert h2 > 1e-6 && h2 <= third
+    }
+}
+
+test "blocked points are held and the rest of the track bends" {
+    // A foreign pad inside the corner: the full bend would run into it.
+    let pad = board.Pad { id: "B1", x: 46.0, y: 14.0, w: 4.0, h: 4.0, shape: "round", side: "top", net: "B" }
+    let b = board_of([stiff_l()], [pad])
+    let tracks = Vec.new<Track>()
+    tracks.push(start_track(b, 0))
+    let before = tracks[0].pts.clone()
+    step(mut b, 0, mut tracks, 12.0, PUSH_MARGIN, PUSH_RESERVE)
+    let held: u64 = 0
+    let moved: u64 = 0
+    for i in 0..before.len() {
+        if geom.dist(before[i], tracks[0].pts[i]) < 1e-9 { held += 1 } else { moved += 1 }
+    }
+    assert tracks[0].full == 1
+    // More points than the two ends stay in place, and the others move.
+    assert held > 2 && moved > 0
+    assert verify.verify_board(b).ok
+}
+
+test "flow keeps all board fields except routes and vias" {
+    let b = board_of([stiff_l()], [])
+    b.edge_clearance = 0.7
+    b.holes.push(board.Hole { x: 1.0, y: 1.0, drill: 0.3 })
+    b.nonet_pads.push(board.Pad { id: "N1", x: 1.0, y: 1.0, w: 0.4, h: 0.4, shape: "round", side: "through", net: "" })
+    b.net_rules.push(board.NetRule { net: "A", width: 0.3, clearance: 0.2 })
+    let before = b.clone()
+    let _rep = run_board(mut b, TURNS, BEND_MM)
+    before.routes = []
+    before.vias = []
+    b.routes = []
+    b.vias = []
+    assert std.json.encode(b) == std.json.encode(before)
+}
+
+test "a small fillet is widened to a calm corner" {
+    let ps = Vec.new<board.Piece>()
+    ps.push(board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 29.9, y1: 10.0 })
+    ps.push(board.Piece { kind: "arc", cx: 29.9, cy: 10.1, r: 0.1, a0: -90.0, sweep: 90.0 })
+    ps.push(board.Piece { kind: "line", x0: 30.0, y0: 10.1, x1: 30.0, y1: 30.0 })
+    let b = board_of([board.Route { net: "A", width: 0.3, pieces: ps, layer: "top" }], [])
+    assert shape.tight_turns(b.routes[0].pieces.view_of()).len() == 1
+    assert ease_route(mut b, 0) == 1
+    let r = b.routes[0]
+    assert shape.tight_turns(r.pieces.view_of()).len() == 0
+    assert geom.dist(board.piece_start(r.pieces[0]), geom.Pt { x: 10.0, y: 10.0 }) < 1e-6
+    assert geom.dist(board.piece_end(r.pieces[r.pieces.len() - 1]), geom.Pt { x: 30.0, y: 30.0 }) < 1e-6
+    assert verify.verify_board(b).ok
+}
+
+test "a corner that holds a same-net branch stays" {
+    let ps = Vec.new<board.Piece>()
+    ps.push(board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 30.0, y1: 10.0 })
+    ps.push(board.Piece { kind: "line", x0: 30.0, y0: 10.0, x1: 30.0, y1: 30.0 })
+    let branch = line_route("A", 30.0, 10.0, 45.0, 10.0)
+    let b = board_of([board.Route { net: "A", width: 0.3, pieces: ps, layer: "top" }, branch], [])
+    assert ease_route(mut b, 0) == 0
+}
+
+test "a track that passes a pad at a legal distance does not bend" {
+    // The gap to the pad is 0.35 mm: above the clearance 0.2 mm and the soft zone 0.3 mm.
+    let pad = board.Pad { id: "P", x: 30.0, y: 11.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "B" }
+    let b = board_of([line_route("A", 10.0, 10.0, 50.0, 10.0)], [pad])
+    run_board(mut b, 4, 2.0)
+    for q in smooth.sample(b.routes[0].pieces) {
+        assert std.f64.abs(q.y - 10.0) < 1e-6
+    }
+}
+
+test "a route that the narrow zone cannot change gets the wide zone" {
+    // The pad is 0.1 mm into the copper. The damped narrow push is too small to be legal.
+    let pad = board.Pad { id: "B1", x: 30.0, y: 10.55, w: 1.0, h: 1.0, shape: "round", side: "top", net: "B" }
+    let b = board_of([line_route("A", 10.0, 10.0, 50.0, 10.0)], [pad])
+    let narrow = b.clone()
+    let tracks = Vec.new<Track>()
+    tracks.push(start_track(narrow, 0))
+    assert !step(mut narrow, 0, mut tracks, BEND_MM, PUSH_MARGIN, PUSH_RESERVE)
+    assert !verify.verify_board(narrow).ok
+    run_board(mut b, 1, BEND_MM)
+    assert verify.verify_board(b).ok
+}
+
+test "a change that cuts a branch off the middle of a track is refused" {
+    let pads = [board.Pad { id: "a", x: 10.0, y: 10.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A" }, board.Pad { id: "b", x: 50.0, y: 10.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A" }, board.Pad { id: "c", x: 30.0, y: 30.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A" }]
+    let b = board_of([line_route("A", 10.0, 10.0, 50.0, 10.0), line_route("A", 30.0, 30.0, 30.0, 10.0)], pads)
+    let away = Vec.new<board.Piece>()
+    away.push(board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 30.0, y1: 6.0 })
+    away.push(board.Piece { kind: "line", x0: 30.0, y0: 6.0, x1: 50.0, y1: 10.0 })
+    assert !accept(mut b, 0, away, 0)
+    assert router.net_missing(b, "A") == 0
+}
+
+test "bending some nets leaves the other tracks as they are" {
+    provide { route.Timer.Null } {
+        let b = board.parse("{\"name\":\"t\",\"width\":40,\"height\":40,\"pads\":[],\"nets\":[],\"routes\":[{\"net\":\"A\",\"layer\":\"top\",\"width\":0.3,\"pieces\":[{\"kind\":\"line\",\"x0\":2,\"y0\":2,\"x1\":20,\"y1\":2},{\"kind\":\"line\",\"x0\":20,\"y0\":2,\"x1\":20,\"y1\":20}]}]}")?
+        let was = b.routes[0].pieces.len()
+        let _ = run_board_nets(mut b, 4, 2.0, 2000, ["B"].to_vec())
+        assert b.routes[0].pieces.len() == was
+    }
+}

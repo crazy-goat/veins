@@ -1,0 +1,1294 @@
+namespace flow
+
+// Bend reduction for finished tracks (experiment, not wired to the router).
+//
+// A route is read as one flexible curve with fixed ends. It is sampled at equal
+// arc length. The route ends and the same-net joints (ends of other routes,
+// same-net pads and vias on the route) are pinned: they keep their place.
+//
+// When no step can change a route because its sampled form breaks a rule at
+// one place, the points of the old copper are pinned there and the rest bends.
+//
+// Each turn, every route gets one step:
+//   1. Each free point is pushed away from foreign copper, foreign pads and
+//      foreign vias, inside a soft zone above the clearance.
+//   2. A banded least-squares solve finds the smoothest curve that stays near
+//      the pushed points: it minimises the second differences of the points
+//      (bending) plus the distance to the pushed points. Bending is spread over
+//      the whole route, so a corner becomes a soft curve.
+//   3. The step is applied at full size, then at 75, 50 and 25 percent, and the
+//      first size that round.change_ok accepts is kept. Otherwise the route stays.
+// Neighbour routes see the copper of the routes that changed earlier in the same
+// turn, so parallel tracks push each other and keep an even gap.
+//
+// Copper is written as Catmull-Rom Bezier pieces through simplified points.
+// Topology, layers, widths, pads, vias and joints do not change.
+
+/// Sample spacing along a route, mm.
+const SPACING: f64 = 0.8
+
+/// Weight of the pinned points in the solve. Large, so pinned points stay put.
+const PIN_W: f64 = 1e6
+
+/// Soft zone above the clearance, mm. Copper closer than clearance plus this margin is pushed.
+const PUSH_MARGIN: f64 = 0.1
+
+/// Wider soft zone for a route that no step could change with PUSH_MARGIN, mm.
+const WIDE_MARGIN: f64 = 0.25
+
+/// Share of the penetration into the soft zone that one turn removes.
+const PUSH_GAIN: f64 = 1.0
+
+/// Extra distance, mm, that a push leaves beyond the soft zone.
+const PUSH_RESERVE: f64 = 0.03
+
+/// Reserve that goes with WIDE_MARGIN, mm.
+const WIDE_RESERVE: f64 = 0.1
+
+/// Within this distance, mm, of a foreign pad centre, the push is damped.
+const PAD_NEAR: f64 = 1.0
+
+/// Factor of the push near a foreign pad centre.
+const PAD_DAMP: f64 = 0.5
+
+/// A candidate point with a slack below this, mm, is held at its old place for this turn.
+const BLOCK_SLACK: f64 = 0.02
+
+/// Rounds of holding blocked points in one step.
+const BLOCK_ROUNDS: u64 = 3
+
+/// Rounds of keeping the old shape under pieces that break a rule.
+const HOLD_ROUNDS: u64 = 3
+
+/// The old points under such a piece within this distance, mm, are kept.
+const HOLD_REACH: f64 = 0.4
+
+/// Distance between the kept old points, mm.
+const HOLD_STEP: f64 = 0.2
+
+/// Radius of the search box around a route, mm.
+const SEARCH_MARGIN: f64 = 3.0
+
+/// A same-net joint counts when it lies this far from the route, mm, beyond the copper widths.
+const JOINT_REACH: f64 = 0.05
+
+/// Tolerance of the simplified Bezier chain, mm.
+const SIMPLIFY_TOL: f64 = 0.02
+
+/// Largest copper growth of one route, as a factor.
+const GROWTH_LIMIT: f64 = 1.10
+
+/// Points closer than this, mm, are one point.
+const SAME_EPS: f64 = 1e-6
+
+/// Number of turns in one run.
+const TURNS: u64 = 32
+
+/// Bending length scale, mm. A larger value gives longer, softer curves.
+const BEND_MM: f64 = 2.0
+
+/// A point that the route keeps (ends and same-net joints).
+@derive(Copy)
+struct Joint {
+    p: geom.Pt
+    reach: f64
+}
+
+/// One sample of a route in the resampling list.
+@derive(Copy)
+struct Node {
+    s: f64
+    p: geom.Pt
+    pin: bool
+}
+
+/// The state of one route during a run.
+struct Track {
+    /// Missing connections of its net before the bending: never more after it.
+    limit: u64 = 0
+    pts: Vec<geom.Pt>
+    pin: Vec<bool>
+    len0: f64
+    full: u64
+    part: u64
+    rej: u64
+    moved: bool
+    why: str
+}
+
+fn zeros(n: u64) -> Vec<f64> {
+    let v = Vec.new<f64>()
+    for _ in 0..n {
+        v.push(0.0)
+    }
+    v
+}
+
+fn lerp(a: geom.Pt, b: geom.Pt, t: f64) -> geom.Pt {
+    geom.Pt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+/// Nearest point of the segment a..b to p.
+fn nearest_seg(p: geom.Pt, a: geom.Pt, b: geom.Pt) -> geom.Pt {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 < 1e-18 {
+        return a
+    }
+    let t = std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l2, 0.0, 1.0)
+    lerp(a, b, t)
+}
+
+/// Unit vector from q to p, or zero when they coincide.
+fn away(p: geom.Pt, q: geom.Pt) -> geom.Pt {
+    let dx = p.x - q.x
+    let dy = p.y - q.y
+    let l = std.f64.hypot(dx, dy)
+    if l < 1e-9 {
+        return geom.Pt { x: 0.0, y: 0.0 }
+    }
+    geom.Pt { x: dx / l, y: dy / l }
+}
+
+/// Points of a track as a dense polyline. Arcs every 2 degrees, Beziers in 64 steps.
+fn dense(pieces: [board.Piece]) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for p in pieces {
+        let s = board.piece_start(p)
+        if out.len() == 0 || geom.dist(out[out.len() - 1], s) > SAME_EPS {
+            out.push(s)
+        }
+        if p.kind == "arc" {
+            let nf = std.f64.ceil(std.f64.abs(p.sweep) / 2.0)
+            let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+            for i in 1..n {
+                out.push(geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * i.to_f64() / n.to_f64()))
+            }
+        } else if p.kind == "bezier" {
+            let p0 = geom.Pt { x: p.x0, y: p.y0 }
+            let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+            let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+            let p3 = geom.Pt { x: p.x1, y: p.y1 }
+            for i in 1..64u64 {
+                out.push(geom.bez_pt(p0, p1, p2, p3, i.to_f64() / 64.0))
+            }
+        }
+        out.push(board.piece_end(p))
+    }
+    out
+}
+
+/// Arc length at every point of a polyline.
+fn cum_len(pts: [geom.Pt]) -> Vec<f64> {
+    let out = zeros(pts.len())
+    for i in 1..pts.len() {
+        out[i] = out[i - 1] + geom.dist(pts[i - 1], pts[i])
+    }
+    out
+}
+
+/// Point at arc length s of the polyline.
+fn point_at(pts: [geom.Pt], cum: [f64], s: f64) -> geom.Pt {
+    let n = pts.len()
+    for i in 1..n {
+        if s <= cum[i] || i == n - 1 {
+            let seg = cum[i] - cum[i - 1]
+            let t = if seg > 1e-12 { std.f64.clamp((s - cum[i - 1]) / seg, 0.0, 1.0) } else { 0.0 }
+            return lerp(pts[i - 1], pts[i], t)
+        }
+    }
+    pts[n - 1]
+}
+
+/// Nearest point of the polyline to j, with its arc length and distance.
+@derive(Copy)
+struct Proj {
+    s: f64
+    d: f64
+    p: geom.Pt
+}
+
+fn project(pts: [geom.Pt], cum: [f64], j: geom.Pt) -> Proj {
+    let best = Proj { s: 0.0, d: 1e30, p: pts[0] }
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let q = nearest_seg(j, a, b)
+        let d = geom.dist(j, q)
+        if d < best.d {
+            best = Proj { s: cum[i - 1] + geom.dist(a, q), d: d, p: q }
+        }
+    }
+    best
+}
+
+/// Sort nodes by arc length (insertion sort; routes are short).
+fn sort_nodes(mut ns: Vec<Node>) {
+    for i in 1..ns.len() {
+        let j = i
+        while j > 0 && ns[j - 1].s > ns[j].s {
+            let tmp = ns[j - 1]
+            ns[j - 1] = ns[j]
+            ns[j] = tmp
+            j = j - 1
+        }
+    }
+}
+
+/// Resample a polyline at equal arc length. The points of the joints (projected
+/// onto the route) are added as pinned points. Returns the points and the pins.
+fn resample(pts: [geom.Pt], joints: [Joint]) -> (Vec<geom.Pt>, Vec<bool>) {
+    let cum = cum_len(pts)
+    let total = cum[cum.len() - 1]
+    let m = std.f64.ceil(total / SPACING).to_u64()
+    let m1 = if m < 1 { 1u64 } else { m }
+    let nodes = Vec.new<Node>()
+    for k in 0..(m1 + 1) {
+        let s = total * k.to_f64() / m1.to_f64()
+        let pin = k == 0 || k == m1
+        nodes.push(Node { s: s, p: point_at(pts, cum.view_of(), s), pin: pin })
+    }
+    for j in joints {
+        let pr = project(pts, cum.view_of(), j.p)
+        if pr.d <= j.reach {
+            nodes.push(Node { s: pr.s, p: pr.p, pin: true })
+        }
+    }
+    sort_nodes(mut nodes)
+    let out = Vec.new<geom.Pt>()
+    let pin = Vec.new<bool>()
+    let near = 0.3 * SPACING
+    for i in 0..nodes.len() {
+        let nd = nodes[i]
+        if !nd.pin {
+            // A free sample too close to a pinned point or to the last kept point is dropped.
+            if i + 1 < nodes.len() && nodes[i + 1].pin && nodes[i + 1].s - nd.s < near {
+                continue
+            }
+            if i > 0 && nodes[i - 1].s >= nd.s - near && nodes[i - 1].pin == false {
+                continue
+            }
+        }
+        if out.len() > 0 && geom.dist(out[out.len() - 1], nd.p) < SAME_EPS {
+            if nd.pin {
+                pin[pin.len() - 1] = true
+            }
+            continue
+        }
+        out.push(nd.p)
+        pin.push(nd.pin)
+    }
+    pin[0] = true
+    pin[pin.len() - 1] = true
+    (out, pin)
+}
+
+/// Result of the obstacle test for one free point: the push vector and the
+/// smallest slack, which is the gap minus the clearance that the point keeps.
+@derive(Copy)
+struct Push {
+    v: geom.Pt
+    slack: f64
+}
+
+/// A foreign pad or via: its centre, size and the clearance it needs.
+@derive(Copy)
+struct Disc {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    round: bool
+    need: f64
+}
+
+/// The foreign things that one route can be pushed by. Built once for a route step.
+struct Near {
+    segs: Vec<round.Obst>
+    pads: Vec<Disc>
+    vias: Vec<Disc>
+    margin: f64
+    reserve: f64
+}
+
+fn near_of(b: board.Board, net: str, layer: str, items: [round.Item], margin: f64, reserve: f64) -> Near {
+    let own = board.net_clearance(b, net)
+    let pads = Vec.new<Disc>()
+    for pd in b.pads {
+        if pd.net != net && board.pad_on(pd.side, layer) {
+            pads.push(Disc { x: pd.x, y: pd.y, w: pd.w, h: pd.h, round: pd.shape == "round", need: std.f64.max(own, board.net_clearance(b, pd.net)) })
+        }
+    }
+    let vias = Vec.new<Disc>()
+    for v in b.vias {
+        if v.net != net {
+            vias.push(Disc { x: v.x, y: v.y, w: v.d, h: v.d, round: true, need: std.f64.max(own, board.net_clearance(b, v.net)) })
+        }
+    }
+    Near { segs: round.obstacles(b, net, layer, items), pads: pads, vias: vias, margin: margin, reserve: reserve }
+}
+
+/// Push and slack for the free point p. Foreign copper, pads, vias, the edge and
+/// keepouts count. A point inside the soft zone (clearance plus the margin) is
+/// pushed to the zone plus the reserve in one step. A thing whose box is farther
+/// than the soft zone is not measured, so the slack is exact only inside the zone.
+fn push_at(b: board.Board, w: f64, near: Near, p: geom.Pt) -> Push {
+    let fx = 0.0
+    let fy = 0.0
+    let slack = 1e30
+    for o in near.segs {
+        let reach = w / 2.0 + o.w / 2.0 + o.need + near.margin
+        if o.x0 - p.x > reach || p.x - o.x1 > reach || o.y0 - p.y > reach || p.y - o.y1 > reach {
+            continue
+        }
+        let q = nearest_seg(p, o.a, o.b)
+        let need = o.need
+        let gap = geom.dist(p, q) - w / 2.0 - o.w / 2.0
+        slack = std.f64.min(slack, gap - need)
+        let zone = need + near.margin
+        if gap < zone {
+            let d = away(p, q)
+            fx = fx + d.x * (zone + near.reserve - gap) * PUSH_GAIN
+            fy = fy + d.y * (zone + near.reserve - gap) * PUSH_GAIN
+        }
+    }
+    for pd in near.pads {
+        let half_w = pd.w / 2.0
+        let half_h = pd.h / 2.0
+        let reach = w / 2.0 + pd.need + near.margin
+        if std.f64.abs(p.x - pd.x) > half_w + reach || std.f64.abs(p.y - pd.y) > half_h + reach {
+            continue
+        }
+        let q = geom.Pt { x: pd.x, y: pd.y }
+        if pd.round {
+            let r = std.f64.min(pd.w, pd.h) / 2.0
+            q = geom.Pt { x: pd.x + away(p, q).x * r, y: pd.y + away(p, q).y * r }
+        } else {
+            q = geom.Pt { x: std.f64.clamp(p.x, pd.x - half_w, pd.x + half_w), y: std.f64.clamp(p.y, pd.y - half_h, pd.y + half_h) }
+        }
+        let need = pd.need
+        let gap = geom.dist(p, q) - w / 2.0
+        slack = std.f64.min(slack, gap - need)
+        let zone = need + near.margin
+        if gap < zone {
+            let d = away(p, q)
+            let k = if geom.dist(p, geom.Pt { x: pd.x, y: pd.y }) < PAD_NEAR { PAD_DAMP } else { 1.0 }
+            fx = fx + d.x * (zone + near.reserve - gap) * PUSH_GAIN * k
+            fy = fy + d.y * (zone + near.reserve - gap) * PUSH_GAIN * k
+        }
+    }
+    for v in near.vias {
+        let r = v.w / 2.0
+        let reach = r + w / 2.0 + v.need + near.margin
+        if std.f64.abs(p.x - v.x) > reach || std.f64.abs(p.y - v.y) > reach {
+            continue
+        }
+        let c = geom.Pt { x: v.x, y: v.y }
+        let q = geom.Pt { x: v.x + away(p, c).x * r, y: v.y + away(p, c).y * r }
+        let need = v.need
+        let gap = geom.dist(p, q) - w / 2.0
+        slack = std.f64.min(slack, gap - need)
+        let zone = need + near.margin
+        if gap < zone {
+            let d = away(p, c)
+            fx = fx + d.x * (zone + near.reserve - gap) * PUSH_GAIN
+            fy = fy + d.y * (zone + near.reserve - gap) * PUSH_GAIN
+        }
+    }
+    let e = push_edge(b, w, near, p)
+    slack = std.f64.min(slack, e.slack)
+    let ev = e.v
+    for poly in b.keepouts {
+        let k = push_keepout(w, near, poly, p)
+        slack = std.f64.min(slack, k.slack)
+        ev = geom.Pt { x: ev.x + k.v.x, y: ev.y + k.v.y }
+    }
+    Push { v: geom.Pt { x: fx + ev.x, y: fy + ev.y }, slack: slack }
+}
+
+/// Push away from the board edge: copper must keep edge_clearance from the outline.
+fn push_edge(b: board.Board, w: f64, near: Near, p: geom.Pt) -> Push {
+    let left = p.x
+    let right = b.width - p.x
+    let bottom = p.y
+    let top = b.height - p.y
+    let m = std.f64.min(std.f64.min(left, right), std.f64.min(bottom, top))
+    let gap = m - w / 2.0 - b.edge_clearance
+    let zone = near.margin
+    let k = if gap >= zone { 0.0 } else { (zone + near.reserve - gap) * PUSH_GAIN }
+    let v = if m == left {
+        geom.Pt { x: k, y: 0.0 }
+    } else if m == right {
+        geom.Pt { x: -k, y: 0.0 }
+    } else if m == bottom {
+        geom.Pt { x: 0.0, y: k }
+    } else {
+        geom.Pt { x: 0.0, y: -k }
+    }
+    Push { v: v, slack: gap }
+}
+
+/// Push away from a keepout polygon. A point inside it is pushed out through the nearest edge.
+fn push_keepout(w: f64, near: Near, poly: Vec<geom.Pt>, p: geom.Pt) -> Push {
+    let n = poly.len()
+    let best = 1e30
+    let q = p
+    for i in 0..n {
+        let c = nearest_seg(p, poly[i], poly[(i + 1) % n])
+        let d = geom.dist(p, c)
+        if d < best {
+            best = d
+            q = c
+        }
+    }
+    let inside = board.point_in_poly(p, poly)
+    let gap = if inside { -best - w / 2.0 } else { best - w / 2.0 }
+    let zone = near.margin
+    if gap >= zone {
+        return Push { v: geom.Pt { x: 0.0, y: 0.0 }, slack: gap }
+    }
+    let d = if inside { away(q, p) } else { away(p, q) }
+    let k = (zone + near.reserve - gap) * PUSH_GAIN
+    Push { v: geom.Pt { x: d.x * k, y: d.y * k }, slack: gap }
+}
+
+
+/// Solve min a * |second difference of x|^2 + sum w_i (x_i - q_i)^2 (banded Cholesky).
+fn solve_axis(q: [f64], wt: [f64], a: f64) -> Vec<f64> {
+    let n = q.len()
+    let a0 = zeros(n)
+    let a1 = zeros(n)
+    let a2 = zeros(n)
+    for i in 0..n {
+        a0[i] = wt[i]
+    }
+    for j in 1..(n - 1) {
+        a0[j - 1] = a0[j - 1] + a
+        a0[j] = a0[j] + 4.0 * a
+        a0[j + 1] = a0[j + 1] + a
+        a1[j - 1] = a1[j - 1] - 2.0 * a
+        a1[j] = a1[j] - 2.0 * a
+        a2[j - 1] = a2[j - 1] + a
+    }
+    let l0 = zeros(n)
+    let l1 = zeros(n)
+    let l2 = zeros(n)
+    for i in 0..n {
+        if i >= 2 {
+            l2[i] = a2[i - 2] / l0[i - 2]
+        }
+        if i >= 1 {
+            let s = a1[i - 1]
+            if i >= 2 {
+                s = s - l2[i] * l1[i - 1]
+            }
+            l1[i] = s / l0[i - 1]
+        }
+        let d = a0[i] - l1[i] * l1[i] - l2[i] * l2[i]
+        l0[i] = std.f64.sqrt(d)
+    }
+    let y = zeros(n)
+    for i in 0..n {
+        let s = wt[i] * q[i]
+        if i >= 1 {
+            s = s - l1[i] * y[i - 1]
+        }
+        if i >= 2 {
+            s = s - l2[i] * y[i - 2]
+        }
+        y[i] = s / l0[i]
+    }
+    let x = zeros(n)
+    let k = n
+    while k > 0 {
+        k = k - 1
+        let s = y[k]
+        if k + 1 < n {
+            s = s - l1[k + 1] * x[k + 1]
+        }
+        if k + 2 < n {
+            s = s - l2[k + 2] * x[k + 2]
+        }
+        x[k] = s / l0[k]
+    }
+    x
+}
+
+/// Smoothest curve near q with the pinned points fixed. bend is the bending length in mm.
+fn solve(q: [geom.Pt], pin: [bool], bend: f64) -> Vec<geom.Pt> {
+    let n = q.len()
+    if n < 3 {
+        let same = Vec.new<geom.Pt>()
+        for p in q {
+            same.push(p)
+        }
+        return same
+    }
+    let r = bend / SPACING
+    let a = r * r * r * r
+    let wt = zeros(n)
+    let qx = zeros(n)
+    let qy = zeros(n)
+    for i in 0..n {
+        wt[i] = if pin[i] { PIN_W } else { 1.0 }
+        qx[i] = q[i].x
+        qy[i] = q[i].y
+    }
+    let xs = solve_axis(qx.view_of(), wt.view_of(), a)
+    let ys = solve_axis(qy.view_of(), wt.view_of(), a)
+    let out = Vec.new<geom.Pt>()
+    for i in 0..n {
+        out.push(geom.Pt { x: xs[i], y: ys[i] })
+    }
+    out
+}
+
+/// True when no point between i and j is pinned and every such point is within tol of the chord i..j.
+fn chord_ok(pts: [geom.Pt], pin: [bool], i: u64, j: u64, tol: f64) -> bool {
+    for k in (i + 1)..j {
+        if pin[k] || geom.pt_seg_dist(pts[k], pts[i], pts[j]) > tol {
+            return false
+        }
+    }
+    true
+}
+
+/// Catmull-Rom Bezier pieces through the kept points. Unlike smooth.spline_bezier,
+/// there is no fallback to fillets: round.change_ok decides whether the copper is legal.
+fn catmull(k: [geom.Pt]) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    let n = k.len()
+    for i in 1..n {
+        let p0 = k[i - 1]
+        let p3 = k[i]
+        if geom.dist(p0, p3) <= SAME_EPS {
+            continue
+        }
+        let pm = if i >= 2 { k[i - 2] } else { p0 }
+        let pn = if i + 1 < n { k[i + 1] } else { p3 }
+        // Handles are capped at a third of the chord, so a pinned sharp corner cannot overshoot into a loop.
+        let d = geom.dist(p0, p3)
+        let h1 = geom.Pt { x: (p3.x - pm.x) / 6.0, y: (p3.y - pm.y) / 6.0 }
+        let h2 = geom.Pt { x: (pn.x - p0.x) / 6.0, y: (pn.y - p0.y) / 6.0 }
+        // A zero handle would give a zero radius at the knot. Then the chord direction is used.
+        let h1 = if std.f64.hypot(h1.x, h1.y) < 1e-6 { geom.Pt { x: (p3.x - p0.x) / 6.0, y: (p3.y - p0.y) / 6.0 } } else { h1 }
+        let h2 = if std.f64.hypot(h2.x, h2.y) < 1e-6 { geom.Pt { x: (p3.x - p0.x) / 6.0, y: (p3.y - p0.y) / 6.0 } } else { h2 }
+        let l1 = std.f64.hypot(h1.x, h1.y)
+        let l2 = std.f64.hypot(h2.x, h2.y)
+        let s1 = if l1 > d / 3.0 { d / 3.0 / l1 } else { 1.0 }
+        let s2 = if l2 > d / 3.0 { d / 3.0 / l2 } else { 1.0 }
+        let c1x = p0.x + h1.x * s1
+        let c1y = p0.y + h1.y * s1
+        let c2x = p3.x - h2.x * s2
+        let c2y = p3.y - h2.y * s2
+        out.push(board.Piece { kind: "bezier", x0: p0.x, y0: p0.y, x1: p3.x, y1: p3.y, p1x: c1x, p1y: c1y, p2x: c2x, p2y: c2y })
+    }
+    out
+}
+
+/// Bezier pieces of the route: keep the pinned points and every point that the tolerance needs.
+fn pieces_of(pts: [geom.Pt], pin: [bool]) -> Vec<board.Piece> {
+    let kept = Vec.new<geom.Pt>()
+    let n = pts.len()
+    kept.push(pts[0])
+    let i: u64 = 0
+    while i + 1 < n {
+        let last = i + 1
+        let j = i + 2
+        let go = true
+        while go && j < n {
+            if chord_ok(pts, pin, i, j, SIMPLIFY_TOL) {
+                last = j
+                j = j + 1
+            } else {
+                go = false
+            }
+        }
+        kept.push(pts[last])
+        i = last
+    }
+    catmull(kept.view_of())
+}
+
+/// True when every pinned point is an end of a piece of the new copper.
+fn pins_kept(pieces: [board.Piece], pts: [geom.Pt], pin: [bool]) -> bool {
+    for k in 0..pts.len() {
+        if !pin[k] {
+            continue
+        }
+        let found = false
+        for p in pieces {
+            if geom.dist(board.piece_start(p), pts[k]) < 1e-6 || geom.dist(board.piece_end(p), pts[k]) < 1e-6 {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Route length of a piece list.
+fn length_of(pieces: [board.Piece]) -> f64 {
+    let total = 0.0
+    for p in pieces {
+        total = total + board.piece_len(p)
+    }
+    total
+}
+
+/// Same-net joints of route ri: ends of other routes, same-net vias and pads on the layer.
+fn joints_of(b: board.Board, ri: u64, layer: str) -> Vec<Joint> {
+    let net = b.routes[ri].net.clone()
+    let w = b.routes[ri].width
+    let out = Vec.new<Joint>()
+    for j in 0..b.routes.len() {
+        if j == ri || b.routes[j].net != net || b.routes[j].pieces.len() == 0 {
+            continue
+        }
+        let ps = b.routes[j].pieces
+        out.push(Joint { p: board.piece_start(ps[0]), reach: JOINT_REACH + w / 2.0 })
+        out.push(Joint { p: board.piece_end(ps[ps.len() - 1]), reach: JOINT_REACH + w / 2.0 })
+    }
+    for v in b.vias {
+        if v.net == net {
+            out.push(Joint { p: geom.Pt { x: v.x, y: v.y }, reach: v.d / 2.0 + w / 2.0 })
+        }
+    }
+    for pd in b.pads {
+        if pd.net == net && board.pad_on(pd.side, layer) {
+            out.push(Joint { p: geom.Pt { x: pd.x, y: pd.y }, reach: std.f64.max(pd.w, pd.h) / 2.0 + w / 2.0 })
+        }
+    }
+    out
+}
+
+/// Reason code for a candidate: "" when it is accepted, else the reason.
+fn check(b: board.Board, ri: u64, pieces: Vec<board.Piece>, pts: [geom.Pt], pin: [bool], len0: f64) -> str {
+    if !pins_kept(pieces.view_of(), pts, pin) {
+        return "joint moved"
+    }
+    if length_of(pieces.view_of()) > len0 * GROWTH_LIMIT + 1e-9 {
+        return "copper growth"
+    }
+    if smooth.self_intersects(pieces) {
+        return "copper crosses itself"
+    }
+    let net = b.routes[ri].net.clone()
+    let layer = board.route_layer(b, b.routes[ri].clone())
+    if !board.route_ok_on(b, net, b.routes[ri].width, pieces, layer) {
+        return "board rule (edge, keepout or pad)"
+    }
+    if !round.clear_ok(b, ri, pieces) {
+        return "clearance to other copper"
+    }
+    ""
+}
+
+/// Points after the push: pinned points stay, free points move by their push vector.
+fn pushed_of(b: board.Board, w: f64, near: Near, pts: Vec<geom.Pt>, pin: Vec<bool>) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for i in 0..pts.len() {
+        if pin[i] {
+            out.push(pts[i])
+        } else {
+            let d = push_at(b, w, near, pts[i]).v
+            out.push(geom.Pt { x: pts[i].x + d.x, y: pts[i].y + d.y })
+        }
+    }
+    out
+}
+
+/// Put new copper on route ri, unless its net then misses more connections
+/// than `limit`: a branch or a pad may hang on a point in the middle of a track.
+fn accept(mut b: board.Board, ri: u64, pieces: Vec<board.Piece>, limit: u64) -> bool {
+    let old = b.routes[ri].pieces.clone()
+    let net = b.routes[ri].net.clone()
+    b.routes[ri].pieces = pieces.clone()
+    if router.net_missing(b, net) > limit {
+        b.routes[ri].pieces = old
+        return false
+    }
+    true
+}
+
+/// One step for route ri. The board copper of ri is replaced when a step size is accepted.
+fn step(mut b: board.Board, ri: u64, mut tracks: Vec<Track>, bend: f64, margin: f64, reserve: f64) -> bool {
+    let tr = tracks[ri].clone()
+    let net = b.routes[ri].net
+    let w = b.routes[ri].width
+    let layer = board.route_layer(b, b.routes[ri].clone())
+    let n = tr.pts.len()
+    let lo = geom.Pt { x: 1e30, y: 1e30 }
+    let hi = geom.Pt { x: -1e30, y: -1e30 }
+    for q in tr.pts.clone() {
+        lo = geom.Pt { x: std.f64.min(lo.x, q.x - SEARCH_MARGIN), y: std.f64.min(lo.y, q.y - SEARCH_MARGIN) }
+        hi = geom.Pt { x: std.f64.max(hi.x, q.x + SEARCH_MARGIN), y: std.f64.max(hi.y, q.y + SEARCH_MARGIN) }
+    }
+    let near = near_of(b, net, layer, round.near_items(b, ri, lo, hi).view_of(), margin, reserve)
+    // Push first: points inside the soft zone move out to the zone plus the reserve.
+    // The push is its own step, so the bend below starts from points with slack.
+    let pushed0 = pushed_of(b, w, near, tr.pts, tr.pin)
+    let moved0 = false
+    for i in 0..n {
+        if geom.dist(pushed0[i], tr.pts[i]) > 1e-6 {
+            moved0 = true
+        }
+    }
+    if moved0 {
+        let pieces0 = pieces_of(pushed0.view_of(), tr.pin)
+        if check(b, ri, pieces0, pushed0.view_of(), tr.pin, tr.len0) == "" && accept(mut b, ri, pieces0, tr.limit) {
+            tr.pts = pushed0
+            tr.moved = true
+        }
+    }
+    // Pins of this step. Points that are blocked are added here for this step only.
+    let pin = tr.pin.clone()
+    let pushed = pushed_of(b, w, near, tr.pts, pin)
+    let target = solve(pushed.view_of(), pin.clone(), bend)
+    for _ in 0..BLOCK_ROUNDS {
+        // A candidate point that lies on a foreign obstacle is held at its old place.
+        let added = false
+        for i in 0..n {
+            if !pin[i] && push_at(b, w, near, lerp(tr.pts[i], target[i], 1.0)).slack < BLOCK_SLACK {
+                pin[i] = true
+                added = true
+            }
+        }
+        if !added {
+            break
+        }
+        pushed = pushed_of(b, w, near, tr.pts, pin)
+        target = solve(pushed.view_of(), pin.clone(), bend)
+    }
+    for i in 0..n {
+        if !pin[i] && geom.dist(target[i], tr.pts[i]) > 1e-6 {
+            tr.moved = true
+        }
+    }
+    let scales = [1.0f64, 0.75, 0.5, 0.25]
+    let done = for sc in scales {
+        let cand = Vec.new<geom.Pt>()
+        for i in 0..n {
+            if pin[i] {
+                cand.push(tr.pts[i])
+            } else {
+                cand.push(lerp(tr.pts[i], target[i], sc))
+            }
+        }
+        let pieces = pieces_of(cand.view_of(), pin)
+        let why = check(b, ri, pieces, cand.view_of(), pin, tr.len0)
+        if why == "" && !accept(mut b, ri, pieces, tr.limit) {
+            why = "connection lost"
+        }
+        if why == "" {
+            tr.pts = cand
+            if sc == 1.0 {
+                tr.full += 1
+            } else {
+                tr.part += 1
+            }
+            break true
+        }
+        tr.why = why
+    } else {
+        false
+    }
+    if !done {
+        tr.rej += 1
+    }
+    tracks[ri] = tr
+    done
+}
+
+/// Start state of route ri: resampled points, pins and the copper length.
+fn start_track(b: board.Board, ri: u64) -> Track {
+    let layer = board.route_layer(b, b.routes[ri].clone())
+    let pts = dense(b.routes[ri].pieces.view_of())
+    let joints = joints_of(b, ri, layer)
+    let (rs, pin) = resample(pts.view_of(), joints.view_of())
+    Track { limit: router.net_missing(b, b.routes[ri].net.clone()), pts: rs, pin: pin, len0: length_of(b.routes[ri].pieces.view_of()), full: 0, part: 0, rej: 0, moved: false, why: "" }
+}
+
+/// For a track that no step could change: keep the points of the old copper
+/// under each piece of the sampled form that breaks a rule, so that the rest
+/// can still bend. True when points were added.
+fn keep_bad(b: board.Board, ri: u64, mut tracks: Vec<Track>) -> bool {
+    let net = b.routes[ri].net.clone()
+    let w = b.routes[ri].width
+    let layer = board.route_layer(b, b.routes[ri].clone())
+    let old = dense(b.routes[ri].pieces.view_of())
+    let joints = joints_of(b, ri, layer)
+    let tr = tracks[ri].clone()
+    let added = false
+    for _ in 0..HOLD_ROUNDS {
+        let fit = pieces_of(tr.pts.view_of(), tr.pin)
+        let failed = false
+        for p in fit {
+            let one = [p.clone()].to_vec()
+            if board.route_ok_on(b, net.clone(), w, one, layer) && round.clear_ok(b, ri, one) {
+                continue
+            }
+            failed = true
+            let flat = dense(one.view_of())
+            let last = old[0]
+            for q in old.clone() {
+                if geom.dist(q, last) >= HOLD_STEP && dist_to(flat.view_of(), q) < HOLD_REACH {
+                    joints.push(Joint { p: q, reach: JOINT_REACH })
+                    last = q
+                }
+            }
+        }
+        if !failed {
+            break
+        }
+        let (pts, pin) = resample(old.view_of(), joints.view_of())
+        tr.pts = pts
+        tr.pin = pin
+        added = true
+    }
+    tracks[ri] = tr
+    added
+}
+
+/// Half lengths, mm, of the window that replaces a tight turn, largest first.
+fn ease_reaches() -> [f64; 7] {
+    [3.0f64, 2.2, 1.6, 1.2, 0.9, 0.6, 0.4]
+}
+
+/// Handle length of the replacing Bezier, as a share of the window chord.
+const EASE_HANDLE: f64 = 0.39
+
+/// Passes of the corner easing over one route.
+const EASE_PASSES: u64 = 4
+
+/// Cut one piece at the length d from its start.
+pub fn cut_piece(p: board.Piece, d: f64) -> (board.Piece, board.Piece) {
+    let len = board.piece_len(p)
+    let t = std.f64.clamp(d / len, 0.0, 1.0)
+    if p.kind == "arc" {
+        let head = board.Piece { kind: "arc", cx: p.cx, cy: p.cy, r: p.r, a0: p.a0, sweep: p.sweep * t }
+        let tail = board.Piece { kind: "arc", cx: p.cx, cy: p.cy, r: p.r, a0: p.a0 + p.sweep * t, sweep: p.sweep * (1.0 - t) }
+        return (head, tail)
+    }
+    if p.kind == "bezier" {
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        // The parameter of the length d, by bisection.
+        let lo = 0.0
+        let hi = 1.0
+        for _ in 0..24u64 {
+            let mid = (lo + hi) / 2.0
+            let head = cut_bezier(p0, p1, p2, p3, mid).0
+            if board.piece_len(head) < d {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        return cut_bezier(p0, p1, p2, p3, (lo + hi) / 2.0)
+    }
+    let m = lerp(board.piece_start(p), board.piece_end(p), t)
+    let head = board.Piece { kind: "line", x0: p.x0, y0: p.y0, x1: m.x, y1: m.y }
+    let tail = board.Piece { kind: "line", x0: m.x, y0: m.y, x1: p.x1, y1: p.y1 }
+    (head, tail)
+}
+
+fn bezier(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, p3: geom.Pt) -> board.Piece {
+    board.Piece { kind: "bezier", x0: p0.x, y0: p0.y, x1: p3.x, y1: p3.y, p1x: p1.x, p1y: p1.y, p2x: p2.x, p2y: p2.y }
+}
+
+/// De Casteljau split of a cubic at parameter t.
+fn cut_bezier(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, p3: geom.Pt, t: f64) -> (board.Piece, board.Piece) {
+    let a = lerp(p0, p1, t)
+    let b = lerp(p1, p2, t)
+    let c = lerp(p2, p3, t)
+    let d = lerp(a, b, t)
+    let e = lerp(b, c, t)
+    let m = lerp(d, e, t)
+    (bezier(p0, a, d, m), bezier(m, e, c, p3))
+}
+
+/// The pieces split in three: before the length s0, between s0 and s1, after s1.
+fn cut_window(pieces: [board.Piece], s0: f64, s1: f64) -> (Vec<board.Piece>, Vec<board.Piece>, Vec<board.Piece>) {
+    let head = Vec.new<board.Piece>()
+    let mid = Vec.new<board.Piece>()
+    let tail = Vec.new<board.Piece>()
+    let at = 0.0
+    for p in pieces {
+        let len = board.piece_len(p)
+        let end = at + len
+        if end <= s0 + 1e-6 {
+            head.push(p.clone())
+        } else if at >= s1 - 1e-6 {
+            tail.push(p.clone())
+        } else {
+            let rest = p.clone()
+            let from = at
+            if at < s0 - 1e-6 {
+                let (x, y) = cut_piece(rest, s0 - at)
+                head.push(x)
+                rest = y
+                from = s0
+            }
+            if end > s1 + 1e-6 {
+                let (x, y) = cut_piece(rest, s1 - from)
+                mid.push(x)
+                tail.push(y)
+            } else {
+                mid.push(rest)
+            }
+        }
+        at = end
+    }
+    (head, mid, tail)
+}
+
+/// Distance from p to the polyline.
+fn dist_to(pts: [geom.Pt], p: geom.Pt) -> f64 {
+    let best = 1e30
+    for i in 1..pts.len() {
+        best = std.f64.min(best, geom.pt_seg_dist(p, pts[i - 1], pts[i]))
+    }
+    best
+}
+
+/// True when no same-net joint that the old window touches is farther from the new one.
+fn joints_hold(joints: [Joint], old: [board.Piece], new: [board.Piece]) -> bool {
+    let a = dense(old)
+    let c = dense(new)
+    for j in joints {
+        let d = dist_to(a.view_of(), j.p)
+        if d <= j.reach && dist_to(c.view_of(), j.p) > d + 0.01 {
+            return false
+        }
+    }
+    true
+}
+
+/// The route with the window of half length reach around the length s replaced
+/// by one Bezier that keeps both directions. Empty when the window does not fit.
+fn eased(pieces: [board.Piece], joints: [Joint], s: f64, reach: f64) -> Vec<board.Piece> {
+    let none = Vec.new<board.Piece>()
+    let total = 0.0
+    for p in pieces {
+        total = total + board.piece_len(p)
+    }
+    let s0 = s - reach
+    let s1 = s + reach
+    if s0 < 0.0 || s1 > total {
+        return none
+    }
+    let (head, mid, tail) = cut_window(pieces, s0, s1)
+    if mid.len() == 0 {
+        return none
+    }
+    let a = board.piece_start(mid[0])
+    let c = board.piece_end(mid[mid.len() - 1])
+    let u = away(shape.dir_start(mid[0]), geom.Pt { x: 0.0, y: 0.0 })
+    let v = away(shape.dir_end(mid[mid.len() - 1]), geom.Pt { x: 0.0, y: 0.0 })
+    let h = geom.dist(a, c) * EASE_HANDLE
+    let curve = bezier(a, geom.Pt { x: a.x + u.x * h, y: a.y + u.y * h }, geom.Pt { x: c.x - v.x * h, y: c.y - v.y * h }, c)
+    let new = Vec.new<board.Piece>()
+    new.push(curve.clone())
+    if !joints_hold(joints, mid.view_of(), new.view_of()) {
+        return none
+    }
+    for p in tail {
+        new.push(p.clone())
+    }
+    for p in new {
+        head.push(p.clone())
+    }
+    head
+}
+
+/// Length along the copper of the point nearest to q.
+fn length_at(pieces: [board.Piece], q: geom.Pt) -> f64 {
+    let at = 0.0
+    let best = 1e30
+    let s = 0.0
+    for p in pieces {
+        let one = Vec.new<board.Piece>()
+        one.push(p.clone())
+        let pts = dense(one.view_of())
+        let cum = cum_len(pts.view_of())
+        let pr = project(pts.view_of(), cum.view_of(), q)
+        if pr.d < best {
+            best = pr.d
+            s = at + pr.s
+        }
+        at = at + board.piece_len(p)
+    }
+    s
+}
+
+/// Widen the tight turns of route ri one by one. A replacement is kept when the
+/// route then has fewer tight turns, is not longer and passes round.change_ok.
+/// Returns the number of replacements.
+pub fn ease_route(mut b: board.Board, ri: u64) -> u64 {
+    let done = 0u64
+    if b.routes[ri].pieces.len() == 0 || b.routes[ri].width <= 0.0 {
+        return done
+    }
+    let layer = board.route_layer(b, b.routes[ri].clone())
+    let joints = joints_of(b, ri, layer)
+    let limit = router.net_missing(b, b.routes[ri].net.clone())
+    for _ in 0..EASE_PASSES {
+        let before = done
+        let places = shape.tight_turns(b.routes[ri].pieces.view_of())
+        for q in places {
+            let count = shape.tight_turns(b.routes[ri].pieces.view_of()).len()
+            let s = length_at(b.routes[ri].pieces.view_of(), q)
+            let len = length_of(b.routes[ri].pieces.view_of())
+            for reach in ease_reaches() {
+                let cand = eased(b.routes[ri].pieces.view_of(), joints.view_of(), s, reach)
+                if cand.len() == 0 || length_of(cand.view_of()) > len + 1e-9 {
+                    continue
+                }
+                if shape.tight_turns(cand.view_of()).len() < count && round.change_ok(b, ri, cand) && accept(mut b, ri, cand, limit) {
+                    done += 1
+                    break
+                }
+            }
+        }
+        if done == before {
+            break
+        }
+    }
+    done
+}
+
+/// A track that moved less than this in a turn rests.
+const STILL_MM: f64 = 0.02
+/// A track that moves wakes the tracks this near to it.
+const WAKE_MM: f64 = 0.5
+const BEND_LIMIT_MS: u64 = 60000
+
+priv fn box_of(pieces: Vec<board.Piece>) -> (f64, f64, f64, f64) {
+    let out: (f64, f64, f64, f64) = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+    for q in smooth.sample(pieces) {
+        out = (std.f64.min(out.0, q.x), std.f64.min(out.1, q.y), std.f64.max(out.2, q.x), std.f64.max(out.3, q.y))
+    }
+    out
+}
+
+/// True when the eye can see the difference between two forms of a track.
+priv fn moved(a: Vec<board.Piece>, b: Vec<board.Piece>) -> bool {
+    let p = smooth.sample(a)
+    let q = smooth.sample(b)
+    if p.len() != q.len() {
+        return std.f64.abs(length_of(a.view_of()) - length_of(b.view_of())) > STILL_MM
+    }
+    for i in 0..p.len() {
+        if std.f64.abs(p[i].x - q[i].x) > STILL_MM || std.f64.abs(p[i].y - q[i].y) > STILL_MM {
+            return true
+        }
+    }
+    false
+}
+
+/// The tracks that the window shows as at work: those not done in this turn,
+/// and those that moved and get another one.
+priv fn still(busy: Vec<u64>, next: Vec<bool>, now: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for ri in busy {
+        if ri >= now {
+            out.push(ri)
+        }
+    }
+    for i in 0..next.len() {
+        if next[i] && i < now {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Run all turns. Changes b in place; each accepted step keeps round.change_ok.
+pub fn run_board(mut b: board.Board, turns: u64, bend: f64) -> str {
+    provide { route.Timer.Null } { run_board_watched(mut b, turns, bend) }
+}
+
+/// run_board that shows a watcher how far it is.
+pub fn run_board_watched(mut b: board.Board, turns: u64, bend: f64) -> str needs { route.Timer } {
+    run_board_limited(mut b, turns, bend, BEND_LIMIT_MS)
+}
+
+/// run_board_watched that starts no new track after `limit_ms`.
+pub fn run_board_limited(mut b: board.Board, turns: u64, bend: f64, limit_ms: u64) -> str needs { route.Timer } {
+    run_board_nets(mut b, turns, bend, limit_ms, Vec.new<str>())
+}
+
+/// run_board_limited that bends only the tracks of `nets`; empty: all tracks.
+pub fn run_board_nets(mut b: board.Board, turns: u64, bend: f64, limit_ms: u64, nets: Vec<str>) -> str needs { route.Timer } {
+    let shown: u64 = if route.Timer.watching() { route.Timer.now_ms() } else { 0 }
+    let n = b.routes.len()
+    let tracks = Vec.new<Track>()
+    for ri in 0..b.routes.len() {
+        // A track that stays is not measured: on a bent board that takes long.
+        if b.routes[ri].pieces.len() == 0 || b.routes[ri].width <= 0.0 || !nets.is_empty() && !nets.contains(b.routes[ri].net) {
+            tracks.push(Track { limit: 0, pts: Vec.new<geom.Pt>(), pin: Vec.new<bool>(), len0: 0.0, full: 0, part: 0, rej: 0, moved: false, why: "no copper" })
+        } else {
+            tracks.push(start_track(b, ri))
+        }
+    }
+    // Only tracks that still move get work: a track rests when a turn moves it
+    // less than the eye sees, until a track near it moves.
+    let active = Vec.new<bool>()
+    let boxes = Vec.new<(f64, f64, f64, f64)>()
+    for ri in 0..n {
+        active.push(tracks[ri].pts.len() >= 3 && (nets.is_empty() || nets.contains(b.routes[ri].net)))
+        boxes.push(box_of(b.routes[ri].pieces))
+    }
+    let started: u64 = route.Timer.now_ms()
+    for _ in 0..turns {
+        let next = Vec.new<bool>()
+        for _ in 0..n {
+            next.push(false)
+        }
+        let busy = Vec.new<u64>()
+        for ri in 0..n {
+            if active[ri] {
+                busy.push(ri)
+            }
+        }
+        // The time limit keeps the board as it is: each accepted step is legal.
+        if busy.is_empty() || route.Timer.now_ms() > started + limit_ms {
+            break
+        }
+        for ri in busy {
+            if route.Timer.now_ms() > started + limit_ms { break }
+            if route.Timer.watching() {
+                let work = still(busy, next, ri)
+                shown = router.show_step(b, n - work.len(), n, work, "bends tracks", shown)
+            }
+            let before = b.routes[ri].pieces.clone()
+            let narrow = step(mut b, ri, mut tracks, bend, PUSH_MARGIN, PUSH_RESERVE)
+            if !narrow && tracks[ri].full + tracks[ri].part == 0 {
+                let wide = step(mut b, ri, mut tracks, bend, WIDE_MARGIN, WIDE_RESERVE)
+                if !wide && tracks[ri].full + tracks[ri].part == 0 && keep_bad(b, ri, mut tracks) {
+                    let _ = step(mut b, ri, mut tracks, bend, PUSH_MARGIN, PUSH_RESERVE)
+                }
+            }
+            if !moved(before, b.routes[ri].pieces) {
+                continue
+            }
+            boxes[ri] = box_of(b.routes[ri].pieces)
+            next[ri] = true
+            let near = boxes[ri]
+            for j in 0..n {
+                let other = boxes[j]
+                if tracks[j].pts.len() >= 3 && (nets.is_empty() || nets.contains(b.routes[j].net)) && b.routes[j].layer == b.routes[ri].layer && other.0 < near.2 + WAKE_MM && near.0 < other.2 + WAKE_MM && other.1 < near.3 + WAKE_MM && near.1 < other.3 + WAKE_MM {
+                    next[j] = true
+                }
+            }
+        }
+        active = next
+    }
+    let corners = 0u64
+    for ri in 0..b.routes.len() {
+        if nets.is_empty() || nets.contains(b.routes[ri].net) {
+            corners += ease_route(mut b, ri)
+        }
+    }
+    let rep = report(tracks.view_of())
+    rep.push("\n  tight turns eased: $corners")
+    rep
+}
+
+/// Classify each route: full (every turn moved and accepted at full size), partly, or
+/// not at all, with the reason of the last rejected step. Returns one text block.
+fn report(tracks: [Track]) -> str {
+    let full = 0u64
+    let partly = 0u64
+    let none = 0u64
+    let reasons = Vec.new<str>()
+    let counts = Vec.new<u64>()
+    for tr in tracks {
+        if tr.pts.len() < 3 {
+            none += 1
+            add_reason(mut reasons, mut counts, "no free route (short or no copper)")
+        } else if tr.moved && tr.rej == 0 && tr.part == 0 {
+            full += 1
+        } else if tr.moved && (tr.part > 0 || tr.full > 0) {
+            partly += 1
+        } else {
+            none += 1
+            if tr.moved {
+                add_reason(mut reasons, mut counts, tr.why.clone())
+            } else {
+                add_reason(mut reasons, mut counts, "no bend to remove (straight or pinned)")
+            }
+        }
+    }
+    let s = "flow: routes full=$full partly=$partly none=$none"
+    for i in 0..reasons.len() {
+        s.push("\n  not at all: ${reasons[i]} x${counts[i]}")
+    }
+    s
+}
+
+fn add_reason(mut reasons: Vec<str>, mut counts: Vec<u64>, move why: str) {
+    for i in 0..reasons.len() {
+        if reasons[i] == why {
+            counts[i] += 1
+            return
+        }
+    }
+    reasons.push(why)
+    counts.push(1)
+}
+
+fn flag(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// One line of measurements for a board, plus how many routes changed.
+pub fn summary(tag: str, b: board.Board) -> str {
+    let vr = verify.verify_board(b)
+    let s = "flow: $tag routes=${b.routes.len()}"
+    s.push(" median_arc_r=${render.fmt3(round.median_arc_radius(b))} curve_share=${render.fmt3(round.curve_share(b))}")
+    s.push(" copper_mm=${render.fmt3(board.total_len(b))} drc=${board.drc(b).len()}")
+    s.push(" verify_ok=${flag(vr.ok)} verify_violations=${vr.violations.len()}")
+    let tight = 0u64
+    for r in b.routes {
+        tight += shape.tight_turns(r.pieces.view_of()).len()
+    }
+    let waves = 0u64
+    for r in b.routes {
+        waves += shape.wave_changes(r.pieces.view_of())
+    }
+    s.push(" tight=$tight waves=$waves vias=${b.vias.len()}")
+    s
+}
+
+fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: flow run <in.routed.json> <out.routed.json>")
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() == 3 || args.len() == 5) && args[0] == "run" {
+            let turns = TURNS
+            let bend = BEND_MM
+            if args.len() == 5 {
+                turns = std.num.parse_f64(args[3])?.to_u64()
+                bend = std.num.parse_f64(args[4])?
+            }
+            let b = board.parse(std.sys.Fs.read_text(args[1])?)?
+            let rep = run_board(mut b, turns, bend)
+            std.sys.write_text(args[2], "${std.json.encode_pretty(b)}\n")?
+            std.sys.Stdio.write_out("$rep\n")?
+            std.sys.Stdio.write_out("${summary("output", b)}\n")?
+        } else {
+            usage()
+            fail std.Malformed { at: 0 }
+        }
+    }
+}

@@ -1,0 +1,238 @@
+namespace desktop
+
+// The line of steps over the Board view: what the program does with the
+// tracks, in the order of a run. It is always there, so that a person sees what
+// comes. Its state is a function of the status of the run and of the live file.
+
+/// The steps in plain words. The only list of these names.
+const STEPS: [str; 5] = ["Connect pins", "Remove vias", "Shorten tracks", "Round tracks", "Round pads"]
+
+const TODO: u64 = 0
+const END_NAME: str = "Done"
+const NOW: u64 = 1
+const DONE: u64 = 2
+
+/// One circle: its state, the line under its name, and how far its bar is (0 to 1).
+pub struct Circle {
+    state: u64
+    under: str
+    fill: f64
+}
+
+/// True when board_optimize did the work of step `i`: 1 vias, 2 length.
+priv fn optimized_step(o: Option<mcp.OptState>, i: u64) -> bool {
+    let .Some(done) = o else { return false }
+    !done.ended.is_empty() && (i == 1 && done.moves.contains("vias") || i == 2 && done.moves.contains("length"))
+}
+
+/// The step of a result of the status file: "flow, old tracks kept for: A" is flow.
+priv fn step_of_result(stage: str) -> u64 {
+    let word = stage.split(" ")[0]
+    step_of(if word.ends_with(",") { word[0..word.len() - 1].clone() } else { word })
+}
+
+/// The five circles of the steps and the last one, "Done". `routed`: the board has tracks. `live_step` and `part` are
+/// of the live file; `left` is the countdown of board_optimize, "" without one.
+pub fn circles(status: Option<mcp.RunStatus>, routed: bool, running: bool, live_step: u64, part: (u64, u64), left: str) -> Vec<Circle> {
+    let out = Vec.new<Circle>()
+    for _ in 0..5 {
+        out.push(Circle { state: TODO, under: "", fill: 0.0 })
+    }
+    let results = Vec.new<mcp.StageResult>()
+    let stage = ""
+    let better: Option<mcp.OptState> = .None
+    if status is .Some(st) {
+        results = st.earlier.clone()
+        for r in st.results {
+            results.push(r.clone())
+        }
+        stage = st.stage.clone()
+        better = st.optimize.clone()
+    }
+    // board_optimize does the work of two circles at once.
+    let both = running && stage == "optimize"
+    let now: u64 = if both { 1u64 } else { live_step }
+    let top: u64 = 0
+    for r in results {
+        if r.stage != "optimize" { top = std.num.max(top, step_of_result(r.stage)) }
+    }
+    for i in 0..5u64 {
+        let c = out[i].clone()
+        if running {
+            if i < now {
+                c.state = DONE
+                c.fill = 1.0
+            } else if i == now || both && i == 2 {
+                c.state = NOW
+                if both {
+                    c.under = left.clone()
+                } else if part.1 > 0 {
+                    c.fill = std.f64.min(part.0.to_f64() / part.1.to_f64(), 1.0)
+                    c.under = "${part.0} of ${part.1}"
+                }
+            }
+        } else if routed && (i <= top || optimized_step(better, i)) {
+            c.state = DONE
+            c.fill = 1.0
+        }
+        out[i] = c
+    }
+    // A step that did not run says it: the last circle can be done without it.
+    if !running && routed && !results.is_empty() {
+        for i in 0..5u64 {
+            let c = out[i].clone()
+            if c.state == TODO {
+                c.under = "not run"
+                out[i] = c
+            }
+        }
+    }
+    // What the finished steps did.
+    for n in 0..results.len() {
+        let r = results[n].clone()
+        let took = "${std.f64.round(std.f64.max(r.seconds, 1.0)).to_u64()} s"
+        if r.stage == "optimize" {
+            if better is .Some(o) {
+                put_under(mut out, 1, "vias ${o.start_vias} → ${o.vias}")
+                put_under(mut out, 2, "${std.f64.round(o.mm).to_u64()} mm · $took")
+            } else {
+                put_under(mut out, 1, "vias ${r.vias}")
+                put_under(mut out, 2, "${std.f64.round(r.copper_mm).to_u64()} mm")
+            }
+            continue
+        }
+        let i = step_of_result(r.stage)
+        let mm = "${std.f64.round(r.copper_mm).to_u64()} mm"
+        let words: str = if i == 1 {
+            let from: u64 = if n > 0 { results[n - 1].vias } else { r.vias }
+            "vias $from → ${r.vias} · $took"
+        } else if i == 0 || i == 2 || i == 3 {
+            "$mm · $took"
+        } else {
+            took
+        }
+        put_under(mut out, i, words)
+    }
+    // Vias also go away in other steps: "Remove vias" says the whole change.
+    // While the optimizer works, the count of before its rounding stands.
+    let newest = if results.len() == 0 { 0u64 } else { results.len() - 1 }
+    while better.is_some() && newest > 0 && step_of_result(results[newest].stage) > 2 {
+        newest -= 1
+    }
+    let optimized = false
+    for r in results {
+        if r.stage == "optimize" { optimized = true }
+    }
+    if results.len() > 1 && !optimized {
+        let c = out[1].clone()
+        if c.under.starts_with("vias ") {
+            let took = c.under.split("·")
+            let time: str = if took.len() > 1 { "·${took[1]}" } else { "" }
+            put_under(mut out, 1, "vias ${results[0].vias} → ${results[newest].vias} $time")
+        }
+    }
+    out.push(end_circle(status, running))
+    out
+}
+
+/// The last circle: ticked when all steps are ready, with what came out; a fault
+/// or an open pin says that the board is not done.
+priv fn end_circle(status: Option<mcp.RunStatus>, running: bool) -> Circle {
+    let none = Circle { state: TODO, under: "", fill: 0.0 }
+    let .Some(st) = status else {
+        return none
+    }
+    let all = st.earlier.clone()
+    for r in st.results {
+        all.push(r.clone())
+    }
+    if running || all.is_empty() {
+        return none
+    }
+    let last = all[all.len() - 1].clone()
+    let open: u64 = 0
+    for m in last.missing {
+        open += m.missing
+    }
+    if open > 0 {
+        return Circle { state: TODO, under: "Not done: $open ${if open == 1 { "pin" } else { "pins" }} open", fill: 0.0 }
+    }
+    let faults = last.verify_errors.len()
+    // A stopped Optimize keeps the best complete board: no fault.
+    if faults > 0 || st.state == "failed" && st.stage != "optimize" {
+        return Circle { state: TODO, under: if faults == 1 { "Not done: 1 fault" } else if faults > 1 { "Not done: $faults faults" } else { "Not done" }, fill: 0.0 }
+    }
+    // The time of the newest run of each stage.
+    let total = 0.0
+    for i in 0..all.len() {
+        let newest = true
+        for j in (i + 1)..all.len() {
+            if step_of_result(all[j].stage) == step_of_result(all[i].stage) && (all[j].stage == "optimize") == (all[i].stage == "optimize") { newest = false }
+        }
+        if newest { total += all[i].seconds }
+    }
+    Circle { state: DONE, under: "${last.vias} vias, ${std.f64.round(last.copper_mm).to_u64()} mm · ${std.f64.round(std.f64.max(total, 1.0)).to_u64()} s", fill: 1.0 }
+}
+
+priv fn put_under(mut out: Vec<Circle>, i: u64, words: str) {
+    let c = out[i].clone()
+    if c.state == DONE {
+        c.under = words.clone()
+        out[i] = c
+    }
+}
+
+/// True when the window shows the board itself, where the line of steps is.
+pub fn board_view(s: Viewer) -> bool {
+    !s.libs.open && s.good is .Some(m) && !s.show_code && !s.manual_tab && !s.three.open && !s.schematic && m.board.width > 0.0 && m.board.height > 0.0
+}
+
+/// The line from one number: the first `done` circles are green, at most one
+/// after them turns, the others are empty and say nothing.
+pub fn chain_line(circles: Vec<Circle>, done: u64, active: Option<u64>, skipped: bool, open: u64) -> Vec<Circle> {
+    let out = circles.clone()
+    for i in 0..6u64 {
+        let c = out[i].clone()
+        let under: str = if c.under == "not run" { "" } else { c.under.clone() }
+        if i < done {
+            out[i] = Circle { state: DONE, under: if skipped && (i == 3 || i == 4) { "skipped" } else { under }, fill: 1.0 }
+        } else if active is .Some(a) && a == i && i == done {
+            out[i] = Circle { state: NOW, under: under, fill: c.fill }
+        } else {
+            let said: str = if i == 5 && open > 0 { "Not done: $open open" } else if i == 5 && c.under.starts_with("Not done") { c.under.clone() } else { "" }
+            out[i] = Circle { state: TODO, under: said, fill: 0.0 }
+        }
+    }
+    out
+}
+
+/// The circles of the window now.
+pub fn window_circles(s: Viewer) -> Vec<Circle> {
+    let routed = s.good is .Some(m) && m.routed
+    let better = optimizing(s) || s.opt.start != 0
+    let running = s.run.running && !better
+    let out = circles(s.status.clone(), routed || better, running, s.live.step, (s.live.part_done, s.live.part_total), "")
+    if running {
+        return chain_line(out, s.live.step, .Some(s.live.step), false, 0)
+    }
+    // The optimizer is no step: nothing turns, the finished steps stay. It
+    // works only on a complete board, and the window shows its tries then.
+    let open = if !better && s.good is .Some(m) && routed { open_wires(m) } else { 0u64 }
+    let clean = better || s.lit.len() > 5 && s.lit[5] != GREY
+    let done = mcp.chain_done(s.ran, s.rounding, better || routed && open == 0, clean)
+    chain_line(out, done, .None, s.rounding == "skipped", open)
+}
+
+/// The small form for the other views: five dots in the top bar.
+pub fn draw_dots(mut v: ui.View<Msg>, s: Viewer, k: Colors) {
+    let all = window_circles(s)
+    let key = "dots-${all[0].state}${all[1].state}${all[2].state}${all[3].state}${all[4].state}-${k.column}"
+    v.canvas_static(key, ui.Size { w: 66.0, h: 30.0 }, { ctx =>
+        for i in 0..5u64 {
+            let c = all[i]
+            let at = ui.canvas.Pt.new((7.0 + 13.0 * i.to_f64()).to_f32(), 15.0)
+            let rgb: u32 = if c.state == DONE { k.ok } else if c.state == NOW { k.text } else { k.line }
+            ctx.arc(at, 2.5, 0.0, 6.2832, pen(rgb, 5.0))
+        }
+    })
+}

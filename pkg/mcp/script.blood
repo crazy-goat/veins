@@ -1,0 +1,509 @@
+namespace mcp
+
+// `veins build`: the board calls of a script are applied to a board in memory
+// and written once. The rules are those of part_add, net_add and pin_nc.
+
+/// One board call of a script: its name, its line and its arguments.
+pub struct ScriptCall {
+    pub kind: str
+    pub line: u64
+    pub args: str
+}
+
+fn object_at(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { std.json.object().finish() }
+}
+
+fn whole_at(v: std.json.Value, key: str) -> i64 {
+    std.json.Value.as_i64(object_at(v, key)) ?? 0
+}
+
+const BOARD_KEYS: [str; 19] = ["mounting", "name", "width", "height", "clean_side", "shape", "corner_radius", "outline", "cutouts", "parts_side", "front", "front_names", "about", "track_width", "color", "silk_color", "ground_plane", "texts", "silk"]
+const PART_KEYS: [str; 23] = ["why", "take_care", "of", "label", "module", "value", "side", "edge", "corner", "inset", "near", "x", "y", "cx", "cy", "rotation", "fixed", "from", "footprint", "note", "datasheet", "lcsc", "find"]
+const CIRCLE_KEYS: [str; 17] = ["why", "take_care", "module", "radius", "cx", "cy", "start", "clockwise", "turn", "value", "side", "fixed", "from", "footprint", "note", "lcsc", "find"]
+const NET_KEYS: [str; 2] = ["track", "width"]
+const CHAIN_KEYS: [str; 1] = ["net"]
+const TEXT_KEYS: [str; 7] = ["text", "x", "y", "size", "side", "r", "of"]
+const NEAR_KEYS: [str; 2] = ["pin", "max"]
+const RULE_KEYS: [str; 16] = ["why", "part", "parts", "edge", "area", "not_area", "near", "far", "max", "min", "free", "depth", "height", "order", "pitch", "hard"]
+
+/// The number of letter changes from one word to another.
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let row = Vec.new<u64>()
+    for j in 0..b.len() + 1 {
+        row.push(j)
+    }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let cost: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            let best = std.num.min(std.num.min(row[j] + 1, row[j + 1] + 1), corner + cost)
+            corner = row[j + 1]
+            row[j + 1] = best
+        }
+    }
+    row[b.len()]
+}
+
+/// One message for each option that the call does not have.
+fn odd_keys(what: str, v: std.json.Value, allowed: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if allowed.contains(key) {
+                continue
+            }
+            let near = allowed[0].clone()
+            for name in allowed {
+                if edit_distance(key, name) < edit_distance(key, near) {
+                    near = name.clone()
+                }
+            }
+            out.push("${what}: unknown option '${key}'; did you mean '${near}'?")
+        }
+    }
+    out
+}
+
+/// The options of one call that it does not have.
+fn odd_options(c: ScriptCall) -> Vec<str> {
+    let a = json_value(c.args)
+    let o = object_at(a, "o")
+    if c.kind == "board" {
+        return odd_keys("board", a, BOARD_KEYS.to_vec())
+    }
+    if c.kind == "text" {
+        return odd_keys("text", a, TEXT_KEYS.to_vec())
+    }
+    if c.kind == "rule" {
+        return odd_keys("rule", a, RULE_KEYS.to_vec())
+    }
+    if c.kind == "net" {
+        return odd_keys("net", o, NET_KEYS.to_vec())
+    }
+    if c.kind == "chain" {
+        return odd_keys("chain", o, CHAIN_KEYS.to_vec())
+    }
+    if c.kind != "part" && c.kind != "circle" {
+        return Vec.new<str>()
+    }
+    let out = odd_keys(c.kind, o, if c.kind == "part" { PART_KEYS.to_vec() } else { CIRCLE_KEYS.to_vec() })
+    for x in odd_keys("near", object_at(o, "near"), NEAR_KEYS.to_vec()) {
+        out.push(x.clone())
+    }
+    out
+}
+
+/// A part that only says what it needs: the best choices as Lua, never one
+/// taken silently.
+fn open_need(ref: str, need: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let hits = find_parts(need)
+    let out = "part ${ref}: find=${std.json.encode(need)} is not a part yet"
+    out.push(if hits.is_empty() && parts.library_missing(parts.default_dir()) { ": ${parts.LIBRARY_GET}" } else if hits.is_empty() { ": nothing found; use other words (veins parts find)" } else { "; take one:" })
+    for i in 0..hits.len() {
+        let h = hits[i].clone()
+        // The value of a built-in part is only an example: the script says it.
+        let value = if h.value.is_empty() { "" } else if h.builtin { "value=\"YOUR VALUE\"" } else { "value=${std.json.encode(h.value)}" }
+        let comma = if value.is_empty() { "" } else { ", " }
+        let call = if h.builtin { "${std.json.encode(h.from)}${comma}${if value.is_empty() { "" } else { "{${value}}" }}" } else { "{from=${std.json.encode(h.from)}${comma}${value}}" }
+        out.push("\n    ${i + 1} part(${std.json.encode(ref)}, ${call})   pins: ${h.pins}; ${if h.by_hand { "by hand" } else { "SMD" }}; ${h.why}")
+    }
+    out
+}
+
+/// The errors of a board file as "where: what".
+pub fn script_errors(path: str) -> Vec<str> needs { std.sys.Fs } {
+    found_now(path)
+}
+
+/// Board and text calls: board_new, then one board_set. "" or the refusal.
+fn script_board(path: str, calls: Vec<ScriptCall>) -> str needs { std.sys.Fs, std.sys.Process } {
+    let head = json_value("{\"file\":${std.json.encode(path)}}")
+    let board = json_value(calls[0].args)
+    let made = board_new(merged(board, head, Vec.new<str>()))
+    if made.is_error {
+        return made.text.clone()
+    }
+    let texts = Vec.new<str>()
+    for c in calls {
+        if c.kind == "text" {
+            texts.push(c.args.clone())
+        }
+    }
+    let rest = merged(board, head, ["name", "width", "height"].to_vec())
+    if !texts.is_empty() {
+        rest = merged(rest, json_value("{\"texts\":[${std.text.join(texts, ",")}]}"), Vec.new<str>())
+    }
+    if rest is .Object { keys, .. } {
+        if keys.len() > 1 {
+            let set = board_set(rest.clone())
+            if set.is_error {
+                return set.text.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// The arguments of part_add for one part of a call.
+fn part_args(path: str, call: ScriptCall, ref: str, k: i64, count: i64) -> std.json.Value {
+    let a = json_value(call.args)
+    let o = object_at(a, "o")
+    let own = "\"file\":${std.json.encode(path)},\"ref\":${std.json.encode(ref)}"
+    if call.kind == "circle" {
+        // The place on the circle comes from part_move; these only fix the centre.
+        own.push(",\"cx\":${num(num_or(o, "cx", 0.0))},\"cy\":${num(num_or(o, "cy", 0.0))}")
+    }
+    let kind = merged(a, json_value("{${own}}"), ["o", "prefix", "count", "ref"].to_vec())
+    merged(o, kind, ["fixed", "clockwise", "start", "radius"].to_vec())
+}
+
+/// Add one part; a type that is not built in is looked up in the library.
+fn script_part(mut f: BoardFile, path: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let first = match part_into(mut f, path, args.clone()) {
+        .Ok(_) => return "",
+        .Err(o) => o.text.clone(),
+    }
+    let kind = text_or(args, "type", "")
+    if kind.is_empty() || args.get_view("from").is_some() {
+        return first
+    }
+    let library = merged(args, json_value("{\"from\":${std.json.encode("lib:${kind}")}}"), Vec.new<str>())
+    match part_into(mut f, path, library) {
+        .Ok(_) => "",
+        .Err(_) => first,
+    }
+}
+
+/// The refs of the parts of a part or circle call.
+fn call_refs(call: ScriptCall) -> Vec<str> {
+    let a = json_value(call.args)
+    if call.kind == "part" {
+        return [text_or(a, "ref", "")].to_vec()
+    }
+    let out = Vec.new<str>()
+    let prefix = text_or(a, "prefix", "")
+    let count = whole_at(a, "count")
+    if count >= 1 && count <= 500 {
+        for k in 1..(count + 1) {
+            out.push("${prefix}${k}")
+        }
+    }
+    out
+}
+
+/// Join pins to a net as net_add does; each fault is returned.
+fn script_net(mut f: BoardFile, name: str, given: Vec<str>, broken: Vec<str>, mut known: Map<str, str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at = f.nets.len()
+    for i in 0..f.nets.len() {
+        if f.nets[i].name == name {
+            at = i
+        }
+    }
+    if at == f.nets.len() {
+        f.nets.push(Net { name: name.clone(), pins: Vec.new<str>() })
+    }
+    if given.is_empty() {
+        out.push("net ${name}: no pins; write net(\"${name}\", {\"R1.1\", \"R2.1\"})")
+    }
+    for one in spread_pins(given) {
+        // A part that was refused is one fault, not one more for each pin.
+        if broken.contains(one.split(".")[0]) {
+            continue
+        }
+        let why = unnamed_case(f, one)
+        if !why.is_empty() {
+            out.push("net ${name}: ${why}")
+            continue
+        }
+        for p in numbered(f, one) {
+            if !pin_exists(f, p) {
+                out.push("net ${name}: ${missing_pin(f, p)}")
+                continue
+            }
+            let other: str = known.get(p) ?? ""
+            if !other.is_empty() {
+                if other != name {
+                    out.push("net ${name}: ${one} is in net ${other} already")
+                }
+                continue
+            }
+            known.insert(p.clone(), name.clone())
+            f.nets[at].pins.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Write the board of a script to `path`. Returns every fault with its line.
+pub fn script_write(path: str, calls: Vec<ScriptCall>) -> Vec<(u64, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let faults = Vec.new<(u64, str)>()
+    for c in calls {
+        for x in odd_options(c) {
+            faults.push((c.line, x.clone()))
+        }
+    }
+    let why = script_board(path, calls)
+    if !why.is_empty() {
+        faults.push((calls[0].line, why))
+        return faults
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => {
+            faults.push((calls[0].line, message))
+            return faults
+        }
+    }
+    // All parts first, so a net may name a part of a later line.
+    let broken = Vec.new<str>()
+    for c in calls {
+        if c.kind != "part" && c.kind != "circle" {
+            continue
+        }
+        let refs = call_refs(c)
+        if refs.is_empty() {
+            faults.push((c.line, "circle: count must be 1 to 500"))
+        }
+        if c.kind == "circle" && !(num_or(object_at(json_value(c.args), "o"), "radius", 0.0) > 0.0) {
+            faults.push((c.line, "circle: give {radius = ..., cx = ..., cy = ...} in mm"))
+            continue
+        }
+        let need = text_or(object_at(json_value(c.args), "o"), "find", "")
+        if !need.is_empty() && !refs.is_empty() {
+            let label: str = if refs.len() > 1 { "${refs[0]}..${refs[refs.len() - 1]}" } else { refs[0].clone() }
+            faults.push((c.line, open_need(label, need)))
+            for r in refs {
+                broken.push(r.clone())
+            }
+            continue
+        }
+        let fixed = object_at(object_at(json_value(c.args), "o"), "fixed")
+        for k in 0..refs.len() {
+            let why = script_part(mut f, path, part_args(path, c, refs[k], k.to_i64(), refs.len().to_i64()))
+            if !why.is_empty() {
+                faults.push((c.line, why))
+                for r in refs {
+                    broken.push(r.clone())
+                }
+                break
+            }
+            if fixed is .Bool(yes) {
+                let last = f.parts.len() - 1
+                f.parts[last].fixed = yes
+            }
+        }
+    }
+    // "near" may name a pin too; the file holds its number.
+    for i in 0..f.parts.len() {
+        if !f.parts[i].near.is_empty() {
+            let found = numbered(f, f.parts[i].near)
+            f.parts[i].near = found[0].clone()
+        }
+    }
+    let known = Map.new<str, str>()
+    for c in calls {
+        let a = json_value(c.args)
+        let o = object_at(a, "o")
+        let found = Vec.new<str>()
+        if c.kind == "net" {
+            let name = text_or(a, "name", "")
+            if name.is_empty() {
+                found.push("net: give a name")
+            } else {
+                found = script_net(mut f, name, texts(a, "pins"), broken, mut known)
+                let track = text_or(o, "track", "")
+                let width = num_or(o, "width", 0.0)
+                for i in 0..f.nets.len() {
+                    if f.nets[i].name != name {
+                        continue
+                    }
+                    if !track.is_empty() && track != "default" {
+                        if find_type(f, track) is .None {
+                            found.push(unknown_type(f, track))
+                        } else {
+                            f.nets[i].track = track.clone()
+                        }
+                    }
+                    if width > 0.0 {
+                        f.nets[i].width = width
+                    }
+                }
+            }
+        } else if c.kind == "chain" {
+            let prefix = text_or(a, "prefix", "")
+            let base = text_or(o, "net", "CHAIN")
+            let from = text_or(a, "from", "DOUT")
+            let to = text_or(a, "to", "DIN")
+            let first = whole_at(a, "first")
+            let last = whole_at(a, "last")
+            if last <= first || last - first > 500 {
+                found.push("chain: last must be above first, at most 500 links")
+            } else {
+                for k in first..last {
+                    let pins = ["${prefix}${k}.${from}", "${prefix}${k + 1}.${to}"].to_vec()
+                    for x in script_net(mut f, "${base}_${k - first + 1}", pins, broken, mut known) {
+                        found.push(x.clone())
+                    }
+                    if found.len() > 3 {
+                        break
+                    }
+                }
+            }
+        } else if c.kind == "panel" {
+            let parts = texts(a, "parts")
+            if parts.is_empty() {
+                found.push("panel: write panel(\"POT 1\", {\"LG1\", \"LR1\"})")
+            } else {
+                f.panel.push(PanelGroup { label: text_or(a, "label", ""), parts: parts })
+            }
+        } else if c.kind == "rule" {
+            let one = json_value("{\"rules\":[${c.args}]}")
+            for r in placement_rules_of(one) {
+                f.rules.push(r.clone())
+            }
+        } else if c.kind == "pin_labels" {
+            let ref = text_or(a, "ref", "")
+            let words = texts(a, "words")
+            if ref.is_empty() || words.is_empty() {
+                found.push("pin_labels: write pin_labels(\"J2\", {\"common\", \"full\"})")
+            } else {
+                f.pin_words.push(PinWords { ref: ref, words: words })
+            }
+        } else if c.kind == "buy" {
+            let ref = text_or(a, "ref", "")
+            let what = text_or(a, "what", "")
+            if ref.is_empty() || what.is_empty() {
+                found.push("buy: write buy(\"J1\", \"magnet switch with wires\")")
+            } else {
+                f.manual_parts.push(ManualPart { ref: ref, buy: what })
+            }
+        } else if c.kind == "zone" {
+            let name = text_or(a, "name", "")
+            let of = text_or(a, "of", "")
+            let pts = points(a, "points")
+            if name.is_empty() || pts.len() < 3 {
+                found.push("zone: write zone{name=\"antenna\", of=\"U1\", points={{0,0},{5,0},{5,3}}}")
+            } else {
+                let zone = Zone { name: name, points: pts.clone() }
+                if !of.is_empty() {
+                    zone.of = of
+                    zone.local = pts
+                }
+                f.zones.push(zone)
+            }
+        } else if c.kind == "track" {
+            let net = text_or(a, "net", "")
+            let pts = points(a, "points")
+            if net.is_empty() || pts.len() < 2 {
+                found.push("track: write track{net=\"A\", side=\"front\", width=0.5, points={{10,10},{20,10}}}")
+            } else {
+                let pieces = Vec.new<board.Piece>()
+                for k in 1..pts.len() {
+                    pieces.push(board.Piece { kind: "line", x0: pts[k - 1].x, y0: pts[k - 1].y, x1: pts[k].x, y1: pts[k].y })
+                }
+                let side = text_or(a, "side", "front")
+                f.locked.push(board.Route { net: net, width: num_or(a, "width", 0.3), pieces: pieces, layer: if side == "back" { "bottom" } else { "top" }, kind: "lock" })
+            }
+        } else if c.kind == "nc" {
+            if texts(a, "pins").is_empty() {
+                found.push("nc: no pins; write nc{\"U1.4\"}")
+            }
+            for one in spread_pins(texts(a, "pins")) {
+                if broken.contains(one.split(".")[0]) {
+                    continue
+                }
+                for p in numbered(f, one) {
+                    if !pin_exists(f, p) {
+                        found.push("nc: ${missing_pin(f, p)}")
+                    } else if known.contains(p) {
+                        found.push("nc: ${one} is in a net")
+                    } else if !f.nc.contains(p) {
+                        f.nc.push(p.clone())
+                    }
+                }
+            }
+        } else if c.kind != "board" && c.kind != "text" && c.kind != "part" && c.kind != "circle" {
+            found.push("unknown call ${c.kind}")
+        }
+        for x in found {
+            faults.push((c.line, x.clone()))
+        }
+    }
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => faults.push((calls[0].line, message)),
+    }
+    // A circle: part_move places and turns its parts, as for the model.
+    for c in calls {
+        if c.kind != "circle" || !faults.is_empty() {
+            continue
+        }
+        let a = json_value(c.args)
+        let o = object_at(a, "o")
+        let refs = call_refs(c)
+        let way: f64 = if object_at(o, "clockwise") is .Bool(false) { 360.0 } else { -360.0 }
+        let own = "\"file\":${std.json.encode(path)},\"refs\":${std.json.encode("${refs[0]}-${refs[refs.len() - 1]}")},\"step_angle\":${way / refs.len().to_f64()}"
+        if o.get_view("start") is .Some(_) {
+            own.push(",\"start_angle\":${num(num_or(o, "start", 90.0))}")
+        }
+        let moved = part_move(merged(o, json_value("{${own}}"), ["fixed", "side", "value", "from"].to_vec()))
+        if moved.is_error {
+            faults.push((c.line, moved.text.clone()))
+        }
+    }
+    faults
+}
+
+/// What makes a placement of the old file still true for a part.
+fn same_place(a: Part, b: Part) -> bool {
+    a.kind == b.kind && a.origin == b.origin && a.side == b.side && a.corner == b.corner && a.inset == b.inset && a.x == b.x && a.y == b.y && a.rotation == b.rotation && a.edge_side == b.edge_side && a.near == b.near && a.near_max == b.near_max
+}
+
+/// A rebuild: the new file takes from the old one what the script does not
+/// say: the places of the unchanged parts and the texts of the owner. The
+/// tracks stay in their own file; the usual rules say when they are outdated.
+pub fn script_keep(old_path: str, path: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let old = load(old_path)?
+        let f = load(path)?
+        let kept: u64 = 0
+        for o in old.overrides {
+            for p in f.parts {
+                for q in old.parts {
+                    if p.ref == o.ref && q.ref == o.ref && same_place(p, q) {
+                        f.overrides.push(o.clone())
+                        kept += 1
+                    }
+                }
+            }
+        }
+        if f.width == old.width && f.height == old.height {
+            f.auto_w = old.auto_w
+            f.auto_h = old.auto_h
+        }
+        // The words of the script win over those of the old file.
+        let said = Vec.new<str>()
+        for m in f.manual_parts {
+            said.push(m.ref.clone())
+        }
+        for m in old.manual_parts {
+            if !said.contains(m.ref) {
+                f.manual_parts.push(m.clone())
+            }
+        }
+        f.manual_pages = old.manual_pages.clone()
+        f.manual_buy = old.manual_buy.clone()
+        f.manual_first_power = old.manual_first_power.clone()
+        f.manual_program = old.manual_program.clone()
+        save(path, f)?
+        kept
+    } catch {
+        FileError { .. } => 0,
+    }
+}

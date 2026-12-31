@@ -1,0 +1,62 @@
+namespace desktop
+
+fn done_stage(stage: str, vias: u64, mm: f64) -> mcp.StageResult {
+    mcp.StageResult { stage: stage.clone(), seconds: 4.0, vias: vias, copper_mm: mm, missing: Vec.new<mcp.Missing>(), verify_errors: Vec.new<mcp.VerifyError>() }
+}
+
+fn run_of(stages: Vec<str>, stage: str, results: Vec<mcp.StageResult>) -> Option<mcp.RunStatus> {
+    Option<mcp.RunStatus>.Some(mcp.RunStatus { state: if stage.is_empty() { "done" } else { "running" }, pid: 1, stages: stages.clone(), stage: stage.clone(), stage_started: 0, hash: "", reason: "", results: results.clone() })
+}
+
+fn states(c: Vec<Circle>) -> str {
+    let out = ""
+    for x in c {
+        out.push(if x.state == DONE { "x" } else if x.state == NOW { "o" } else { "." })
+    }
+    out
+}
+
+test "before the first track all circles are grey" {
+    assert states(circles(.None, false, false, 0, (0u64, 0u64), "")) == "......"
+}
+
+test "a full run fills the circles one after another" {
+    let st = run_of(["route", "devia", "relay"].to_vec(), "relay", [done_stage("route", 126, 1800.0), done_stage("devia", 64, 1750.0)].to_vec())
+    let c = circles(st, false, true, 2, (31u64, 124u64), "")
+    assert states(c) == "xxo..."
+    assert c[1].under == "vias 126 → 64 · 4 s" && c[2].under == "31 of 124" && c[2].fill == 0.25
+}
+
+test "a bend run starts at the fourth circle and ends with all ticked" {
+    let st = run_of(["flow", "drops"].to_vec(), "drops", [done_stage("flow", 64, 1700.0)].to_vec())
+    assert states(circles(st, true, true, 4, (0u64, 0u64), "")) == "xxxxo."
+    let end = run_of(["flow", "drops"].to_vec(), "", [done_stage("flow", 64, 1700.0), done_stage("drops", 64, 1689.0)].to_vec())
+    let c = circles(end, true, false, 4, (0u64, 0u64), "")
+    assert states(c) == "xxxxxx" && c[5].under == "64 vias, 1689 mm · 8 s" && c[3].under == "1700 mm · 4 s" && c[4].under == "4 s"
+}
+
+test "optimize works on the second and third circle with a countdown" {
+    let st = run_of(["optimize", "flow", "drops"].to_vec(), "optimize", Vec.new<mcp.StageResult>())
+    let c = circles(st, true, true, 0, (0u64, 0u64), "1:24 left")
+    assert states(c) == "xoo..." && c[1].under == "1:24 left"
+}
+
+test "a run of the route stage alone leaves the other circles to do" {
+    let end = run_of(["route"].to_vec(), "", [done_stage("route", 126, 1800.0)].to_vec())
+    assert states(circles(end, true, false, 0, (0u64, 0u64), "")) == "x....x"
+}
+
+test "a bend run keeps the numbers of the route run on the same input" {
+    let old = mcp.RunStatus { state: "done", pid: 1, stages: ["route", "devia"].to_vec(), stage: "", stage_started: 0, hash: "h", reason: "", results: [done_stage("route", 126, 1800.0), done_stage("devia", 64, 1750.0)].to_vec() }
+    assert mcp.carried(old.clone(), "other").is_empty()
+    let st = mcp.RunStatus { state: "done", pid: 2, stages: ["flow"].to_vec(), stage: "", stage_started: 0, hash: "h", reason: "", results: [done_stage("flow", 64, 1700.0)].to_vec(), earlier: mcp.carried(old, "h") }
+    let c = circles(Option<mcp.RunStatus>.Some(st), true, false, 3, (0u64, 0u64), "")
+    assert c[0].under == "1800 mm · 4 s" && c[1].under == "vias 126 → 64 · 4 s" && c[3].under == "1700 mm · 4 s"
+}
+
+test "open pins make the last circle say that the board is not done" {
+    let bad = done_stage("drops", 64, 1689.0)
+    bad.missing = [mcp.Missing { net: "A", missing: 2 }].to_vec()
+    let c = circles(run_of(["drops"].to_vec(), "", [bad].to_vec()), true, false, 4, (0u64, 0u64), "")
+    assert c[5].state == TODO && c[5].under == "Not done: 2 pins open"
+}

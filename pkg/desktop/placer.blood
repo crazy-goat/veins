@@ -1,0 +1,57 @@
+namespace desktop
+
+// Place takes some seconds, so it runs in a second process of this program. It
+// writes what the button says to <name>.place-result, then the window reads it.
+
+/// The first argument of the process that places the parts.
+pub const PLACE_ARG: str = "place-worker"
+
+pub fn place_result_path(path: str) -> str {
+    "${run_base(path)}.place-result"
+}
+
+/// The work of the second process.
+pub fn run_placer(path: str) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
+    let said = place_now(path)
+    let done = try std.sys.Fs.write_atomic(place_result_path(path), std.bytes.of_str(said).view_of())
+    if done.is_ok() { 0u8 } else { 1u8 }
+}
+
+/// Start the process. Returns its pid, or 0.
+pub fn start_placer(path: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.remove(place_result_path(path))
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut cmd, PLACE_ARG)
+        std.sys.arg(mut cmd, path)
+        let options = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        }
+        let child = std.sys.spawn_io(cmd, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid.to_u64(),
+            .Err(std.sys.IoDetachError { child: left, .. }) => {
+                std.sys.IoChild.abort(move left)
+                0
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+/// What the process said, or None while it works.
+pub fn placer_said(path: str, pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    // Ask for the process first: it writes the result before it ends.
+    let alive = try std.sys.Process.kill(pid, 0)
+    if text_of_file(place_result_path(path)) is .Some(said) {
+        let _ = try std.sys.Fs.remove(place_result_path(path))
+        return .Some(said)
+    }
+    if alive.is_ok() { .None } else { .Some("placing failed") }
+}

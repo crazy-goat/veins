@@ -1,0 +1,1187 @@
+namespace verify
+
+const EPS: f64 = 1e-6
+const CONTINUITY_TOL: f64 = 0.02
+const CLEARANCE_EPS: f64 = 1e-6
+const CONNECT_TOL: f64 = 1e-3
+/// Largest distance between an arc and its polyline (mm). KiCad keeps arcs
+/// exact, so the verifier samples them finer than the Bezier chords. A
+/// violation needs a gap below the clearance by more than this error.
+const ARC_TOL: f64 = 0.00001
+
+@derive(std.Json) pub struct Violation {
+    rule: str
+    detail: str
+}
+
+@derive(Copy, std.Json) pub struct RoutedMetrics {
+    nets_total: u64
+    nets_routed: u64
+    nets_unrouted: u64
+}
+
+@derive(std.Json) pub struct Metrics {
+    pads: u64
+    nets: u64
+    routes: u64
+    pieces: u64
+    copper_mm: f64
+    drc_violations: u64
+    routed_metrics: RoutedMetrics
+    vias: u64 = 0
+}
+
+@derive(std.Json) pub struct Report {
+    ok: bool
+    /// Findings that do not change ok (for example dangling track ends).
+    warnings: Vec<Violation>
+    violations: Vec<Violation>
+    metrics: Metrics
+}
+
+@derive(Copy) struct Seg {
+    a: geom.Pt
+    b: geom.Pt
+}
+
+struct RouteInfo {
+    index: u64
+    net: str
+    width: f64
+    layer: str
+    segs: Vec<Seg>
+    pts: Vec<geom.Pt>
+    /// Largest sampling error of the route's arcs (mm). The real copper can be
+    /// this much closer than the polyline. A gap is reported only when it is
+    /// below the clearance even with this error added, so copper that touches
+    /// the clearance exactly is never reported.
+    slack: f64
+    /// The box of segs.
+    bbox: (f64, f64, f64, f64)
+}
+
+/// A pad that counts as copper: valid id, size, shape, side and hole.
+fn usable_pad(p: board.Pad) -> bool {
+    if p.id.is_empty() { return false }
+    if p.w <= 0.0 || p.h <= 0.0 { return false }
+    if p.shape != "round" && p.shape != "rect" && p.shape != "oval" { return false }
+    if p.side != "top" && p.side != "bottom" && p.side != "through" { return false }
+    if p.side == "through" && p.hole <= 0.0 { return false }
+    true
+}
+
+fn via_pad(v: board.Via) -> board.Pad {
+    board.Pad { id: "via", x: v.x, y: v.y, w: v.d, h: v.d, shape: "round", side: "through", net: v.net.clone(), hole: v.drill }
+}
+
+fn zero_routed() -> RoutedMetrics {
+    RoutedMetrics { nets_total: 0, nets_routed: 0, nets_unrouted: 0 }
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+fn fmt4(v: f64) -> str {
+    let n = (v * 10000.0).round().to_i64()
+    let neg = n < 0
+    let a = if neg { -n } else { n }
+    let whole = a / 10000
+    let frac = a % 10000
+    let s = ""
+    if neg { s.push("-") }
+    std.text.push_i64(mut s, whole)
+    s.push(".")
+    if frac < 10 {
+        s.push("000")
+    } else if frac < 100 {
+        s.push("00")
+    } else if frac < 1000 {
+        s.push("0")
+    }
+    std.text.push_i64(mut s, frac)
+    s
+}
+
+fn add(mut violations: Vec<Violation>, rule: str, detail: str) {
+    violations.push(Violation { rule: rule.clone(), detail: detail.clone() })
+}
+
+fn rule_for(msg: str) -> str {
+    if msg.contains("is not in nets") {
+        if msg.starts_with("pad ") { return "pad_net" }
+        return "route_net"
+    }
+    if msg.contains("shape '") { return "pad_shape" }
+    if msg.contains("side '") { return "pad_side" }
+    if msg.contains("outside the board") { return "pad_bounds" }
+    if msg.contains("through-hole") { return "pad_hole" }
+    if msg.contains("width must be positive") {
+        if msg.starts_with("route ") { return "route_width" }
+        return "schema"
+    }
+    if msg.starts_with("via ") { return "via" }
+    if msg.contains("layer '") { return "route_layer" }
+    if msg.contains("unknown kind") { return "piece_kind" }
+    if msg.contains("arc radius") || msg.contains("arc sweep") { return "arc_params" }
+    if msg.contains("gap of") { return "continuity" }
+    "schema"
+}
+
+fn pad_radius(p: board.Pad) -> f64 {
+    std.f64.min(p.w, p.h) / 2.0
+}
+
+fn point_rect_dist(p: geom.Pt, cx: f64, cy: f64, w: f64, h: f64) -> f64 {
+    let dx = std.f64.max(std.f64.abs(p.x - cx) - w / 2.0, 0.0)
+    let dy = std.f64.max(std.f64.abs(p.y - cy) - h / 2.0, 0.0)
+    std.f64.hypot(dx, dy)
+}
+
+fn point_in_rect(p: geom.Pt, cx: f64, cy: f64, w: f64, h: f64) -> bool {
+    std.f64.abs(p.x - cx) <= w / 2.0 + 1e-9 &&
+        std.f64.abs(p.y - cy) <= h / 2.0 + 1e-9
+}
+
+fn seg_rect_dist(a: geom.Pt, b: geom.Pt, cx: f64, cy: f64, w: f64, h: f64) -> f64 {
+    if point_in_rect(a, cx, cy, w, h) || point_in_rect(b, cx, cy, w, h) {
+        return 0.0
+    }
+    let best = std.f64.min(point_rect_dist(a, cx, cy, w, h),
+                           point_rect_dist(b, cx, cy, w, h))
+    let x0 = cx - w / 2.0
+    let x1 = cx + w / 2.0
+    let y0 = cy - h / 2.0
+    let y1 = cy + h / 2.0
+    let c0 = geom.Pt { x: x0, y: y0 }
+    let c1 = geom.Pt { x: x1, y: y0 }
+    let c2 = geom.Pt { x: x1, y: y1 }
+    let c3 = geom.Pt { x: x0, y: y1 }
+    let d0 = geom.seg_seg_dist(a, b, c0, c1)
+    let d1 = geom.seg_seg_dist(a, b, c1, c2)
+    let d2 = geom.seg_seg_dist(a, b, c2, c3)
+    let d3 = geom.seg_seg_dist(a, b, c3, c0)
+    let m = std.f64.min(best, d0)
+    let m1 = std.f64.min(m, d1)
+    let m2 = std.f64.min(m1, d2)
+    std.f64.min(m2, d3)
+}
+
+/// Core segment of an oval pad: a capsule with radius pad_radius. The same
+/// shape as board.make_pad uses.
+fn oval_core(p: board.Pad) -> Seg {
+    let rad = pad_radius(p)
+    let ex = p.w / 2.0 - rad
+    let ey = p.h / 2.0 - rad
+    Seg { a: geom.Pt { x: p.x - ex, y: p.y - ey }, b: geom.Pt { x: p.x + ex, y: p.y + ey } }
+}
+
+fn track_pad_gap(segs: [Seg], width: f64, pad: board.Pad) -> f64 {
+    let half = width / 2.0
+    if segs.is_empty() {
+        return 1.0e30
+    }
+    let best = 1.0e30
+    if pad.shape == "round" {
+        let c = geom.Pt { x: pad.x, y: pad.y }
+        for s in segs {
+            let d = geom.pt_seg_dist(c, s.a, s.b)
+            if d < best { best = d }
+        }
+        return best - pad_radius(pad) - half
+    }
+    if pad.shape == "oval" {
+        let core = oval_core(pad)
+        for s in segs {
+            let d = geom.seg_seg_dist(s.a, s.b, core.a, core.b)
+            if d < best { best = d }
+        }
+        return best - pad_radius(pad) - half
+    }
+    for s in segs {
+        let d = seg_rect_dist(s.a, s.b, pad.x, pad.y, pad.w, pad.h)
+        if d < best { best = d }
+    }
+    best - half
+}
+
+fn pad_pad_gap(p1: board.Pad, p2: board.Pad) -> f64 {
+    if p1.shape == "oval" || p2.shape == "oval" {
+        if p1.shape == "rect" {
+            let c2 = oval_core(p2)
+            return seg_rect_dist(c2.a, c2.b, p1.x, p1.y, p1.w, p1.h) - pad_radius(p2)
+        }
+        if p2.shape == "rect" {
+            let c1 = oval_core(p1)
+            return seg_rect_dist(c1.a, c1.b, p2.x, p2.y, p2.w, p2.h) - pad_radius(p1)
+        }
+        let c1 = if p1.shape == "oval" { oval_core(p1) } else { Seg { a: geom.Pt { x: p1.x, y: p1.y }, b: geom.Pt { x: p1.x, y: p1.y } } }
+        let c2 = if p2.shape == "oval" { oval_core(p2) } else { Seg { a: geom.Pt { x: p2.x, y: p2.y }, b: geom.Pt { x: p2.x, y: p2.y } } }
+        return geom.seg_seg_dist(c1.a, c1.b, c2.a, c2.b) - pad_radius(p1) - pad_radius(p2)
+    }
+    if p1.shape == "round" && p2.shape == "round" {
+        let a = geom.Pt { x: p1.x, y: p1.y }
+        let b = geom.Pt { x: p2.x, y: p2.y }
+        return geom.dist(a, b) - pad_radius(p1) - pad_radius(p2)
+    }
+    if p1.shape == "round" {
+        let c = geom.Pt { x: p1.x, y: p1.y }
+        return point_rect_dist(c, p2.x, p2.y, p2.w, p2.h) - pad_radius(p1)
+    }
+    if p2.shape == "round" {
+        let c = geom.Pt { x: p2.x, y: p2.y }
+        return point_rect_dist(c, p1.x, p1.y, p1.w, p1.h) - pad_radius(p2)
+    }
+    let dx = std.f64.max(0.0, std.f64.abs(p1.x - p2.x) - (p1.w + p2.w) / 2.0)
+    let dy = std.f64.max(0.0, std.f64.abs(p1.y - p2.y) - (p1.h + p2.h) / 2.0)
+    std.f64.hypot(dx, dy)
+}
+
+fn piece_len(p: board.Piece) -> f64 {
+    if p.kind == "line" {
+        let a = geom.Pt { x: p.x0, y: p.y0 }
+        let b = geom.Pt { x: p.x1, y: p.y1 }
+        geom.dist(a, b)
+    } else if p.kind == "arc" {
+        std.f64.abs(p.r) * std.f64.abs(geom.rad(p.sweep))
+    } else if p.kind == "bezier" {
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        geom.bez_len(p0, p1, p2, p3, 48)
+    } else {
+        0.0
+    }
+}
+
+/// Number of steps of an arc: each step leaves the arc by at most ARC_TOL.
+fn arc_steps(p: board.Piece) -> u64 {
+    let r = std.f64.abs(p.r)
+    let c = if r <= ARC_TOL { 0.0 } else { 1.0 - ARC_TOL / r }
+    let step = 2.0 * std.f64.acos(c)
+    let nf = std.f64.ceil(geom.rad(std.f64.abs(p.sweep)) / step)
+    if nf < 1.0 { 1u64 } else { nf.to_u64() }
+}
+
+/// Largest distance between an arc and its polyline with n steps.
+fn arc_error(p: board.Piece, n: u64) -> f64 {
+    let half = geom.rad(std.f64.abs(p.sweep)) / (2.0 * n.to_f64())
+    std.f64.abs(p.r) * (1.0 - std.f64.cos(half))
+}
+
+/// Largest sampling error of one piece. Lines are exact, and a Bezier is
+/// measured by the same chords as the KiCad export (geom.bez_flat).
+fn piece_error(p: board.Piece) -> f64 {
+    if p.kind == "arc" {
+        return arc_error(p, arc_steps(p))
+    }
+    0.0
+}
+
+fn piece_points(p: board.Piece) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    if p.kind == "line" {
+        out.push(geom.Pt { x: p.x0, y: p.y0 })
+        out.push(geom.Pt { x: p.x1, y: p.y1 })
+        return out
+    }
+    if p.kind == "arc" {
+        let n = arc_steps(p)
+        for i in 0..=n {
+            let ang = p.a0 + p.sweep * i.to_f64() / n.to_f64()
+            out.push(geom.arc_pt(p.cx, p.cy, p.r, ang))
+        }
+        return out
+    }
+    if p.kind == "bezier" {
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        return geom.bez_flat(p0, p1, p2, p3, geom.CURVE_TOL)
+    }
+    out
+}
+
+/// The box of the segments: (x0, y0, x1, y1).
+fn box_of(segs: [Seg]) -> (f64, f64, f64, f64) {
+    let out = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+    for s in segs {
+        out = (std.f64.min(out.0, std.f64.min(s.a.x, s.b.x)), std.f64.min(out.1, std.f64.min(s.a.y, s.b.y)), std.f64.max(out.2, std.f64.max(s.a.x, s.b.x)), std.f64.max(out.3, std.f64.max(s.a.y, s.b.y)))
+    }
+    out
+}
+
+/// True when two boxes are `gap` or more apart in x or in y, so no point of one
+/// is nearer than `gap` to the other.
+fn boxes_apart(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64), gap: f64) -> bool {
+    a.0 - b.2 >= gap || b.0 - a.2 >= gap || a.1 - b.3 >= gap || b.1 - a.3 >= gap
+}
+
+/// The box of a pad, not smaller than its copper.
+fn pad_box(p: board.Pad) -> (f64, f64, f64, f64) {
+    let half = std.f64.max(p.w, p.h) / 2.0
+    (p.x - half, p.y - half, p.x + half, p.y + half)
+}
+
+/// The distance of the centre lines when it is below `limit`, else `limit` or
+/// more. Boxes skip the pairs that cannot be nearer.
+fn route_route_dist(a: RouteInfo, b: RouteInfo, limit: f64) -> f64 {
+    let best = limit
+    let other = b.bbox
+    if boxes_apart(a.bbox, other, best) { return best }
+    for s1 in a.segs {
+        let one = (std.f64.min(s1.a.x, s1.b.x), std.f64.min(s1.a.y, s1.b.y), std.f64.max(s1.a.x, s1.b.x), std.f64.max(s1.a.y, s1.b.y))
+        if boxes_apart(one, other, best) { continue }
+        for s2 in b.segs {
+            if one.0 - std.f64.max(s2.a.x, s2.b.x) >= best || std.f64.min(s2.a.x, s2.b.x) - one.2 >= best { continue }
+            if one.1 - std.f64.max(s2.a.y, s2.b.y) >= best || std.f64.min(s2.a.y, s2.b.y) - one.3 >= best { continue }
+            let d = geom.seg_seg_dist(s1.a, s1.b, s2.a, s2.b)
+            if d < best { best = d }
+        }
+    }
+    best
+}
+
+fn first_cross(a: RouteInfo, b: RouteInfo) -> Option<geom.Pt> {
+    if boxes_apart(a.bbox, b.bbox, 0.001) { return .None }
+    for s1 in a.segs {
+        for s2 in b.segs {
+            if geom.seg_intersect(s1.a, s1.b, s2.a, s2.b) {
+                return .Some(s1.a)
+            }
+        }
+    }
+    .None
+}
+
+fn uf_find(mut parent: Vec<u64>, start: u64) -> u64 {
+    let x = start
+    while parent[x] != x {
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    }
+    x
+}
+
+fn uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra != rb {
+        parent[rb] = ra
+    }
+}
+
+/// The copper contact of pads, routes and vias as a union-find forest. The
+/// nodes are the pads, then the routes, then the vias.
+fn copper_parents(b: board.Board, pads: [board.Pad], routes: [RouteInfo]) -> Vec<u64> {
+    let tol = CONNECT_TOL
+    let pcount = pads.len()
+    let rcount = routes.len()
+    let vcount = b.vias.len()
+    let fcount = b.fills.len()
+    let parent = Vec.with_capacity<u64>(pcount + rcount + vcount + fcount)
+    for n in 0..(pcount + rcount + vcount + fcount) {
+        parent.push(n)
+    }
+
+    // Pad-pad copper contact of the same net, on a shared side.
+    for i in 0..pcount {
+        for j in (i + 1)..pcount {
+            let a = pads[i]
+            let c = pads[j]
+            if a.net != c.net || !(a.side == "through" || board.pad_on(c.side, a.side)) { continue }
+            if pad_pad_gap(a, c) <= tol {
+                uf_union(mut parent, i, j)
+            }
+        }
+    }
+
+    // Pad-track and track-track copper contact of the same net and layer.
+    for ri in 0..rcount {
+        let r = routes[ri]
+        if r.segs.is_empty() { continue }
+        for pi in 0..pcount {
+            let pad = pads[pi]
+            if boxes_apart(r.bbox, pad_box(pad), tol + r.width / 2.0 + 0.001) { continue }
+            if pad.net != r.net || !board.pad_on(pad.side, r.layer) { continue }
+            if track_pad_gap(r.segs.view_of(), r.width, pad) <= tol {
+                uf_union(mut parent, pcount + ri, pi)
+            }
+        }
+        for rj in (ri + 1)..rcount {
+            let o = routes[rj]
+            let limit = tol + (r.width + o.width) / 2.0 + 0.001
+            if boxes_apart(r.bbox, o.bbox, limit) { continue }
+            if o.net != r.net || o.layer != r.layer || o.segs.is_empty() { continue }
+            if uf_find(mut parent, pcount + ri) == uf_find(mut parent, pcount + rj) { continue }
+            let d = route_route_dist(r, o, limit)
+            if d - r.width / 2.0 - o.width / 2.0 <= tol {
+                uf_union(mut parent, pcount + ri, pcount + rj)
+            }
+        }
+    }
+
+    // A via joins everything of its net that it touches, on both layers.
+    for vi in 0..vcount {
+        let v = b.vias[vi]
+        let dot = via_pad(v)
+        let node = pcount + rcount + vi
+        for pi in 0..pcount {
+            if pads[pi].net == v.net && pad_pad_gap(dot, pads[pi]) <= tol {
+                uf_union(mut parent, node, pi)
+            }
+        }
+        for ri in 0..rcount {
+            let r = routes[ri]
+            if r.net == v.net && track_pad_gap(r.segs.view_of(), r.width, dot) <= tol {
+                uf_union(mut parent, node, pcount + ri)
+            }
+        }
+        for vj in (vi + 1)..vcount {
+            if b.vias[vj].net == v.net && pad_pad_gap(dot, via_pad(b.vias[vj])) <= tol {
+                uf_union(mut parent, node, pcount + rcount + vj)
+            }
+        }
+    }
+
+    // A fill joins the copper of its net that it overlaps or touches.
+    for fi in 0..fcount {
+        let f = b.fills[fi]
+        let edges = fill_edges(f)
+        let holes = hole_boxes(f)
+        let node = pcount + rcount + vcount + fi
+        for pi in 0..pcount {
+            let pad = pads[pi]
+            if pad.net != f.net || !board.pad_on(pad.side, f.side) { continue }
+            if in_fill(geom.Pt { x: pad.x, y: pad.y }, f, holes.view_of()) || track_pad_gap(close_edges(edges.view_of(), pad_box(pad), tol + 0.001).view_of(), 0.0, pad) <= tol {
+                uf_union(mut parent, node, pi)
+            }
+        }
+        for ri in 0..rcount {
+            let r = routes[ri]
+            if r.net != f.net || r.layer != f.side || r.pts.is_empty() { continue }
+            if in_fill(r.pts[0], f, holes.view_of()) || segs_within(close_edges(edges.view_of(), r.bbox, r.width / 2.0 + tol + 0.001).view_of(), r.segs.view_of(), r.width / 2.0 + tol) {
+                uf_union(mut parent, node, pcount + ri)
+            }
+        }
+        for vi in 0..vcount {
+            let v = b.vias[vi]
+            if v.net != f.net { continue }
+            if in_fill(geom.Pt { x: v.x, y: v.y }, f, holes.view_of()) || track_pad_gap(close_edges(edges.view_of(), pad_box(via_pad(v)), tol + 0.001).view_of(), 0.0, via_pad(v)) <= tol {
+                uf_union(mut parent, node, pcount + rcount + vi)
+            }
+        }
+    }
+    parent
+}
+
+fn fill_edges(f: board.Fill) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    let n = f.outline.len()
+    for i in 0..n {
+        out.push(Seg { a: f.outline[i], b: f.outline[(i + 1) % n] })
+    }
+    for h in f.holes {
+        let m = h.len()
+        for i in 0..m {
+            out.push(Seg { a: h[i], b: h[(i + 1) % m] })
+        }
+    }
+    out
+}
+
+/// The edges that can be nearer than `d` to something in the box: a fill has
+/// thousands of edges, and one pad or route is near only a few of them.
+fn close_edges(edges: [Seg], box: (f64, f64, f64, f64), d: f64) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    for e in edges {
+        if std.f64.max(e.a.x, e.b.x) < box.0 - d || std.f64.min(e.a.x, e.b.x) > box.2 + d { continue }
+        if std.f64.max(e.a.y, e.b.y) < box.1 - d || std.f64.min(e.a.y, e.b.y) > box.3 + d { continue }
+        out.push(e)
+    }
+    out
+}
+
+/// The box of each hole of the fill.
+fn hole_boxes(f: board.Fill) -> Vec<(f64, f64, f64, f64)> {
+    let out = Vec.new<(f64, f64, f64, f64)>()
+    for h in f.holes {
+        let box: (f64, f64, f64, f64) = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+        for q in h {
+            box = (std.f64.min(box.0, q.x), std.f64.min(box.1, q.y), std.f64.max(box.2, q.x), std.f64.max(box.3, q.y))
+        }
+        out.push(box)
+    }
+    out
+}
+
+/// True when the point is in the copper of the fill (not in one of its holes).
+fn in_fill(p: geom.Pt, f: board.Fill, boxes: [(f64, f64, f64, f64)]) -> bool {
+    if !board.point_in_poly(p, f.outline) { return false }
+    for i in 0..f.holes.len() {
+        let box = boxes[i]
+        if p.x < box.0 || p.x > box.2 || p.y < box.1 || p.y > box.3 { continue }
+        if board.point_in_poly(p, f.holes[i]) { return false }
+    }
+    true
+}
+
+fn segs_within(a: [Seg], b: [Seg], d: f64) -> bool {
+    for s in b {
+        let x0 = std.f64.min(s.a.x, s.b.x) - d
+        let x1 = std.f64.max(s.a.x, s.b.x) + d
+        let y0 = std.f64.min(s.a.y, s.b.y) - d
+        let y1 = std.f64.max(s.a.y, s.b.y) + d
+        for e in a {
+            if std.f64.max(e.a.x, e.b.x) < x0 || std.f64.min(e.a.x, e.b.x) > x1 { continue }
+            if std.f64.max(e.a.y, e.b.y) < y0 || std.f64.min(e.a.y, e.b.y) > y1 { continue }
+            if geom.seg_seg_dist(e.a, e.b, s.a, s.b) <= d { return true }
+        }
+    }
+    false
+}
+
+/// Exact check of each fill: clearance to copper of other nets, holes, keepouts
+/// and the board edge. One violation for each fill and each item.
+fn check_fills(mut violations: Vec<Violation>, b: board.Board, pads: [board.Pad], routes: [RouteInfo]) {
+    for fi in 0..b.fills.len() {
+        let f = b.fills[fi]
+        let who = "fill ${fi} (net '${f.net}', ${f.side})"
+        if f.outline.len() < 3 || (f.side != "top" && f.side != "bottom") || !b.nets.contains(f.net) {
+            add(mut violations, "fill", "${who}: bad outline, side or net")
+            continue
+        }
+        let edges = fill_edges(f)
+        let holes = hole_boxes(f)
+        let own = board.net_clearance(b, f.net)
+        for e in edges {
+            if e.a.x < b.edge_clearance - EPS || e.a.y < b.edge_clearance - EPS ||
+               e.a.x > b.width - b.edge_clearance + EPS || e.a.y > b.height - b.edge_clearance + EPS {
+                add(mut violations, "outside_board", "${who}: closer than the edge clearance to the board edge near (${fmt4(e.a.x)}, ${fmt4(e.a.y)})")
+                break
+            }
+        }
+        for pad in pads {
+            if pad.net == f.net || !board.pad_on(pad.side, f.side) { continue }
+            let need = std.f64.max(own, board.net_clearance(b, pad.net))
+            if in_fill(geom.Pt { x: pad.x, y: pad.y }, f, holes.view_of()) || track_pad_gap(close_edges(edges.view_of(), pad_box(pad), need + 0.001).view_of(), 0.0, pad) < need - CLEARANCE_EPS {
+                add(mut violations, "clearance", "${who} and pad ${pad.id} (net '${pad.net}'): copper gap < ${fmt4(need)} mm")
+            }
+        }
+        for v in b.vias {
+            if v.net == f.net { continue }
+            let need = std.f64.max(own, board.net_clearance(b, v.net))
+            if in_fill(geom.Pt { x: v.x, y: v.y }, f, holes.view_of()) || track_pad_gap(close_edges(edges.view_of(), pad_box(via_pad(v)), need + 0.001).view_of(), 0.0, via_pad(v)) < need - CLEARANCE_EPS {
+                add(mut violations, "clearance", "${who} and a via of net '${v.net}' at (${fmt4(v.x)}, ${fmt4(v.y)}): copper gap < ${fmt4(need)} mm")
+            }
+        }
+        for r in routes {
+            if r.net == f.net || r.layer != f.side || r.pts.is_empty() { continue }
+            let need = std.f64.max(own, board.net_clearance(b, r.net))
+            if in_fill(r.pts[0], f, holes.view_of()) || segs_within(close_edges(edges.view_of(), r.bbox, r.width / 2.0 + need + 0.001).view_of(), r.segs.view_of(), r.width / 2.0 + need - r.slack - CLEARANCE_EPS) {
+                add(mut violations, "clearance", "${who} and route ${r.index} (net '${r.net}'): copper gap < ${fmt4(need)} mm")
+            }
+        }
+        for h in b.holes {
+            let c = geom.Pt { x: h.x, y: h.y }
+            let need = board.hole_long(h) / 2.0 + own
+            let hit = in_fill(c, f, holes.view_of())
+            for e in edges {
+                if geom.pt_seg_dist(c, e.a, e.b) < need - CLEARANCE_EPS { hit = true }
+            }
+            if hit { add(mut violations, "clearance", "${who}: too close to the hole at (${fmt4(h.x)}, ${fmt4(h.y)})") }
+        }
+        let ki: u64 = 0
+        for k in b.keepouts {
+            let hit = !k.is_empty() && in_fill(k[0], f, holes.view_of())
+            for e in edges {
+                if board.seg_poly_dist(e.a, e.b, k) < 0.0 { hit = true }
+            }
+            if hit { add(mut violations, "keepout", "${who} enters keepout ${ki}") }
+            ki = ki + 1
+        }
+    }
+}
+
+/// The connected pieces of one net, with its fills. A pad or a via of another
+/// net, or a pad that is not usable, has the group NO_GROUP.
+pub const NO_GROUP: u64 = 0xffffffff
+
+pub struct Groups {
+    /// One for each pad of b.pads.
+    pads: Vec<u64>
+    vias: Vec<u64>
+    fills: Vec<u64>
+}
+
+pub fn net_groups(b: board.Board, net: str) -> Groups {
+    let pads = Vec.new<board.Pad>()
+    let at = Vec.new<u64>()
+    for i in 0..b.pads.len() {
+        if usable_pad(b.pads[i]) {
+            pads.push(b.pads[i].clone())
+            at.push(i)
+        }
+    }
+    let sampled = sample_routes(b)
+    let routes = sampled.0.clone()
+    let parent = copper_parents(b, pads.view_of(), routes.view_of())
+    let out = Groups { pads: Vec.filled<u64>(b.pads.len(), NO_GROUP), vias: Vec.new<u64>(), fills: Vec.new<u64>() }
+    for i in 0..pads.len() {
+        if pads[i].net == net { out.pads[at[i]] = uf_find(mut parent, i) }
+    }
+    let first = pads.len() + routes.len()
+    for i in 0..b.vias.len() {
+        out.vias.push(if b.vias[i].net == net { uf_find(mut parent, first + i) } else { NO_GROUP })
+    }
+    for i in 0..b.fills.len() {
+        out.fills.push(if b.fills[i].net == net { uf_find(mut parent, first + b.vias.len() + i) } else { NO_GROUP })
+    }
+    out
+}
+
+fn check_connectivity(mut violations: Vec<Violation>, b: board.Board,
+                      pads: [board.Pad], routes: [RouteInfo],
+                      report: bool) -> RoutedMetrics {
+    let pcount = pads.len()
+    let parent = copper_parents(b, pads, routes)
+    let nets_total: u64 = 0
+    let nets_routed: u64 = 0
+    let nets_unrouted: u64 = 0
+    for net in b.nets {
+        let nodes = Vec.new<u64>()
+        for pi in 0..pcount {
+            if pads[pi].net == net {
+                nodes.push(pi)
+            }
+        }
+        if nodes.len() < 2 { continue }
+        nets_total = nets_total + 1
+        let roots = Vec.new<u64>()
+        for n in nodes {
+            let root = uf_find(mut parent, n)
+            if !roots.contains(root) {
+                roots.push(root)
+            }
+        }
+        if roots.len() == 1 {
+            nets_routed = nets_routed + 1
+            continue
+        }
+        nets_unrouted = nets_unrouted + 1
+        if report {
+            let sizes = Vec.new<u64>()
+            for root in roots {
+                let cnt: u64 = 0
+                for n in nodes {
+                    if uf_find(mut parent, n) == root {
+                        cnt = cnt + 1
+                    }
+                }
+                sizes.push(cnt)
+            }
+            sizes.sort()
+            let groups = ""
+            let first = true
+            for s in sizes {
+                if !first { groups.push(" + ") }
+                std.text.push_u64(mut groups, s)
+                first = false
+            }
+            add(mut violations, "unconnected_net",
+                "net '${net}': ${nodes.len()} copper terminals in ${roots.len()} groups (${groups}); net is not electrically connected")
+        }
+    }
+    RoutedMetrics { nets_total: nets_total, nets_routed: nets_routed,
+                    nets_unrouted: nets_unrouted }
+}
+
+fn finish(violations: Vec<Violation>, warnings: Vec<Violation>, metrics: Metrics) -> Report {
+    let ok = violations.is_empty()
+    let drc = violations.len()
+    let fixed = Metrics {
+        pads: metrics.pads,
+        nets: metrics.nets,
+        routes: metrics.routes,
+        pieces: metrics.pieces,
+        copper_mm: round4(metrics.copper_mm),
+        drc_violations: drc,
+        routed_metrics: metrics.routed_metrics,
+        vias: metrics.vias,
+    }
+    Report { ok: ok, violations: violations.clone(), warnings: warnings.clone(), metrics: fixed }
+}
+
+fn error_report(detail: str) -> Report {
+    let violations = Vec.new<Violation>()
+    violations.push(Violation { rule: "schema", detail: detail.clone() })
+    Report {
+        ok: false,
+        warnings: Vec.new<Violation>(),
+        violations: violations,
+        metrics: Metrics {
+            pads: 0, nets: 0, routes: 0, pieces: 0, copper_mm: 0.0,
+            drc_violations: 1, routed_metrics: zero_routed(),
+        },
+    }
+}
+
+
+/// Verify one board and return the JSON report model.
+/// True when the point of a track end touches a pad, a via or other copper of the
+/// same net. Other copper means a track of the same layer, or of any layer through
+/// the via at the point.
+fn end_touches_copper(b: board.Board, p: geom.Pt, r: RouteInfo, routes: [RouteInfo], pads: [board.Pad]) -> bool {
+    for pad in pads {
+        if pad.net != r.net { continue }
+        if pad.side != "through" && pad.side != r.layer { continue }
+        if point_rect_dist(p, pad.x, pad.y, pad.w, pad.h) <= r.width / 2.0 + CONTINUITY_TOL { return true }
+    }
+    for v in b.vias {
+        if v.net != r.net { continue }
+        if geom.dist(p, geom.Pt { x: v.x, y: v.y }) <= v.d / 2.0 + CONTINUITY_TOL { return true }
+    }
+    for o in routes {
+        if o.index == r.index || o.net != r.net || o.layer != r.layer { continue }
+        if boxes_apart((p.x, p.y, p.x, p.y), o.bbox, (r.width + o.width) / 2.0 + CONTINUITY_TOL + 0.001) { continue }
+        for s in o.segs {
+            if geom.pt_seg_dist(p, s.a, s.b) <= (r.width + o.width) / 2.0 + CONTINUITY_TOL { return true }
+        }
+    }
+    false
+}
+
+/// One warning for each track end that touches nothing of its net (a dangling end).
+/// Warnings do not change ok, so tools that only read ok keep working.
+fn dangling_warnings(b: board.Board, routes: [RouteInfo], pads: [board.Pad]) -> Vec<Violation> {
+    let out = Vec.new<Violation>()
+    for r in routes {
+        if r.pts.len() < 2 { continue }
+        let a = r.pts[0]
+        let z = r.pts[r.pts.len() - 1]
+        if !end_touches_copper(b, a, r, routes, pads) {
+            out.push(Violation { rule: "dangling_end", detail: "route ${r.index} (net '${r.net}'): end (${fmt4(a.x)}, ${fmt4(a.y)}) touches no pad, via or copper of its net" })
+        }
+        if !end_touches_copper(b, z, r, routes, pads) {
+            out.push(Violation { rule: "dangling_end", detail: "route ${r.index} (net '${r.net}'): end (${fmt4(z.x)}, ${fmt4(z.y)}) touches no pad, via or copper of its net" })
+        }
+    }
+    out
+}
+
+/// Clean routes with their sampled polylines, and the copper length.
+fn sample_routes(b: board.Board) -> (Vec<RouteInfo>, f64) {
+    // Clean routes, sampled polylines and copper length.
+    let routes = Vec.new<RouteInfo>()
+    let copper_mm = 0.0
+    let ri: u64 = 0
+    for r in b.routes {
+        let segs = Vec.new<Seg>()
+        let pts_all = Vec.new<geom.Pt>()
+        let clean: u64 = 0
+        let slack = 0.0
+        for p in r.pieces {
+            if p.kind != "line" && p.kind != "arc" && p.kind != "bezier" {
+                continue
+            }
+            clean = clean + 1
+            if r.kind != "drop" { copper_mm = copper_mm + piece_len(p) }
+            slack = std.f64.max(slack, piece_error(p))
+            let pts = piece_points(p)
+            if pts.len() >= 2 {
+                for k in 0..(pts.len() - 1) {
+                    segs.push(Seg { a: pts[k], b: pts[k + 1] })
+                }
+            }
+            for k in 0..pts.len() {
+                pts_all.push(pts[k])
+            }
+        }
+        if r.width > 0.0 && clean > 0 {
+            let bbox = box_of(segs.view_of())
+            routes.push(RouteInfo {
+                bbox: bbox,
+                index: ri,
+                net: r.net.clone(),
+                width: r.width,
+                layer: board.route_layer(b, r),
+                segs: segs,
+                pts: pts_all,
+                slack: slack,
+            })
+        }
+        ri = ri + 1
+    }
+    (routes, copper_mm)
+}
+
+/// The sampled copper of one board, for many tests of extra copper.
+pub struct Checker {
+    routes: Vec<RouteInfo>
+    pads: Vec<board.Pad>
+}
+
+pub fn checker(b: board.Board) -> Checker {
+    let pads = Vec.new<board.Pad>()
+    for p in b.pads {
+        if usable_pad(p) { pads.push(p.clone()) }
+    }
+    for p in b.nonet_pads {
+        if usable_pad(p) { pads.push(p.clone()) }
+    }
+    let sampled = sample_routes(b)
+    Checker { routes: sampled.0.clone(), pads: pads }
+}
+
+/// True when the route r, added to the board of the checker, breaks no edge,
+/// keepout or clearance check of verify_board. Copper of its own net does not count.
+pub fn fits(b: board.Board, c: Checker, r: board.Route) -> bool {
+    let one = board.Board { name: "fit", width: b.width, height: b.height, pads: Vec.new<board.Pad>(), nets: Vec.new<str>(), routes: [r.clone()] }
+    let sampled = sample_routes(one)
+    let layer = board.route_layer(b, r)
+    let half = r.width / 2.0
+    let edge = half + b.edge_clearance
+    for a in sampled.0 {
+        for p in a.pts {
+            if p.x - edge + a.slack < -EPS || p.x + edge - a.slack > b.width + EPS ||
+               p.y - edge + a.slack < -EPS || p.y + edge - a.slack > b.height + EPS {
+                return false
+            }
+        }
+        for k in b.keepouts {
+            for s in a.segs {
+                if board.seg_poly_dist(s.a, s.b, k) + a.slack < half - CLEARANCE_EPS { return false }
+            }
+        }
+        let x0 = 1.0e30
+        let y0 = 1.0e30
+        let x1 = -1.0e30
+        let y1 = -1.0e30
+        for p in a.pts {
+            x0 = std.f64.min(x0, p.x)
+            y0 = std.f64.min(y0, p.y)
+            x1 = std.f64.max(x1, p.x)
+            y1 = std.f64.max(y1, p.y)
+        }
+        for o in c.routes {
+            if o.net == r.net || o.layer != layer { continue }
+            let need = std.f64.max(board.net_clearance(b, r.net), board.net_clearance(b, o.net))
+            let reach = half + o.width / 2.0 + need + 0.01
+            let close = false
+            for p in o.pts {
+                if p.x >= x0 - reach - 1.0 && p.x <= x1 + reach + 1.0 && p.y >= y0 - reach - 1.0 && p.y <= y1 + reach + 1.0 {
+                    close = true
+                    break
+                }
+            }
+            // A long line piece has far ends only, so test its box too.
+            for s in o.segs {
+                if close { break }
+                if std.f64.min(s.a.x, s.b.x) <= x1 + reach && std.f64.max(s.a.x, s.b.x) >= x0 - reach &&
+                   std.f64.min(s.a.y, s.b.y) <= y1 + reach && std.f64.max(s.a.y, s.b.y) >= y0 - reach {
+                    close = true
+                }
+            }
+            if close && route_route_dist(a, o, half + o.width / 2.0 + need + 0.001) - half - o.width / 2.0 + a.slack + o.slack < need - CLEARANCE_EPS {
+                return false
+            }
+        }
+        for pad in c.pads {
+            if pad.net == r.net || !board.pad_on(pad.side, layer) { continue }
+            let need = std.f64.max(board.net_clearance(b, r.net), board.net_clearance(b, pad.net))
+            if track_pad_gap(a.segs.view_of(), r.width, pad) + a.slack < need - CLEARANCE_EPS { return false }
+        }
+        for v in b.vias {
+            if v.net == r.net { continue }
+            let need = std.f64.max(board.net_clearance(b, r.net), board.net_clearance(b, v.net))
+            if track_pad_gap(a.segs.view_of(), r.width, via_pad(v)) + a.slack < need - CLEARANCE_EPS { return false }
+        }
+    }
+    true
+}
+
+/// The copper group of each pad of b.pads. Two pads with the same group are
+/// joined by copper. A pad that is not valid copper is alone in its group.
+pub fn pad_groups(b: board.Board) -> Vec<u64> {
+    let pads = Vec.new<board.Pad>()
+    let at = Vec.new<u64>()
+    let groups = Vec.new<u64>()
+    for i in 0..b.pads.len() {
+        groups.push(b.pads.len() + i)
+        if usable_pad(b.pads[i]) {
+            pads.push(b.pads[i].clone())
+            at.push(i)
+        }
+    }
+    let sampled = sample_routes(b)
+    let parent = copper_parents(b, pads.view_of(), sampled.0.view_of())
+    for k in 0..at.len() {
+        groups[at[k]] = uf_find(mut parent, k)
+    }
+    groups
+}
+
+pub fn verify_board(b: board.Board) -> Report {
+    let violations = Vec.new<Violation>()
+    let metrics = Metrics {
+        pads: b.pads.len(),
+        nets: b.nets.len(),
+        routes: b.routes.len(),
+        pieces: board.piece_count(b),
+        copper_mm: 0.0,
+        drc_violations: 0,
+        routed_metrics: zero_routed(),
+        vias: b.vias.len(),
+    }
+
+    // Schema and type checks come from the shared board validator.
+    for msg in board.validate(b) {
+        add(mut violations, rule_for(msg), msg)
+    }
+
+    // Valid pads (same acceptance rules as the reference verifier). Pads
+    // without a net count as copper too: they are drawn only, but KiCad checks
+    // tracks against them.
+    let pads = Vec.new<board.Pad>()
+    for p in b.pads {
+        if usable_pad(p) { pads.push(p.clone()) }
+    }
+    for p in b.nonet_pads {
+        if usable_pad(p) { pads.push(p.clone()) }
+    }
+
+    let sampled = sample_routes(b)
+    let routes = sampled.0.clone()
+    let copper_mm = sampled.1
+    metrics.copper_mm = copper_mm
+    let clearance = b.clearance
+
+    // Copper keeps edge_clearance from the board edge (copper edge = centre + half width).
+    for r in routes {
+        let half = r.width / 2.0 + b.edge_clearance
+        let found = false
+        let bx = 0.0
+        let by = 0.0
+        for p in r.pts {
+            if p.x - half + r.slack < -EPS || p.x + half - r.slack > b.width + EPS ||
+               p.y - half + r.slack < -EPS || p.y + half - r.slack > b.height + EPS {
+                if !found {
+                    bx = p.x
+                    by = p.y
+                    found = true
+                }
+            }
+        }
+        if found {
+            add(mut violations, "outside_board",
+                "route ${r.index} (net '${r.net}'): copper point (${fmt4(bx)}, ${fmt4(by)}) is closer than ${fmt4(b.edge_clearance)} mm to the edge of the ${fmt4(b.width)} x ${fmt4(b.height)} mm board")
+        }
+    }
+
+    if clearance >= 0.0 {
+        // The largest clearance of any net: pairs farther apart than it need no
+        // look at their own rules.
+        let widest = clearance
+        for n in b.nets {
+            widest = std.f64.max(widest, board.net_clearance(b, n))
+        }
+        // Clearance: tracks against tracks of different nets.
+        for i in 0..routes.len() {
+            for j in (i + 1)..routes.len() {
+                let a = routes[i]
+                let c = routes[j]
+                if boxes_apart(a.bbox, c.bbox, widest + (a.width + c.width) / 2.0 + 0.002) { continue }
+                if a.net == c.net || a.layer != c.layer { continue }
+                let need = std.f64.max(board.net_clearance(b, a.net), board.net_clearance(b, c.net))
+                let d = route_route_dist(a, c, need + (a.width + c.width) / 2.0 + 0.001)
+                let gap = d - a.width / 2.0 - c.width / 2.0
+                if gap + a.slack + c.slack < need - CLEARANCE_EPS {
+                    add(mut violations, "clearance",
+                        "routes ${a.index} (net '${a.net}') and ${c.index} (net '${c.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                }
+            }
+        }
+
+        // Crossing: track centerlines of different nets intersect.
+        for i in 0..routes.len() {
+            for j in (i + 1)..routes.len() {
+                let a = routes[i]
+                let c = routes[j]
+                if boxes_apart(a.bbox, c.bbox, 0.001) || a.net == c.net || a.layer != c.layer { continue }
+                let hit = first_cross(a, c)
+                if hit.is_some() {
+                    let p = hit ?? geom.Pt { x: 0.0, y: 0.0 }
+                    add(mut violations, "crossing",
+                        "routes ${a.index} (net '${a.net}') and ${c.index} (net '${c.net}'): track centerlines cross near (${fmt4(p.x)}, ${fmt4(p.y)})")
+                }
+            }
+        }
+
+        // Clearance: tracks against pads of different nets.
+        for r in routes {
+            for pad in pads {
+                if boxes_apart(r.bbox, pad_box(pad), widest + r.width / 2.0 + 0.002) { continue }
+                if pad.net == r.net || !board.pad_on(pad.side, r.layer) { continue }
+                let need = std.f64.max(board.net_clearance(b, r.net), board.net_clearance(b, pad.net))
+                if boxes_apart(r.bbox, pad_box(pad), need + r.width / 2.0 + 0.001) { continue }
+                let gap = track_pad_gap(r.segs.view_of(), r.width, pad)
+                if gap + r.slack < need - CLEARANCE_EPS {
+                    add(mut violations, "clearance",
+                        "route ${r.index} (net '${r.net}') and pad ${pad.id} (net '${pad.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                }
+            }
+        }
+
+        // Clearance: pads against pads of different nets.
+        for i in 0..pads.len() {
+            for j in (i + 1)..pads.len() {
+                let a = pads[i]
+                let c = pads[j]
+                if a.net == c.net || !(a.side == "through" || board.pad_on(c.side, a.side)) { continue }
+                let gap = pad_pad_gap(a, c)
+                let need = board.pad_clearance(a.id, c.id, std.f64.max(board.net_clearance(b, a.net), board.net_clearance(b, c.net)))
+                if gap < need - CLEARANCE_EPS {
+                    add(mut violations, "clearance",
+                        "pads ${a.id} (net '${a.net}') and ${c.id} (net '${c.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                }
+            }
+        }
+    }
+
+    // Vias exist on both layers: tracks, pads, other vias, the edge and keepouts.
+    for i in 0..b.vias.len() {
+        let v = b.vias[i]
+        let dot = via_pad(v)
+        let ve = v.d / 2.0 + b.edge_clearance
+        if v.x - ve < -EPS || v.x + ve > b.width + EPS ||
+           v.y - ve < -EPS || v.y + ve > b.height + EPS {
+            add(mut violations, "outside_board", "via ${i} (net '${v.net}') is closer than the edge clearance to the board edge")
+        }
+        let c = geom.Pt { x: v.x, y: v.y }
+        let ki: u64 = 0
+        for k in b.keepouts {
+            if board.seg_poly_dist(c, c, k) < v.d / 2.0 - CLEARANCE_EPS {
+                add(mut violations, "keepout", "via ${i} (net '${v.net}') enters keepout ${ki}")
+            }
+            ki = ki + 1
+        }
+        for r in routes {
+            if r.net == v.net { continue }
+            let gap = track_pad_gap(r.segs.view_of(), r.width, dot)
+            let need = std.f64.max(board.net_clearance(b, v.net), board.net_clearance(b, r.net))
+                if gap + r.slack < need - CLEARANCE_EPS {
+                add(mut violations, "clearance",
+                    "via ${i} (net '${v.net}') and route ${r.index} (net '${r.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+            }
+        }
+        for pad in pads {
+            let gap = pad_pad_gap(dot, pad)
+            if pad.net == v.net {
+                if gap < -CLEARANCE_EPS {
+                    add(mut violations, "via_in_pad", "via ${i} (net '${v.net}') is in pad ${pad.id}")
+                }
+                continue
+            }
+            let need = std.f64.max(board.net_clearance(b, v.net), board.net_clearance(b, pad.net))
+                if gap < need - CLEARANCE_EPS {
+                add(mut violations, "clearance",
+                    "via ${i} (net '${v.net}') and pad ${pad.id} (net '${pad.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+            }
+        }
+        for j in (i + 1)..b.vias.len() {
+            let o = b.vias[j]
+            if o.net == v.net { continue }
+            let gap = pad_pad_gap(dot, via_pad(o))
+            let need = std.f64.max(board.net_clearance(b, v.net), board.net_clearance(b, o.net))
+                if gap < need - CLEARANCE_EPS {
+                add(mut violations, "clearance",
+                    "vias ${i} (net '${v.net}') and ${j} (net '${o.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+            }
+        }
+    }
+    // Keepouts: no track copper inside a keepout polygon.
+    for r in routes {
+        let ki: u64 = 0
+        for k in b.keepouts {
+            for s in r.segs {
+                if board.seg_poly_dist(s.a, s.b, k) + r.slack < r.width / 2.0 - CLEARANCE_EPS {
+                    add(mut violations, "keepout",
+                        "route ${r.index} (net '${r.net}') enters keepout ${ki}")
+                    break
+                }
+            }
+            ki = ki + 1
+        }
+    }
+
+    check_fills(mut violations, b, pads.view_of(), routes.view_of())
+
+    let routed = check_connectivity(mut violations, b, pads.view_of(),
+                                    routes.view_of(), !routes.is_empty() || !b.fills.is_empty())
+    metrics.routed_metrics = routed
+    finish(violations, dangling_warnings(b, routes.view_of(), pads.view_of()), metrics)
+}
+
+/// Parse JSON text and verify it. Parse errors become a schema violation.
+pub fn verify_json(text: str) -> Report {
+    let parsed = try {
+        board.parse(text)?
+    } catch {
+        err => {
+            return error_report("cannot read board JSON: ${err.format()}")
+        }
+    }
+    verify_board(parsed)
+}
+
+pub fn report_json(r: Report) -> str {
+    std.json.encode(r)
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let with_factory = args.len() == 3 && args[1] == "--factory"
+        if args.len() != 1 && !with_factory {
+            std.sys.Stdio.eprintln("usage: verify <board.json> [--factory <rules.json>]")
+            fail std.Malformed { at: 0 }
+        }
+        let path = args[0]
+        let text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                let r = error_report("cannot read board JSON")
+                std.sys.Stdio.write_out("${report_json(r)}\n")?
+                fail std.Malformed { at: 0 }
+            }
+            std.Malformed {} => {
+                let r = error_report("cannot read board JSON")
+                std.sys.Stdio.write_out("${report_json(r)}\n")?
+                fail std.Malformed { at: 0 }
+            }
+        }
+        let report = verify_json(text)
+        std.sys.Stdio.write_out("${report_json(report)}\n")?
+        // With --factory: a second JSON line with the factory findings.
+        let made = true
+        if with_factory {
+            let checked = try {
+                let rules = parse_rules(std.sys.Fs.read_text(args[2])?)?
+                factory_check(board.parse(text)?, rules)
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("cannot run the factory check: bad board or rules file")
+                    fail std.Malformed { at: 0 }
+                }
+            }
+            made = checked.ok
+            std.sys.Stdio.write_out("${std.json.encode(checked)}\n")?
+        }
+        if !report.ok || !made {
+            fail std.Malformed { at: 0 }
+        }
+    }
+}

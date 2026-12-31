@@ -1,0 +1,1060 @@
+namespace mcp
+
+/// The outcome of one tool call. image is the PNG in base64, or "".
+pub struct ToolOut {
+    text: str
+    is_error: bool
+    image: str
+}
+
+/// The error of part_add without type, with a call that fits the ref.
+fn type_wanted(file: str, part_ref: str) -> str {
+    let kind = ""
+    for (start, what) in [("LED", "LED-5mm"), ("R", "R-7.62"), ("C", "C-5.0"), ("D", "D-7.62"), ("J", "Terminal-3.5-1x2")] {
+        if kind.is_empty() && part_ref.starts_with(start) {
+            kind = what.clone()
+        }
+    }
+    let other = "Other parts: call part_search {\"words\":\"relay\"} and use its answer."
+    if kind.is_empty() {
+        return "missing argument: type. ${other}"
+    }
+    "missing argument: type. For ${part_ref} call part_add {\"file\":${std.json.encode(file)},\"ref\":${std.json.encode(part_ref)},\"type\":\"${kind}\"}. ${other}"
+}
+
+fn tool_error(move message: str) -> ToolOut {
+    ToolOut { text: message, is_error: true, image: "" }
+}
+
+/// The MCP result object of a tool call.
+pub fn tool_result_json(out: ToolOut) -> str {
+    let items = Vec.new<str>()
+    if !out.image.is_empty() {
+        items.push("{\"type\":\"image\",\"data\":${std.json.encode(out.image)},\"mimeType\":\"image/png\"}")
+    }
+    items.push("{\"type\":\"text\",\"text\":${std.json.encode(out.text)}}")
+    let flag = if out.is_error { "true" } else { "false" }
+    "{\"content\":[${std.text.join(items, ",")}],\"isError\":${flag}}"
+}
+
+fn arg_text(args: std.json.Value, key: str) -> Option<str> {
+    match args.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+fn arg_num(args: std.json.Value, key: str) -> Option<f64> {
+    match args.get_view(key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+/// Path without the .json ending: demo.board.json -> demo.board.
+fn stem(path: str) -> str {
+    if path.ends_with(".json") {
+        path[0..path.len() - 5].clone()
+    } else {
+        path.clone()
+    }
+}
+
+/// Create a board file. Refuses to overwrite an existing file.
+pub fn board_new(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the new board file)"),
+    }
+    let name = match arg_text(args, "name") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: name (the board name)"),
+    }
+    let width = arg_num(args, "width")
+    let height = arg_num(args, "height")
+    if !((width ?? 1.0) > 0.0 && (height ?? 1.0) > 0.0) {
+        return tool_error("width and height must be above 0 mm")
+    }
+    if !path.ends_with(".board.json") {
+        return tool_error("file must end in .board.json, for example /path/demo.board.json")
+    }
+    let taken = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot look at ${path}"),
+    }
+    if taken {
+        return tool_error("the file already exists: ${path}. board_new does not overwrite a file. Use another path, or change this file with part_add.")
+    }
+    let f = new_file(name, width ?? 0.0, height ?? 0.0)
+    let before = try {
+        load(path)?
+    } catch {
+        FileError { .. } => new_file(f.name, f.width, f.height),
+    }
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let way = "For a new board you can write all parts and nets in one call: board_design {file, parts, nets} (help topic json start). Single part_add and net_add calls work too."
+    ToolOut { text: "{\"short_way\": ${std.json.encode(way)}, ${edit_fields(before, f)}}", is_error: false, image: "" }
+}
+
+/// Add a part. The part is written even when it has an error, with the error in the reply.
+pub fn part_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    match part_into(mut f, path, args) {
+        .Ok(shown) => {
+            let done = write_and_check(path, f)
+            said_after_add(done, path, shown.0, shown.1)
+        }
+        .Err(o) => o,
+    }
+}
+
+/// part_add on a board in memory: the source and the kind of the new part.
+/// Nothing is added when it is refused.
+fn part_into(mut f: BoardFile, path: str, given: std.json.Value) -> Result<(str, str), ToolOut> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    // "lib:X" written as the type means the same as from.
+    let written = arg_text(given, "type") ?? ""
+    let source = given.get_view("from").is_none() && (written.starts_with("lib:") || written.starts_with("kicad:") || written.starts_with("user:") || written.starts_with("file:"))
+    let args = if source { merged(given, json_value("{\"from\":${std.json.encode(written)}}"), ["type"].to_vec()) } else { given.clone() }
+    let part_ref = match arg_text(args, "ref") {
+        .Some(v) => v,
+        .None => return .Err(tool_error("missing argument: ref (a unique name, for example H1)")),
+    }
+    if part_ref.is_empty() {
+        return .Err(tool_error("ref is empty: give a unique name, for example H1"))
+    }
+    if part_ref.contains(" ") {
+        let words = part_ref.split(" ")
+        return .Err(tool_error("not done: the ref is one word. Call part_add with ref \"${words[0]}\" and value \"${part_ref[words[0].len() + 1..part_ref.len()]}\"."))
+    }
+    let from: str = arg_text(args, "from") ?? "builtin"
+    // A type that is the name of a library part is that part.
+    if is_builtin(from) && arg_text(args, "type") is .Some(t) && part_type(t) is .None && parts.component_named(parts.default_dir(), t) is .Some(c) {
+        from = "lib:${c.name}"
+    }
+    let kind = match arg_text(args, "type") {
+        .Some(v) => if from.starts_with("lib:") && part_type(v) is .None { "" } else { v },
+        .None => if is_builtin(from) { return .Err(tool_error(type_wanted(arg_text(args, "file") ?? "", part_ref))) } else { "" },
+    }
+    if from.contains("_Socket") {
+        return .Err(tool_error("not done: a socket footprint is not needed: a normal DIP socket with the same number of pins fits the holes of the chip. Add the chip itself (part_search) and give note \"with socket\": the parts list then has the socket."))
+    }
+    if is_builtin(from) && type_of(Part { ref: "X", kind: kind.clone(), x: 0.0, y: 0.0 }) is .None {
+        let how = if kind.ends_with("xN") { "put the number of pins for N, for example ${kind[0..kind.len() - 1]}2" } else { "did you mean ${nearest_type(kind)}?" }
+        let footprint = footprint_of(kind)
+        if !footprint.is_empty() {
+            return .Err(tool_error("not done, nothing was written: '${kind}' is a footprint of a library, not a type: give from=\"${footprint}\" (JSON: \"from\": \"${footprint}\") and no type"))
+        }
+        let found = library_matches(kind)
+        return .Err(tool_error("not done, nothing was written: unknown type '${kind}'${if found.is_empty() || kind.ends_with("xN") { "; ${how}" } else { found }}"))
+    }
+    let file = arg_text(args, "file") ?? ""
+    let value_given = arg_text(args, "value") ?? ""
+    if args.get_view("pins").is_some() || args.get_view("pins_source").is_some() {
+        return .Err(tool_error(pins_refused(file, part_ref, from, kind, value_given)))
+    }
+    if is_builtin(from) && bare_case(kind) {
+        return .Err(tool_error("not done: ${kind} alone does not say which pin is what. Use the part of the library: ${library_call(file, part_ref, kind, value_given)}"))
+    }
+    let at = (arg_num(args, "x"), arg_num(args, "y"))
+    if at.0.is_some() != at.1.is_some() {
+        return .Err(tool_error("give both x and y, or none of them"))
+    }
+    for p in f.parts {
+        if p.ref == part_ref {
+            let where_at = if p.placed { " at x ${num(p.x)}, y ${num(p.y)}" } else { "" }
+            return .Err(tool_error("not done: ${part_ref} is there already (${p.kind}${where_at}). To change it: part_set {\"file\":${std.json.encode(path)},\"ref\":${std.json.encode(part_ref)},\"value\":...} or part_move. To replace it: first part_remove {\"file\":${std.json.encode(path)},\"ref\":${std.json.encode(part_ref)}}. For another part use a free ref."))
+        }
+    }
+    let rotation = arg_num(args, "rotation") ?? 0.0
+    let value = arg_text(args, "value") ?? ""
+    let own: Option<PartType> = .None
+    if !is_builtin(from) {
+        // Before anything is written: a footprint only needs a symbol first.
+        if from.starts_with("kicad:") && element_of(from) is .Some(k) {
+            let ready = symbol_call(path, from, k)
+            if !ready.is_empty() {
+                return .Err(tool_error("not done: ${from} is a footprint only, it has no symbol. Send this one call, then part_add with from \"file:parts/...\" of its answer: ${ready}"))
+            }
+        }
+        let why = copy_element(path, from)
+        if !why.is_empty() {
+            return .Err(tool_error(why))
+        }
+        let .Some(rel) = component_path(from) else {
+            return .Err(tool_error("from must be builtin, user:<name>, kicad:<Library>:<Name> or file:parts/<name>.part.json"))
+        }
+        let .Some(text) = read_maybe("${dir_of(path)}/${rel}") else {
+            return .Err(tool_error("the file ${rel} is not found beside the board file. part_search shows what exists."))
+        }
+        let .Some(c) = parts.decode(text) else {
+            return .Err(tool_error("${rel} is not a component file"))
+        }
+        if kind.is_empty() {
+            kind = c.name.clone()
+        }
+        // Another footprint for the same part: symbol, pin names and data sheet stay.
+        if arg_text(args, "footprint") is .Some(name) {
+            let own_print: Option<parts.Component> = if name.starts_with("kicad:") { element_of(name) } else { .None }
+            let other = match own_print {
+                .Some(k) => k,
+                .None => match part_type(name) {
+                    .Some(t) => component_of_type(t),
+                    .None => return .Err(tool_error("footprint must be a built-in type (for example TO92-Wide) or a kicad: footprint of part_search")),
+                },
+            }
+            if parts.pin_count(other) != parts.pin_count(c) {
+                return .Err(tool_error("${name} has ${parts.pin_count(other)} pins, the part has ${parts.pin_count(c)}: take another footprint"))
+            }
+            c.footprint = other.footprint.clone()
+            let stem: str = if parts.safe_name(c.name) { c.name.clone() } else { "part" }
+            let short = name.split(":")
+            let file = "${stem}-${short[short.len() - 1]}.part.json"
+            try {
+                std.sys.Fs.make_dir_all("${dir_of(path)}/parts")?
+                std.sys.Fs.write("${dir_of(path)}/parts/${file}", bytes_of(parts.encode(c)))?
+            } catch {
+                std.sys.IoError { .. } => return .Err(tool_error("cannot write parts/${file}")),
+            }
+            from = "file:parts/${file}"
+        }
+        own = .Some(type_from(c))
+    }
+    let own_side = if is_builtin(from) { default_side(kind) } else { "front" }
+    let side = if own_side == "both" { own_side } else { arg_text(args, "side") ?? if f.parts_side.is_empty() { own_side } else { f.parts_side.clone() } }
+    let edge_side = arg_text(args, "edge") ?? ""
+    if !edge_side.is_empty() && edge_want(edge_side) == 0 {
+        return .Err(tool_error("edge is left, right, top or bottom (or true / false)"))
+    }
+    let module = match args.get_view("module") {
+        .Some(v) => module_of(v.to_owned()),
+        .None => Vec.new<f64>(),
+    }
+    f.parts.push(Part { module: module, edge_side: edge_side.clone(), ref: part_ref, datasheet: arg_text(args, "datasheet") ?? "", lcsc: arg_text(args, "lcsc") ?? "", note: arg_text(args, "note") ?? "", why: arg_text(args, "why") ?? "", take_care: arg_text(args, "take_care") ?? "", origin: if is_builtin(from) { "" } else { from }, own: own, kind: kind.clone(), x: at.0 ?? 0.0, y: at.1 ?? 0.0, rotation: rotation, side: side, value: value, corner: arg_text(args, "corner") ?? "", pins: pin_order(args), pins_source: arg_text(args, "pins_source") ?? "", near: near_of_item(args).0, near_max: near_of_item(args).1, inset: arg_num(args, "inset") ?? 0.0, placed: at.0.is_some() && arg_text(args, "corner") is .None, fixed: at.0.is_some() && arg_text(args, "corner") is .None, edge: match args.get_view("edge") {
+        .Some(v) => if edge_side.is_empty() { v.as_bool() } else { Option.Some(true) },
+        .None => .None,
+    } })
+    let shown_kind = f.parts[f.parts.len() - 1].kind.clone()
+    let shown_from = f.parts[f.parts.len() - 1].origin.clone()
+    let last = f.parts.len() - 1
+    if arg_num(args, "cx") is .Some(cx) && arg_num(args, "cy") is .Some(cy) {
+        let off = centre_offset(f.parts[last], rotation)
+        f.parts[last].x = cx - off.x
+        f.parts[last].y = cy - off.y
+        f.parts[last].placed = true
+        f.parts[last].fixed = true
+    }
+    // A hole of a part: x, y are from that part.
+    if arg_text(args, "of") is .Some(of) {
+        f.parts[last].of = of.clone()
+        f.parts[last].lx = at.0 ?? 0.0
+        f.parts[last].ly = at.1 ?? 0.0
+        follow_owners(mut f)
+    }
+    .Ok((shown_from, shown_kind))
+}
+
+/// Write the changed file and answer with the complete error list.
+fn write_and_check(path: str, f: BoardFile) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    ToolOut { text: "{${report_fields(f)}}", is_error: false, image: "" }
+}
+
+/// Remove a part. The nets keep its pins, so the reply names each net to correct.
+pub fn part_remove(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let part_ref = match arg_text(args, "ref") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: ref (the name of the part, for example R1)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let held = lock_refusal(f, part_ref)
+    if !held.is_empty() {
+        return tool_error(held)
+    }
+    // Two parts can have the same ref by mistake: remove the last one only.
+    let at: Option<u64> = .None
+    for i in 0..f.parts.len() {
+        if f.parts[i].ref == part_ref {
+            at = .Some(i)
+        }
+    }
+    let lost = Vec.new<str>()
+    for n in f.nets {
+        for pin in n.pins {
+            if pin.starts_with("${part_ref}.") && !lost.contains(n.name) {
+                lost.push(n.name.clone())
+            }
+        }
+    }
+    let then = ""
+    if at is .Some(i) && !lost.is_empty() {
+        let p = f.parts[i].clone()
+        let other = if thin_ring(p).is_some() { other_footprint(p) } else { "" }
+        let element = if !other.is_empty() && !is_builtin(p.origin) { "\"from\":${std.json.encode(p.origin)},\"footprint\":\"${other}\"" } else if !other.is_empty() { "\"type\":\"${other}\"" } else if is_builtin(p.origin) { "\"type\":${std.json.encode(p.kind)}" } else { "\"from\":${std.json.encode(p.origin)}" }
+        let value = if p.value.is_empty() { "" } else { ",\"value\":${std.json.encode(p.value)}" }
+        then = "call part_add {\"file\":${std.json.encode(path)},\"ref\":${std.json.encode(part_ref)},${element}${value}}"
+    }
+    match at {
+        .Some(i) => {
+            let keep = Vec.new<Part>()
+            for j in 0..f.parts.len() {
+                if j != i {
+                    keep.push(f.parts[j].clone())
+                }
+            }
+            f.parts = keep
+            f.overrides = without_override(f, part_ref)
+        }
+        .None => return tool_error("the board has no part ${part_ref}"),
+    }
+    let done = write_and_check(path, f)
+    if done.is_error || lost.is_empty() {
+        return done
+    }
+    ToolOut { text: "{\"removed\": ${std.json.encode(part_ref)}, \"nets_lost_pins\": ${std.json.encode(lost)}, \"note\": \"the nets keep the pin names: add the part again with the same ref, or take the pins out with net_remove\", \"then\": ${std.json.encode(then)}}", is_error: false, image: "" }
+}
+
+/// Move a part: write its position in parts and delete its override.
+/// Rotation and side that are not given stay as they are on the board now.
+pub fn part_move(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    if arg_num(args, "radius") is .Some(radius) {
+        return circle_move(args, radius)
+    }
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let part_ref = match arg_text(args, "ref") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: ref (the name of the part, for example R1)"),
+    }
+    let centre = (arg_num(args, "cx"), arg_num(args, "cy"))
+    let given = (arg_num(args, "x"), arg_num(args, "y"))
+    if (given.0.is_none() || given.1.is_none()) && (centre.0.is_none() || centre.1.is_none()) {
+        return tool_error("missing argument: x and y (pin 1, mm) or cx and cy (centre of the body, mm)")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let held = lock_refusal(f, part_ref)
+    if !held.is_empty() {
+        return tool_error(held)
+    }
+    let now = resolved(f)
+    let at: Option<u64> = .None
+    for i in 0..f.parts.len() {
+        if f.parts[i].ref == part_ref {
+            at = .Some(i)
+        }
+    }
+    let .Some(i) = at else {
+        return tool_error("the board has no part ${part_ref}")
+    }
+    let rotation = arg_num(args, "rotation") ?? now.parts[i].rotation
+    let x = given.0 ?? 0.0
+    let y = given.1 ?? 0.0
+    if centre.0 is .Some(cx) && centre.1 is .Some(cy) {
+        let off = centre_offset(now.parts[i], rotation)
+        x = cx - off.x
+        y = cy - off.y
+    }
+    f.parts[i].x = x
+    f.parts[i].y = y
+    f.parts[i].rotation = rotation
+    f.parts[i].side = arg_text(args, "side") ?? now.parts[i].side.clone()
+    f.parts[i].placed = true
+    // A part that a person or the model moved stays there.
+    f.parts[i].fixed = true
+    f.parts[i].corner = ""
+    f.parts[i].inset = 0.0
+    // The other parts of its group follow.
+    for g in f.groups.clone() {
+        if g.at.len() != g.parts.len() {
+            continue
+        }
+        for k in 0..g.parts.len() {
+            if g.parts[k] != part_ref {
+                continue
+            }
+            let o = origin_from(g, k, x, y, rotation)
+            for m in 0..g.parts.len() {
+                for j in 0..f.parts.len() {
+                    if f.parts[j].ref == g.parts[m] && j != i {
+                        let r = turned(g.at[m].dx, g.at[m].dy, o.1)
+                        f.parts[j].x = o.0.x + r.x
+                        f.parts[j].y = o.0.y + r.y
+                        f.parts[j].rotation = g.at[m].rotation + 90.0 * o.1.to_f64()
+                        f.parts[j].placed = true
+                        f.parts[j].fixed = true
+                        f.overrides = without_override(f, g.parts[m])
+                    }
+                }
+            }
+        }
+    }
+    f.overrides = without_override(f, part_ref)
+    let own: u64 = 0
+    for q in f.parts {
+        if q.fixed {
+            own += 1
+        }
+    }
+    let off = centre_offset(f.parts[i], rotation)
+    let point = "x, y ${num(x)}, ${num(y)} is pin 1 (the origin); the centre of the body is cx ${num(x + off.x)}, cy ${num(y + off.y)}"
+    let done = write_and_check(path, f)
+    if !done.is_error && done.text.starts_with("{") {
+        done = ToolOut { text: "{\"point\": ${std.json.encode(point)}, ${done.text[1..done.text.len()]}", is_error: false, image: done.image.clone() }
+    }
+    if own > 3 || done.is_error || !done.text.starts_with("{\"") || !done.text.contains("\"ok\": false") {
+        return done
+    }
+    ToolOut { text: "{\"or\": ${std.json.encode("do not move more by hand: board_place {} places the parts without a place and keeps the ones you moved")}, ${done.text[1..done.text.len()]}", is_error: false, image: done.image.clone() }
+}
+
+/// Add pins to a net. A net that does not exist is made.
+pub fn net_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let name = match arg_text(args, "name") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: name (the net name, for example GND)"),
+    }
+    let pins = spread_pins(texts(args, "pins"))
+    if pins.is_empty() {
+        return tool_error("missing argument: pins (a list of texts, for example [\"R1.2\", \"J1.1\"])")
+    }
+    let width = arg_num(args, "width")
+    if width is .Some(w) {
+        if !(w > 0.0) {
+            return tool_error("width must be above 0 mm")
+        }
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let at = f.nets.len()
+    for i in 0..f.nets.len() {
+        if f.nets[i].name == name {
+            at = i
+        }
+    }
+    if at == f.nets.len() {
+        f.nets.push(Net { name: name.clone(), pins: Vec.new<str>() })
+    }
+    for given_pin in pins {
+        let why = unnamed_case(f, given_pin)
+        if !why.is_empty() {
+            return tool_error(why)
+        }
+        for p in numbered(f, given_pin) {
+            for n in f.nets {
+                if n.name != name && has_ref(n.pins, p) {
+                    return tool_error("not done: ${p} is in net ${n.name} already. To join them use that name: net_add {\"file\":${std.json.encode(path)},\"name\":${std.json.encode(n.name)},\"pins\":[...]}. To move the pin: first net_remove {\"file\":${std.json.encode(path)},\"name\":${std.json.encode(n.name)},\"pins\":[${std.json.encode(p)}]}")
+                }
+            }
+            if !has_ref(f.nets[at].pins, p) {
+                f.nets[at].pins.push(p.clone())
+            }
+            // A pin in a net is connected: the mark "not connected" goes.
+            let rest = Vec.new<str>()
+            for q in f.nc {
+                if q != p {
+                    rest.push(q.clone())
+                }
+            }
+            f.nc = rest
+        }
+    }
+    if width is .Some(w) {
+        f.nets[at].width = w
+    }
+    let done = write_and_check(path, f)
+    with_pin_names(path, texts(args, "pins"), move done)
+}
+
+/// Change the settings of a part that exists. Only the given ones change.
+pub fn part_set(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let many = ref_list(args)
+    let part_ref: str = match arg_text(args, "ref") {
+        .Some(v) => v.clone(),
+        .None => if many.is_empty() { return tool_error("missing argument: ref (the name of the part, for example H1; for solder also refs, for example M1-M60)") } else { many[0].clone() },
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if arg_text(args, "solder") is .Some(who) {
+        if who != "factory" && who != "hand" {
+            return tool_error("solder is factory or hand")
+        }
+        for name in many {
+            let found = false
+            for i in 0..f.parts.len() {
+                if f.parts[i].ref == name {
+                    f.parts[i].solder = who.clone()
+                    found = true
+                }
+            }
+            if !found {
+                return tool_error("not done, nothing was written: the board has no part ${name}")
+            }
+        }
+        return write_and_check(path, f)
+    }
+    if args.get_view("pins").is_some() || args.get_view("pins_source").is_some() {
+        let old = Vec.new<str>()
+        let value = ""
+        for p in f.parts {
+            if p.ref == part_ref {
+                old.push(p.origin.clone())
+                old.push(p.kind.clone())
+                value = p.value.clone()
+            }
+        }
+        let from: str = if old.len() == 2 { old[0].clone() } else { "" }
+        let kind: str = if old.len() == 2 { old[1].clone() } else { "" }
+        return tool_error(pins_refused(path, part_ref, from, kind, value))
+    }
+    let found = false
+    for i in 0..f.parts.len() {
+        if f.parts[i].ref != part_ref {
+            continue
+        }
+        found = true
+        if arg_text(args, "value") is .Some(v) {
+            f.parts[i].value = v.clone()
+        }
+        if arg_text(args, "datasheet") is .Some(v) {
+            f.parts[i].datasheet = v.clone()
+        }
+        if arg_text(args, "lcsc") is .Some(v) {
+            f.parts[i].lcsc = v.clone()
+        }
+        if arg_text(args, "label") is .Some(word) {
+            f.parts[i].label = word.clone()
+        }
+        if args.get_view("pin_labels") is .Some(_) {
+            let others = Vec.new<PinWords>()
+            for w in f.pin_words {
+                if w.ref != f.parts[i].ref {
+                    others.push(w.clone())
+                }
+            }
+            let words = texts(args, "pin_labels")
+            if !words.is_empty() {
+                others.push(PinWords { ref: f.parts[i].ref.clone(), words: words })
+            }
+            f.pin_words = others
+        }
+        if args.get_view("module") is .Some(v) {
+            f.parts[i].module = module_of(v.to_owned())
+        }
+        if arg_text(args, "note") is .Some(v) {
+            f.parts[i].note = v.clone()
+        }
+        if arg_text(args, "why") is .Some(v) {
+            f.parts[i].why = v.clone()
+        }
+        if arg_text(args, "take_care") is .Some(v) {
+            f.parts[i].take_care = v.clone()
+        }
+        if arg_num(args, "inset") is .Some(v) {
+            f.parts[i].inset = v
+        }
+        if arg_text(args, "corner") is .Some(v) {
+            f.parts[i].corner = v.clone()
+            if !v.is_empty() {
+                f.parts[i].placed = false
+                f.overrides = without_override(f, part_ref)
+            }
+        }
+        if args.get_view("pins") is .Some(_) {
+            f.parts[i].pins = pin_order(args)
+        }
+        if arg_text(args, "pins_source") is .Some(v) {
+            f.parts[i].pins_source = v.clone()
+        }
+        if args.get_view("near") is .Some(_) {
+            f.parts[i].near = near_of_item(args).0
+            f.parts[i].near_max = near_of_item(args).1
+        }
+        if args.get_view("edge") is .Some(v) {
+            let side = arg_text(args, "edge") ?? ""
+            if !side.is_empty() && edge_want(side) == 0 {
+                return tool_error("edge is left, right, top or bottom (or true / false)")
+            }
+            f.parts[i].edge = if side.is_empty() { v.as_bool() } else { Option.Some(true) }
+            f.parts[i].edge_side = side
+            // The next board_place gives it a new place.
+            if !f.parts[i].edge_side.is_empty() {
+                f.parts[i].placed = false
+                f.parts[i].fixed = false
+                f.overrides = without_override(f, part_ref)
+            }
+        }
+        if args.get_view("fixed") is .Some(v) {
+            f.parts[i].fixed = v.as_bool() ?? false
+        }
+        if args.get_view("autoplace") is .Some(v) {
+            f.parts[i].autoplace = v.as_bool()
+        }
+    }
+    if !found {
+        return tool_error("the board has no part ${part_ref}")
+    }
+    write_and_check(path, f)
+}
+
+/// Make, replace or (without parts) remove a group.
+pub fn group_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let name = match arg_text(args, "name") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: name (the group name, for example esp32)"),
+    }
+    let parts = texts(args, "parts")
+    let at = poses(args)
+    if parts.len() != at.len() {
+        return tool_error("give one [dx, dy, rotation] in at for each part")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let groups = Vec.new<Group>()
+    for g in f.groups {
+        if g.name != name {
+            groups.push(g.clone())
+        }
+    }
+    if !parts.is_empty() {
+        groups.push(Group { name: name, parts: parts, at: at, max_height: arg_num(args, "max_height") ?? 0.0, cover: points(args, "cover") })
+    }
+    f.groups = groups
+    write_and_check(path, f)
+}
+
+/// Add a zone without copper. A zone with the same name is replaced.
+pub fn zone_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let name = match arg_text(args, "name") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: name (the zone name, for example antenna)"),
+    }
+    let pts = points(args, "points")
+    let given = match args.get_view("points") {
+        .Some(v) => v.len(),
+        .None => 0,
+    }
+    if pts.len() < 3 || pts.len() != given {
+        return tool_error("points must be a list of at least 3 pairs, for example [[1,1],[5,1],[5,4]]")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let at: Option<u64> = .None
+    for i in 0..f.zones.len() {
+        if f.zones[i].name == name {
+            at = .Some(i)
+        }
+    }
+    let zone = Zone { name: name, points: pts.clone(), group: arg_text(args, "group") ?? "" }
+    if arg_text(args, "of") is .Some(of) {
+        zone.of = of.clone()
+        zone.local = pts
+    }
+    match at {
+        .Some(i) => f.zones[i] = zone,
+        .None => f.zones.push(zone),
+    }
+    write_and_check(path, f)
+}
+
+/// Check a board file and return all errors. Only reads the file.
+pub fn board_check(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    choose(mut f)
+    let widths = width_changes(f, path)
+    let widths = if widths.is_empty() { "" } else { "\"width_changed_after_approval\": ${std.json.encode(widths)}, " }
+    let routing = routing_of(path, f)
+    let hints = hints_of(f, routing.routed)
+    let unchecked = unchecked_hint(f, path)
+    if !unchecked.is_empty() {
+        hints.push(Hint { location: "board", text: unchecked, rule: "not_checked" })
+    }
+    for p in f.parts {
+        if !p.pins.is_empty() {
+            hints.push(Hint { location: "part ${p.ref}", text: "pin order written by hand: compare it with the data sheet", rule: "pins_by_hand" })
+            break
+        }
+    }
+    for p in f.parts {
+        if p.origin.starts_with("user:") || p.origin.starts_with("file:") {
+            if component_path(p.origin) is .Some(rel) && read_maybe("${dir_of(path)}/${rel}") is .Some(text) {
+                if parts.decode(text) is .Some(c) && c.origin.source == "own" {
+                    hints.push(Hint { location: "part ${p.ref}", text: "own component, compare with the data sheet", rule: "own_component" })
+                }
+            }
+        }
+    }
+    for p in f.parts {
+        if p.kind.contains("Buzzer") && buzzer_kind(p.value).is_empty() {
+            hints.push(Hint { location: "part ${p.ref}", text: "${p.ref}: say in its value whether the buzzer is active (sounds by itself with DC) or passive (needs a tone)", rule: "buzzer_kind" })
+        }
+    }
+    for p in f.parts {
+        if p.ref.starts_with("C") {
+            let (shape, said) = cap_sort(p.kind, p.value)
+            if !said.is_empty() {
+                let is_shape: str = if shape.is_empty() { "not for it" } else { "for a ${shape} capacitor" }
+                hints.push(Hint { location: "part ${p.ref}", text: "${p.ref}: the value says ${said}, but the footprint ${p.kind} is ${is_shape}; correct the value or take a footprint for this sort", rule: "capacitor_kind" })
+            }
+        }
+    }
+    let gap: str = if read_maybe("${run_base(path)}.routed.json") is .Some(_) { manual_gaps(f) } else { "" }
+    if !gap.is_empty() {
+        hints.push(Hint { location: "board", text: gap.clone(), rule: "manual_text_missing" })
+    }
+    let holes = f.parts.is_empty() || f.mounting == "none"
+    for p in f.parts {
+        holes = holes || p.kind.starts_with("M3") || p.kind.contains("MountingHole")
+    }
+    if !holes {
+        hints.push(Hint { location: "board", text: "The board has no mounting hole. To add: part H1, type M3, corner top-left (H2 to H4: the other corners). None wanted: add the line \"mounting\": \"none\", at board level, after the first { of the file (not inside a part).", rule: "no_mounting_hole" })
+    }
+    ToolOut { text: "{\"repairs\": ${repairs_json(path)}, ${widths}${full_report_fields(f)}, ${electrical_fields(f)}, \"hints\": ${std.json.encode(hints)}}", is_error: false, image: "" }
+}
+
+/// Convert the SVG to PNG with rsvg-convert. Returns "" on success, else the reason.
+fn render_png(svg: str, png: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("rsvg-convert")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, png)
+    std.sys.arg(mut cmd, svg)
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status {
+            std.sys.Exit.Code { code } => if code == 0 { "" } else { "rsvg-convert failed: ${o.stderr}" },
+            _ => "rsvg-convert did not finish",
+        }
+    } catch {
+        std.sys.IoError { .. } => "rsvg-convert is not available on the PATH; the SVG file is still written",
+    }
+}
+
+/// PNG file in base64.
+fn png_base64(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let s = ""
+    std.enc.push_base64(mut s, raw.view_of(), raw.len(), std.enc.Base64.Standard)
+    s
+}
+
+/// Draw the board: writes the SVG and the PNG next to the board file.
+pub fn board_show(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if !has_size(f) {
+        return tool_error("the board has no width and height yet. Give them with board_set, or look at the connections with schematic_show or connections.")
+    }
+    let view = arg_text(args, "view") ?? "routed"
+    let side = arg_text(args, "side") ?? "both"
+    if view == "3d" {
+        return show_3d(args, path, f)
+    }
+    if view != "routed" && view != "placement" {
+        return tool_error("view must be routed, placement or 3d")
+    }
+    if side != "both" && side != "front" && side != "back" {
+        return tool_error("side must be front, back or both")
+    }
+    let marks = match args.get_view("marks") {
+        .Some(v) => v.as_bool() ?? true,
+        .None => true,
+    }
+    let found = errors_of(f)
+    let problems = problems_fields(found)
+    let base = stem(path)
+    let svg_path = "${base}.svg"
+    let png_path = "${base}.png"
+    let routed: Option<board.Board> = .None
+    let routing = "there is no routing yet"
+    match read_routed("${run_base(path)}.routed.json") {
+        .Some(r) => {
+            if r.1 == input_hash(f) {
+                if view == "routed" {
+                    let copper = with_copper(f, r.0)
+                    add_fill(f, path, mut copper)
+                    routed = .Some(copper)
+                    routing = "the picture shows the routed tracks"
+                } else {
+                    routing = "placement view: the tracks are not drawn"
+                }
+            } else {
+                routing = "the routing is out of date because the board changed; its tracks are not drawn. Run board_route again"
+            }
+        }
+        .None => (),
+    }
+    let svg = if side == "both" { picture(f, routed) } else { picture_side(f, routed, side) }
+    // The marks are in front coordinates: not on the turned view.
+    if marks && side != "back" {
+        svg = "${svg[0..svg.len() - "</svg>".len()]}${marks_svg(f, found)}</svg>"
+    }
+    try {
+        std.sys.Fs.write(svg_path, bytes_of(svg))?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot write ${svg_path}"),
+    }
+    let why = render_png(svg_path, png_path)
+    let image = ""
+    let png_shown = ""
+    if why.is_empty() {
+        image = try {
+            png_base64(png_path)?
+        } catch {
+            std.sys.IoError { .. } => return tool_error("cannot read ${png_path}"),
+        }
+        png_shown = png_path
+    }
+    let text = "{${problems}, \"svg\": ${std.json.encode(svg_path)}, \"png\": ${std.json.encode(png_shown)}, \"routing\": ${std.json.encode(routing)}, ${names_note(f)}\"message\": ${std.json.encode(why)}}"
+    ToolOut { text: text, is_error: false, image: image }
+}
+
+/// What the pins mean: of a built-in type, or the order of the library.
+fn said_after_add(done: ToolOut, path: str, from: str, kind: str) -> ToolOut needs { std.sys.Fs, std.sys.Env } {
+    let said = Vec.new<str>()
+    let meaning = if from.is_empty() { pin_meaning(kind) } else { "" }
+    if !meaning.is_empty() {
+        said.push("\"pins_meaning\": ${std.json.encode(meaning)}")
+    }
+    if from.starts_with("lib:") && parts.component_named(parts.default_dir(), from[4..from.len()].clone()) is .Some(c) {
+        let order = library_order(c)
+        if !order.is_empty() {
+            said.push("\"pin_order\": ${std.json.encode("order from the library: ${order}")}")
+        }
+    }
+    if said.is_empty() || done.is_error || !done.text.starts_with("{") {
+        return done.clone()
+    }
+    ToolOut { text: "{${std.text.join(said, ", ")}, ${done.text[1..done.text.len()]}", is_error: false, image: done.image.clone() }
+}
+
+/// From the origin of a part (x, y) to the centre of its body.
+fn centre_offset(p: Part, rotation: f64) -> geom.Pt {
+    match type_of(p) {
+        .Some(t) => turned((t.x0 + t.x1) / 2.0, (t.y0 + t.y1) / 2.0, quarter(rotation) ?? 0),
+        .None => geom.Pt { x: 0.0, y: 0.0 },
+    }
+}
+
+/// The one component_create call for a connector footprint that has
+/// no symbol. "": not such a footprint.
+fn symbol_call(path: str, from: str, c: parts.Component) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !from.starts_with("kicad:") || !c.symbol.units.is_empty() {
+        return ""
+    }
+    let pads = parts.pin_count(c)
+    let two_rows = from.contains("_2x")
+    let symbol = if from.contains("PinHeader") || from.contains("PinSocket") {
+        let n = if two_rows { pads / 2 } else { pads }
+        let count = if n < 10 { "0${n}" } else { "${n}" }
+        if two_rows { "Conn_02x${count}_Odd_Even" } else { "Conn_01x${count}_Pin" }
+    } else {
+        return ""
+    }
+    if parts.component_named(parts.default_dir(), symbol) is .None {
+        return ""
+    }
+    let words = from.split(":")
+    "component_create {\"file\":${std.json.encode(path)},\"name\":${std.json.encode(words[words.len() - 1])},\"base\":${std.json.encode(from)},\"symbol\":\"lib:${symbol}\",\"source\":\"footprint of the KiCad library\",\"confidence\":\"estimated\"}"
+}
+
+/// Put the centres of many parts on a circle in one call.
+fn circle_move(args: std.json.Value, radius: f64) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let refs = ref_list(args)
+    if arg_text(args, "group") is .Some(name) {
+        for g in f.groups {
+            if g.name == name {
+                for r in g.parts {
+                    refs.push(r.clone())
+                }
+            }
+        }
+    }
+    let .Some(cx) = arg_num(args, "cx") else {
+        return tool_error("a circle needs cx and cy (its centre), radius and refs (for example M1-M60)")
+    }
+    let .Some(cy) = arg_num(args, "cy") else {
+        return tool_error("a circle needs cx and cy (its centre), radius and refs (for example M1-M60)")
+    }
+    if refs.is_empty() || !(radius > 0.0) {
+        return tool_error("a circle needs refs (for example M1-M60) or group, and a radius above 0")
+    }
+    let fault = circle_apply(mut f, refs, cx, cy, radius, args)
+    if !fault.is_empty() {
+        return tool_error("not done, nothing was written: ${fault}")
+    }
+    let start = arg_num(args, "start_angle") ?? 90.0
+    let step = arg_num(args, "step_angle") ?? (-360.0 / refs.len().to_f64())
+    let turn = match args.get_view("turn") {
+        .Some(v) => v.as_bool() ?? true,
+        .None => true,
+    }
+    let done = write_and_check(path, f)
+    if done.is_error || !done.text.starts_with("{") {
+        return done
+    }
+    let note = "${refs.len()} parts stand with the centre of the body on the circle, the first at ${num(start)} degrees (90 = top), step ${num(step)} (negative = clockwise)${if turn { ", each turned to the nearest quarter" } else { "" }}"
+    ToolOut { text: "{\"circle\": ${std.json.encode(note)}, ${done.text[1..done.text.len()]}", is_error: false, image: done.image.clone() }
+}
+
+/// "kicad:Library:Name" when the type is the name of a library footprint.
+fn footprint_of(kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let parts_of = kind.split(":")
+    let name = parts_of[parts_of.len() - 1].lower()
+    for hit in search_footprints(parts.default_dir(), [padded(name)].to_vec()) {
+        let cut = hit.split("\"from\": \"")
+        if cut.len() == 2 {
+            let from: str = cut[1].split("\"")[0].clone()
+            if from.lower().ends_with(":${name}") {
+                return from
+            }
+        }
+    }
+    ""
+}
+
+/// The three library parts nearest to an unknown type: no search call.
+fn library_matches(kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    // The letters at the start: ATmega999 -> atmega.
+    let n: u64 = 0
+    while n < kind.len() && (kind.byte(n) | 32) >= 97 && (kind.byte(n) | 32) <= 122 {
+        n += 1
+    }
+    let word = kind[0..n].clone().lower()
+    if word.len() < 3 {
+        return ""
+    }
+    let found = parts.search_index(parts.default_dir(), [word].to_vec(), 3).map(|e| "lib:${e.name}")
+    if found.is_empty() { "" } else { ". In the library (use as from): ${std.text.join(found, ", ")}" }
+}
+
+/// Put the body centres of the parts on a circle, the first at 12 o'clock,
+/// clockwise. The one code for part_move, board_design, Lua and the field
+/// "circles" of the board file. "": done, else the fault.
+fn circle_apply(mut f: BoardFile, refs: Vec<str>, cx: f64, cy: f64, radius: f64, args: std.json.Value) -> str {
+    let start = arg_num(args, "start_angle") ?? 90.0
+    let step = arg_num(args, "step_angle") ?? (-360.0 / refs.len().to_f64())
+    let turn = match args.get_view("turn") {
+        .Some(v) => v.as_bool() ?? true,
+        .None => true,
+    }
+    for k in 0..refs.len() {
+        let at: Option<u64> = .None
+        for i in 0..f.parts.len() {
+            if f.parts[i].ref == refs[k] {
+                at = .Some(i)
+            }
+        }
+        let .Some(i) = at else {
+            return "the board has no part ${refs[k]}"
+        }
+        let angle = start + step * k.to_f64()
+        let rad = angle * 3.14159265358979 / 180.0
+        let rotation = f.parts[i].rotation
+        if turn {
+            // Parts turn in steps of 90 degrees: the nearest one.
+            rotation = 90.0 * std.f64.floor((angle - 90.0) / 90.0 + 0.5)
+            while rotation < 0.0 {
+                rotation += 360.0
+            }
+            while rotation >= 360.0 {
+                rotation -= 360.0
+            }
+        }
+        let off = centre_offset(f.parts[i], rotation)
+        f.parts[i].x = std.f64.floor((cx + radius * std.f64.cos(rad) - off.x) * 1000.0 + 0.5) / 1000.0
+        f.parts[i].y = std.f64.floor((cy - radius * std.f64.sin(rad) - off.y) * 1000.0 + 0.5) / 1000.0
+        f.parts[i].rotation = rotation
+        f.parts[i].placed = true
+        f.parts[i].fixed = true
+        f.parts[i].corner = ""
+        f.overrides = without_override(f, refs[k])
+    }
+    ""
+}
+
+/// The pictures name every part: say so when the board prints no names.
+pub fn names_note(f: BoardFile) -> str {
+    let back = false
+    for p in f.parts {
+        back = back || p.side == "back"
+    }
+    if f.front_names == "no" || back { "\"names\": \"names in this picture are only for you, not all are printed\", " } else { "" }
+}

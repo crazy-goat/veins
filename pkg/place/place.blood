@@ -1,0 +1,1307 @@
+namespace place
+
+// Automatic placement: a greedy compact start, then simulated annealing on a
+// raster. The result repeats: fixed seed and step count, no clock.
+
+const RASTER: f64 = 0.5
+/// Smallest gap between the boxes of two parts, in mm.
+const GAP: f64 = 1.0
+/// The room for a part that finds no place with GAP: still enough to solder.
+const TIGHT: f64 = 0.5
+/// How often one part may be taken out for a larger one.
+const RIPS: u64 = 4
+const PLUG_ROOM: f64 = 2.0
+/// Gap that leaves room for tracks. Less costs a little.
+const ROOM: f64 = 2.0
+/// Smallest distance of a box from the board edge, in mm.
+const EDGE: f64 = 0.5
+/// Cost of one crossing of two airwires, in mm of airwire.
+const CROSS_MM: f64 = 4.0
+/// Cost of one mm between a connector and the nearest board edge.
+const EDGE_MM: f64 = 1.0
+/// Cost of an illegal overlap: this much for each pair, plus its area.
+const HARD: f64 = 2000.0
+/// Largest distance of the face of an edge part from the board edge, in mm.
+/// So near that no other part fits between.
+pub const FACE: f64 = 1.5
+/// Cost of each mm by which a soft rule is missed, in mm of airwire.
+const WISH_MM: f64 = 3.0
+const SEED: u64 = 7
+/// A sensor farther than this from heat costs nothing, mm.
+const HEAT_MM: f64 = 30.0
+/// Cost of each mm nearer, in mm of airwire.
+const HEAT_WEIGHT: f64 = 2.0
+/// Placement runs side by side; the one with the lowest cost wins.
+const SEEDS: u64 = 3
+
+/// A box, from the position of the part.
+@derive(Copy)
+pub struct Rect {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+/// A pad with a net: offset from the position of the part.
+@derive(Copy)
+pub struct Pin {
+    dx: f64
+    dy: f64
+    net: u64
+}
+
+/// A part (or a group of parts) at one rotation: the box around all, the boxes
+/// that others must stay away from, and the pins.
+pub struct Shape {
+    box: Rect
+    boxes: Vec<Rect>
+    /// Areas where only parts up to the limit of the item may be (a module).
+    covers: Vec<Rect>
+    /// The pad centres, for ties.
+    ends: Vec<geom.Pt> = []
+    pins: Vec<Pin>
+    /// The pads with legs: they come through to the other side.
+    legs: Vec<Rect> = []
+    /// Keepouts: other items stay out; the board edge does not limit them.
+    keeps: Vec<Rect> = []
+}
+
+/// The item stays near a point of another item: `at` for each turn of the
+/// other one, at most `max` from one of the ends of this one.
+pub struct Tie {
+    other: u64
+    at: Vec<geom.Pt>
+    max: f64
+    /// Above 0: the middle of this one stays at least so far from the point.
+    min: f64 = 0.0
+    hard: bool = true
+}
+
+/// A rule about one box of an item: 1 at the edge `side`, 2 inside the area,
+/// 3 outside it, 4 no part higher than `height` between it and the edge `side`.
+pub struct Wish {
+    kind: u64
+    side: u64
+    area: Rect
+    depth: f64 = 0.0
+    height: f64 = 0.0
+    /// The box for each turn of the item.
+    boxes: Vec<Rect>
+    hard: bool = true
+}
+
+pub struct Item {
+    /// One shape for each quarter turn.
+    shapes: Vec<Shape>
+    x: f64 = 0.0
+    y: f64 = 0.0
+    turn: u64 = 0
+    /// False: the part stays where it is.
+    movable: bool = true
+    /// True: a connector, which gets a small bonus at the board edge.
+    pull: bool = false
+    /// True: a hand uses it (a knob, a switch): spreading moves it outwards.
+    hand: bool = false
+    /// True: the part must be at a board edge (hard rule).
+    edge: bool = false
+    /// True: the cable side of an edge part is known: down at turn 0, right at
+    /// 1, up at 2, left at 3. It must look out of the board.
+    cable: bool = false
+    /// The body side that looks out at turn 0 (0 down, 1 right, 2 up, 3 left).
+    face0: u64 = 0
+    /// The board edge of an edge part: 1 bottom, 2 right, 3 top, 4 left
+    /// (the face number plus 1); 0: any edge.
+    want: u64 = 0
+    /// A heat source, and a part that measures the temperature.
+    hot: bool = false
+    sensor: bool = false
+    /// Above 0: the highest part that may be in the covers of this item.
+    limit: f64 = 0.0
+    /// The side of the board: 1 front, 2 back, 0 both (a hole, a mixed
+    /// group). Items of the two sides only keep their bodies off the legs of
+    /// each other.
+    side: u64 = 0
+    /// A plug for a cable: two of them like to have PLUG_ROOM between them.
+    plug: bool = false
+    /// Height of the part, for the covers of other items.
+    height: f64 = 0.0
+    ties: Vec<Tie> = []
+    wishes: Vec<Wish> = []
+    /// Height over the board, for the free ways of other items.
+    tall: f64 = 0.0
+}
+
+pub struct Problem {
+    width: f64
+    height: f64
+    items: Vec<Item>
+    /// Areas without parts (zones).
+    blocks: Vec<Rect>
+    /// Weight of each net: a wide net counts more.
+    weights: Vec<f64>
+    /// The least room between two parts.
+    gap: f64 = 1.0
+    /// For each net: the room that its track needs (width and clearances) when
+    /// it is a wide supply net, else 0. Empty: no such net.
+    wide: Vec<f64> = []
+}
+
+pub struct Spot {
+    x: f64
+    y: f64
+    turn: u64
+}
+
+pub struct Answer {
+    /// One for each item, in the same order.
+    spots: Vec<Spot>
+    /// Items that have no legal place.
+    failed: Vec<u64>
+    /// Airwires, crossings and penalties: lower is better.
+    cost: f64 = 0.0
+}
+
+@derive(Copy)
+struct Seg {
+    a: geom.Pt
+    b: geom.Pt
+}
+
+fn moved(r: Rect, x: f64, y: f64) -> Rect {
+    Rect { x0: x + r.x0, y0: y + r.y0, x1: x + r.x1, y1: y + r.y1 }
+}
+
+/// The illegal part of the nearness of two boxes, and the soft part.
+fn near(a: Rect, b: Rect, gap: f64) -> (f64, f64) {
+    let gx = std.f64.max(a.x0 - b.x1, b.x0 - a.x1)
+    let gy = std.f64.max(a.y0 - b.y1, b.y0 - a.y1)
+    let g = std.f64.max(gx, gy)
+    if g >= ROOM {
+        return (0.0, 0.0)
+    }
+    if g >= gap - 1e-9 {
+        return (0.0, ROOM - g)
+    }
+    (HARD + 50.0 * (gap - gx) * (gap - gy), ROOM - gap)
+}
+
+/// The illegal amount of one box against the edge and the blocks.
+fn outside(p: Problem, r: Rect) -> f64 {
+    let out = std.f64.max(0.0, EDGE - r.x0) + std.f64.max(0.0, r.x1 - (p.width - EDGE)) + std.f64.max(0.0, EDGE - r.y0) + std.f64.max(0.0, r.y1 - (p.height - EDGE))
+    let cost = if out > 1e-9 { HARD + 500.0 * out } else { 0.0 }
+    for k in p.blocks {
+        let ox = std.f64.min(r.x1, k.x1) - std.f64.max(r.x0, k.x0)
+        let oy = std.f64.min(r.y1, k.y1) - std.f64.max(r.y0, k.y0)
+        if ox > 0.0 && oy > 0.0 {
+            cost += HARD + 50.0 * ox * oy
+        }
+    }
+    cost
+}
+
+/// Distance of the side `face` of a box (0 down, 1 right, 2 up, 3 left) from
+/// the same side of the board.
+fn face_gap(p: Problem, r: Rect, face: u64) -> f64 {
+    if face == 0 { p.height - r.y1 } else if face == 1 { p.width - r.x1 } else if face == 2 { r.y0 } else { r.x0 }
+}
+
+/// How far an edge part is from a legal place at the edge.
+fn edge_miss(p: Problem, it: Item, r: Rect) -> f64 {
+    if it.want > 0 {
+        let gap = std.f64.max(0.0, face_gap(p, r, it.want - 1) - FACE)
+        // The cable side looks out of that edge.
+        let turned_wrong = it.cable && (it.turn + it.face0) % 4 != it.want - 1
+        return gap + if turned_wrong { 20.0 } else { 0.0 }
+    }
+    if it.cable {
+        return std.f64.max(0.0, face_gap(p, r, (it.turn + it.face0) % 4) - FACE)
+    }
+    // Any side, but with the long side along the edge.
+    let w = r.x1 - r.x0
+    let h = r.y1 - r.y0
+    let short = std.f64.min(w, h)
+    let best: f64 = 1e30
+    for face: u64 in 0..4 {
+        let deep = if face % 2 == 0 { h } else { w }
+        best = std.f64.min(best, face_gap(p, r, face) + deep - short)
+    }
+    std.f64.max(0.0, best - FACE)
+}
+
+/// The illegal amount of item j under the module of item i.
+fn covered(p: Problem, i: u64, j: u64) -> f64 {
+    if !(p.items[i].limit > 0.0) || p.items[j].height <= p.items[i].limit {
+        return 0.0
+    }
+    let b = moved(p.items[j].shapes[p.items[j].turn].box, p.items[j].x, p.items[j].y)
+    let cost = 0.0
+    for c in p.items[i].shapes[p.items[i].turn].covers {
+        let k = moved(c, p.items[i].x, p.items[i].y)
+        let ox = std.f64.min(b.x1, k.x1) - std.f64.max(b.x0, k.x0)
+        let oy = std.f64.min(b.y1, k.y1) - std.f64.max(b.y0, k.y0)
+        if ox > 1e-9 && oy > 1e-9 {
+            cost += HARD + 50.0 * ox * oy
+        }
+    }
+    cost
+}
+
+/// The illegal amount of the ties of item i to item j.
+/// The way from the box `b` to the edge `side`, `depth` mm long (0: all).
+pub fn corridor(b: Rect, side: u64, depth: f64, width: f64, height: f64) -> Rect {
+    let d = if depth > 0.0 { depth } else { width + height }
+    if side == 1 {
+        Rect { x0: b.x0, y0: b.y1, x1: b.x1, y1: b.y1 + d }
+    } else if side == 2 {
+        Rect { x0: b.x1, y0: b.y0, x1: b.x1 + d, y1: b.y1 }
+    } else if side == 3 {
+        Rect { x0: b.x0, y0: b.y0 - d, x1: b.x1, y1: b.y0 }
+    } else {
+        Rect { x0: b.x0 - d, y0: b.y0, x1: b.x0, y1: b.y1 }
+    }
+}
+
+/// How far item i misses its rules of the board (not those about other
+/// items), in mm.
+fn wish_miss(p: Problem, i: u64, hard: bool) -> f64 {
+    let miss = 0.0
+    for w in p.items[i].wishes {
+        if w.hard != hard || w.kind == 4 {
+            continue
+        }
+        let a = moved(w.boxes[p.items[i].turn], p.items[i].x, p.items[i].y)
+        if w.kind == 1 {
+            miss += std.f64.max(0.0, face_gap(p, a, w.side - 1) - FACE)
+        } else if w.kind == 2 {
+            miss += std.f64.max(0.0, w.area.x0 - a.x0) + std.f64.max(0.0, a.x1 - w.area.x1) + std.f64.max(0.0, w.area.y0 - a.y0) + std.f64.max(0.0, a.y1 - w.area.y1)
+        } else {
+            let over = std.f64.min(std.f64.min(a.x1, w.area.x1) - std.f64.max(a.x0, w.area.x0), std.f64.min(a.y1, w.area.y1) - std.f64.max(a.y0, w.area.y0))
+            miss += std.f64.max(0.0, over)
+        }
+    }
+    miss
+}
+
+/// What the free ways of item i cost because of item j.
+fn blocked(p: Problem, i: u64, j: u64, hard: bool) -> f64 {
+    let cost = 0.0
+    for w in p.items[i].wishes {
+        if w.kind != 4 || w.hard != hard || p.items[j].tall <= w.height {
+            continue
+        }
+        let c = corridor(moved(w.boxes[p.items[i].turn], p.items[i].x, p.items[i].y), w.side, w.depth, p.width, p.height)
+        for v in p.items[j].shapes[p.items[j].turn].boxes {
+            let b = moved(v, p.items[j].x, p.items[j].y)
+            let over = std.f64.min(std.f64.min(b.x1, c.x1) - std.f64.max(b.x0, c.x0), std.f64.min(b.y1, c.y1) - std.f64.max(b.y0, c.y0))
+            if over > 0.0 {
+                cost += if hard { HARD + 100.0 * over } else { 20.0 + WISH_MM * over }
+            }
+        }
+    }
+    cost
+}
+
+fn tied(p: Problem, i: u64, j: u64, hard: bool) -> f64 {
+    let cost = 0.0
+    for t in p.items[i].ties {
+        if t.other != j || t.hard != hard {
+            continue
+        }
+        let at = t.at[p.items[j].turn]
+        let goal = geom.Pt { x: p.items[j].x + at.x, y: p.items[j].y + at.y }
+        let miss: f64 = 0.0
+        if t.min > 0.0 {
+            // From the middle of the pads.
+            let x0 = 1e30
+            let y0 = 1e30
+            let x1 = -1e30
+            let y1 = -1e30
+            for e in p.items[i].shapes[p.items[i].turn].ends {
+                x0 = std.f64.min(x0, e.x)
+                y0 = std.f64.min(y0, e.y)
+                x1 = std.f64.max(x1, e.x)
+                y1 = std.f64.max(y1, e.y)
+            }
+            miss = t.min - geom.dist(geom.Pt { x: p.items[i].x + (x0 + x1) / 2.0, y: p.items[i].y + (y0 + y1) / 2.0 }, goal)
+        } else {
+            let best: f64 = 1e30
+            for e in p.items[i].shapes[p.items[i].turn].ends {
+                best = std.f64.min(best, geom.dist(geom.Pt { x: p.items[i].x + e.x, y: p.items[i].y + e.y }, goal))
+            }
+            miss = best - t.max
+        }
+        if miss > 0.0 {
+            cost += if hard { HARD + 100.0 * miss } else { WISH_MM * miss }
+        }
+    }
+    cost
+}
+
+/// A sensor near a heat source costs, the more the nearer. A soft rule.
+fn heat(p: Problem, i: u64, j: u64) -> f64 {
+    let a = p.items[i].sensor && p.items[j].hot
+    let b = p.items[j].sensor && p.items[i].hot
+    if !(a || b) {
+        return 0.0
+    }
+    let d = geom.dist(geom.Pt { x: p.items[i].x, y: p.items[i].y }, geom.Pt { x: p.items[j].x, y: p.items[j].y })
+    HEAT_WEIGHT * std.f64.max(0.0, HEAT_MM - d)
+}
+
+/// The illegal amount of the boxes of item j in the keepouts of item i.
+fn kept_out(p: Problem, i: u64, j: u64) -> f64 {
+    let cost = 0.0
+    for c in p.items[i].shapes[p.items[i].turn].keeps {
+        let k = moved(c, p.items[i].x, p.items[i].y)
+        for u in p.items[j].shapes[p.items[j].turn].boxes {
+            let b = moved(u, p.items[j].x, p.items[j].y)
+            let ox = std.f64.min(b.x1, k.x1) - std.f64.max(b.x0, k.x0)
+            let oy = std.f64.min(b.y1, k.y1) - std.f64.max(b.y0, k.y0)
+            if ox > 1e-9 && oy > 1e-9 {
+                cost += HARD + 50.0 * ox * oy
+            }
+        }
+    }
+    cost
+}
+
+/// The cost between two items.
+/// The illegal amount of the legs of `j` under the body of `i`, on the other
+/// side of the board.
+fn through(p: Problem, i: u64, j: u64) -> f64 {
+    let body = moved(p.items[i].shapes[p.items[i].turn].box, p.items[i].x, p.items[i].y)
+    let cost = 0.0
+    for leg in p.items[j].shapes[p.items[j].turn].legs {
+        let k = moved(leg, p.items[j].x, p.items[j].y)
+        let ox = std.f64.min(body.x1, k.x1) - std.f64.max(body.x0, k.x0)
+        let oy = std.f64.min(body.y1, k.y1) - std.f64.max(body.y0, k.y0)
+        if ox > -0.2 && oy > -0.2 {
+            cost += HARD + 50.0 * (ox + 0.2) * (oy + 0.2)
+        }
+    }
+    cost
+}
+
+fn area_of(p: Problem, i: u64) -> f64 {
+    let r = p.items[i].shapes[0].box
+    (r.x1 - r.x0) * (r.y1 - r.y0)
+}
+
+/// Which part goes first: an edge part has the fewest places, then the size.
+fn rank(p: Problem, i: u64) -> f64 {
+    area_of(p, i) + if p.items[i].edge { 100000.0 } else { 0.0 }
+}
+
+/// The nearest-to-free spot for item `i`: a place that only smaller items,
+/// which the program placed, are in. Returns the spot and those items.
+fn rip_spot(mut p: Problem, placed: Vec<bool>, i: u64, moves: Vec<u64>) -> Option<((f64, f64, u64), Vec<u64>)> {
+    let size = rank(p, i)
+    let best: f64 = 1e30
+    let found: Option<((f64, f64, u64), Vec<u64>)> = .None
+    let nx = std.f64.floor(p.width).to_u64()
+    let ny = std.f64.floor(p.height).to_u64()
+    for turn: u64 in 0..4 {
+        for ix in 0..nx {
+            for iy in 0..ny {
+                p.items[i].x = ix.to_f64()
+                p.items[i].y = iy.to_f64()
+                p.items[i].turn = turn
+                let box = p.items[i].shapes[turn].box
+                if outside(p, moved(box, p.items[i].x, p.items[i].y)) > 0.0 || p.items[i].edge && edge_miss(p, p.items[i], moved(box, p.items[i].x, p.items[i].y)) > 0.0 {
+                    continue
+                }
+                let cost: f64 = 0.0
+                let out = Vec.new<u64>()
+                for j in 0..p.items.len() {
+                    if j == i || !placed[j] || !(pair_cost(p, i, j).0 > 0.0) {
+                        continue
+                    }
+                    let a = area_of(p, j)
+                    if !p.items[j].movable || rank(p, j) >= size || moves[j] >= RIPS {
+                        cost = 1e30
+                        break
+                    }
+                    // A part that was taken out before costs more.
+                    cost += a * (1.0 + moves[j].to_f64())
+                    out.push(j)
+                    if cost >= best {
+                        break
+                    }
+                }
+                if cost < best {
+                    best = cost
+                    found = .Some(((p.items[i].x, p.items[i].y, turn), out))
+                }
+            }
+        }
+    }
+    found
+}
+
+fn pair_cost(p: Problem, i: u64, j: u64) -> (f64, f64) {
+    let a = p.items[i].shapes[p.items[i].turn]
+    let b = p.items[j].shapes[p.items[j].turn]
+    let hard = 0.0
+    let soft = 0.0
+    hard += covered(p, i, j) + covered(p, j, i) + tied(p, i, j, true) + tied(p, j, i, true) + kept_out(p, i, j) + kept_out(p, j, i)
+    hard += blocked(p, i, j, true) + blocked(p, j, i, true)
+    let wished = tied(p, i, j, false) + tied(p, j, i, false) + blocked(p, i, j, false) + blocked(p, j, i, false)
+    if p.items[i].side + p.items[j].side == 3 {
+        hard += through(p, i, j) + through(p, j, i)
+        return (hard, heat(p, i, j) + wished)
+    }
+    if near(moved(a.box, p.items[i].x, p.items[i].y), moved(b.box, p.items[j].x, p.items[j].y), p.gap).1 <= 0.0 {
+        return (hard, heat(p, i, j) + wished)
+    }
+    for u in a.boxes {
+        for v in b.boxes {
+            let n = near(moved(u, p.items[i].x, p.items[i].y), moved(v, p.items[j].x, p.items[j].y), p.gap)
+            hard += n.0
+            soft = std.f64.max(soft, n.1)
+        }
+    }
+    if p.items[i].plug && p.items[j].plug {
+        let u = moved(a.box, p.items[i].x, p.items[i].y)
+        let v = moved(b.box, p.items[j].x, p.items[j].y)
+        let g = std.f64.max(std.f64.max(u.x0 - v.x1, v.x0 - u.x1), std.f64.max(u.y0 - v.y1, v.y0 - u.y1))
+        // A wish, not a rule: it never leaves a part without a place.
+        soft += 10.0 * std.f64.max(0.0, PLUG_ROOM - g)
+    }
+    (hard, soft + heat(p, i, j) + wished)
+}
+
+/// The cost of item i where it stands, against all other items that are there.
+fn local(p: Problem, placed: Vec<bool>, i: u64) -> (f64, f64) {
+    let shape = p.items[i].shapes[p.items[i].turn]
+    let a = moved(shape.box, p.items[i].x, p.items[i].y)
+    let hard = 0.0
+    let soft = 0.0
+    for u in shape.boxes {
+        hard += outside(p, moved(u, p.items[i].x, p.items[i].y))
+    }
+    let broken = wish_miss(p, i, true)
+    if broken > 1e-9 {
+        hard += HARD + 500.0 * broken
+    }
+    soft += WISH_MM * wish_miss(p, i, false)
+    for j in 0..p.items.len() {
+        if j == i || !placed[j] {
+            continue
+        }
+        let n = pair_cost(p, i, j)
+        hard += n.0
+        soft += n.1
+    }
+    if p.items[i].edge {
+        let miss = edge_miss(p, p.items[i], a)
+        if miss > 1e-9 {
+            hard += HARD + 500.0 * miss
+        }
+    } else if p.items[i].pull {
+        let d = std.f64.min(std.f64.min(a.x0, p.width - a.x1), std.f64.min(a.y0, p.height - a.y1))
+        soft += EDGE_MM * std.f64.max(0.0, d - EDGE)
+    }
+    (hard, soft)
+}
+
+/// The shortest tree over the pins of one net: its segments.
+fn tree(p: Problem, placed: Vec<bool>, pins: Vec<(u64, u64)>) -> Vec<Seg> {
+    let at = Vec.new<geom.Pt>()
+    for q in pins {
+        if placed[q.0] {
+            let pin = p.items[q.0].shapes[p.items[q.0].turn].pins[q.1]
+            at.push(geom.Pt { x: p.items[q.0].x + pin.dx, y: p.items[q.0].y + pin.dy })
+        }
+    }
+    let out = Vec.new<Seg>()
+    if at.len() < 2 {
+        return out
+    }
+    let best = Vec.new<f64>()
+    let from = Vec.new<u64>()
+    let used = Vec.new<bool>()
+    for i in 0..at.len() {
+        best.push(geom.dist(at[0], at[i]))
+        from.push(0u64)
+        used.push(i == 0)
+    }
+    for _ in 1..at.len() {
+        let low = 1e30
+        let to: u64 = 0
+        for i in 0..at.len() {
+            if !used[i] && best[i] < low {
+                low = best[i]
+                to = i
+            }
+        }
+        used[to] = true
+        out.push(Seg { a: at[from[to]], b: at[to] })
+        for i in 0..at.len() {
+            if !used[i] {
+                let d = geom.dist(at[to], at[i])
+                if d < best[i] {
+                    best[i] = d
+                    from[i] = to
+                }
+            }
+        }
+    }
+    out
+}
+
+fn side(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn cross(s: Seg, t: Seg) -> bool {
+    side(s.a, s.b, t.a) * side(s.a, s.b, t.b) < -1e-9 && side(t.a, t.b, s.a) * side(t.a, t.b, s.b) < -1e-9
+}
+
+fn crossings(s: Vec<Seg>, t: Vec<Seg>) -> u64 {
+    let n: u64 = 0
+    for a in s {
+        for b in t {
+            if cross(a, b) {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+fn length(s: Vec<Seg>) -> f64 {
+    let l = 0.0
+    for a in s {
+        l += geom.dist(a.a, a.b)
+    }
+    l
+}
+
+/// The airwire cost of the nets in `changed`, with `trees` for them: length
+/// and crossings with all other nets.
+fn wire_cost(p: Problem, trees: Vec<Vec<Seg>>, changed: Vec<u64>, is_changed: Vec<bool>) -> f64 {
+    let cost = 0.0
+    for k in 0..changed.len() {
+        let n = changed[k]
+        cost += p.weights[n] * length(trees[n])
+        for m in 0..trees.len() {
+            if !is_changed[m] {
+                cost += CROSS_MM * crossings(trees[n], trees[m]).to_f64()
+            }
+        }
+        for j in k + 1..changed.len() {
+            cost += CROSS_MM * crossings(trees[n], trees[changed[j]]).to_f64()
+        }
+    }
+    cost
+}
+
+fn snap(v: f64) -> f64 {
+    std.f64.floor(v / RASTER + 0.5) * RASTER
+}
+
+/// Put the movable items one after the other, the largest first, at the place
+/// with the least cost.
+fn start(mut p: Problem, mut placed: Vec<bool>, nets: Vec<Vec<(u64, u64)>>) {
+    loop {
+        let pick: Option<u64> = .None
+        let largest: f64 = -1.0
+        for i in 0..p.items.len() {
+            if !placed[i] {
+                let r = p.items[i].shapes[0].box
+                let area = (r.x1 - r.x0) * (r.y1 - r.y0)
+                if area > largest {
+                    largest = area
+                    pick = .Some(i)
+                }
+            }
+        }
+        let .Some(i) = pick else { return }
+        placed[i] = true
+        let best: f64 = 1e30
+        let spot: (f64, f64, u64) = (0.0, 0.0, 0)
+        let nx = std.f64.floor(p.width).to_u64()
+        let ny = std.f64.floor(p.height).to_u64()
+        for turn: u64 in 0..4 {
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    p.items[i].x = ix.to_f64()
+                    p.items[i].y = iy.to_f64()
+                    p.items[i].turn = turn
+                    let c = local(p, placed, i)
+                    if c.0 + c.1 >= best {
+                        continue
+                    }
+                    // Distance to the nearest placed pin of each net.
+                    let wire = 0.0
+                    for pin in p.items[i].shapes[turn].pins {
+                        let here = geom.Pt { x: p.items[i].x + pin.dx, y: p.items[i].y + pin.dy }
+                        let d = 1e30
+                        for q in nets[pin.net] {
+                            if q.0 != i && placed[q.0] {
+                                let o = p.items[q.0].shapes[p.items[q.0].turn].pins[q.1]
+                                d = std.f64.min(d, geom.dist(here, geom.Pt { x: p.items[q.0].x + o.dx, y: p.items[q.0].y + o.dy }))
+                            }
+                        }
+                        if d < 1e29 {
+                            wire += p.weights[pin.net] * d
+                        }
+                    }
+                    let total = c.0 + c.1 + wire
+                    if total < best {
+                        best = total
+                        spot = (p.items[i].x, p.items[i].y, turn)
+                    }
+                }
+            }
+        }
+        p.items[i].x = spot.0
+        p.items[i].y = spot.1
+        p.items[i].turn = spot.2
+    }
+}
+
+/// Place the movable items with some seeds side by side and keep the cheapest
+/// result. `steps` is the number of annealing moves of each. It repeats: the
+/// seeds are fixed and a tie keeps the first one.
+pub fn solve(p: Problem, steps: u64) -> Answer needs { std.tasks.Tasks } {
+    let answer = seeds_of(p, steps, SEED)
+    // Not all parts fit: again with less room between them, then with other
+    // seeds. Stop at the first run that places all.
+    if answer.failed.is_empty() {
+        return answer
+    }
+    // Not all parts fit: pack them from empty with less room between them.
+    // It is quick; only when that fails too, one more annealing run.
+    let near_one = p.clone()
+    near_one.gap = TIGHT
+    let dense = near_one.clone()
+    let other = packed(mut dense)
+    if other.failed.len() < answer.failed.len() {
+        answer = other
+    }
+    if !answer.failed.is_empty() && answer.failed.len() <= 3 {
+        let again = seeds_of(near_one, steps, SEED)
+        if again.failed.len() < answer.failed.len() {
+            answer = again
+        }
+    }
+    answer
+}
+
+/// True when all parts find a place by quick packing: for a trial of a larger
+/// board. `solve` falls back to the same packing, so it fits there too.
+pub fn fits(p: Problem) -> bool {
+    let dense = p.clone()
+    dense.gap = TIGHT
+    packed(mut dense).failed.is_empty()
+}
+
+/// All movable items packed from empty, without annealing: for a full board.
+fn packed(mut p: Problem) -> Answer {
+    let nets = nets_of(p)
+    let placed = Vec.new<bool>()
+    for i in 0..p.items.len() {
+        placed.push(!p.items[i].movable)
+    }
+    let out = pack(mut p, mut placed, nets, true)
+    let spots = Vec.new<Spot>()
+    let failed = Vec.new<u64>()
+    for i in 0..p.items.len() {
+        spots.push(Spot { x: p.items[i].x, y: p.items[i].y, turn: p.items[i].turn })
+        if out[i] {
+            failed.push(i)
+        }
+    }
+    Answer { spots: spots, failed: failed, cost: 0.0 }
+}
+
+fn nets_of(p: Problem) -> Vec<Vec<(u64, u64)>> {
+    let nets = Vec.new<Vec<(u64, u64)>>()
+    for _ in 0..p.weights.len() {
+        nets.push(Vec.new<(u64, u64)>())
+    }
+    for i in 0..p.items.len() {
+        for k in 0..p.items[i].shapes[0].pins.len() {
+            nets[p.items[i].shapes[0].pins[k].net].push((i, k))
+        }
+    }
+    nets
+}
+
+fn seeds_of(p: Problem, steps: u64, base: u64) -> Answer needs { std.tasks.Tasks } {
+    let seeds = Vec.new<u64>()
+    for k in 0..SEEDS {
+        seeds.push(base + k)
+    }
+    let answers = std.tasks.par_map(seeds.view_of(), {
+        (seed: u64) -> Answer => {
+            let own = p.clone()
+            solve_seed(mut own, steps, seed)
+        }
+    })
+    let best: u64 = 0
+    for k in 1..answers.len() {
+        if answers[k].cost < answers[best].cost {
+            best = k
+        }
+    }
+    answers[best].clone()
+}
+
+/// Take out the items that have no legal place and put them back (pack).
+/// Returns the items for which there is none; they stay out of `placed`.
+fn repair(mut p: Problem, mut placed: Vec<bool>, nets: Vec<Vec<(u64, u64)>>) -> Vec<bool> {
+    // One at a time: the other one of a pair that collides may then be legal.
+    loop {
+        let pick: Option<u64> = .None
+        let worst: f64 = 0.0
+        for i in 0..p.items.len() {
+            if p.items[i].movable && placed[i] {
+                let found = local(p, placed, i).0
+                // An edge part stays when another one can give way.
+                let c = if found > 0.0 && !p.items[i].edge { found + 1e9 } else { found }
+                if c > worst {
+                    worst = c
+                    pick = .Some(i)
+                }
+            }
+        }
+        let .Some(i) = pick else { break }
+        placed[i] = false
+    }
+    pack(mut p, mut placed, nets, false)
+}
+
+/// The soft cost of item `i` where it is, or None when it is not legal there.
+fn legal(p: Problem, placed: Vec<bool>, i: u64) -> Option<f64> {
+    let shape = p.items[i].shapes[p.items[i].turn]
+    let a = moved(shape.box, p.items[i].x, p.items[i].y)
+    for u in shape.boxes {
+        if outside(p, moved(u, p.items[i].x, p.items[i].y)) > 0.0 {
+            return .None
+        }
+    }
+    if p.items[i].edge && edge_miss(p, p.items[i], a) > 1e-9 {
+        return .None
+    }
+    if wish_miss(p, i, true) > 1e-9 {
+        return .None
+    }
+    let soft: f64 = WISH_MM * wish_miss(p, i, false)
+    for j in 0..p.items.len() {
+        if j == i || !placed[j] {
+            continue
+        }
+        let n = pair_cost(p, i, j)
+        if n.0 > 0.0 {
+            return .None
+        }
+        soft += n.1
+    }
+    .Some(soft)
+}
+
+/// Put the movable items that are not placed, the edge parts and then the
+/// largest first. Where a part finds no spot, smaller ones that the program
+/// placed are taken out and put again. `compact`: each part as far up and left
+/// as it goes (the last way for a full board), else near its connections.
+/// Returns the items without a spot.
+fn pack(mut p: Problem, mut placed: Vec<bool>, nets: Vec<Vec<(u64, u64)>>, compact: bool) -> Vec<bool> {
+    let tried = Vec.new<bool>()
+    let moves = Vec.new<u64>()
+    for _ in 0..p.items.len() {
+        tried.push(false)
+        moves.push(0)
+    }
+    loop {
+        let pick: Option<u64> = .None
+        let largest: f64 = -1.0
+        for i in 0..p.items.len() {
+            if p.items[i].movable && !placed[i] && !tried[i] {
+                let area = rank(p, i)
+                if area > largest {
+                    largest = area
+                    pick = .Some(i)
+                }
+            }
+        }
+        let .Some(i) = pick else { break }
+        tried[i] = true
+        let old = (p.items[i].x, p.items[i].y, p.items[i].turn)
+        let best: f64 = 1e30
+        let spot: Option<(f64, f64, u64)> = .None
+        let nx = std.f64.floor(p.width / RASTER).to_u64()
+        let ny = std.f64.floor(p.height / RASTER).to_u64()
+        for turn: u64 in 0..4 {
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    p.items[i].x = ix.to_f64() * RASTER
+                    p.items[i].y = iy.to_f64() * RASTER
+                    p.items[i].turn = turn
+                    let box = moved(p.items[i].shapes[turn].box, p.items[i].x, p.items[i].y)
+                    let low: f64 = if compact { box.y1 * p.width + box.x1 } else { 0.0 }
+                    if low >= best {
+                        continue
+                    }
+                    let .Some(soft) = legal(p, placed, i) else {
+                        continue
+                    }
+                    let cost = low
+                    if !compact {
+                        cost = soft
+                        if cost >= best {
+                            continue
+                        }
+                        for pin in p.items[i].shapes[turn].pins {
+                            let here = geom.Pt { x: p.items[i].x + pin.dx, y: p.items[i].y + pin.dy }
+                            let d = 1e30
+                            for q in nets[pin.net] {
+                                if q.0 != i && placed[q.0] {
+                                    let o = p.items[q.0].shapes[p.items[q.0].turn].pins[q.1]
+                                    d = std.f64.min(d, geom.dist(here, geom.Pt { x: p.items[q.0].x + o.dx, y: p.items[q.0].y + o.dy }))
+                                }
+                            }
+                            if d < 1e29 {
+                                cost += p.weights[pin.net] * d
+                            }
+                        }
+                    }
+                    if cost < best {
+                        best = cost
+                        spot = .Some((p.items[i].x, p.items[i].y, turn))
+                    }
+                }
+            }
+        }
+        let at = spot ?? old
+        p.items[i].x = at.0
+        p.items[i].y = at.1
+        p.items[i].turn = at.2
+        if spot.is_some() {
+            placed[i] = true
+        } else if rip_spot(mut p, placed, i, moves) is .Some(got) {
+            for j in got.1 {
+                placed[j] = false
+                tried[j] = false
+                moves[j] += 1
+            }
+            p.items[i].x = got.0.0
+            p.items[i].y = got.0.1
+            p.items[i].turn = got.0.2
+            placed[i] = true
+        } else {
+            p.items[i].x = old.0
+            p.items[i].y = old.1
+            p.items[i].turn = old.2
+        }
+    }
+    let out = Vec.new<bool>()
+    for i in 0..p.items.len() {
+        out.push(p.items[i].movable && !placed[i])
+    }
+    out
+}
+
+fn solve_seed(mut p: Problem, steps: u64, seed: u64) -> Answer {
+    let nets = Vec.new<Vec<(u64, u64)>>()
+    for _ in 0..p.weights.len() {
+        nets.push(Vec.new<(u64, u64)>())
+    }
+    let placed = Vec.new<bool>()
+    let movable = Vec.new<u64>()
+    for i in 0..p.items.len() {
+        placed.push(!p.items[i].movable)
+        if p.items[i].movable {
+            movable.push(i)
+        }
+        for k in 0..p.items[i].shapes[0].pins.len() {
+            nets[p.items[i].shapes[0].pins[k].net].push((i, k))
+        }
+    }
+    start(mut p, mut placed, nets)
+    if !movable.is_empty() {
+        anneal(mut p, placed, movable, nets, steps, seed)
+    }
+    let out = repair(mut p, mut placed, nets)
+    let spots = Vec.new<Spot>()
+    let failed = Vec.new<u64>()
+    for i in 0..p.items.len() {
+        spots.push(Spot { x: p.items[i].x, y: p.items[i].y, turn: p.items[i].turn })
+        if out[i] || p.items[i].movable && local(p, placed, i).0 > 0.0 {
+            failed.push(i)
+        }
+    }
+    let trees = Vec.new<Vec<Seg>>()
+    for n in 0..nets.len() {
+        trees.push(tree(p, placed, nets[n]))
+    }
+    let cost = 0.0
+    for n in 0..trees.len() {
+        cost += p.weights[n] * length(trees[n])
+        for m in n + 1..trees.len() {
+            cost += CROSS_MM * crossings(trees[n], trees[m]).to_f64()
+        }
+    }
+    for i in 0..p.items.len() {
+        if p.items[i].movable {
+            let c = local(p, placed, i)
+            cost += c.0 + c.1
+        }
+    }
+    Answer { spots: spots, failed: failed, cost: cost }
+}
+
+fn anneal(mut p: Problem, placed: Vec<bool>, movable: Vec<u64>, nets: Vec<Vec<(u64, u64)>>, steps: u64, seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let trees = Vec.new<Vec<Seg>>()
+    for n in 0..nets.len() {
+        trees.push(tree(p, placed, nets[n]))
+    }
+    let count = movable.len()
+    let cost = 0.0
+    let best_cost = 0.0
+    let best = Vec.new<Spot>()
+    for i in movable {
+        best.push(Spot { x: p.items[i].x, y: p.items[i].y, turn: p.items[i].turn })
+    }
+    let t = 30.0
+    let cooling = std.f64.exp(std.f64.ln(0.05 / 30.0) / steps.to_f64())
+    let is_changed = Vec.new<bool>()
+    for _ in 0..nets.len() {
+        is_changed.push(false)
+    }
+    for _ in 0..steps {
+        t = t * cooling
+        let i = movable[std.rand.Rng.below(mut rng, count)]
+        let kind = std.rand.Rng.below(mut rng, 10)
+        let j = i
+        if kind >= 8 {
+            j = movable[std.rand.Rng.below(mut rng, count)]
+            if j == i {
+                continue
+            }
+        }
+        let changed = Vec.new<u64>()
+        for k in [i, j] {
+            for pin in p.items[k].shapes[0].pins {
+                if !is_changed[pin.net] {
+                    is_changed[pin.net] = true
+                    changed.push(pin.net)
+                }
+            }
+        }
+        let a = local(p, placed, i)
+        let before = a.0 + a.1 + wire_cost(p, trees, changed, is_changed)
+        if j != i {
+            let b = local(p, placed, j)
+            let pair = local_pair(p, i, j)
+            before += b.0 + b.1 - pair
+        }
+        let old_i = (p.items[i].x, p.items[i].y, p.items[i].turn)
+        let old_j = (p.items[j].x, p.items[j].y, p.items[j].turn)
+        if kind >= 8 {
+            p.items[i].x = old_j.0
+            p.items[i].y = old_j.1
+            p.items[j].x = old_i.0
+            p.items[j].y = old_i.1
+        } else if kind == 7 {
+            p.items[i].turn = (p.items[i].turn + 1 + std.rand.Rng.below(mut rng, 3)) % 4
+        } else if kind == 6 && p.items[i].edge {
+            // Jump to a board edge.
+            let face = std.rand.Rng.below(mut rng, 4)
+            if p.items[i].want > 0 {
+                face = p.items[i].want - 1
+            }
+            if p.items[i].cable {
+                p.items[i].turn = (face + 4 - p.items[i].face0) % 4
+            }
+            let r = p.items[i].shapes[p.items[i].turn].box
+            let x = snap(std.rand.Rng.unit(mut rng) * p.width)
+            let y = snap(std.rand.Rng.unit(mut rng) * p.height)
+            if face == 0 {
+                y = snap(p.height - 1.0 - r.y1)
+            } else if face == 1 {
+                x = snap(p.width - 1.0 - r.x1)
+            } else if face == 2 {
+                y = snap(1.0 - r.y0)
+            } else {
+                x = snap(1.0 - r.x0)
+            }
+            p.items[i].x = x
+            p.items[i].y = y
+        } else if kind == 6 && !p.items[i].ties.is_empty() {
+            // Jump near the pin of the tie.
+            let tie = p.items[i].ties[0].clone()
+            let at = tie.at[p.items[tie.other].turn]
+            let reach = tie.max + 3.0
+            p.items[i].turn = std.rand.Rng.below(mut rng, 4)
+            p.items[i].x = snap(p.items[tie.other].x + at.x + (std.rand.Rng.unit(mut rng) * 2.0 - 1.0) * reach)
+            p.items[i].y = snap(p.items[tie.other].y + at.y + (std.rand.Rng.unit(mut rng) * 2.0 - 1.0) * reach)
+        } else if kind == 6 && t > 1.0 {
+            p.items[i].x = snap(std.rand.Rng.unit(mut rng) * p.width)
+            p.items[i].y = snap(std.rand.Rng.unit(mut rng) * p.height)
+        } else {
+            let reach = 0.5 + t
+            p.items[i].x = snap(p.items[i].x + (std.rand.Rng.unit(mut rng) * 2.0 - 1.0) * reach)
+            p.items[i].y = snap(p.items[i].y + (std.rand.Rng.unit(mut rng) * 2.0 - 1.0) * reach)
+        }
+        let saved = Vec.new<Vec<Seg>>()
+        for n in changed {
+            saved.push(trees[n].clone())
+            trees[n] = tree(p, placed, nets[n])
+        }
+        let c = local(p, placed, i)
+        let after = c.0 + c.1 + wire_cost(p, trees, changed, is_changed)
+        if j != i {
+            let d = local(p, placed, j)
+            let pair = local_pair(p, i, j)
+            after += d.0 + d.1 - pair
+        }
+        let delta = after - before
+        if delta <= 0.0 || std.rand.Rng.unit(mut rng) < std.f64.exp(0.0 - delta / t) {
+            cost += delta
+            if cost < best_cost - 1e-6 {
+                best_cost = cost
+                for k in 0..count {
+                    best[k] = Spot { x: p.items[movable[k]].x, y: p.items[movable[k]].y, turn: p.items[movable[k]].turn }
+                }
+            }
+        } else {
+            p.items[i].x = old_i.0
+            p.items[i].y = old_i.1
+            p.items[i].turn = old_i.2
+            p.items[j].x = old_j.0
+            p.items[j].y = old_j.1
+            p.items[j].turn = old_j.2
+            for k in 0..changed.len() {
+                trees[changed[k]] = saved[k].clone()
+            }
+        }
+        for n in changed {
+            is_changed[n] = false
+        }
+    }
+    for k in 0..count {
+        p.items[movable[k]].x = best[k].x
+        p.items[movable[k]].y = best[k].y
+        p.items[movable[k]].turn = best[k].turn
+    }
+}
+
+/// The cost between two items, which the two local costs of a swap count twice.
+fn local_pair(p: Problem, i: u64, j: u64) -> f64 {
+    let n = pair_cost(p, i, j)
+    n.0 + n.1
+}
+
+/// Parts nearer than this to each other or to the edge are crowded, mm.
+const AIR: f64 = 8.0
+/// The spreading may make the nets this much longer, as a factor.
+const LONGER: f64 = 1.05
+const AIR_ROUNDS: u64 = 12
+/// Fewer free parts than this stay as placed.
+const AIR_PARTS: u64 = 16
+
+/// The half perimeter of one net, mm.
+fn span(p: Problem, pins: Vec<(u64, u64)>) -> f64 {
+    let x0 = 1e30
+    let y0 = 1e30
+    let x1 = -1e30
+    let y1 = -1e30
+    for q in pins {
+        let pin = p.items[q.0].shapes[p.items[q.0].turn].pins[q.1]
+        x0 = std.f64.min(x0, p.items[q.0].x + pin.dx)
+        y0 = std.f64.min(y0, p.items[q.0].y + pin.dy)
+        x1 = std.f64.max(x1, p.items[q.0].x + pin.dx)
+        y1 = std.f64.max(y1, p.items[q.0].y + pin.dy)
+    }
+    std.f64.max(0.0, x1 - x0) + std.f64.max(0.0, y1 - y0)
+}
+
+fn spans(p: Problem, nets: Vec<Vec<(u64, u64)>>) -> f64 {
+    let all = 0.0
+    for n in 0..nets.len() {
+        all += p.weights[n] * span(p, nets[n])
+    }
+    all
+}
+
+/// How much item `i` lacks of the air around it.
+fn crowd(p: Problem, i: u64) -> f64 {
+    let a = moved(p.items[i].shapes[p.items[i].turn].box, p.items[i].x, p.items[i].y)
+    let edge = std.f64.min(std.f64.min(a.x0, p.width - a.x1), std.f64.min(a.y0, p.height - a.y1))
+    let lack = std.f64.max(0.0, AIR - edge)
+    let sum = lack * lack
+    if p.items[i].hand {
+        let far = std.f64.max(0.0, edge - 2.0)
+        sum += 0.3 * far * far
+    }
+    for j in 0..p.items.len() {
+        if j == i {
+            continue
+        }
+        let b = moved(p.items[j].shapes[p.items[j].turn].box, p.items[j].x, p.items[j].y)
+        let gap = std.f64.max(std.f64.max(a.x0 - b.x1, b.x0 - a.x1), std.f64.max(a.y0 - b.y1, b.y0 - a.y1))
+        let near = std.f64.max(0.0, AIR - std.f64.max(0.0, gap))
+        sum += near * near
+    }
+    sum
+}
+
+/// Use the whole board: the parts that are free to move go to the middle and
+/// away from each other, as long as the nets grow by 5 % at most.
+pub fn air(mut p: Problem, move answer: Answer) -> Answer {
+    let nets = nets_of(p)
+    let placed = Vec.new<bool>()
+    let free = Vec.new<u64>()
+    for i in 0..p.items.len() {
+        p.items[i].x = answer.spots[i].x
+        p.items[i].y = answer.spots[i].y
+        p.items[i].turn = answer.spots[i].turn
+        placed.push(true)
+        if p.items[i].movable && !p.items[i].edge {
+            free.push(i)
+        }
+    }
+    // A small board has no corner to be crowded in.
+    if free.len() < AIR_PARTS {
+        return answer
+    }
+    let limit = spans(p, nets) * LONGER
+    // All together to the middle of the board.
+    let box = Rect { x0: 1e30, y0: 1e30, x1: -1e30, y1: -1e30 }
+    for i in free {
+        let a = moved(p.items[i].shapes[p.items[i].turn].box, p.items[i].x, p.items[i].y)
+        box.x0 = std.f64.min(box.x0, a.x0)
+        box.y0 = std.f64.min(box.y0, a.y0)
+        box.x1 = std.f64.max(box.x1, a.x1)
+        box.y1 = std.f64.max(box.y1, a.y1)
+    }
+    let dx = (p.width - box.x1 - box.x0) / 2.0
+    let dy = (p.height - box.y1 - box.y0) / 2.0
+    for part in [1.0f64, 0.75, 0.5, 0.25] {
+        let sx = snap(dx * part)
+        let sy = snap(dy * part)
+        for i in free {
+            p.items[i].x += sx
+            p.items[i].y += sy
+        }
+        let fine = spans(p, nets) <= limit
+        for i in free {
+            fine = fine && legal(p, placed, i) is .Some(_)
+        }
+        if fine {
+            break
+        }
+        for i in free {
+            p.items[i].x -= sx
+            p.items[i].y -= sy
+        }
+    }
+    // Then each part a little away from its neighbours.
+    let length = spans(p, nets)
+    for _ in 0..AIR_ROUNDS {
+        for i in free {
+            let now = crowd(p, i)
+            if !(now > 0.0) {
+                continue
+            }
+            let x = p.items[i].x
+            let y = p.items[i].y
+            let best = now
+            let spot = (x, y, length)
+            for step in [1.0f64, 2.5] {
+                for way in [(1.0f64, 0.0f64), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    p.items[i].x = x
+                    p.items[i].y = y
+                    let before = spans(p, nets)
+                    p.items[i].x = x + way.0 * step
+                    p.items[i].y = y + way.1 * step
+                    let after = length + spans(p, nets) - before
+                    let c = crowd(p, i)
+                    if after <= limit && c < best && legal(p, placed, i) is .Some(_) {
+                        best = c
+                        spot = (p.items[i].x, p.items[i].y, after)
+                    }
+                }
+            }
+            p.items[i].x = spot.0
+            p.items[i].y = spot.1
+            length = spot.2
+        }
+    }
+    let spots = Vec.new<Spot>()
+    for i in 0..p.items.len() {
+        spots.push(Spot { x: p.items[i].x, y: p.items[i].y, turn: p.items[i].turn })
+    }
+    Answer { spots: spots, failed: answer.failed.clone(), cost: answer.cost }
+}
+
+/// Below this share of the board for the parts inside it the board counts as
+/// crowded at one place.
+const CROWDED: f64 = 0.6
+
+/// True when the parts that are not at an edge use only a part of the board.
+pub fn bunched(p: Problem, answer: Answer) -> bool {
+    let box = Rect { x0: 1e30, y0: 1e30, x1: -1e30, y1: -1e30 }
+    for i in 0..p.items.len() {
+        if p.items[i].movable && !p.items[i].edge {
+            let a = moved(p.items[i].shapes[answer.spots[i].turn].box, answer.spots[i].x, answer.spots[i].y)
+            box.x0 = std.f64.min(box.x0, a.x0)
+            box.y0 = std.f64.min(box.y0, a.y0)
+            box.x1 = std.f64.max(box.x1, a.x1)
+            box.y1 = std.f64.max(box.y1, a.y1)
+        }
+    }
+    box.x1 > box.x0 && (box.x1 - box.x0) * (box.y1 - box.y0) < CROWDED * p.width * p.height
+}
+
+/// The quick price of places: 20 mm for each via that they are likely to need
+/// (one for two crossings of airwires) and the length of the airwires.
+pub fn price(mut p: Problem, answer: Answer) -> f64 {
+    let nets = nets_of(p)
+    let placed = Vec.new<bool>()
+    for i in 0..p.items.len() {
+        p.items[i].x = answer.spots[i].x
+        p.items[i].y = answer.spots[i].y
+        p.items[i].turn = answer.spots[i].turn
+        placed.push(true)
+    }
+    let trees = Vec.new<Vec<Seg>>()
+    for n in 0..nets.len() {
+        trees.push(tree(p, placed, nets[n]))
+    }
+    let all = 0.0
+    for n in 0..trees.len() {
+        all += length(trees[n])
+        for m in n + 1..trees.len() {
+            all += 10.0 * crossings(trees[n], trees[m]).to_f64()
+        }
+    }
+    all
+}
+
+/// How often the airwires of different nets cross with the items at `spots`.
+pub fn crossed(mut p: Problem, spots: [Spot]) -> u64 {
+    let nets = nets_of(p)
+    let placed = Vec.new<bool>()
+    for i in 0..p.items.len() {
+        p.items[i].x = spots[i].x
+        p.items[i].y = spots[i].y
+        p.items[i].turn = spots[i].turn
+        placed.push(true)
+    }
+    let trees = Vec.new<Vec<Seg>>()
+    for n in 0..nets.len() {
+        trees.push(tree(p, placed, nets[n]))
+    }
+    let all: u64 = 0
+    for n in 0..trees.len() {
+        for m in n + 1..trees.len() {
+            all += crossings(trees[n], trees[m])
+        }
+    }
+    all
+}

@@ -1,0 +1,469 @@
+namespace parts
+
+// Component templates, the automatic symbol, the simple 3D shapes and the
+// validation of a new component. Anchor of each template: pin 1. y goes down.
+
+/// Smallest copper ring around a drill, in mm (common factory limit).
+pub const MIN_RING: f64 = 0.13
+
+fn at(v: std.json.Value, key: str, dflt: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_f64() ?? dflt,
+        .None => dflt,
+    }
+}
+
+fn text_arg(v: std.json.Value, key: str, dflt: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? dflt,
+        .None => dflt,
+    }
+}
+
+/// A rectangle from the keys x0, y0, x1, y1 of an object, or an empty box.
+pub fn box_of(v: std.json.Value, key: str) -> Box {
+    match v.get_view(key) {
+        .Some(b) => {
+            let o = b.to_owned()
+            Box { x0: at(o, "x0", 0.0), y0: at(o, "y0", 0.0), x1: at(o, "x1", 0.0), y1: at(o, "y1", 0.0) }
+        }
+        .None => Box { },
+    }
+}
+
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Box {
+    Box { x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+/// A through pad; pad 1 is square.
+fn tht(n: u64, x: f64, y: f64, w: f64, h: f64, drill: f64) -> CPad {
+    CPad { number: "${n}", x: x, y: y, w: w, h: h, drill: drill, shape: if n == 1 { "rect" } else { "round" } }
+}
+
+fn smd(n: u64, x: f64, y: f64, w: f64, h: f64) -> CPad {
+    CPad { number: "${n}", x: x, y: y, w: w, h: h, shape: "rect", side: "front" }
+}
+
+fn block(b: Box, z: f64, height: f64, colour: str) -> Solid {
+    Solid { shape: "box", x: (b.x0 + b.x1) / 2.0, y: (b.y0 + b.y1) / 2.0, z: z, size: [b.x1 - b.x0, b.y1 - b.y0, height].to_vec(), colour: colour.clone() }
+}
+
+fn can(x: f64, y: f64, d: f64, height: f64, colour: str) -> Solid {
+    Solid { shape: "cylinder", x: x, y: y, size: [d, height].to_vec(), colour: colour.clone() }
+}
+
+/// The footprint and shapes of a template.
+pub struct Made {
+    pub footprint: Footprint
+    pub model: Vec<Solid>
+}
+
+pub const TEMPLATES: str = "dip, header, socket, terminal, axial, radial, to92, to220, soic, sop, chip, sot23, module"
+
+/// Pad distance, pad w and h, body length and width of a chip size.
+fn chip_dims(size: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for row in ["0402 1.02 0.54 0.64 1.0 0.5", "0603 1.65 0.9 0.95 1.6 0.8", "0805 1.9 1.0 1.45 2.0 1.25", "1206 2.95 1.15 1.8 3.2 1.6", "1210 2.95 1.15 2.7 3.2 2.5", "2010 4.6 1.4 2.65 5.0 2.5", "2512 5.9 1.4 3.35 6.3 3.2"] {
+        let words = row.split(" ")
+        if words[0] == size {
+            for i in 1..words.len() {
+                out.push(std.num.parse_f64(words[i]) catch { _ => 0.0 })
+            }
+        }
+    }
+    out
+}
+
+/// A template with its parameters p, or the reason why there is none.
+pub fn template(name: str, p: std.json.Value) -> Result<Made, str> {
+    let pads = Vec.new<CPad>()
+    let model = Vec.new<Solid>()
+    let pins = at(p, "pins", 0.0)
+    if !(pins >= 0.0 && pins <= 200.0) {
+        return .Err("pins must be 0 to 200")
+    }
+    let n = pins.to_u64()
+    let body = Box { }
+    let cable = ""
+    let height: f64 = 0.0
+    let keepout = Box { }
+    if name == "dip" || name == "soic" || name == "sop" {
+        if n < 2 || n % 2 != 0 {
+            return .Err("${name} needs pins: an even number")
+        }
+        let through = name == "dip"
+        let pitch = at(p, "pitch", if through { 2.54 } else { 1.27 })
+        let row = at(p, if through { "row" } else { "width" }, if through { 7.62 } else { 5.4 })
+        let half = n / 2
+        for i in 0..n {
+            let right = i >= half
+            let k = if right { n - 1 - i } else { i }
+            let x = if right { row } else { 0.0 }
+            let y = pitch * k.to_f64()
+            pads.push(if through { tht(i + 1, x, y, 1.6, 1.6, 0.8) } else { smd(i + 1, x, y, 1.55, 0.6) })
+        }
+        let wide = at(p, "body_width", if through { row - 1.27 } else { row - 1.5 })
+        let edge = if through { 1.33 } else { 0.6 }
+        body = rect((row - wide) / 2.0, -edge, (row + wide) / 2.0, pitch * (half - 1).to_f64() + edge)
+        height = if through { 4.0f64 } else { 1.75 }
+        model.push(block(body, if through { 0.5 } else { 0.1 }, height - 0.5, "#202020"))
+    } else if name == "header" || name == "socket" {
+        let rows = at(p, "rows", 1.0)
+        let cols = at(p, "cols", pins)
+        if !(rows >= 1.0 && rows <= 4.0 && cols >= 1.0 && cols <= 80.0) {
+            return .Err("${name} needs cols (1 to 80) and rows (1 to 4)")
+        }
+        let pitch = at(p, "pitch", 2.54)
+        let r = rows.to_u64()
+        let c = cols.to_u64()
+        for y in 0..c {
+            for x in 0..r {
+                pads.push(tht(y * r + x + 1, pitch * x.to_f64(), pitch * y.to_f64(), pitch * 0.67, pitch * 0.67, at(p, "drill", 1.0 * pitch / 2.54)))
+            }
+        }
+        body = rect(-pitch / 2.0, -pitch / 2.0, pitch * rows - pitch / 2.0, pitch * cols - pitch / 2.0)
+        height = if name == "header" { 9.0 } else { 8.5 }
+        model.push(block(body, 0.0, if name == "header" { 2.5 } else { height }, "#202020"))
+        if name == "header" {
+            for pad in pads {
+                model.push(block(rect(pad.x - 0.32, pad.y - 0.32, pad.x + 0.32, pad.y + 0.32), 2.5, 6.5, "#d4af37"))
+            }
+        }
+    } else if name == "terminal" {
+        if n < 1 {
+            return .Err("terminal needs pins")
+        }
+        let pitch = at(p, "pitch", 3.5)
+        for i in 0..n {
+            pads.push(tht(i + 1, pitch * i.to_f64(), 0.0, std.f64.min(2.4, pitch - 0.8), 2.4, 1.2))
+        }
+        let depth = at(p, "depth", 7.6)
+        body = rect(-pitch / 2.0, -depth * 0.4, pitch * n.to_f64() - pitch / 2.0, depth * 0.6)
+        height = at(p, "height", 10.0)
+        cable = "down"
+        model.push(block(body, 0.0, height, "#2e7d32"))
+    } else if name == "axial" || name == "radial" {
+        let pitch = at(p, "pitch", 0.0)
+        let d = at(p, "diameter", 0.0)
+        if !(pitch > 0.0 && d > 0.0) {
+            return .Err("${name} needs pitch and diameter (of the body)")
+        }
+        pads.push(tht(1, 0.0, 0.0, 1.6, 1.6, 0.8))
+        pads.push(tht(2, pitch, 0.0, 1.6, 1.6, 0.8))
+        if name == "axial" {
+            let length = at(p, "length", pitch - 1.3)
+            body = rect((pitch - length) / 2.0, -d / 2.0, (pitch + length) / 2.0, d / 2.0)
+            height = d
+            model.push(Solid { shape: "cylinder", x: pitch / 2.0, y: 0.0, z: d / 2.0, size: [d, length].to_vec(), rotation: 90.0, rotation_x: 90.0, colour: "#c8a165" })
+            model.push(block(rect(0.0, -0.3, pitch, 0.3), d / 2.0 - 0.3, 0.6, "#b0b0b0"))
+        } else {
+            body = rect(pitch / 2.0 - d / 2.0, -d / 2.0, pitch / 2.0 + d / 2.0, d / 2.0)
+            height = at(p, "height", d * 1.5)
+            model.push(can(pitch / 2.0, 0.0, d, height, "#30343f"))
+        }
+    } else if name == "to92" || name == "to220" {
+        let small = name == "to92"
+        let pitch = at(p, "pitch", 2.54)
+        let narrow = small && pitch < 2.0
+        for i: u64 in 0..3 {
+            let w = if !small { 1.9 } else if narrow { 1.05 } else { 1.5 }
+            pads.push(tht(i + 1, pitch * i.to_f64(), 0.0, w, if small { 1.5 } else { 2.0 }, if !small { 1.2 } else if narrow { 0.75 } else { 0.8 }))
+        }
+        body = if small { rect(pitch - 2.3, -2.48, pitch + 2.3, 1.75) } else { rect(pitch - 5.0, -3.15, pitch + 5.0, 1.45) }
+        height = if small { 6.0 } else { 20.0 }
+        if small {
+            model.push(can(pitch, -0.3, 4.6, 5.0, "#202020"))
+        } else {
+            model.push(block(body, 3.0, 9.0, "#202020"))
+            model.push(block(rect(body.x0, body.y0, body.x1, body.y0 + 1.3), 12.0, 6.5, "#b0b0b0"))
+        }
+    } else if name == "chip" {
+        let size = text_arg(p, "size", "")
+        let dims = chip_dims(size)
+        if dims.len() != 5 {
+            return .Err("chip needs size: 0402, 0603, 0805, 1206, 1210, 2010 or 2512")
+        }
+        pads.push(smd(1, 0.0, 0.0, dims[1], dims[2]))
+        pads.push(smd(2, dims[0], 0.0, dims[1], dims[2]))
+        body = rect((dims[0] - dims[3]) / 2.0, -dims[4] / 2.0, (dims[0] + dims[3]) / 2.0, dims[4] / 2.0)
+        height = 0.6
+        model.push(block(body, 0.0, height, "#303030"))
+    } else if name == "sot23" {
+        pads.push(smd(1, 0.0, 0.0, 1.0, 0.6))
+        pads.push(smd(2, 0.0, 1.9, 1.0, 0.6))
+        pads.push(smd(3, 2.0, 0.95, 1.0, 0.6))
+        body = rect(0.35, -0.5, 1.65, 2.4)
+        height = 1.1
+        model.push(block(body, 0.1, 1.0, "#202020"))
+    } else if name == "module" {
+        let per = at(p, "pins_per_row", 0.0)
+        let row = at(p, "row", 0.0)
+        body = box_of(p, "body")
+        if !(per >= 1.0 && per <= 80.0 && row > 0.0 && body.x1 > body.x0) {
+            return .Err("module needs pins_per_row, row (distance), body {x0,y0,x1,y1}; also pitch, height, antenna {x0,y0,x1,y1}")
+        }
+        let pitch = at(p, "pitch", 2.54)
+        let k = per.to_u64()
+        for i in 0..2 * k {
+            let right = i >= k
+            let y = if right { 2 * k - 1 - i } else { i }
+            pads.push(tht(i + 1, if right { row } else { 0.0 }, pitch * y.to_f64(), 1.7, 1.7, 1.0))
+        }
+        height = at(p, "height", 12.0)
+        keepout = box_of(p, "antenna")
+        model.push(block(body, height - 4.0, 1.6, "#0d47a1"))
+        model.push(block(rect(body.x0 + 1.0, body.y0 + 1.0, body.x1 - 1.0, body.y1 - 1.0), height - 2.4, 2.4, "#b0b0b0"))
+    } else {
+        return .Err("unknown template ${name}; the templates are: ${TEMPLATES}")
+    }
+    .Ok(Made { footprint: Footprint { cable: cable, pads: pads, body: body, height: height, keepout: keepout }, model: model })
+}
+
+/// Height by the package in the name of a part, in mm.
+pub fn package_height(name: str) -> Option<f64> {
+    for size in ["0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512"] {
+        if name.ends_with("-${size}") || name.contains("_${size}_") {
+            let small = size == "0201" || size == "0402" || size == "0603"
+            return .Some(if name.starts_with("R") { 0.55 } else if name.starts_with("LED") { 0.8 } else if small { 0.9 } else { 1.25 })
+        }
+    }
+    for (mark, height) in [("R-78E", 10.4f64), ("18650", 19.0), ("SOT-223", 1.8), ("SOT-23", 1.2), ("SOIC", 1.75), ("ESOP", 1.75), ("TSSOP", 1.2), ("MSOP", 1.1), ("QFN", 0.9), ("DFN", 0.9), ("D_SMA", 2.3), ("D_SMB", 2.4), ("D_SMC", 2.5), ("TO-252", 2.4), ("TO-263", 4.6), ("TO-220", 20.0), ("TO-92", 6.0), ("DIP-", 5.0)] {
+        if name.contains(mark) {
+            return .Some(height)
+        }
+    }
+    .None
+}
+
+/// A footprint of two pads whose name says what it is gets its symbol, so it
+/// is a complete component. Polarity is that of the KiCad footprints: pin 1
+/// is the cathode of a diode or LED and plus of CP_ and a battery holder.
+pub fn with_two_pins(c: Component) -> Component {
+    let out = c.clone()
+    let numbers = Vec.new<str>()
+    for p in out.footprint.pads {
+        if !numbers.contains(p.number) {
+            numbers.push(p.number.clone())
+        }
+    }
+    // A small slide switch: the pin names are the pad numbers.
+    if out.symbol.units.is_empty() && out.name.starts_with("SW_Slide_SPDT") {
+        out.symbol = symbol_from([SymPin { number: "1", name: "1" }, SymPin { number: "2", name: "2" }, SymPin { number: "3", name: "3" }].to_vec(), "")
+        return out
+    }
+    // A potentiometer with a shaft: the pin names are the pad numbers.
+    if out.symbol.units.is_empty() && out.name.starts_with("Potentiometer_Alps_RK09K_Single") {
+        out.symbol = symbol_from([SymPin { number: "1", name: "1" }, SymPin { number: "2", name: "2" }, SymPin { number: "3", name: "3" }].to_vec(), "")
+        return out
+    }
+    if !out.symbol.units.is_empty() || numbers.len() != 2 || !numbers.contains("1") || !numbers.contains("2") {
+        return out
+    }
+    let name = out.name.clone()
+    let (first, second, polarity) = if name.starts_with("LED_") {
+        ("K", "A", "led")
+    } else if name.starts_with("D_") {
+        ("K", "A", "diode")
+    } else if name.starts_with("CP_") {
+        ("+", "-", "capacitor")
+    } else if name.starts_with("BatteryHolder_") {
+        ("+", "-", "")
+    } else if name.starts_with("SW_PUSH") || name.starts_with("R_") || name.starts_with("C_") || name.starts_with("L_") || name.starts_with("Fuse_") {
+        ("1", "2", "")
+    } else {
+        return out
+    }
+    let pins = [SymPin { number: "1", name: first }, SymPin { number: "2", name: second }].to_vec()
+    out.symbol = symbol_from(pins, polarity)
+    out.polarity = polarity
+    out
+}
+
+/// The box of the body, else of the courtyard, as one 3D shape.
+pub fn default_model(c: Component) -> Vec<Solid> {
+    let out = Vec.new<Solid>()
+    let b = c.footprint.body.clone()
+    if !has_box(b) {
+        b = c.footprint.courtyard.clone()
+    }
+    if has_box(b) {
+        out.push(block(b, 0.0, if c.footprint.height > 0.0 { c.footprint.height } else { package_height(c.name) ?? 2.0 }, "#404040"))
+    }
+    out
+}
+
+/// The component with a 3D body; unchanged when it has one.
+pub fn with_model(c: Component) -> Component {
+    let out = c.clone()
+    if out.model.is_empty() {
+        out.model = default_model(out)
+    }
+    out
+}
+
+fn upper(s: str) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    std.text.from_utf8(out) catch { _ => s.clone() }
+}
+
+fn ground(name: str) -> bool {
+    let n = upper(name)
+    n.starts_with("GND") || n.starts_with("VSS") || n == "0V" || n == "VEE"
+}
+
+/// Which side of the box: 0 left, 1 right, 2 up, 3 down.
+fn side_of(p: SymPin, i: u64) -> u64 {
+    if p.electrical == "power_in" || p.electrical == "power_out" {
+        return if ground(p.name) { 3 } else { 2 }
+    }
+    if p.electrical == "input" {
+        0
+    } else if p.electrical == "output" || p.electrical == "open_collector" {
+        1
+    } else {
+        i % 2
+    }
+}
+
+fn line_shape(points: Vec<f64>) -> Shape {
+    Shape { kind: "line", points: points.clone() }
+}
+
+/// The symbol of pins (number, name, type): power up, GND down, inputs left,
+/// outputs right. polarity: diode, led, capacitor or "".
+pub fn symbol_from(pins: Vec<SymPin>, polarity: str) -> Symbol {
+    let out = Vec.new<SymPin>()
+    let shapes = Vec.new<Shape>()
+    if !polarity.is_empty() && pins.len() == 2 {
+        // Two pins in a row. Diode and LED: pin 1 is the cathode, on the
+        // right. Capacitor: pin 1 is plus, on the left.
+        let diode = polarity != "capacitor"
+        for i: u64 in 0..2 {
+            let p = pins[i].clone()
+            let right = (i == 0) == diode
+            p.x = if right { 5.08 } else { -5.08 }
+            p.angle = if right { 180.0 } else { 0.0 }
+            p.length = 3.81
+            out.push(p)
+        }
+        if diode {
+            shapes.push(line_shape([-1.27f64, 1.27, -1.27, -1.27, 1.27, 0.0, -1.27, 1.27].to_vec()))
+            shapes.push(line_shape([1.27f64, 1.27, 1.27, -1.27].to_vec()))
+            if polarity == "led" {
+                shapes.push(line_shape([-0.5f64, 1.5, 0.8, 2.8].to_vec()))
+                shapes.push(line_shape([0.5f64, 1.5, 1.8, 2.8].to_vec()))
+            }
+        } else {
+            shapes.push(line_shape([-0.6f64, 1.8, -0.6, -1.8].to_vec()))
+            shapes.push(line_shape([0.6f64, 1.8, 0.6, -1.8].to_vec()))
+            shapes.push(line_shape([-2.2f64, 1.6, -1.2, 1.6].to_vec()))
+            shapes.push(line_shape([-1.7f64, 2.1, -1.7, 1.1].to_vec()))
+        }
+    } else {
+        let count = [0u64, 0, 0, 0].to_vec()
+        for i in 0..pins.len() {
+            count[side_of(pins[i], i)] += 1
+        }
+        let rows = std.num.max(count[0], count[1])
+        let cols = std.num.max(count[2], count[3])
+        let w = 2.54 * std.num.max(cols + 3, 6).to_f64()
+        let h = 2.54 * (rows + 1).to_f64()
+        let used = [0u64, 0, 0, 0].to_vec()
+        for i in 0..pins.len() {
+            let s = side_of(pins[i], i)
+            let k = used[s].to_f64()
+            used[s] += 1
+            let p = pins[i].clone()
+            p.length = 2.54
+            p.x = if s == 0 { -w / 2.0 - 2.54 } else if s == 1 { w / 2.0 + 2.54 } else { 2.54 * (k - (count[s] - 1).to_f64() / 2.0) }
+            p.y = if s == 2 { h / 2.0 + 2.54 } else if s == 3 { -h / 2.0 - 2.54 } else { h / 2.0 - 2.54 * (k + 1.0) }
+            p.angle = if s == 0 { 0.0 } else if s == 1 { 180.0 } else if s == 2 { 270.0 } else { 90.0 }
+            out.push(p)
+        }
+        shapes.push(Shape { kind: "rect", points: [-w / 2.0, h / 2.0, w / 2.0, -h / 2.0].to_vec() })
+    }
+    Symbol { units: [Unit { unit: 1, pins: out, shapes: shapes }].to_vec() }
+}
+
+/// What validation found. Errors refuse the component.
+pub struct Checked {
+    pub errors: Vec<str>
+    pub warnings: Vec<str>
+}
+
+fn near(v: f64, list: Vec<f64>) -> bool {
+    for x in list {
+        if std.f64.abs(v - x) < 0.02 {
+            return true
+        }
+    }
+    false
+}
+
+/// Check a new component: overlap, ring, drill, pitch, pin 1, body.
+pub fn validate(c: Component) -> Checked {
+    let errors = faults(c)
+    let warnings = Vec.new<str>()
+    let pads = c.footprint.pads.clone()
+    for i in 0..pads.len() {
+        let p = pads[i].clone()
+        if !(p.w > 0.0 && p.h > 0.0) {
+            errors.push("pad ${p.number} has no size")
+        }
+        if p.shape != "rect" && p.shape != "round" && p.shape != "oval" {
+            errors.push("pad ${p.number}: shape must be rect, round or oval")
+        }
+        if p.side != "front" && p.side != "back" && p.side != "both" {
+            errors.push("pad ${p.number}: side must be front, back or both")
+        }
+        if p.drill > 0.0 {
+            // No copper left is an error; a thin ring is for the factory check.
+            if std.f64.min(p.w, p.h) <= p.drill {
+                errors.push("pad ${p.number}: the drill is not smaller than the pad")
+            } else if (std.f64.min(p.w, p.h) - p.drill) / 2.0 < MIN_RING - 1e-9 {
+                warnings.push("pad ${p.number}: the copper ring is under ${MIN_RING} mm; check that your factory can make it")
+            }
+            if p.drill < 0.6 || p.drill > 1.5 {
+                warnings.push("pad ${p.number}: the drill ${p.drill} mm is unusual for a lead (0.6 to 1.5)")
+            }
+        }
+        for j in i + 1..pads.len() {
+            let q = pads[j].clone()
+            if p.number != q.number && std.f64.abs(p.x - q.x) < (p.w + q.w) / 2.0 - 1e-6 && std.f64.abs(p.y - q.y) < (p.h + q.h) / 2.0 - 1e-6 {
+                errors.push("pads ${p.number} and ${q.number} overlap")
+            }
+        }
+    }
+    if pads.len() >= 2 {
+        let dx = std.f64.abs(pads[1].x - pads[0].x)
+        let dy = std.f64.abs(pads[1].y - pads[0].y)
+        let pitch = std.f64.sqrt(dx * dx + dy * dy)
+        if !near(pitch, [0.5f64, 0.65, 0.95, 1.0, 1.02, 1.27, 1.65, 1.9, 2.0, 2.5, 2.54, 2.95, 3.5, 3.81, 4.6, 5.0, 5.08, 5.9, 7.5, 7.62, 10.16, 12.5].to_vec()) {
+            warnings.push("the pitch from pad 1 to pad 2 is ${pitch} mm; this is not a usual value, compare with the data sheet")
+        }
+    }
+    if pads.len() > 2 {
+        let marked = false
+        for i in 1..pads.len() {
+            if pads[i].shape != pads[0].shape {
+                marked = true
+            }
+        }
+        if !marked {
+            warnings.push("pin 1 is not marked: give pad 1 another shape (rect)")
+        }
+    }
+    let b = c.footprint.body.clone()
+    if has_box(b) {
+        for p in pads {
+            if p.x < b.x0 - 4.0 || p.x > b.x1 + 4.0 || p.y < b.y0 - 4.0 || p.y > b.y1 + 4.0 {
+                warnings.push("pad ${p.number} is more than 4 mm outside the body")
+            }
+        }
+    }
+    Checked { errors: errors, warnings: warnings }
+}

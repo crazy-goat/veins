@@ -1,0 +1,373 @@
+namespace mcp
+
+// The optional last step of a board (package optimize): board_optimize makes a
+// finished board better for a goal within a time. The worker is the one of the
+// routing; the stages are optimize, flow and drops. The board is written at
+// each gain, so the files always hold the best complete board.
+
+/// Minutes of one run when the person says nothing.
+const OPT_MINUTES: f64 = 2.0
+const OPT_PERCENT: f64 = 20.0
+
+/// The state of the optimize stage, in <name>.route-status.json.
+@derive(std.Json) pub struct OptState {
+    goal: str
+    percent: u64
+    start_vias: u64
+    vias: u64
+    target_vias: u64
+    start_mm: f64
+    mm: f64
+    target_mm: f64
+    seconds_left: u64
+    /// Changes kept so far.
+    gains: u64
+    /// Why it ended: target, time or no gain. Empty while it runs.
+    ended: str
+    /// What the numbers of start and now both count: "straight" tracks, or
+    /// "rounded" ones (at the end of a run that rounds).
+    tracks: str = "straight"
+    /// What the run may do: "vias", "length", "parts".
+    moves: Vec<str> = []
+    /// Tries and kept changes of each kind of move.
+    loops_tries: u64 = 0
+    loops_kept: u64 = 0
+    tracks_tries: u64 = 0
+    tracks_kept: u64 = 0
+    parts_tries: u64 = 0
+    parts_kept: u64 = 0
+    /// The parts that have a new place.
+    moved: Vec<str> = []
+}
+
+/// The moves of a run kind, as the person ticked them.
+fn opt_moves(goal: str, kind: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !kind.contains(":only") {
+        if goal != "shorter" { out.push("vias") }
+        if goal != "fewer_vias" { out.push("length") }
+    }
+    if !kind.contains(":still") { out.push("parts") }
+    out
+}
+
+/// The state with the tries of the track moves and of the part moves.
+fn with_counts(o: OptState, moves: Vec<str>, s: optimize.Session, parts: Moved) -> OptState {
+    let out = o.clone()
+    out.moves = moves.clone()
+    out.loops_tries = s.loop_tries
+    out.loops_kept = s.kept[0]
+    out.tracks_tries = s.tries - s.loop_tries
+    out.tracks_kept = s.kept[1]
+    out.parts_tries = parts.tries
+    out.parts_kept = parts.kept
+    out.moved = parts.refs.clone()
+    out
+}
+
+fn mmr(v: f64) -> f64 {
+    std.f64.floor(v * 10.0 + 0.5) / 10.0
+}
+
+/// `whole` is the measure of the board as it is in the files.
+fn state_of(start: StageResult, whole: StageResult, goal: str, percent: u64, gains: u64, left: u64, ended: str) -> OptState {
+    let part = 1.0 - percent.to_f64() / 100.0
+    OptState { goal: goal.clone(), percent: percent, start_vias: start.vias, vias: whole.vias, target_vias: std.f64.floor(start.vias.to_f64() * part + 1.0e-9).to_u64(),
+        start_mm: mmr(start.copper_mm), mm: mmr(whole.copper_mm), target_mm: mmr(start.copper_mm * part), seconds_left: left,
+        gains: gains, ended: ended.clone() }
+}
+
+/// The session's board as it goes to the files, when it is complete and not
+/// worse than `best` by the goal. A plane board gets its GND copper back.
+fn whole_board(f: BoardFile, b: board.Board, from: board.Board, goal: str, start: StageResult, best: StageResult) -> Option<(board.Board, StageResult)> {
+    // The vias that the fill replaces go, as at the end of a routing.
+    let out = if plane_kept(f, from) { plane.thin(plane.finish(plane.show(b, from))) } else { b.clone() }
+    let m = measure("", 0.0, out)
+    if !m.missing.is_empty() || m.verify_errors.len() > start.verify_errors.len() {
+        return .None
+    }
+    let shorter = m.copper_mm < best.copper_mm
+    let ok = if goal == "shorter" {
+        shorter && m.vias <= start.vias
+    } else if goal == "fewer_vias" {
+        m.vias < best.vias || m.vias == best.vias && shorter
+    } else {
+        m.copper_mm <= start.copper_mm && (m.vias < best.vias || m.vias == best.vias && shorter)
+    }
+    if ok { .Some((out.clone(), m.clone())) } else { .None }
+}
+
+/// For people: "70 vias at the start, now 61, goal 56, 1:20 left".
+fn opt_words(o: OptState) -> str {
+    let parts_only = !o.moves.is_empty() && !o.moves.contains("vias") && !o.moves.contains("length")
+    let head = if parts_only {
+        "parts only: ${o.start_vias} vias at the start, now ${o.vias} (copper ${num(o.start_mm)} → ${num(o.mm)} mm)"
+    } else if o.goal == "shorter" {
+        "${num(o.start_mm)} mm at the start, now ${num(o.mm)}, goal ${num(o.target_mm)}"
+    } else {
+        "${o.start_vias} vias at the start, now ${o.vias}, goal ${o.target_vias} (copper ${num(o.start_mm)} → ${num(o.mm)} mm)"
+    }
+    let head = "${head}, ${o.tracks} tracks"
+    if o.ended.is_empty() {
+        let l = o.seconds_left
+        return "${head}, ${l / 60}:${if l % 60 < 10 { "0" } else { "" }}${l % 60} left"
+    }
+    "${head}; ended: ${o.ended}"
+}
+
+/// The parts of a run kind "optimize:<goal>:<percent>:<seconds>:<reserve>".
+fn opt_kind(kind: str) -> (str, u64, u64, u64) {
+    let w = kind.split(":")
+    if w.len() < 5 {
+        return ("both", 20u64, 120u64, 24u64)
+    }
+    (w[1].clone(), std.num.parse_u64(w[2]) ?? 20u64, std.num.parse_u64(w[3]) ?? 120u64, std.num.parse_u64(w[4]) ?? 24u64)
+}
+
+/// "optimize:...:still": the parts stay.
+fn opt_still(kind: str) -> bool {
+    kind.ends_with(":still")
+}
+
+/// "optimize:...:only": only the parts move, no other track move.
+fn opt_only_parts(kind: str) -> bool {
+    kind.ends_with(":only")
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ms = std.time.wall_ns() / 1000000
+    if ms < 0 { 0u64 } else { ms.to_u64() }
+}
+
+/// Kept at the end of the time for the drops and the writing.
+const END_MARGIN_MS: u64 = 10000
+
+/// When an optimize run must be over.
+fn time_end(kind: str) -> u64 needs { std.sys.Clock } {
+    let seconds = opt_kind(kind).2
+    now_ms() + std.num.max(seconds * 1000, 2 * END_MARGIN_MS) - END_MARGIN_MS
+}
+
+/// The time that bending may take; 0: no limit of the run.
+fn bend_left(end_ms: u64) -> u64 needs { std.sys.Clock } {
+    if end_ms == 0 {
+        return 0
+    }
+    let now = now_ms()
+    if end_ms > now + 3000 { end_ms - now } else { 3000 }
+}
+
+/// The numbers of a finished run that rounds: the rounded board of before and
+/// the rounded board of now.
+fn rounded(o: OptState, before: StageResult, now: StageResult) -> OptState {
+    let part = 1.0 - o.percent.to_f64() / 100.0
+    let out = o.clone()
+    out.start_vias = before.vias
+    out.vias = now.vias
+    out.target_vias = std.f64.floor(before.vias.to_f64() * part + 1.0e-9).to_u64()
+    out.start_mm = mmr(before.copper_mm)
+    out.mm = mmr(now.copper_mm)
+    out.target_mm = mmr(before.copper_mm * part)
+    out.tracks = "rounded"
+    out
+}
+
+/// "18 moved, vias 64→53", for the history: its rows are short.
+fn moved_words(refs: Vec<str>, was: u64, now: u64) -> str {
+    let what: str = if refs.len() == 1 { "${refs[0]} moved" } else { "${refs.len()} moved" }
+    "${what}, vias ${was}→${now}"
+}
+
+/// The optimize stage. Returns the best board and true when it is better than
+/// the start; false also when a file cannot be written (status says it).
+fn optimize_stage(path: str, kind: str, base: str, source: BoardFile, b: board.Board, mut status: RunStatus) -> (board.Board, bool, BoardFile) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (goal, percent, seconds, reserve) = opt_kind(kind)
+    // The last write of a plane board pours the copper: keep time for it.
+    let pour: u64 = if plane_kept(source, b) { std.num.min(8u64, seconds / 8) } else { 0u64 }
+    let until = now_ms() + (seconds - std.num.min(reserve, seconds / 2) - pour) * 1000
+    // No step starts that would not fit: the longest one so far says it.
+    let longest: u64 = 0
+    let f = source.clone()
+    let from = with_copper(f, b)
+    let start = measure("", 0.0, from)
+    // Part moves first, in at most half of the time (all of it when nothing
+    // else is allowed).
+    let moves: u64 = 0
+    let allowed_moves = opt_moves(goal, kind)
+    let parts = Moved { file: source.clone(), board: b.clone(), kept: 0, tries: 0, refs: Vec.new<str>() }
+    if !opt_still(kind) {
+        let first = state_of(start, start, goal, percent, 0, seconds, "")
+        first.moves = allowed_moves.clone()
+        status.optimize = .Some(first)
+        write_status(base, status)
+        let share: u64 = if opt_only_parts(kind) { 1u64 } else { 2u64 }
+        let moves_until = now_ms() + (until - std.num.min(now_ms(), until)) / share
+        // First the bold search, judged by the router; then single parts.
+        let bold = bold_stage(path, f, b, moves_until, goal)
+        let m = move_stage(path, bold.file, bold.board, moves_until, goal)
+        m.kept += bold.kept
+        m.tries += bold.tries
+        for r in bold.refs {
+            if !m.refs.contains(r) { m.refs.push(r.clone()) }
+        }
+        parts = Moved { file: m.file.clone(), board: m.board.clone(), kept: m.kept, tries: m.tries, refs: m.refs.clone() }
+        if m.kept > 0 {
+            moves = m.kept
+            f = m.file.clone()
+            status.hash = input_hash(f)
+            from = with_copper(f, m.board)
+        }
+    }
+    let best = from.clone()
+    let now_is = if moves > 0 { measure("", 0.0, from) } else { start.clone() }
+    // Before the run's end records it as a plain change of the board file.
+    if moves > 0 {
+        let _ = history_record(path, "program", moved_words(parts.refs, start.vias, now_is.vias))
+    }
+    // The GND of a plane board stands still; only the other nets change.
+    let planar = plane_kept(f, from)
+    let s = optimize.start(if planar { plane.hide(from) } else { from.clone() }, goal, percent)
+    s.tracks = !opt_only_parts(kind)
+    let written: u64 = 0
+    let saved: u64 = 0
+    let gains: u64 = moves
+    let pending = false
+    let ended = ""
+    loop {
+        let now = now_ms()
+        if ended.is_empty() && now + longest >= until { ended = "time" }
+        // Pouring a plane takes time, so a plane board is written less often.
+        if pending && (!planar || !ended.is_empty() || now >= saved + 15000) {
+            pending = false
+            saved = now
+            if whole_board(f, s.board, from, goal, start, now_is) is .Some(w) {
+                let text = routed_text(w.0, status.hash)
+                if !write_whole("${base}.straight.routed.json", text) || !write_whole("${base}.routed.json", text) {
+                    ended = "cannot write the result"
+                    break
+                }
+                best = w.0.clone()
+                now_is = w.1.clone()
+                gains = moves + s.kept[0] + s.kept[1]
+                write_live(base, "optimize", best)
+                written = 0
+            }
+        }
+        if !ended.is_empty() { break }
+        // The state for the window, about once in a second.
+        if now >= written + 1000 {
+            written = now
+            status.optimize = .Some(with_counts(state_of(start, now_is, goal, percent, gains, (until - std.num.min(now, until)) / 1000 + reserve, ""), allowed_moves, s, parts))
+            write_status(base, status)
+        }
+        let r = provide { RunTimer("${base}.progress", 0) } { optimize.step(mut s) }
+        longest = std.num.max(longest, now_ms() - now)
+        if r == optimize.FINISHED {
+            ended = if !s.tracks { "done" } else if optimize.reached(s) { "target reached" } else { "no more gain" }
+        } else if r == optimize.IMPROVED {
+            pending = true
+        }
+    }
+    std.sys.Stdio.eprintln("veins-mcp: optimize: ${s.tries} changes tried; kept: loops ${s.kept[0]}, blockers ${s.kept[1]}; ${ended}")
+    status.optimize = .Some(with_counts(state_of(start, now_is, goal, percent, gains, std.num.min(reserve, seconds), ended), allowed_moves, s, parts))
+    (best.clone(), gains > 0, f.clone())
+}
+
+/// Seconds to keep for bending: what it took the last time, else a guess.
+/// 0: the board was not bent, so no bending runs.
+fn bend_reserve(base: str, straight: board.Board) -> u64 needs { std.sys.Fs } {
+    if (read_maybe("${base}.routed.json") ?? "") == (read_maybe("${base}.straight.routed.json") ?? "") {
+        return 0
+    }
+    let took = 0.0
+    if read_status(base) is .Some(s) {
+        for r in s.results {
+            if r.stage.starts_with("flow") || r.stage.starts_with("drops") { took += r.seconds }
+        }
+    }
+    if took > 0.0 {
+        return std.f64.floor(took * 1.2 + 2.0).to_u64()
+    }
+    5 + straight.routes.len() / 8
+}
+
+/// Make a finished board better in the background.
+pub fn board_optimize(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let goal = arg_text(args, "goal") ?? "both"
+    let parts = args.get_view("move_parts").and_then({ move v => v.as_bool() }) ?? true
+    let only = false
+    // `moves` says the same as goal and move_parts, and wins.
+    if args.get_view("moves") is .Some(_) {
+        let ticked = texts(args, "moves")
+        for m in ticked {
+            if m != "vias" && m != "length" && m != "parts" {
+                return tool_error("moves takes vias, length and parts")
+            }
+        }
+        if ticked.is_empty() {
+            return tool_error("moves is empty: nothing may change. Give vias, length or parts.")
+        }
+        let vias = ticked.contains("vias")
+        let length = ticked.contains("length")
+        goal = if vias && !length { "fewer_vias" } else if length && !vias { "shorter" } else { "both" }
+        parts = parts && ticked.contains("parts")
+        only = !vias && !length
+        if only && !parts {
+            return tool_error("moves is parts only, and move_parts is false: nothing may change")
+        }
+    }
+    if goal != "shorter" && goal != "fewer_vias" && goal != "both" {
+        return tool_error("goal must be shorter, fewer_vias or both")
+    }
+    let percent = arg_num(args, "percent") ?? OPT_PERCENT
+    if !(percent > 0.0 && percent <= 90.0) {
+        return tool_error("percent must be 1 to 90")
+    }
+    let minutes = arg_num(args, "minutes") ?? OPT_MINUTES
+    if !(minutes > 0.0 && minutes <= 120.0) {
+        return tool_error("minutes must be at most 120 and more than 0")
+    }
+    let base = run_base(path)
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if run_active(base) {
+        return tool_error("a run is already active for this board. Use route_status to follow it, or route_stop to end it.")
+    }
+    let .Some(r) = read_routed("${base}.straight.routed.json") else {
+        return tool_error("there is no routing to make better. Run board_route first.")
+    }
+    if r.1 != input_hash(f) {
+        return tool_error("the routing is out of date: the board changed after it. Run board_route again, then board_optimize.")
+    }
+    let m = measure("", 0.0, with_copper(f, r.0))
+    if !m.missing.is_empty() || !m.verify_errors.is_empty() {
+        return tool_error("the board is not complete (open connections or rule errors); only a finished board can be made better")
+    }
+    let program = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot find the path of the server program"),
+    }
+    let seconds = std.f64.floor(minutes * 60.0).to_u64()
+    let still = if only { ":only" } else if parts { "" } else { ":still" }
+    start_run(path, "optimize:${goal}:${std.f64.floor(percent).to_u64()}:${seconds}:${bend_reserve(base, r.0)}${still}", program, START_WAIT_MS)
+}
+
+/// The offer after a complete routing; "" after an optimization.
+fn opt_offer(path: str, s: RunStatus) -> str {
+    if s.results.is_empty() || s.optimize is .Some(_) {
+        return ""
+    }
+    let r = s.results[s.results.len() - 1].clone()
+    if !r.missing.is_empty() || !r.verify_errors.is_empty() {
+        return ""
+    }
+    " The board is complete (${r.vias} vias, ${num(r.copper_mm)} mm). If you want, I can optimize it: ask the person for a goal (shorter, fewer_vias or both) and a time (default 2 minutes), then call board_optimize {\"file\": ${std.json.encode(path)}, \"goal\": \"both\", \"minutes\": 2}. This is optional."
+}

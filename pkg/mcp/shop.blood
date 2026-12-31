@@ -1,0 +1,577 @@
+namespace mcp
+
+// The words of a shop for one part, the steps of the order, and the zip file
+// that goes to the factory. All from the footprint, the library and the notes
+// of the agent. No rule judges the circuit.
+
+/// The colours of LEDs as the agent writes them, and in Polish.
+const LED_COLOURS: [(str, str); 6] = [("blue", "niebieska"), ("green", "zielona"), ("red", "czerwona"), ("yellow", "żółta"), ("white", "biała"), ("orange", "pomarańczowa")]
+
+fn is_buzzer(x: Item) -> bool {
+    x.kind == "BUZ"
+}
+
+/// A chip that needs a program, from its name. Modules too.
+fn programmable(x: Item) -> bool {
+    if x.kind != "IC" && x.kind != "MOD" && x.kind != "SOCK" {
+        return false
+    }
+    let name = "${x.p.kind} ${x.p.value} ${x.t.name}".lower()
+    for word in ["atmega", "attiny", "esp32", "esp8266", "esp-", "stm32", "rp2040", "pic1", "arduino", "devkit", "pico"] {
+        if name.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pins of a chip in two rows: the count and the distance between the rows.
+fn rows_of(x: Item) -> (u64, f64) {
+    let pads = x.t.pads
+    let low: f64 = 1000.0
+    let high: f64 = -1000.0
+    let left: f64 = 1000.0
+    let right: f64 = -1000.0
+    for pad in pads {
+        low = std.f64.min(low, pad.y)
+        high = std.f64.max(high, pad.y)
+        left = std.f64.min(left, pad.x)
+        right = std.f64.max(right, pad.x)
+    }
+    (pads.len(), std.f64.min(high - low, right - left))
+}
+
+/// The distance between the first two pads in mm.
+fn leg_gap(x: Item) -> f64 {
+    let pads = x.t.pads
+    if pads.len() < 2 {
+        return 0.0
+    }
+    geom.dist(geom.Pt { x: pads[0].x, y: pads[0].y }, geom.Pt { x: pads[1].x, y: pads[1].y })
+}
+
+fn mm(lang: str, v: f64) -> str {
+    let s = num(std.f64.round(v * 100.0) / 100.0)
+    if lang == "en" { "${s} mm" } else { "${s.replace(".", ",")} mm" }
+}
+
+/// What the agent wrote to buy for one part ("16 V", "with own sound").
+fn buy_note(f: BoardFile, ref: str) -> str {
+    for m in f.manual_parts {
+        if m.ref == ref {
+            return m.buy.clone()
+        }
+    }
+    ""
+}
+
+/// The part as a person asks for it in a shop.
+/// True when the words of the board say that it takes 5 V or USB power.
+fn five_volts(f: BoardFile) -> bool {
+    let said = Vec.new<str>()
+    said.push(f.about.clone())
+    for t in f.silk_texts {
+        said.push(t.text.clone())
+    }
+    for p in f.parts {
+        said.push(p.value.clone())
+    }
+    let all = " ${std.text.join(said, " ").lower()} "
+    let five = all.contains(" 5 v") || all.contains(" 5v") || all.contains("usb")
+    five && !all.contains("12v") && !all.contains("12 v") && !all.contains("9v") && !all.contains("9 v")
+}
+
+const USB_BARREL: str = "5 V USB charger with a USB to barrel cable"
+
+fn shop_name(lang: str, x: Item) -> str {
+    let en = lang == "en"
+    let v = shown_value(lang, x)
+    let kind = x.p.kind.clone()
+    let plain = plain_part(lang, x)
+    if !plain.is_empty() {
+        return plain
+    }
+    if x.smd {
+        return "${kind_word(lang, x)} ${v} SMD, ${kind}"
+    }
+    if x.kind == "R" {
+        // Only the small shapes are 1/4 W.
+        if kind.contains("Power") || kind.contains("DIN0") && !kind.contains("DIN0204") && !kind.contains("DIN0207") {
+            let long = mm(lang, leg_gap(x))
+            return if en { "Resistor ${v}, a large power type with wire legs, ${long} between the legs" } else { "Rezystor ${v}, duży (większej mocy), z drutowymi nóżkami, rozstaw nóżek ${long}" }
+        }
+        return if en { "Resistor ${v}, with wire legs, 1/4 W size" } else { "Rezystor ${v}, z drutowymi nóżkami, rozmiar 1/4 W" }
+    }
+    if x.kind == "C" || x.kind == "CP" {
+        let name = cap_word(lang, cap_sort(x.p.kind, x.p.value).0)
+        if x.kind == "C" {
+            return if en { "${name} ${v}, legs ${mm(lang, leg_gap(x))} apart" } else { "${name} ${v}, rozstaw nóżek ${mm(lang, leg_gap(x))}" }
+        }
+        let wide = mm(lang, std.f64.min(x.t.x1 - x.t.x0, x.t.y1 - x.t.y0))
+        return if en { "${name} ${v}, ${wide} wide, with legs, long leg = +" } else { "${name} ${v}, średnica ${wide}, z nóżkami, długa nóżka = +" }
+    }
+    if x.kind == "LED" {
+        let size = if kind.contains("3mm") { "3 mm" } else if kind.contains("5mm") { "5 mm" } else { "" }
+        let head = if en { "LED ${size}" } else { "Dioda LED ${size}" }
+        return "${head.trim()}, ${v}, ${if en { "with legs" } else { "z nóżkami" }}"
+    }
+    if x.kind == "D" {
+        return if en { "Diode ${v}, with wire legs" } else { "Dioda ${v}, z drutowymi nóżkami" }
+    }
+    if x.kind == "BTN" {
+        let w = std.f64.round(x.t.x1 - x.t.x0).to_u64()
+        let h = std.f64.round(x.t.y1 - x.t.y0).to_u64()
+        let size = if kind.contains("12mm") { "12 x 12 mm" } else if kind.contains("6mm") { "6 x 6 mm" } else { "${w} x ${h} mm" }
+        return if en { "Button ${size}, ${x.t.pads.len()} legs (push button)" } else { "Przycisk ${size}, ${x.t.pads.len()} nóżki (chwilowy)" }
+    }
+    if x.kind == "CONN" && kind.contains("Barrel_Jack") {
+        return if en { "DC barrel jack socket for the board (the plug of a mains adapter goes into it), with legs" } else { "Gniazdo zasilania DC na płytkę (wchodzi w nie wtyczka zasilacza), z nóżkami" }
+    }
+    if x.kind == "TERM" || x.kind == "HDR" || x.kind == "SOCK" {
+        let gap = mm(lang, leg_gap(x))
+        let n = x.t.pads.len()
+        if x.kind == "TERM" {
+            return if en { "Screw terminal ${n} pins, ${gap} spacing" } else { "Złącze śrubowe ${n} piny, raster ${gap}" }
+        }
+        if x.kind == "HDR" {
+            return if en { "Pin header (male pins) ${n} pins, ${gap} spacing" } else { "Listwa kołkowa (goldpin) ${n} pinów, raster ${gap}" }
+        }
+        return if en { "Pin socket (female) ${n} pins, ${gap} spacing" } else { "Gniazdo na kołki ${n} pinów, raster ${gap}" }
+    }
+    if x.kind == "IC" {
+        let (n, wide) = rows_of(x)
+        if kind.contains("DIP") || x.t.description.contains("DIP") || x.t.name.ends_with("-P") {
+            let narrow = wide < 10.0
+            return if en { "${x.p.value}, ${n}-pin DIP, ${if narrow { "narrow" } else { "wide" }}" } else { "${x.p.value}, ${n} pinów DIP, ${if narrow { "wąski" } else { "szeroki" }}" }
+        }
+    }
+    if is_to92(x) {
+        return if en { "${x.p.value}, TO-92 case (small, black, 3 legs)" } else { "${x.p.value}, obudowa TO-92 (mała, czarna, 3 nóżki)" }
+    }
+    if is_buzzer(x) {
+        let said = if x.p.value.lower() == "buzzer" || x.p.value == x.p.kind || x.p.value.is_empty() { "" } else { " ${x.p.value}" }
+        let kind = buzzer_kind(x.p.value)
+        let how: str = if kind == "active" { if en { ", active (sounds by itself with DC)" } else { ", aktywny (gra sam po podaniu napięcia)" } } else if kind == "passive" { if en { ", passive (needs a tone)" } else { ", pasywny (wymaga sygnału)" } } else { "" }
+        return if en { "Buzzer${said}${how}, legs ${mm(lang, leg_gap(x))} apart" } else { "Brzęczyk${said}${how}, rozstaw nóżek ${mm(lang, leg_gap(x))}" }
+    }
+    if x.p.value.starts_with(kind) { x.p.value.clone() } else { "${x.p.value}, ${kind}" }
+}
+
+/// "active", "passive" or "" when the value does not say.
+fn buzzer_kind(value: str) -> str {
+    let low = value.lower()
+    if low.contains("passive") || low.contains("passiv") || low.contains("pasyw") {
+        return "passive"
+    }
+    if low.contains("active") || low.contains("aktyw") { "active" } else { "" }
+}
+
+/// A header on which a jumper plug is set: its words say so, or its three pins
+/// are supply, signal and ground and no outside device is named.
+fn is_jumper_header(f: BoardFile, p: Part) -> bool {
+    let pins = pins_of(p).len()
+    if !p.kind.starts_with("PinHeader") || pins < 2 || pins > 3 {
+        return false
+    }
+    let words = std.text.replace(std.text.replace(fold_case("${p.value} ${p.label}"), "-", " "), "_", " ").split(" ")
+    for word in words {
+        if ["jumper", "code", "key", "shunt", "zworka", "kod"].to_vec().contains(word) {
+            return true
+        }
+    }
+    for word in words {
+        if ["sensor", "servo", "module", "led", "strip", "motor", "uart", "serial", "i2c", "plug", "probe", "switch", "button"].to_vec().contains(word) {
+            return false
+        }
+    }
+    if pins != 3 {
+        return false
+    }
+    let ground: u64 = 0
+    let supply: u64 = 0
+    let signal: u64 = 0
+    for i in 1..4 {
+        let net = net_of(f, "${p.ref}.${i}")
+        if net.is_empty() {
+            return false
+        }
+        if is_ground(net) { ground += 1 } else if is_supply(net) { supply += 1 } else { signal += 1 }
+    }
+    ground == 1 && supply == 1 && signal == 1
+}
+
+fn is_plug(x: Item) -> bool {
+    ["HDR", "TERM", "SOCK", "USB", "CONN"].to_vec().contains(x.kind)
+}
+
+/// The ready-made thing that the value of a plug names, or "".
+fn outside_part(value: str, usb: bool) -> str {
+    let low = value.lower()
+    if low.contains("9v") && low.contains("batt") {
+        return "9 V battery clip with wires, and a 9 V battery"
+    }
+    if low.contains("aa") && (low.contains("holder") || low.contains("xaa")) {
+        return "battery holder with two wires, and its AA batteries (${value})"
+    }
+    if low.contains("on-off-on") {
+        return "toggle switch ON-OFF-ON (3 positions, middle OFF), with wires"
+    }
+    // A sensor on wires is bought too.
+    let words = " ${std.text.replace(low, "-", " ")} "
+    if words.contains(" ldr ") || words.contains("light sensor") || words.contains("photoresistor") {
+        return "light dependent resistor (LDR, for example GL5528) on two wires"
+    }
+    if words.contains(" ntc ") || words.contains("thermistor") || words.contains("temperature sensor") {
+        return "NTC thermistor (10 k) on two wires"
+    }
+    if low.contains("adapter") {
+        return if usb { USB_BARREL } else { "mains adapter with a barrel plug" }
+    }
+    if low.contains("power bank") || low.contains("powerbank") {
+        return "power bank or USB charger, with its cable"
+    }
+    ""
+}
+
+/// The shop words with the answer of the agent.
+fn shop_line(f: BoardFile, lang: str, x: Item) -> str {
+    // A plug: the column says what to buy for the board; what goes into it
+    // is on the Connect page.
+    let more: str = if is_plug(x) { "" } else { plain_note(buy_note(f, x.p.ref)) }
+    // The words of the owner answer the question.
+    let name: str = shop_name(lang, x)
+    if x.p.kind.contains("Barrel_Jack") && five_volts(f) {
+        name = std.text.replace(std.text.replace(name, "the plug of a mains adapter", "the plug of a ${USB_BARREL}"), "wtyczka zasilacza", "wtyczka kabla USB-wtyk DC od ładowarki USB 5 V")
+    }
+    if more.is_empty() { "${name}${exact_type(lang, x)}" } else { "${name}; ${more}${exact_type(lang, x)}" }
+}
+
+/// The parts of the board whose buy words the program cannot complete.
+fn says_volts(value: str) -> bool {
+    for w in value.split(" ") {
+        let low: str = w.lower()
+        if low.ends_with("v") && low.len() > 1 && (std.num.parse_u64(low[0..low.len() - 1].clone()) ?? 0) > 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn open_buys(f: BoardFile, items: Vec<Item>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in items {
+        let said = is_buzzer(x) && !buzzer_kind(x.p.value).is_empty() && x.p.value.lower().contains("v")
+        // "1000u 16V" says its voltage already.
+        let rated = x.kind == "CP" && says_volts(x.p.value)
+        if !by_factory(x.p) && (x.kind == "CP" || is_buzzer(x)) && !said && !rated && buy_note(f, x.p.ref).is_empty() {
+            out.push("${x.p.ref} (${if x.kind == "CP" { "voltage" } else { "with its own sound (active) or not; voltage" }})")
+        }
+    }
+    out
+}
+
+/// The texts that a final manual still lacks, one line; "" when none.
+fn manual_gaps(source: BoardFile) -> str {
+    let f = resolved(source)
+    let gaps = Vec.new<str>()
+    if f.manual_first_power.is_empty() {
+        gaps.push("first_power")
+    }
+    for x in open_buys(f, items_of(f)) {
+        gaps.push(x.clone())
+    }
+    if gaps.is_empty() { "" } else { "the manual lacks: ${std.text.join(gaps, ", ")}; add them with veins note (MCP: manual_note) and make the manual again" }
+}
+
+/// One block of questions for the agent: all that the manual still lacks.
+/// Empty: nothing.
+fn manual_questions(source: BoardFile) -> str {
+    let f = resolved(source)
+    let items = items_of(f)
+    let asks = Vec.new<str>()
+    let need = needs_text(source)
+    if !need.is_empty() {
+        asks.push("text (ref, text; wire colours, which wire goes where) for ${std.text.join(need, ", ")}")
+    }
+    let buys = open_buys(f, items)
+    if !buys.is_empty() {
+        asks.push("buy (ref, buy) for ${std.text.join(buys, ", ")}")
+    }
+    let unknown = false
+    for x in items {
+        unknown = unknown || is_plug(x) && auto_thing(x).is_empty() && buy_note(f, x.p.ref).is_empty() && !is_jumper_header(f, x.p)
+    }
+    if f.manual_buy.is_empty() && unknown {
+        asks.push("also_buy (list of things not on the board, for example sensor, charger, programmer; [\"nothing\"] if none)")
+    }
+    if f.manual_first_power.is_empty() {
+        asks.push("first_power (what to connect, what each light and button does, what to do when nothing happens)")
+    }
+    if f.manual_program.is_empty() && has_program_chip(items) {
+        asks.push("program (which connector, which programmer, where the program is; if there is no program yet, write it or say so)")
+    }
+    if asks.is_empty() {
+        return ""
+    }
+    "Before the factory files, call manual_note for the person who builds this (plain words, one language; say what you know, ask the person for the rest): ${std.text.join(asks, "; ")}."
+}
+
+fn has_program_chip(items: Vec<Item>) -> bool {
+    for x in items {
+        if programmable(x) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the texts of the agent look Polish.
+fn polish_notes(f: BoardFile) -> Option<bool> {
+    let all = "${f.manual_first_power} ${f.manual_program} ${also_words(f.manual_buy)}"
+    for m in f.manual_parts {
+        all.push(" ${m.text} ${m.buy}")
+    }
+    if all.trim().is_empty() {
+        return .None
+    }
+    for letter in ["ą", "ę", "ł", "ż", "ź", "ć", "ń", "ś"] {
+        if all.contains(letter) {
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+/// Where a factory profile takes orders.
+fn factory_site(profile: str) -> str {
+    let sites = [("jlcpcb", "jlcpcb.com"), ("pcbway", "pcbway.com"), ("allpcb", "allpcb.com"), ("nextpcb", "nextpcb.com"), ("elecrow", "elecrow.com"), ("seeed", "seeedstudio.com"), ("oshpark", "oshpark.com"), ("eurocircuits", "eurocircuits.com"), ("aisler", "aisler.net"), ("satland", "satland.pl")].to_vec()
+    for s in sites {
+        if s.0 == profile {
+            return "${s.1}"
+        }
+    }
+    ""
+}
+
+fn colour_word(lang: str, colour: str) -> str {
+    if lang == "en" {
+        return colour.clone()
+    }
+    let all = [("green", "zielony"), ("red", "czerwony"), ("blue", "niebieski"), ("black", "czarny"), ("white", "biały"), ("yellow", "żółty"), ("purple", "fioletowy")].to_vec()
+    for c in all {
+        if c.0 == colour {
+            return "${c.1}"
+        }
+    }
+    colour.clone()
+}
+
+/// The size of the board as the order says it: "round, 90 mm".
+fn size_words(lang: str, f: BoardFile, width: f64, height: f64) -> str {
+    let en = lang == "en"
+    let box: str = "${num(width)} x ${num(height)} mm"
+    if f.shape == "round" && width == height { return if en { "round, ${num(width)} mm" } else { "okrągła, ${num(width)} mm" } }
+    if f.shape == "round" { return if en { "oval, ${box}" } else { "owalna, ${box}" } }
+    if f.corner_radius > 0.0 { return if en { "${box} with rounded corners" } else { "${box} z zaokrąglonymi rogami" } }
+    box
+}
+
+/// The numbered steps of the order, the same in the order file and the manual.
+fn order_steps(lang: str, f: BoardFile, width: f64, height: f64, zip: str, profile: str) -> Vec<str> {
+    let en = lang == "en"
+    let mask = if f.color.is_empty() { "green" } else { f.color.clone() }
+    let print = view3d.silk_name(mask, f.silk_color)
+    let site = factory_site(profile)
+        let out = Vec.new<str>()
+    if en {
+        out.push("Open a board factory in a web browser${if site.is_empty() { "" } else { ", for example ${site}" }}. Make an account if the site asks for one.")
+        out.push("Find the button that uploads Gerber files. Upload the file ${zip} as it is. Do not unpack it.")
+        out.push("Every factory asks for the same values: size ${size_words(lang, f, width, height)}, 2 layers, thickness ${num(BOARD_MM)} mm, board colour ${mask}, print colour ${print}.")
+        out.push("Change a value on the site only if it differs from step 3. Leave all other options as they are.")
+        out.push("Order. The boards arrive by post.")
+    } else {
+        out.push("Otwórz w przeglądarce stronę fabryki płytek${if site.is_empty() { "" } else { ", na przykład ${site}" }}. Załóż konto, jeśli strona o to prosi.")
+        out.push("Znajdź przycisk wysyłania plików Gerber. Wyślij plik ${zip} bez zmian. Nie rozpakowuj go.")
+        out.push("Sprawdź, że strona pokazuje: rozmiar ${size_words(lang, f, width, height)}, 2 warstwy, grubość ${mm(lang, BOARD_MM)}, kolor płytki ${colour_word(lang, mask)}, kolor napisów ${colour_word(lang, print)}.")
+        out.push("Zmień wartość na stronie tylko wtedy, gdy różni się od punktu 3. Pozostałe opcje zostaw bez zmian.")
+        out.push("Złóż zamówienie. Płytki przyjdą pocztą.")
+    }
+    if !factory_refs(f).is_empty() {
+        let back = false
+        let front = false
+        for p in f.parts {
+            if by_factory(p) {
+                back = back || p.side == "back"
+                front = front || p.side != "back"
+            }
+        }
+        let side = if front && back { if en { "both sides" } else { "obie strony" } } else if back { if en { "the bottom side" } else { "spodnią stronę" } } else if en { "the top side" } else { "górną stronę" }
+        let file = zip.replace("-upload-to-factory.zip", "")
+        let n = factory_refs(f).len()
+        let step = if en { "IMPORTANT: ${n} parts are soldered by the factory. Switch on \"PCB Assembly\", choose ${side}, upload ${file}-parts.csv and ${file}-positions.csv (they are beside the order note). Without this the board does not work. Check that the site finds all parts and, in the preview, the direction of each one." } else { "WAŻNE: ${n} części lutuje fabryka. Włącz \"PCB Assembly\", wybierz ${side}, wyślij ${file}-parts.csv i ${file}-positions.csv (leżą obok opisu zamówienia). Bez tego płytka nie działa. Sprawdź, że strona znalazła wszystkie części, a w podglądzie kierunek każdej." }
+        out.push(step)
+        let missing = not_ready(f)
+        if !missing.is_empty() {
+            out.push(missing)
+        }
+    }
+    out
+}
+
+/// The name of the zip file beside the board file.
+fn zip_name(board_name: str) -> str {
+    "${board_name}-upload-to-factory.zip"
+}
+
+fn le(mut out: Vec<u8>, v: u64, bytes: u64) {
+    let x = v
+    for _ in 0..bytes {
+        out.push((x % 256).to_u8())
+        x /= 256
+    }
+}
+
+/// A zip file without compression: (name, content) of each file.
+fn zip_bytes(files: Vec<(str, str)>) -> Vec<u8> {
+    let table = Vec.new<u64>()
+    for n: u64 in 0..256 {
+        let c = n
+        for _ in 0..8 {
+            c = if c % 2 == 1 { 0xedb88320 ^ (c >> 1) } else { c >> 1 }
+        }
+        table.push(c)
+    }
+    let out = Vec.new<u8>()
+    let index = Vec.new<u8>()
+    for file in files {
+        let data = std.bytes.of_str(file.1)
+        let crc: u64 = 0xffffffff
+        for i in 0..file.1.len() {
+            crc = (crc >> 8) ^ table[(crc ^ file.1.byte(i).to_u64()) % 256]
+        }
+        crc = crc ^ 0xffffffff
+        let at = out.len()
+        // Local header: version 20, no flags, stored, 1 January 1980.
+        le(mut out, 0x04034b50, 4)
+        for head in [(20u64, 2u64), (0, 2), (0, 2), (0, 2), (33, 2), (crc, 4), (file.1.len(), 4), (file.1.len(), 4), (file.0.len(), 2), (0, 2)] {
+            le(mut out, head.0, head.1)
+        }
+        for i in 0..file.0.len() {
+            out.push(file.0.byte(i))
+        }
+        for i in 0..file.1.len() {
+            out.push(file.1.byte(i))
+        }
+        le(mut index, 0x02014b50, 4)
+        for head in [(20u64, 2u64), (20, 2), (0, 2), (0, 2), (0, 2), (33, 2), (crc, 4), (file.1.len(), 4), (file.1.len(), 4), (file.0.len(), 2), (0, 2), (0, 2), (0, 2), (0, 2), (0, 4), (at, 4)] {
+            le(mut index, head.0, head.1)
+        }
+        for i in 0..file.0.len() {
+            index.push(file.0.byte(i))
+        }
+    }
+    let start = out.len()
+    for x in index {
+        out.push(x)
+    }
+    le(mut out, 0x06054b50, 4)
+    for head in [(0u64, 2u64), (0, 2), (files.len(), 2), (files.len(), 2), (index.len(), 4), (start, 4), (0, 2)] {
+        le(mut out, head.0, head.1)
+    }
+    out
+}
+
+/// A name in plain words for parts whose library name says nothing to a
+/// person; "": no special name.
+/// The last 12 bytes of a type name, from a whole character.
+fn kind_end(kind: str) -> str {
+    if kind.len() <= 12 { return kind.clone() }
+    kind[kind.floor_char_boundary(kind.len() - 12)..kind.len()].clone()
+}
+
+fn plain_part(lang: str, x: Item) -> str {
+    let en = lang == "en"
+    let all = "${x.p.kind} ${x.p.value}".lower()
+    if all.contains("ws2812") {
+        return if en { "Colour light WS2812B (small RGB LED with a chip), ${x.p.kind}" } else { "Kolorowa lampka WS2812B (mała dioda RGB z układem), ${x.p.kind}" }
+    }
+    if all.contains("avr-isp-6") {
+        return if en { "6-pin programming header, 2 x 3 pins, 2.54 mm" } else { "Listwa programowania 6 pinów, 2 x 3, raster 2,54 mm" }
+    }
+    if all.contains("thermistor") || all.contains("ntc ") {
+        let b = b_value("${x.p.value} ${x.p.note}")
+        let ask = if !b.is_empty() { b } else if en { "B value: ask for B 3950 or the value your design used" } else { "wartość B: poproś o B 3950 albo tę z projektu" }
+        let ohm: str = x.p.value.split(" ")[0].clone()
+        return if en { "NTC temperature sensor ${ohm} at 25 C, ${ask}" } else { "Czujnik temperatury NTC ${ohm} przy 25 C, ${ask}" }
+    }
+    if x.kind == "KNOB" {
+        let type = if x.p.kind == "R_Potentiometer" { "" } else { " (${x.p.kind})" }
+        return if en { "Potentiometer ${x.p.value} with a shaft for a knob${type}; buy also a knob" } else { "Potencjometr ${x.p.value} z osią na gałkę${type}; dokup też gałkę" }
+    }
+    if x.kind == "POT" {
+        return if en { "Trimmer ${x.p.value}, small, set with a screwdriver (${x.p.kind})" } else { "Potencjometr nastawny ${x.p.value}, mały, do śrubokręta (${x.p.kind})" }
+    }
+    if x.p.kind.starts_with("SW_Slide_SPDT") {
+        return if en { "Small slide switch SPDT, 3 legs, type ${kind_end(x.p.kind)} or the same legs" } else { "Mały przełącznik suwakowy SPDT, 3 nóżki, typ ${kind_end(x.p.kind)} lub o tych samych nóżkach" }
+    }
+    if x.kind == "LDR" {
+        let wide = mm(lang, std.f64.round(std.f64.min(x.t.x1 - x.t.x0, x.t.y1 - x.t.y0)))
+        let ohm = x.p.value.contains("Ω") || x.p.value.lower().contains("ohm") || x.p.value.ends_with("k") && value_of(x.p.value) is .Some(_)
+        let said = if ohm { " ${x.p.value}" } else { "" }
+        return if en { "Light sensor LDR, about ${wide}${said}" } else { "Fotorezystor LDR, około ${wide}${said}" }
+    }
+    if x.kind == "XTAL" && !x.p.value.is_empty() {
+        let v = x.p.value.replace("MHz", " MHz").replace("  ", " ")
+        return if en { "Crystal ${v}" } else { "Kwarc ${v}" }
+    }
+    if x.kind == "HOLDER" && all.contains("cr2032") {
+        return if en { "Battery holder CR2032; buy also 1 coin cell CR2032" } else { "Koszyk baterii CR2032; dokup też 1 baterię CR2032" }
+    }
+    if x.kind == "SOCK" && all.contains("holder") {
+        let n = x.t.pads.len()
+        return if en { "${n}-pin socket for the battery holder wires, 2.54 mm" } else { "Gniazdo ${n} piny na przewody koszyka baterii, raster 2,54 mm" }
+    }
+    ""
+}
+
+/// Entries of also_buy that name a part of the board again: (kept, left out).
+fn not_on_board(f: BoardFile, wanted: Vec<AlsoBuy>) -> (Vec<AlsoBuy>, Vec<str>) {
+    let kept = Vec.new<AlsoBuy>()
+    let out = Vec.new<str>()
+    for entry in wanted {
+        let text = entry.text.lower()
+        // "13 resistors 330R" -> "resistors 330r".
+        let at: u64 = 0
+        while at < text.len() && (text.byte(at) >= 48 && text.byte(at) <= 57 || text.byte(at) == 32) {
+            at += 1
+        }
+        if at + 1 < text.len() && text.byte(at) == 120 && text.byte(at + 1) == 32 {
+            at += 2
+        }
+        let head: str = text[at..text.len()].clone()
+        let repeat = false
+        for part in f.parts {
+            let v = part.value.lower()
+            repeat = repeat || v.len() >= 3 && (text.starts_with(v) || head.starts_with(v))
+            for (kind, word) in [("R-", "resistor"), ("C-", "capacitor"), ("CP-", "capacitor"), ("LED-", "led"), ("D-", "diode")] {
+                repeat = repeat || part.kind.starts_with(kind) && (head == "${word}s" || head.starts_with("${word}s ") && !head.contains(" for "))
+            }
+        }
+        if repeat {
+            out.push(entry.text.clone())
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    (kept, out)
+}
+
+test "a barrel jack is not a screw terminal, and the CSV says what plugs in" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 10.0, y: 10.0, value: "power" })
+    f.manual_parts.push(ManualPart { ref: "J1", buy: "a 9 V battery clip" })
+    assert parts_csv(f).contains("a 9 V battery clip (J1)")
+    let jack = Part { ref: "J2", kind: "Terminal-Barrel_Jack", x: 10.0, y: 20.0, origin: "lib:Barrel_Jack" }
+    f.parts.push(jack)
+    assert !parts_csv(f).contains("Screw terminal 4")
+}

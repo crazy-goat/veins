@@ -1,0 +1,129 @@
+namespace geom
+
+// Reference copies of the formulas used before the sqrt / bbox change.
+priv fn old_dist(a: Pt, b: Pt) -> f64 {
+    std.f64.hypot(b.x - a.x, b.y - a.y)
+}
+
+priv fn old_pt_seg(p: Pt, a: Pt, b: Pt) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 <= 0.0 {
+        return old_dist(p, a)
+    }
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2
+    let tc = std.f64.clamp(t, 0.0, 1.0)
+    old_dist(p, Pt { x: a.x + dx * tc, y: a.y + dy * tc })
+}
+
+priv fn old_seg_seg(a0: Pt, a1: Pt, b0: Pt, b1: Pt) -> f64 {
+    if seg_intersect(a0, a1, b0, b1) {
+        return 0.0
+    }
+    let m = std.f64.min(old_pt_seg(a0, b0, b1), old_pt_seg(a1, b0, b1))
+    let m1 = std.f64.min(m, old_pt_seg(b0, a0, a1))
+    std.f64.min(m1, old_pt_seg(b1, a0, a1))
+}
+
+priv fn next(s: u64) -> u64 {
+    (s * 48271) % 2147483647
+}
+
+priv fn coord(s: u64, span: f64) -> f64 {
+    s.to_f64() / 2147483647.0 * span
+}
+
+test "new distances match the old formulas on random segments" {
+    let s: u64 = 12345
+    for i in 0..20000 {
+        // Alternate between a small and a large area: crossing and far pairs.
+        let span = if i % 2 == 0 { 5.0 } else { 200.0 }
+        s = next(s)
+        let ax = coord(s, span)
+        s = next(s)
+        let ay = coord(s, span)
+        s = next(s)
+        let bx = coord(s, span)
+        s = next(s)
+        let by = coord(s, span)
+        s = next(s)
+        let cx = coord(s, span)
+        s = next(s)
+        let cy = coord(s, span)
+        s = next(s)
+        let dx = coord(s, span)
+        s = next(s)
+        let dy = coord(s, span)
+        let a = Pt { x: ax, y: ay }
+        let b = Pt { x: bx, y: by }
+        let c = Pt { x: cx, y: cy }
+        let d = Pt { x: dx, y: dy }
+        assert std.f64.abs(dist(a, b) - old_dist(a, b)) < 1e-9
+        assert std.f64.abs(pt_seg_dist(a, c, d) - old_pt_seg(a, c, d)) < 1e-9
+        assert std.f64.abs(seg_seg_dist(a, b, c, d) - old_seg_seg(a, b, c, d)) < 1e-9
+    }
+}
+
+test "bbox early-out keeps touching and separated segments right" {
+    let o = Pt { x: 0.0, y: 0.0 }
+    let e = Pt { x: 1.0, y: 0.0 }
+    // Disjoint boxes: the distance is the endpoint gap.
+    let far0 = Pt { x: 4.0, y: 4.0 }
+    let far1 = Pt { x: 5.0, y: 4.0 }
+    assert bbox_apart(o, e, far0, far1)
+    assert std.f64.abs(seg_seg_dist(o, e, far0, far1) - 5.0) < 1e-9
+    // Boxes that only touch, or are closer than the tolerance, are not rejected.
+    let t1 = Pt { x: 2.0, y: 0.0 }
+    assert !bbox_apart(o, e, e, t1)
+    assert seg_seg_dist(o, e, e, t1) == 0.0
+    let n0 = Pt { x: 1.0 + 5e-10, y: 0.0 }
+    assert !bbox_apart(o, e, n0, t1)
+    assert seg_seg_dist(o, e, n0, t1) == 0.0
+}
+
+test "length falls back to hypot outside the safe square range" {
+    let o = Pt { x: 0.0, y: 0.0 }
+    assert dist(o, o) == 0.0
+    assert dist(o, Pt { x: 3e200, y: 4e200 }) == std.f64.hypot(3e200, 4e200)
+    assert dist(o, Pt { x: 3e-200, y: 4e-200 }) == std.f64.hypot(3e-200, 4e-200)
+}
+
+test "arc distance matches a 10000-chord reference at r=10" {
+    let arcs = [
+        Arc { cx: 0.0, cy: 0.0, r: 10.0, a0: 17.0, sweep: 250.0 },
+        Arc { cx: 0.0, cy: 0.0, r: 10.0, a0: 40.0, sweep: -130.0 },
+    ]
+    let s: u64 = 777
+    for a in arcs {
+        for i in 0..60 {
+            s = next(s)
+            let px = coord(s, 30.0) - 15.0
+            s = next(s)
+            let py = coord(s, 30.0) - 15.0
+            s = next(s)
+            let qx = coord(s, 30.0) - 15.0
+            s = next(s)
+            let qy = coord(s, 30.0) - 15.0
+            let p = Pt { x: px, y: py }
+            let q = Pt { x: qx, y: qy }
+            let other = Arc { cx: px, cy: py, r: 1.0 + std.f64.abs(qx) / 2.0, a0: qy * 20.0, sweep: 200.0 }
+            let pt = 1e30
+            let seg = 1e30
+            let both = 1e30
+            let prev = arc_start(a)
+            for k in 1..=10000 {
+                let cur = arc_pt(a.cx, a.cy, a.r, a.a0 + a.sweep * k.to_f64() / 10000.0)
+                pt = std.f64.min(pt, pt_seg_dist(p, prev, cur))
+                seg = std.f64.min(seg, seg_seg_dist(p, q, prev, cur))
+                both = std.f64.min(both, pt_arc_dist(prev, other))
+                prev = cur
+            }
+            assert std.f64.abs(pt_arc_dist(p, a) - pt) < 0.001
+            assert std.f64.abs(seg_arc_dist(p, q, a) - seg) < 0.001
+            // The sampled reference can only be above the exact arc distance.
+            let exact = arc_arc_dist(a, other)
+            assert exact <= both + 1e-6 && both - exact < 0.005
+        }
+    }
+}

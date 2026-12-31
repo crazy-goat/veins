@@ -1,0 +1,73 @@
+namespace parts
+
+fn has_box(b: Box) -> bool {
+    b.x1 > b.x0 && b.y1 > b.y0
+}
+
+/// Why a component is not complete. Empty: complete. Pads "MP" are mechanical.
+pub fn faults(c: Component) -> Vec<str> {
+    let out = Vec.new<str>()
+    let pads = Vec.new<str>()
+    let open_holes: u64 = 0
+    for p in c.footprint.pads {
+        if p.number != "MP" && !pads.contains(p.number) {
+            pads.push(p.number.clone())
+        }
+        if p.side == "both" && !(p.drill > 0.0) {
+            open_holes += 1
+        }
+    }
+    if c.footprint.pads.is_empty() {
+        // A mechanical part (holes only) needs no symbol.
+        if c.footprint.holes.is_empty() {
+            out.push("no footprint")
+        }
+        return out
+    }
+    for p in c.footprint.pads {
+        if p.slot > 0.0 && (std.f64.abs(p.w - p.h) < 0.001 || p.slot >= std.f64.max(p.w, p.h)) {
+            out.push("pad ${p.number} needs a slot hole ${p.drill} x ${p.slot} mm that does not fit along one side of the pad")
+            break
+        }
+    }
+    if open_holes > 0 {
+        out.push("${open_holes} through pads have no hole")
+    }
+    if !has_box(c.footprint.body) && !has_box(c.footprint.courtyard) {
+        out.push("no body outline")
+    }
+    let pins = Vec.new<str>()
+    let nameless: u64 = 0
+    for u in c.symbol.units {
+        for p in u.pins {
+            if !pins.contains(p.number) {
+                pins.push(p.number.clone())
+            }
+            if p.name.is_empty() {
+                nameless += 1
+            }
+        }
+    }
+    if pins.is_empty() {
+        out.push("no symbol")
+        return out
+    }
+    let lost = Vec.new<str>()
+    for n in pads {
+        if !pins.contains(n) {
+            lost.push("pad ${n} has no pin")
+        }
+    }
+    for n in pins {
+        if !pads.contains(n) {
+            lost.push("pin ${n} has no pad")
+        }
+    }
+    if !lost.is_empty() {
+        out.push(std.text.join(lost, ", "))
+    }
+    if nameless > 0 {
+        out.push("${nameless} pins have no name")
+    }
+    out
+}

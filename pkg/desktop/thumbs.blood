@@ -1,0 +1,243 @@
+namespace desktop
+
+// "Your projects": a small picture of each board, its name and its state. The
+// picture is made once when the board or its tracks change and is kept in the
+// state directory; the page reads only that small file.
+
+/// The size of a small picture.
+pub const THUMB_W: f64 = 118.0
+pub const THUMB_H: f64 = 82.0
+/// The marks of one canvas.
+pub const THUMB_CHUNK: u64 = 100
+
+/// States of a project on the start page.
+pub const CARD_WAITING: u8 = 0
+pub const CARD_WORKS: u8 = 1
+pub const CARD_DONE: u8 = 2
+pub const CARD_TIME: u8 = 3
+pub const THUMB_ARG: str = "--thumb"
+
+/// A line of a small picture: 1 front, 2 back, 0 a pad.
+@derive(Copy) pub struct ThumbLine {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    side: u8
+}
+
+pub struct Card {
+    id: str = ""
+    name: str = ""
+    state: u8 = 0
+    words: str = ""
+    /// The board and track files of the picture.
+    stamp: str = ""
+    width: f64 = 0.0
+    height: f64 = 0.0
+    lines: Vec<ThumbLine> = []
+}
+
+priv fn thumb_file(id: str) -> str needs { std.sys.Env } {
+    "${mcp.state_dir()}/thumbs/$id"
+}
+
+priv fn thumb_stamp(board: str) -> str needs { std.sys.Fs } {
+    let none = Stamp { mtime_ns: 0, len: 0 }
+    let a = stamp_of(board) ?? none
+    let b = stamp_of(routed_path(board)) ?? none
+    "${a.mtime_ns}:${a.len}:${b.mtime_ns}:${b.len}"
+}
+
+/// The text of a picture: the stamp, the size, then one line for each mark.
+priv fn thumb_text(board: str, stamp: str) -> str needs { std.sys.Fs } {
+    let f = try { mcp.load(board)? } catch { mcp.FileError { .. } => return "$stamp\n0 0\n" }
+    if f.parts.is_empty() {
+        return "$stamp\n0 0\n"
+    }
+    let b = mcp.to_board(f)
+    if routed_board(text_of_file(routed_path(board)) ?? "", mcp.input_hash(f)) is .Some(r) {
+        b = r.clone()
+    }
+    let out = "$stamp\n${b.width} ${b.height}\n"
+    let shortest = std.f64.max(b.width, b.height) / 30.0
+    let count: u64 = 0
+    for route in b.routes {
+        let side: u64 = if route.layer == "bottom" { 2 } else { 1 }
+        // The points of the track in turn; points closer than a mark of the
+        // picture are left out, but the track stays whole to its end.
+        let x = 0.0
+        let y = 0.0
+        let ex = 0.0
+        let ey = 0.0
+        let started = false
+        for piece in route.pieces {
+            let arc = piece.kind == "arc"
+            let ax: f64 = if arc { piece.cx + piece.r * std.f64.cos(piece.a0) } else { piece.x0 }
+            let ay: f64 = if arc { piece.cy + piece.r * std.f64.sin(piece.a0) } else { piece.y0 }
+            let bx: f64 = if arc { piece.cx + piece.r * std.f64.cos(piece.a0 + piece.sweep) } else { piece.x1 }
+            let by: f64 = if arc { piece.cy + piece.r * std.f64.sin(piece.a0 + piece.sweep) } else { piece.y1 }
+            if !started || std.f64.abs(ax - ex) + std.f64.abs(ay - ey) > 0.05 {
+                if started && (x != ex || y != ey) && count < 1500 {
+                    out = "${out}$side $x $y $ex $ey\n"
+                    count += 1
+                }
+                x = ax
+                y = ay
+                started = true
+            }
+            ex = bx
+            ey = by
+            if std.f64.abs(bx - x) + std.f64.abs(by - y) >= shortest && count < 1500 {
+                out = "${out}$side $x $y $bx $by\n"
+                x = bx
+                y = by
+                count += 1
+            }
+        }
+        if started && (x != ex || y != ey) && count < 1500 {
+            out = "${out}$side $x $y $ex $ey\n"
+            count += 1
+        }
+    }
+    for p in b.pads {
+        out = "${out}0 ${p.x} ${p.y} ${p.x} ${p.y}\n"
+    }
+    out
+}
+
+priv fn read_thumb(mut c: Card, text: str) {
+    let rows = std.text.split(text, "\n")
+    let lines = Vec.new<ThumbLine>()
+    for i in 0..rows.len() {
+        let w = std.text.split(rows[i], " ")
+        if i == 1 && w.len() == 2 {
+            c.width = std.num.parse_f64(w[0]) ?? 0.0
+            c.height = std.num.parse_f64(w[1]) ?? 0.0
+        } else if i > 1 && w.len() == 5 {
+            let at = std.num.parse_f64(w[0]) ?? 0.0
+            lines.push(ThumbLine { x0: std.num.parse_f64(w[1]) ?? 0.0, y0: std.num.parse_f64(w[2]) ?? 0.0, x1: std.num.parse_f64(w[3]) ?? 0.0, y1: std.num.parse_f64(w[4]) ?? 0.0, side: at.to_u64().to_u8() })
+        }
+    }
+    c.lines = lines
+}
+
+/// "today, 9:12", "yesterday" or "5 days ago".
+priv fn when(seconds: u64) -> str needs { std.sys.Clock } {
+    let now = std.time.wall_ns() / 1000000000
+    let age = now - seconds.to_i64()
+    if age < 86400 {
+        let clock = local_clock(seconds.to_i64() * 1000000000)
+        "today, ${if clock.len() > 5 { clock[0..5].clone() } else { clock }}"
+    } else if age < 172800 {
+        "yesterday"
+    } else {
+        "${age / 86400} days ago"
+    }
+}
+
+/// The work of the second process that makes one picture: a large board takes
+/// long, the window does not wait for it.
+pub fn run_thumb(board: str, to: str, stamp: str) -> u8 needs { std.sys.Fs } {
+    let text = thumb_text(board, stamp)
+    let done = try std.sys.Fs.write_atomic(to, std.bytes.of_str(text).view_of())
+    if done.is_ok() { 0 } else { 1 }
+}
+
+/// Start the second process; only the program of the window can do this.
+priv fn start_thumb(board: str, to: str, stamp: str) -> u64 needs { std.sys.Process } {
+    let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    if !me.ends_with("veins-desktop") {
+        return 0
+    }
+    start_self([THUMB_ARG, board.clone(), to.clone(), stamp.clone()].to_vec().view_of())
+}
+
+/// Bring the cards up to date; a missing picture is made by one second process
+/// at a time, and this reads only small files.
+pub fn card_tick(mut p: Page, count: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cards = Vec.new<Card>()
+    let busy = p.worker != 0 && alive(p.worker)
+    for i in 0..least(p.projects.len(), count) {
+        let project = p.projects[i].clone()
+        let c = Card { id: project.id.clone() }
+        if i < p.cards.len() && p.cards[i].id == project.id {
+            c = p.cards[i].clone()
+        }
+        c.name = project.name.clone()
+        let stamp = thumb_stamp(project.board)
+        if c.stamp != stamp {
+            let kept = text_of_file(thumb_file(project.id)) ?? ""
+            if kept.starts_with("$stamp\n") {
+                read_thumb(mut c, kept)
+                c.stamp = stamp
+            } else if !busy {
+                busy = true
+                let _ = try std.sys.Fs.make_dir_all("${mcp.state_dir()}/thumbs")
+                p.worker = start_thumb(project.board, thumb_file(project.id), stamp)
+            }
+        }
+        let activity = mcp.activity(project.board)
+        if mcp.used_lately(project.board) || activity is .Some(a) && a.who == "agent" && a.state == "running" {
+            c.state = CARD_WORKS
+            c.words = "agent works"
+        } else if !c.stamp.is_empty() && c.width == 0.0 {
+            c.state = CARD_WAITING
+            c.words = "waiting"
+        } else if activity is .Some(a) && a.session_done {
+            c.state = CARD_DONE
+            c.words = "finished"
+        } else {
+            c.state = CARD_TIME
+            c.words = when(project.used)
+        }
+        cards.push(c)
+    }
+    p.cards = cards
+}
+
+/// Draw the small picture of a card; a dashed frame for an empty project.
+pub fn draw_thumb(mut ctx: ui.canvas.Ctx, lines: Vec<ThumbLine>, box_w: f64, box_h: f64, width: f64, height: f64, edge: u32, front: u32, back: u32, pad: u32) {
+    if width <= 0.0 || height <= 0.0 {
+        let top: f64 = 3.0
+        let right: f64 = box_w - 3.0
+        let low: f64 = box_h - 3.0
+        // Whole dashes from corner to corner.
+        let sides: [(f64, f64, f64, f64); 4] = [(top, top, right, top), (top, low, right, low), (top, top, top, low), (right, top, right, low)]
+        for side in sides {
+            let (x0, y0, x1, y1) = side
+            let long = x1 - x0 + y1 - y0
+            let n = std.num.max((long / 12.0).to_u64(), 2)
+            let dash = long / (2.0 * n.to_f64() - 1.0)
+            for i in 0..n {
+                let from = 2.0 * i.to_f64() * dash / long
+                let to = from + dash / long
+                let a = ui.canvas.Pt.new((x0 + (x1 - x0) * from).to_f32(), (y0 + (y1 - y0) * from).to_f32())
+                let b = ui.canvas.Pt.new((x0 + (x1 - x0) * to).to_f32(), (y0 + (y1 - y0) * to).to_f32())
+                ctx.line(a, b, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(edge, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 })
+            }
+        }
+        return
+    }
+    let scale = std.f64.min((box_w - 8.0) / width, (box_h - 8.0) / height)
+    let ox = (box_w - width * scale) / 2.0
+    let oy = (box_h - height * scale) / 2.0
+    stroke_path(mut ctx, "M0 0 H$width V$height H0 Z", ox, oy, scale, 1.0, edge)
+    for side in [2u8, 1, 0] {
+        for l in lines {
+            if l.side != side {
+                continue
+            }
+            let a = ui.canvas.Pt.new((ox + l.x0 * scale).to_f32(), (oy + l.y0 * scale).to_f32())
+            if side == 0 {
+                // A short thick line with round ends: it lies over the tracks.
+                let dot = ui.canvas.StrokeStyle { width: 2.6, ink: ui.Color.from_rgb(pad, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
+                ctx.line(a, ui.canvas.Pt.new((ox + l.x0 * scale + 0.1).to_f32(), (oy + l.y0 * scale).to_f32()), dot)
+            } else {
+                let ink: u32 = if side == 1 { front } else { back }
+                let st = ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.from_rgb(ink, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
+                ctx.line(a, ui.canvas.Pt.new((ox + l.x1 * scale).to_f32(), (oy + l.y1 * scale).to_f32()), st)
+            }
+        }
+    }
+}

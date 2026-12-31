@@ -1,0 +1,107 @@
+namespace mcp
+
+priv fn two_resistors() -> BoardFile {
+    let f = new_file("t", 0.0, 0.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
+    f.nets.push(Net { name: "A", pins: ["R1.1", "R2.1"].to_vec() })
+    f
+}
+
+test "open pins are warnings, and the stage follows the order of work" {
+    let f = two_resistors()
+    assert stage_of(new_file("e", 0.0, 0.0)).name == "parts"
+    assert warnings(f).len() == 2
+    assert stage_of(f).name == "schematic"
+    f.nc = ["R1.2", "R2.2"].to_vec()
+    assert warnings(f).is_empty()
+    assert stage_of(f).name == "board"
+    f.width = 40.0
+    f.height = 30.0
+    assert stage_of(f).name == "placement"
+}
+
+test "nc is saved before the size, and a wrong mark is an error" {
+    let f = two_resistors()
+    f.nc = ["R1.2"].to_vec()
+    let text = format(f)
+    assert !text.contains("\"width\"")
+    let back = try {
+        parse(text)?
+    } catch {
+        _ => new_file("bad", 0.0, 0.0),
+    }
+    assert back.nc.len() == 1
+    f.nc = ["R1.1", "R9.1"].to_vec()
+    let errors: u64 = 0
+    for p in check(f) {
+        if p.location.starts_with("nc ") {
+            errors += 1
+        }
+    }
+    assert errors == 2
+}
+
+test "an edit answer counts the work to do and does not list it" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
+    let short = report_fields(f)
+    assert short.contains("\"ok\": true")
+    assert short.contains("2 parts not placed")
+    assert short.contains("4 open pins on 2 parts")
+    assert !short.contains("R1.1")
+    assert full_report_fields(f).contains("R1.1")
+}
+
+test "each stage opens when the one before is complete, and locks again" {
+    let f = two_resistors()
+    let start = gates(f, "there are no tracks yet")
+    assert start[SCHEMATIC].open && !start[SCHEMATIC].done
+    assert !start[PLACEMENT].open && !start[TRACKS].open && !start[OUTPUTS].open
+    assert locked_words(start, PLACEMENT) == "First finish the schematic: 2 pins have no connection yet: R1.2, R2.2"
+    f.nc = ["R1.2", "R2.2"].to_vec()
+    let drawn = gates(f, "there are no tracks yet")
+    assert drawn[PLACEMENT].open && !drawn[PLACEMENT].done && !drawn[TRACKS].open
+    assert locked_words(drawn, TRACKS).starts_with("First place the parts: the board has no width")
+    f.width = 40.0
+    f.height = 30.0
+    f.parts[0] = Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 10.0 }
+    f.parts[1] = Part { ref: "R2", kind: "R-7.62", x: 10.0, y: 20.0 }
+    let placed = gates(f, "there are no tracks yet")
+    assert placed[PLACEMENT].done && placed[TRACKS].open && !placed[OUTPUTS].open
+    assert locked_words(placed, OUTPUTS) == "First draw the tracks: there are no tracks yet"
+    let routed = gates(f, "")
+    assert routed[TRACKS].done && routed[OUTPUTS].open
+    // A later change locks the later stages again.
+    f.parts.push(Part { ref: "R3", kind: "R-7.62", x: 30.0, y: 10.0 })
+    let again = gates(f, "")
+    assert !again[PLACEMENT].open && !again[TRACKS].open && !again[OUTPUTS].open
+    f.nc.push("R3.1")
+    f.nc.push("R3.2")
+    assert gates(f, "")[OUTPUTS].open
+}
+
+test "a net with one pin is not a complete schematic" {
+    let f = two_resistors()
+    f.nc = ["R1.2"].to_vec()
+    f.nets.push(Net { name: "B", pins: ["R2.2"].to_vec() })
+    assert !schematic_missing(f).is_empty()
+}
+
+test "clear takes the tracks away and back gives the same file" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/clear-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let board = "${dir}/c.board.json"
+        std.sys.Fs.write_atomic(board, std.bytes.of_str(format(new_file("c", 30.0, 20.0))).view_of())?
+        let tracks = "{\"routes\": [1, 2], \"vias\": [3]}"
+        std.sys.Fs.write_atomic("${dir}/c.routed.json", std.bytes.of_str(tracks).view_of())?
+        let args = std.json.decode<std.json.Value>("{\"file\": \"${board}\"}")?
+        let out = tracks_clear(args)
+        assert !out.is_error && out.text.contains("\"segments\": 2, \"vias\": 1, \"back\": 1")
+        assert read_maybe("${dir}/c.routed.json") is .None
+        assert history_back(board, 1, "person").is_empty()
+        assert read_maybe("${dir}/c.routed.json") is .Some(again) && again == tracks
+    }
+}

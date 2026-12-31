@@ -1,0 +1,160 @@
+namespace mcp
+
+// Pin names and pin kinds. Built-in types get them here, fetched and created
+// components have them in their symbol. The kinds are those of the symbols
+// (power_in, power_out, input, output, passive) and anode, cathode, emitter,
+// base, collector, coil, contact. A MOSFET uses the names S, G, D with the
+// kinds emitter, base, collector.
+
+/// One pin of a part.
+pub struct PinInfo {
+    /// The number as text, the part of REF.NUMBER after the dot.
+    number: str
+    name: str
+    kind: str
+}
+
+fn is_connector(kind: str) -> bool {
+    kind.starts_with("PinHeader") || kind.starts_with("PinSocket") || kind.starts_with("Terminal") || kind.contains("USB_C_Receptacle") || kind.starts_with("USB_A") || kind.starts_with("USB_Micro") || kind.starts_with("USB_Mini") || kind.contains("Barrel")
+}
+
+/// A type that names only the case.
+fn is_case(kind: str) -> bool {
+    kind.starts_with("TO92") || kind.starts_with("TO-") || kind.starts_with("SOT")
+}
+
+fn kind_of_name(name: str) -> str {
+    if name == "E" || name == "S" {
+        "emitter"
+    } else if name == "B" || name == "G" {
+        "base"
+    } else if name == "C" || name == "D" {
+        "collector"
+    } else {
+        "passive"
+    }
+}
+
+fn confirm_text(p: Part) -> str {
+    let what = if p.value.is_empty() { p.kind.clone() } else { p.value.clone() }
+    "use the part of the library, which has the data sheet of ${what}: part_remove ${p.ref}, then part_add with its from (part_search) and footprint TO92-Wide"
+}
+
+/// Why a name in `pin` cannot be used: the part is a case without names.
+fn unnamed_case(f: BoardFile, pin: str) -> str {
+    let words = pin.split(".")
+    if words.len() == 2 && (std.num.parse_u64(words[1]) ?? 0) == 0 {
+        for p in f.parts {
+            if p.ref == words[0] && is_builtin(p.origin) && is_case(p.kind) && p.pins.is_empty() {
+                return "${pin} cannot be used: ${confirm_text(p)}"
+            }
+        }
+    }
+    ""
+}
+
+fn builtin_pin(p: Part, number: str) -> (str, str) {
+    let k = p.kind.clone()
+    let first = number == "1"
+    if k.starts_with("D-") || k.starts_with("LED") {
+        return if first { ("K", "cathode") } else { ("A", "anode") }
+    }
+    if k.starts_with("CP-") {
+        return if first { ("+", "passive") } else { ("-", "passive") }
+    }
+    if is_case(k) {
+        // A case has no fixed pin order: the names come from the part.
+        for x in p.pins {
+            if x.0 == number {
+                return (x.1.clone(), kind_of_name(x.1))
+            }
+        }
+        return ("", "passive")
+    }
+    if k.starts_with("Relay") {
+        if number == "2" || number == "5" {
+            return ("COIL", "coil")
+        }
+        let name = if first { "COM" } else if number == "3" { "NO" } else { "NC" }
+        return (name, "contact")
+    }
+    if k.starts_with("Button") {
+        return ("", "contact")
+    }
+    if k.starts_with("DIP-8") && p.value.contains("555") {
+        let n = std.num.parse_u64(number) ?? 0
+        let all: [(str, str); 8] = [("GND", "power_in"), ("TRIG", "input"), ("OUT", "output"), ("RESET", "input"), ("CTRL", "passive"), ("THRES", "input"), ("DIS", "output"), ("VCC", "power_in")]
+        if n >= 1 && n <= 8 {
+            return all[n - 1].clone()
+        }
+    }
+    ("", "passive")
+}
+
+/// The pins of a part, each number once. Empty for an unknown type.
+pub fn pins_of(p: Part) -> Vec<PinInfo> {
+    let out = Vec.new<PinInfo>()
+    let seen = Vec.new<str>()
+    if type_of(p) is .Some(t) {
+        for pad in t.pads {
+            if has_ref(seen, pad.pin) {
+                continue
+            }
+            seen.push(pad.pin.clone())
+            let role = if pad.kind.is_empty() { builtin_pin(p, pad.pin) } else { (pad.name.clone(), pad.kind.clone()) }
+            out.push(PinInfo { number: pad.pin.clone(), name: role.0.clone(), kind: role.1.clone() })
+        }
+    }
+    out
+}
+
+/// The names in "XTAL1/PB6" or "~{RESET}/PC6".
+fn name_parts(name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in name.split("/") {
+        out.push(part.clone())
+        if part.starts_with("~{") && part.ends_with("}") {
+            out.push(part[2..part.len() - 1].clone())
+        }
+    }
+    out
+}
+
+/// REF.NAME as REF.NUMBER, one for each pin with this name. A number stays,
+/// and a text that names nothing stays, so that the check reports it.
+pub fn numbered(f: BoardFile, pin: str) -> Vec<str> {
+    let words = pin.split(".")
+    if words.len() == 2 {
+        for p in f.parts {
+            if p.ref != words[0] {
+                continue
+            }
+            let found = Vec.new<str>()
+            for info in pins_of(p) {
+                if info.number == words[1] {
+                    return [pin.clone()].to_vec()
+                }
+                if !info.name.is_empty() && info.name == words[1] {
+                    found.push("${p.ref}.${info.number}")
+                }
+            }
+            if !found.is_empty() {
+                return found
+            }
+            // XTAL1 or PB6 of "XTAL1/PB6", when only one name has it.
+            let whole = ""
+            let many = false
+            for info in pins_of(p) {
+                if name_parts(info.name).contains(words[1]) {
+                    many = many || !whole.is_empty() && whole != info.name
+                    whole = info.name.clone()
+                    found.push("${p.ref}.${info.number}")
+                }
+            }
+            if !found.is_empty() && !many {
+                return found
+            }
+        }
+    }
+    [pin.clone()].to_vec()
+}

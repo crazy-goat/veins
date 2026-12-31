@@ -1,0 +1,310 @@
+namespace opt
+
+const EPS: f64 = 1e-9
+const BATCH: u64 = 16
+const SALT: u64 = 88172645463325252
+
+struct Attempt {
+    board: board.Board
+    order: Vec<str>
+}
+
+priv fn unrouted_count(b: board.Board, only_net: str) -> u64 {
+    let n: u64 = 0
+    for net in b.nets {
+        if only_net.is_empty() || net == only_net {
+            if !router.net_complete(b, net) && router.terminals(b, net).len() >= 2 {
+                n = n + 1
+            }
+        }
+    }
+    n
+}
+
+struct State {
+    board: board.Board
+    order: Vec<str>
+    key: router.Score
+}
+
+/// Unrouted nets with at least two terminals, in board order.
+priv fn pending_nets(b: board.Board, only_net: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for net in b.nets {
+        if (only_net.is_empty() || net == only_net) && router.terminals(b, net).len() >= 2 && !router.already_routed(b, net) {
+            out.push(net.clone())
+        }
+    }
+    out
+}
+
+
+/// Deterministic 64-bit mixing with shifts and xor only (no overflow traps).
+priv fn scramble(x: u64) -> u64 {
+    let a = x ^ SALT
+    let b = a ^ (a << 13)
+    let c = b ^ (b >> 7)
+    let d = c ^ (c << 17)
+    let e = d ^ (d >> 5)
+    e
+}
+
+priv fn clone_strs(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+priv fn reversed(base: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(base.len())
+    let i = base.len()
+    while i > 0 {
+        i = i - 1
+        out.push(base[i].clone())
+    }
+    out
+}
+
+priv fn rotated(base: [str], shift: u64) -> Vec<str> {
+    let n = base.len()
+    let out = Vec.with_capacity<str>(n)
+    if n == 0 {
+        return out
+    }
+    let s = shift % n
+    for k in 0..n {
+        out.push(base[(k + s) % n].clone())
+    }
+    out
+}
+
+priv fn shuffled(base: [str], salt: u64) -> Vec<str> {
+    let out = clone_strs(base)
+    let n = out.len()
+    if n < 2 {
+        return out
+    }
+    let s = salt
+    let i = n - 1
+    while i > 0 {
+        s = scramble(s + i)
+        let j = s % (i + 1)
+        let tmp = out[i].clone()
+        out[i] = out[j].clone()
+        out[j] = tmp
+        i = i - 1
+    }
+    out
+}
+
+priv fn swapped(base: [str], i: u64, j: u64) -> Vec<str> {
+    let out = clone_strs(base)
+    let n = out.len()
+    if n < 2 || i == j {
+        return out
+    }
+    let a = i % n
+    let b = j % n
+    let tmp = out[a].clone()
+    out[a] = out[b].clone()
+    out[b] = tmp
+    out
+}
+
+priv fn moved(base: [str], at: u64, to_front: bool) -> Vec<str> {
+    let out = Vec.with_capacity<str>(base.len())
+    let n = base.len()
+    if n == 0 {
+        return out
+    }
+    let idx = at % n
+    if to_front {
+        out.push(base[idx].clone())
+        for k in 0..n {
+            if k != idx {
+                out.push(base[k].clone())
+            }
+        }
+    } else {
+        for k in 0..n {
+            if k != idx {
+                out.push(base[k].clone())
+            }
+        }
+        out.push(base[idx].clone())
+    }
+    out
+}
+
+priv fn order_sig(xs: [str]) -> str {
+    let out = ""
+    for x in xs {
+        out.push("${x.len()}:")
+        out.push(x)
+    }
+    out
+}
+
+priv fn remember(mut seen: Vec<str>, order: [str]) -> bool {
+    let sig = order_sig(order)
+    for s in seen {
+        if s == sig {
+            return false
+        }
+    }
+    seen.push(sig)
+    true
+}
+
+/// Deterministic order for one attempt index. Attempt 0 is the natural board
+/// order. Later attempts use fixed base orders, then seeded mutations of the
+/// current best order: swap, rotate, reverse, shuffle and move to front/back.
+priv fn attempt_order(b: board.Board, only_net: str, natural: [str], best: [str], seed: u64, idx: u64) -> Vec<str> {
+    let n = natural.len()
+    if idx == 0 || n <= 1 {
+        return clone_strs(natural)
+    }
+    if idx == 1 {
+        return reversed(natural)
+    }
+    if idx == 2 || idx == 3 || idx == 4 {
+        let kind = idx - 2
+        let o = router.order_nets(b, only_net, kind)
+        if o.len() == n {
+            return o
+        }
+        return shuffled(natural, seed ^ idx)
+    }
+    if idx >= 5 && idx < 5 + n {
+        return rotated(natural, idx - 4)
+    }
+    let h = scramble(seed ^ scramble(idx))
+    let h2 = scramble(h)
+    let h3 = scramble(h2)
+    let op = h % 12
+    if op == 0 {
+        swapped(best, h2, h3)
+    } else if op == 1 {
+        swapped(best, h2, h2 + 1)
+    } else if op == 2 {
+        moved(best, h2, true)
+    } else if op == 3 {
+        moved(best, h2, false)
+    } else if op == 4 {
+        rotated(best, h2)
+    } else if op == 5 {
+        reversed(best)
+    } else if op == 6 {
+        shuffled(best, h2)
+    } else if op == 7 {
+        moved(best, h3, true)
+    } else if op == 8 {
+        shuffled(natural, h2)
+    } else if op == 9 {
+        rotated(natural, h2)
+    } else if op == 10 {
+        swapped(natural, h2, h3)
+    } else {
+        let o = router.order_nets(b, only_net, h3 % 3)
+        if o.len() == n {
+            o
+        } else {
+            shuffled(natural, h2)
+        }
+    }
+}
+
+priv fn baseline(b: board.Board, natural: [str], only_net: str) -> State {
+    let routed = router.route_with_order(b, clone_strs(natural))
+    let key = router.score(routed, only_net)
+    State { board: routed, order: clone_strs(natural), key: key }
+}
+
+/// Sequential stochastic optimizer. Same result as optimize for the same inputs.
+/// Attempts with an order already tried are skipped.
+pub fn optimize_seq(b: board.Board, only_net: str, attempts: u64, seed: u64) -> board.Board {
+    let count = if attempts == 0 { 1u64 } else { attempts }
+    let natural = pending_nets(b, only_net)
+    let base = baseline(b, natural.view_of(), only_net)
+    let best_board = base.board
+    let best_order = base.order.clone()
+    let best_key = base.key
+    let seen = Vec.new<str>()
+    seen.push(order_sig(natural.view_of()))
+    let start = 1u64
+    while start < count {
+        let end = std.num.min(start + BATCH, count)
+        let batch_best = clone_strs(best_order.view_of())
+        let batch_orders = Vec.new<Vec<str>>()
+        for idx in start..end {
+            let order = attempt_order(b, only_net, natural.view_of(), batch_best.view_of(), seed, idx)
+            if remember(mut seen, order.view_of()) {
+                batch_orders.push(order)
+            }
+        }
+        let bi: u64 = 0
+        while bi < batch_orders.len() {
+            let order = batch_orders[bi].clone()
+            let cand = router.route_with_order(b, order)
+            let ck = router.score(cand, only_net)
+            if router.score_less(ck, best_key) {
+                best_board = cand
+                best_order = order
+                best_key = ck
+            }
+            bi = bi + 1
+        }
+        start = end
+    }
+    best_board
+}
+
+/// Stochastic optimizer: try many deterministic net-order variants seeded by
+/// seed, route each with router.route_with_order on a clone of b, and keep the
+/// best board by router.score. Attempt 0
+/// is the natural board order, so the result is never worse than that order.
+/// Batches of attempts run in parallel with std.tasks.par_map; reduction order
+/// and tie-break follow the attempt index. Attempts with an order already tried
+/// are skipped.
+pub fn optimize(b: board.Board, only_net: str, attempts: u64, seed: u64) -> board.Board needs { std.tasks.Tasks } {
+    let count = if attempts == 0 { 1u64 } else { attempts }
+    let natural = pending_nets(b, only_net)
+    let base = baseline(b, natural.view_of(), only_net)
+    let best_board = base.board
+    let best_order = base.order.clone()
+    let best_key = base.key
+    let seen = Vec.new<str>()
+    seen.push(order_sig(natural.view_of()))
+    let start = 1u64
+    while start < count {
+        let end = std.num.min(start + BATCH, count)
+        let batch_best = clone_strs(best_order.view_of())
+        let jobs = Vec.with_capacity<Attempt>(end - start)
+        let orders = Vec.with_capacity<Vec<str>>(end - start)
+        for idx in start..end {
+            let order = attempt_order(b, only_net, natural.view_of(), batch_best.view_of(), seed, idx)
+            if remember(mut seen, order.view_of()) {
+                jobs.push(Attempt { board: b.clone(), order: order.clone() })
+                orders.push(order)
+            }
+        }
+        if !jobs.is_empty() {
+            let results = std.tasks.par_map(jobs.view_of(), {
+                (job: Attempt) -> board.Board => router.route_with_order(job.board, job.order)
+            })
+            for k in 0..results.len() {
+                let cand = results[k].clone()
+                let ck = router.score(cand, only_net)
+                if router.score_less(ck, best_key) {
+                    best_board = cand
+                    best_order = orders[k].clone()
+                    best_key = ck
+                }
+            }
+        }
+        start = end
+    }
+    best_board
+}

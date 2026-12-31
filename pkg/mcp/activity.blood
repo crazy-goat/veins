@@ -1,0 +1,82 @@
+namespace mcp
+
+// What the agent does now, in <name>.activity.json beside the board. The
+// window follows it. It is not part of the history or of the factory files.
+
+@derive(std.Json)
+pub struct Activity {
+    /// Seconds since 1970.
+    time: u64
+    /// running or done.
+    state: str
+    /// agent or person.
+    who: str
+    /// code, schematic, place, route, factory or check.
+    kind: str
+    /// Plain words, for example "adds J5".
+    text: str
+    parts: Vec<str>
+    /// True when the last answer was ALL DONE.
+    session_done: bool
+    /// The process that wrote it and the board it wrote for: a copy of a board
+    /// or a dead process says nothing about an agent at work.
+    pid: u64 = 0
+    board: str = ""
+}
+
+/// The newest activity on a board. None: no file or not valid.
+pub fn activity(board_path: str) -> Option<Activity> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${run_base(board_path)}.activity.json") else {
+        return .None
+    }
+    try {
+        .Some(std.json.decode<Activity>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// (kind, what the tool does) in words.
+fn doing(name: str) -> (str, str) {
+    for (tool, kind, words) in [
+        ("board_new", "schematic", "makes the board"), ("part_add", "schematic", "adds"), ("part_set", "schematic", "changes"), ("part_remove", "schematic", "removes"),
+        ("net_add", "schematic", "connects"), ("net_remove", "schematic", "disconnects"), ("pin_nc", "schematic", "marks free pins"), ("block_set", "schematic", "groups"), ("schematic_note", "schematic", "explains"), ("schematic_show", "schematic", "looks at the schematic"), ("review", "schematic", "reads the circuit in words"),
+        ("part_move", "place", "moves"), ("board_set", "place", "sets up the board"), ("board_place", "place", "places the parts"), ("zone_add", "place", "adds a zone"), ("zone_remove", "place", "removes a zone"), ("group_add", "place", "adds a module"),
+        ("board_route", "route", "draws the tracks"), ("board_bend", "route", "bends the tracks"), ("board_optimize", "route", "makes the tracks better"), ("places_look", "route", "looks for better places"), ("places_try", "route", "tries other places"), ("route_status", "route", "waits for the tracks"), ("route_stop", "route", "stops the tracks"),
+        ("board_factory", "factory", "checks for the factory"), ("board_export", "factory", "writes the factory files"), ("board_manual", "factory", "writes the manual"), ("manual_note", "factory", "writes a note of the manual"),
+        ("board_check", "check", "checks the board")] {
+        if tool == name {
+            return (kind.clone(), words.clone())
+        }
+    }
+    ("check", "looks at the board")
+}
+
+/// Write the activity of one call, in one step with a rename.
+fn note_activity(board_path: str, name: str, args: std.json.Value, who: str, state: str, session_done: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let exists: bool = read_maybe(board_path).is_some()
+    if !exists {
+        return
+    }
+    let parts = texts(args, "parts")
+    if arg_text(args, "ref") is .Some(r) {
+        parts.push(r.clone())
+    }
+    for pin in texts(args, "pins") {
+        let part = pin.split(".")[0].clone()
+        if !parts.contains(part) {
+            parts.push(part)
+        }
+    }
+    let d = doing(name)
+    let what = d.1.clone()
+    let named = name == "part_add" || name == "part_set" || name == "part_remove" || name == "part_move"
+    if named && !parts.is_empty() {
+        what = "${what} ${parts[0]}"
+    } else if name == "net_add" || name == "net_remove" {
+        what = "${what} ${arg_text(args, "name") ?? "a net"}"
+    }
+    let now = std.time.wall_ns() / 1000000000
+    let a = Activity { time: if now < 0 { 0u64 } else { now.to_u64() }, state: state.clone(), who: who.clone(), kind: d.0.clone(), text: what, parts: parts, session_done: session_done, pid: std.sys.Process.pid().to_u64(), board: full_path(board_path) }
+    let _ = write_whole("${run_base(board_path)}.activity.json", std.json.encode(a))
+}

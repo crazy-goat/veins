@@ -1,0 +1,115 @@
+namespace round
+
+/// Distance from p to the nearest line piece of the list (arcs are ignored).
+fn dist_to_lines(pieces: [board.Piece], p: geom.Pt) -> f64 {
+    let best = 1e9
+    for q in pieces {
+        if q.kind == "line" {
+            best = std.f64.min(best, geom.pt_seg_dist(p, board.piece_start(q), board.piece_end(q)))
+        }
+    }
+    best
+}
+
+/// One 90 degree corner: (10,10) to (50,10) to (50,50), with the usual 0.4 mm fillet.
+fn corner_pieces() -> Vec<board.Piece> {
+    smooth.fillet([geom.Pt { x: 10.0, y: 10.0 }, geom.Pt { x: 50.0, y: 10.0 }, geom.Pt { x: 50.0, y: 50.0 }], 0.4, 0.0)
+}
+
+fn board_of(routes: [board.Route], pads: [board.Pad]) -> board.Board {
+    let rs = Vec.new<board.Route>()
+    for r in routes {
+        rs.push(r.clone())
+    }
+    let ps = Vec.new<board.Pad>()
+    for p in pads {
+        ps.push(p.clone())
+    }
+    board.Board { name: "round", width: 100.0, height: 100.0, pads: ps, nets: ["A", "B"], routes: rs }
+}
+
+test "radius steps start at 15 mm and fall" {
+    let s = radius_steps()
+    assert s[0] == 15.0
+    for i in 1..s.len() {
+        assert s[i] < s[i - 1]
+    }
+}
+
+test "free 90 degree corner gets the largest arc" {
+    let b = board_of([board.Route { net: "A", width: 0.3, pieces: corner_pieces(), layer: "top" }], [])
+    let c = Counts { corners: 0, changed: 0, kept: 0 }
+    round_board(mut b, mut c)
+    assert c.corners == 1
+    assert c.changed == 1
+    let ps = b.routes[0].pieces
+    assert ps.len() == 3
+    assert ps[1].kind == "arc"
+    assert std.f64.abs(ps[1].r - 15.0) < 1e-6
+    assert geom.dist(board.piece_start(ps[0]), geom.Pt { x: 10.0, y: 10.0 }) < 1e-6
+    assert geom.dist(board.piece_end(ps[2]), geom.Pt { x: 50.0, y: 50.0 }) < 1e-6
+    for i in 1..ps.len() {
+        assert geom.dist(board.piece_end(ps[i - 1]), board.piece_start(ps[i])) < 1e-6
+    }
+}
+
+test "corner near a foreign pad gets a smaller arc" {
+    // The 15 mm arc passes about (45.6, 14.4). A foreign pad there forces a smaller radius.
+    let pad = board.Pad { id: "P1", x: 45.6, y: 14.4, w: 0.8, h: 0.8, shape: "round", side: "top", net: "B" }
+    let b = board_of([board.Route { net: "A", width: 0.3, pieces: corner_pieces(), layer: "top" }], [pad])
+    let c = Counts { corners: 0, changed: 0, kept: 0 }
+    round_board(mut b, mut c)
+    assert c.changed == 1
+    let r = b.routes[0].pieces[1].r
+    assert r < 15.0 - 1e-6
+    assert r > 0.4 + 1e-6
+}
+
+test "same-net joint in reach keeps the corner and stays connected" {
+    // The branch touches the vertical leg 1.5 mm from the corner, so the corner must not move.
+    let branch = board.Route { net: "A", width: 0.3, pieces: [board.Piece { kind: "line", x0: 50.0, y0: 11.5, x1: 56.0, y1: 11.5 }], layer: "top" }
+    let b = board_of([board.Route { net: "A", width: 0.3, pieces: corner_pieces(), layer: "top" }, branch], [])
+    let c = Counts { corners: 0, changed: 0, kept: 0 }
+    round_board(mut b, mut c)
+    assert c.changed == 0
+    assert c.kept == 1
+    assert std.f64.abs(b.routes[0].pieces[1].r - 0.4) < 1e-6
+    assert dist_to_lines(b.routes[0].pieces, geom.Pt { x: 50.0, y: 11.5 }) < 1e-6
+}
+
+test "same-net joint far away does not block the corner" {
+    // The branch touches the vertical leg 6 mm from the corner. The corner may grow,
+    // and the joint must stay on the copper.
+    let branch = board.Route { net: "A", width: 0.3, pieces: [board.Piece { kind: "line", x0: 50.0, y0: 16.0, x1: 56.0, y1: 16.0 }], layer: "top" }
+    let b = board_of([board.Route { net: "A", width: 0.3, pieces: corner_pieces(), layer: "top" }, branch], [])
+    let c = Counts { corners: 0, changed: 0, kept: 0 }
+    round_board(mut b, mut c)
+    assert c.changed == 1
+    let r = b.routes[0].pieces[1].r
+    assert r > 0.4 + 1e-6
+    assert r <= 4.0 + 1e-6
+    assert dist_to_lines(b.routes[0].pieces, geom.Pt { x: 50.0, y: 16.0 }) < 1e-6
+}
+
+test "sharp corner without an arc gets an arc" {
+    let ps = Vec.new<board.Piece>()
+    ps.push(board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 50.0, y1: 10.0 })
+    ps.push(board.Piece { kind: "line", x0: 50.0, y0: 10.0, x1: 50.0, y1: 50.0 })
+    let b = board_of([board.Route { net: "A", width: 0.3, pieces: ps, layer: "top" }], [])
+    let c = Counts { corners: 0, changed: 0, kept: 0 }
+    round_board(mut b, mut c)
+    assert c.changed == 1
+    assert b.routes[0].pieces.len() == 3
+    assert std.f64.abs(b.routes[0].pieces[1].r - 15.0) < 1e-6
+}
+
+test "bezier track is left unchanged" {
+    let ps = smooth.smooth_bezier([geom.Pt { x: 10.0, y: 10.0 }, geom.Pt { x: 30.0, y: 12.0 }, geom.Pt { x: 50.0, y: 40.0 }])
+    let n = ps.len()
+    let b = board_of([board.Route { net: "A", width: 0.3, pieces: ps, layer: "top" }], [])
+    let c = Counts { corners: 0, changed: 0, kept: 0 }
+    round_board(mut b, mut c)
+    assert c.corners == 0
+    assert c.changed == 0
+    assert b.routes[0].pieces.len() == n
+}

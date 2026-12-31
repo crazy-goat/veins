@@ -1,0 +1,738 @@
+namespace desktop
+
+// The router while it works: its present tracks on the board and a bar with
+// what it does. It reads <name>.live.json, which the worker writes; that file
+// is never a result.
+
+/// How long a new or changed track flashes, and how long the bar stays after
+/// the end of a run.
+const FLASH_MS: i64 = 500
+const AFTER_MS: i64 = 1500
+
+/// The present try of the router, on top of the last whole file.
+@derive(std.Json) pub struct LiveTry {
+    text: str = ""
+    kept: bool = false
+    done: u64 = 0
+    total: u64 = 0
+
+    removed: Vec<board.Route> = []
+    removed_vias: Vec<board.Via> = []
+    routes: Vec<board.Route> = []
+    vias: Vec<board.Via> = []
+}
+
+@derive(std.Json) pub struct LiveCopper {
+    stage: str = ""
+    /// How far a later stage is; 0 of 0: not said.
+    done: u64 = 0
+    total: u64 = 0
+    /// The tracks that the program still works on, by place in `routes`.
+    active: Vec<u64> = []
+    routes: Vec<board.Route> = []
+    vias: Vec<board.Via> = []
+}
+
+/// One net of the drawn copper: a board with its pads only, and what is open.
+/// Each net is checked alone, so that a change costs little on a large board.
+pub struct NetState {
+    b: board.Board
+    open: Vec<(geom.Pt, geom.Pt)>
+    dirty: bool
+}
+
+pub struct Live {
+    on: bool = false
+    /// The write time of the read file.
+    stamp: i64 = 0
+    stage: str = ""
+    status_stage: str = ""
+    /// The present step and the first and last step of this run.
+    step: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    vias_from: u64 = 0
+    vias: u64 = 0
+    mm_from: u64 = 0
+    mm: u64 = 0
+    /// Connections that the drawn copper makes, and all of them.
+    done: u64 = 0
+    all: u64 = 0
+    started_ms: i64 = 0
+    seconds: i64 = 0
+    /// How far the present stage is; 0 of 0: not said.
+    part_done: u64 = 0
+    part_total: u64 = 0
+    /// The copper of the last read file, and route_key of each track.
+    routes: Vec<board.Route> = []
+    keys: Vec<str> = []
+    through: Vec<board.Via> = []
+    nets: Vec<NetState> = []
+    /// The board has a GND plane: it joins the GND pins, and the live copper
+    /// does not show the fill.
+    plane: bool = false
+    /// The tracks that the last file added or changed, and when it came.
+    fresh: Vec<board.Route> = []
+    fresh_ms: i64 = 0
+    /// The read time of the try file, its line of words, and the tracks that
+    /// the try has lifted (by route_key).
+    try_stamp: i64 = 0
+    said: str = ""
+    lifted: Vec<str> = []
+    lifted_vias: Vec<str> = []
+    /// The colour that new tracks start with.
+    flash_from: u32 = 0xfff3b0u32
+    /// True when the run has ended, when, and the time of the router.
+    ended: bool = false
+    ended_ms: i64 = 0
+    router_s: f64 = 0.0
+    /// The drawn tracks and open connections, and the moving ones.
+    prims: Vec<Prim> = []
+    flash: Vec<Prim> = []
+    /// The beat of the ring of the running step: 0, 1, 2, 1, four a second.
+    beat: u64 = 0
+    /// Counts the pictures, for the canvas.
+    n: u64 = 0
+    /// The window shows the places of a try (<name>.live.board.json), with no
+    /// tracks: when that file was read, and its write time.
+    ghost: bool = false
+    ghost_stamp: i64 = 0
+    ghost_ms: i64 = 0
+    /// The parts before the first try, and those that stand elsewhere now.
+    was: Vec<(str, Area)> = []
+    moved: Vec<str> = []
+    /// The words of the search: "Try 8: best so far 3930 -> 3700".
+    line: str = ""
+}
+
+/// The parts of `b` that do not stand where `was` has them.
+pub fn displaced(was: [(str, Area)], b: board.Board) -> Vec<str> {
+    let out = Vec.new<str>()
+    for now in part_boxes(b) {
+        for old in was {
+            if old.0 == now.0 && (std.f64.abs(old.1.x0 - now.1.x0) > 0.05 || std.f64.abs(old.1.y0 - now.1.y0) > 0.05 || std.f64.abs(old.1.x1 - now.1.x1) > 0.05) {
+                out.push(now.0.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The words of the newest try, for the bar while the parts move.
+priv fn search_line(mut s: Viewer) needs { std.sys.Fs } {
+    let .Some(text) = text_of_file("${run_base(s.file)}.live.try.json") else { return }
+    try {
+        let c = std.json.decode<LiveTry>(text)?
+        if c.text.starts_with("Try ") { s.live.line = c.text.clone() }
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn live_path(path: str) -> str {
+    "${run_base(path)}.live.json"
+}
+
+priv fn route_key(r: board.Route) -> str {
+    if r.pieces.is_empty() {
+        return r.net.clone()
+    }
+    let a = r.pieces[0]
+    let b = r.pieces[r.pieces.len() - 1]
+    // A bent track keeps its ends and often its number of pieces.
+    let shape = 0.0
+    for p in r.pieces {
+        shape += p.x0 + 3.0 * p.y0 + p.p1x + 3.0 * p.p1y + p.p2x + p.r + p.sweep
+    }
+    "${r.layer} ${a.x0} ${a.y0} ${b.x1} ${b.y1} ${r.pieces.len()} ${shape}"
+}
+
+fn points_of(r: board.Route) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for p in r.pieces {
+        for q in piece_pts(p) {
+            out.push(q)
+        }
+    }
+    out
+}
+
+priv fn layer_rgb(r: board.Route) -> u32 {
+    if r.layer == "bottom" { BACK_RGB } else { FRONT_RGB }
+}
+
+priv fn read_copper_file(path: str) -> Option<LiveCopper> needs { std.sys.Fs } {
+    let .Some(text) = text_of_file(path) else { return .None }
+    try {
+        Option<LiveCopper>.Some(std.json.decode<LiveCopper>(text)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Root of a group, for the quick connectivity.
+priv fn live_root(parent: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while parent[i] != i {
+        i = parent[i]
+    }
+    i
+}
+
+priv fn live_join(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = live_root(parent, a)
+    let rb = live_root(parent, b)
+    if ra != rb {
+        parent[ra] = rb
+    }
+}
+
+/// True when the point is at most `reach` from the line.
+priv fn near_line(p: geom.Pt, line: Vec<geom.Pt>, reach: f64) -> bool {
+    for i in 1..line.len() {
+        let ax = line[i - 1].x
+        let ay = line[i - 1].y
+        let dx = line[i].x - ax
+        let dy = line[i].y - ay
+        let len = dx * dx + dy * dy
+        let q = if len > 0.0 { std.f64.max(0.0, std.f64.min(1.0, ((p.x - ax) * dx + (p.y - ay) * dy) / len)) } else { 0.0 }
+        let ex = ax + dx * q - p.x
+        let ey = ay + dy * q - p.y
+        if ex * ex + ey * ey <= reach * reach {
+            return true
+        }
+    }
+    false
+}
+
+/// Which pads of one net the drawn copper connects: a group for each pad. It
+/// looks at the track ends only, which is enough for the picture of a run; the
+/// exact check of pkg/verify is too slow for each step.
+priv fn quick_groups(b: board.Board) -> Vec<u64> {
+    let pads = b.pads.len()
+    let lines = Vec.new<Vec<geom.Pt>>()
+    let parent = Vec.new<u64>()
+    for i in 0..pads + b.routes.len() {
+        parent.push(i)
+    }
+    for r in b.routes {
+        lines.push(points_of(r))
+    }
+    for i in 0..b.routes.len() {
+        let r = b.routes[i].clone()
+        let line = lines[i].clone()
+        if line.is_empty() {
+            continue
+        }
+        for k in 0..pads {
+            let p = b.pads[k].clone()
+            if (p.side == "through" || p.side == r.layer) && near_line(geom.Pt { x: p.x, y: p.y }, line, std.f64.min(p.w, p.h) / 2.0 + r.width / 2.0) {
+                live_join(mut parent, pads + i, k)
+            }
+        }
+        for j in 0..b.routes.len() {
+            if j == i || b.routes[j].layer != r.layer {
+                continue
+            }
+            let reach = (r.width + b.routes[j].width) / 2.0
+            if near_line(line[0], lines[j], reach) || near_line(line[line.len() - 1], lines[j], reach) {
+                live_join(mut parent, pads + i, pads + j)
+            }
+        }
+    }
+    for via in b.vias {
+        let at = geom.Pt { x: via.x, y: via.y }
+        let first: Option<u64> = .None
+        for i in 0..b.routes.len() {
+            if near_line(at, lines[i], via.d / 2.0) {
+                if first is .Some(f) {
+                    live_join(mut parent, f, pads + i)
+                } else {
+                    first = .Some(pads + i)
+                }
+            }
+        }
+    }
+    let groups = Vec.new<u64>()
+    for i in 0..pads {
+        groups.push(live_root(parent, i))
+    }
+    groups
+}
+
+priv fn mark_net(mut l: Live, net: str) {
+    for i in 0..l.nets.len() {
+        if l.nets[i].b.nets[0] == net {
+            l.nets[i].dirty = true
+        }
+    }
+}
+
+priv fn init_nets(mut l: Live, base: board.Board) {
+    let empty = base.clone()
+    empty.pads = []
+    empty.routes = []
+    empty.vias = []
+    l.all = 0
+    for net in base.nets {
+        let b = empty.clone()
+        b.nets = [net.clone()].to_vec()
+        for p in base.pads {
+            if p.net == net {
+                b.pads.push(p.clone())
+            }
+        }
+        if b.pads.is_empty() {
+            continue
+        }
+        let open = missing_wires(b, quick_groups(b))
+        l.all += open.len()
+        // The plane joins GND, in each stage.
+        if l.plane && net == "GND" {
+            continue
+        }
+        l.nets.push(NetState { b: b, open: open, dirty: false })
+    }
+}
+
+/// Check again the nets whose copper changed.
+priv fn check_nets(mut l: Live) {
+    for i in 0..l.nets.len() {
+        if !l.nets[i].dirty {
+            continue
+        }
+        let b = l.nets[i].b.clone()
+        for r in l.routes {
+            if r.net == b.nets[0] {
+                b.routes.push(r.clone())
+            }
+        }
+        for via in l.through {
+            if via.net == b.nets[0] {
+                b.vias.push(via.clone())
+            }
+        }
+        l.nets[i].open = missing_wires(b, quick_groups(b))
+        l.nets[i].dirty = false
+    }
+}
+
+priv fn via_key(via: board.Via) -> str {
+    "${via.net} ${via.x} ${via.y}"
+}
+
+/// The plane, light, to lie under everything.
+pub fn ground_of(l: Live, width: f64, height: f64) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    if l.plane {
+        add_area(mut out, rect_pts(width / 2.0, height / 2.0, width, height), [], SEE_THROUGH | BACK_RGB)
+    }
+    out
+}
+
+/// The pictures of the drawn copper and of what is open.
+priv fn build_prims(mut l: Live, active: Vec<u64>) {
+    let prims = Vec.new<Prim>()
+    for i in 0..l.routes.len() {
+        // A track at work is light until the program is done with it.
+        let r = l.routes[i].clone()
+        // A lifted track shows thin until the try is over.
+        if l.lifted.contains(l.keys[i]) {
+            add_stroke(mut prims, points_of(r), 0.0, 1.0, layer_rgb(r), false)
+            continue
+        }
+        let rgb: u32 = if active.contains(i) { flash_rgb(0xfff3b0u32, layer_rgb(r), 0.25) } else { layer_rgb(r) }
+        add_stroke(mut prims, points_of(r), r.width, 1.5, rgb, false)
+    }
+    for via in l.through {
+        if l.lifted_vias.contains(via_key(via)) { continue }
+        add_stroke(mut prims, [geom.Pt { x: via.x, y: via.y }, geom.Pt { x: via.x + 0.01, y: via.y }].to_vec(), via.d, 2.0, VIA_RGB, false)
+    }
+    let wires = Vec.new<(geom.Pt, geom.Pt)>()
+    for n in l.nets {
+        for w in n.open {
+            wires.push((w.0.clone(), w.1.clone()))
+        }
+    }
+    l.done = if wires.len() < l.all { l.all - wires.len() } else { 0u64 }
+    add_wires(mut prims, wires)
+    l.prims = prims
+    l.n += 1
+    // With a list of work, the light tracks say where; no flash on top.
+}
+
+/// Draw the copper of a new file at once, with what is still open.
+priv fn show_copper(mut l: Live, base: board.Board, c: LiveCopper, now_ms: i64) {
+    if l.nets.is_empty() {
+        init_nets(mut l, base)
+    }
+    let keys = Vec.new<str>()
+    let fresh = Vec.new<board.Route>()
+    for r in c.routes {
+        let key = route_key(r)
+        if !l.keys.contains(key) {
+            fresh.push(r.clone())
+            mark_net(mut l, r.net)
+        }
+        keys.push(key)
+    }
+    for i in 0..l.routes.len() {
+        if !keys.contains(l.keys[i]) {
+            mark_net(mut l, l.routes[i].net)
+        }
+    }
+    let before = Vec.new<str>()
+    for via in l.through {
+        before.push(via_key(via))
+    }
+    let after = Vec.new<str>()
+    for via in c.vias {
+        after.push(via_key(via))
+        if !before.contains(via_key(via)) {
+            mark_net(mut l, via.net)
+        }
+    }
+    for via in l.through {
+        if !after.contains(via_key(via)) {
+            mark_net(mut l, via.net)
+        }
+    }
+    l.routes = c.routes.clone()
+    l.keys = keys
+    l.through = c.vias.clone()
+    check_nets(mut l)
+    l.lifted = []
+    l.lifted_vias = []
+    build_prims(mut l, c.active)
+    // A whole new result would light the whole board: it comes quietly.
+    if !fresh.is_empty() && c.active.is_empty() && (l.said.starts_with("Drops") || fresh.len() <= 6 || fresh.len() * 10 <= l.routes.len()) {
+        l.fresh = fresh
+        l.fresh_ms = now_ms
+    }
+    l.n += 1
+}
+
+/// A try lifts tracks, or a kept try changes the copper.
+priv fn show_change(mut l: Live, base: board.Board, t: LiveTry, now_ms: i64) {
+    l.said = t.text.clone()
+    let keys = Vec.new<str>()
+    for r in t.removed {
+        keys.push(route_key(r))
+    }
+    if !t.kept {
+        l.lifted = keys
+        let out = Vec.new<str>()
+        for via in t.removed_vias {
+            out.push(via_key(via))
+        }
+        l.lifted_vias = out
+        build_prims(mut l, [])
+        return
+    }
+    let gone = Vec.new<str>()
+    for via in t.removed_vias {
+        gone.push(via_key(via))
+    }
+    if t.total > 0 {
+        l.part_done = t.done
+        l.part_total = t.total
+    }
+    let c = LiveCopper { stage: l.stage.clone(), done: l.part_done, total: l.part_total }
+    for i in 0..l.routes.len() {
+        if !keys.contains(l.keys[i]) {
+            c.routes.push(l.routes[i].clone())
+        }
+    }
+    for r in t.routes {
+        if l.keys.contains(route_key(r)) { continue }
+        c.routes.push(r.clone())
+    }
+    for via in l.through {
+        if !gone.contains(via_key(via)) {
+            c.vias.push(via.clone())
+        }
+    }
+    for via in t.vias {
+        c.vias.push(via.clone())
+    }
+    // Kept tracks flash green.
+    l.flash_from = 0x3ddc84u32
+    show_copper(mut l, base, c, now_ms)
+}
+
+/// A colour between yellow and `rgb`: 0 is yellow, 1 is `rgb`.
+priv fn flash_rgb(from_rgb: u32, rgb: u32, q: f64) -> u32 {
+    let out = 0u32
+    for shift: u32 in [16u32, 8u32, 0u32] {
+        let from = ((from_rgb >> shift) & 255u32).to_f64()
+        let to = ((rgb >> shift) & 255u32).to_f64()
+        out = out | ((from + (to - from) * q).to_u64().to_u32() << shift)
+    }
+    out
+}
+
+/// One tick of the flash.
+pub fn step_live(mut s: Viewer) needs { std.sys.Clock } {
+    if s.live.on && s.run.running {
+        let n = (std.time.wall_ns() / 250000000 % 4).to_u64()
+        s.live.beat = if n == 3 { 1u64 } else { n }
+    }
+    if !s.live.on || s.live.fresh.is_empty() {
+        return
+    }
+    let q = (std.time.wall_ns() / 1000000 - s.live.fresh_ms).to_f64() / FLASH_MS.to_f64()
+    let flash = Vec.new<Prim>()
+    if q < 1.0 {
+        for r in s.live.fresh {
+            add_stroke(mut flash, points_of(r), r.width + 0.15, 2.5, flash_rgb(s.live.flash_from, layer_rgb(r), std.f64.max(q, 0.0)), false)
+        }
+    } else {
+        s.live.fresh = []
+    }
+    s.live.flash = flash
+    s.live.n += 1
+}
+
+/// True when the run has ended and the bar was there long enough.
+pub fn replay_over(l: Live, now_ms: i64) -> bool {
+    l.on && l.ended && now_ms - l.ended_ms > AFTER_MS
+}
+
+/// The step of a stage or of a phase of the router: 0 to 4.
+pub fn step_of(stage: str) -> u64 {
+    if stage == "devia" || stage == "removes vias" {
+        1u64
+    } else if stage == "relay" || stage == "shortens tracks" || stage == "move" {
+        2u64
+    } else if stage == "flow" || stage == "bends tracks" {
+        3u64
+    } else if stage == "drops" || stage == "rounds the pads" {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+priv fn track_mm(routes: Vec<board.Route>) -> u64 {
+    let sum = 0.0
+    for r in routes {
+        for p in r.pieces {
+            let pts = piece_pts(p)
+            for i in 1..pts.len() {
+                let dx = pts[i].x - pts[i - 1].x
+                let dy = pts[i].y - pts[i - 1].y
+                sum += std.f64.sqrt(dx * dx + dy * dy)
+            }
+        }
+    }
+    sum.to_u64()
+}
+
+/// A try of new places: the parts stand there while the router judges them,
+/// at most two pictures and a half a second. True while such a try is shown.
+fn look_ghost(mut s: Viewer, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let file = "${run_base(s.file)}.live.board.json"
+    let made: i64 = if !s.run.running { 0i64 } else if stamp_of(file) is .Some(st) { st.mtime_ns } else { 0i64 }
+    if made == 0 {
+        if s.live.ghost {
+            // Back to the board that is saved.
+            s.live.ghost = false
+            s.live.moved = []
+            s.live.stamp = 0
+            s.live.try_stamp = 0
+            s.checked = ""
+            check(mut s)
+        }
+        return false
+    }
+    if made == s.live.ghost_stamp || now_ms < s.live.ghost_ms + 400 {
+        return s.live.ghost
+    }
+    let .Some(text) = text_of_file(file) else { return s.live.ghost }
+    // Own components live beside the board: without them a part has no body.
+    let routing = Routing { routed: "", status: "" }
+    let parsed: Option<mcp.BoardFile> = try { .Some(mcp.parse(text)?) } catch { _ => .None }
+    if parsed is .Some(f) { routing.components = mcp.component_files(f, s.file) }
+    let model: Option<Model> = try {
+        .Some(from_files(file_name(s.file), text, 0i64, routing)?)
+    } catch {
+        _ => .None,
+    }
+    if move model is .Some(m) {
+        if s.good is .Some(old) {
+            if s.live.was.is_empty() { s.live.was = part_boxes(old.board) }
+            // The file of a try has no tracks: the views stay open as before.
+            m.routed = old.routed
+            m.stage = old.stage.clone()
+        }
+        s.live.moved = displaced(s.live.was.view_of(), m.board)
+        s.good = .Some(m)
+        s.live.ghost = true
+        s.live.ghost_stamp = made
+        s.live.ghost_ms = now_ms
+        s.live.prims = []
+        s.live.flash = []
+        s.live.fresh = []
+        s.live.nets = []
+        s.live.routes = []
+        s.live.keys = []
+        s.live.through = []
+        s.live.n += 1
+    }
+    s.live.ghost
+}
+
+/// While Optimize runs, the board keeps the best tracks so far. The parts
+/// that the present try moves are only thin frames on top; a try that fails
+/// changes nothing else.
+priv fn look_trial(mut s: Viewer, now_ms: i64) needs { std.sys.Fs, std.sys.Process } {
+    // The first look after the start: the tracks of the board come back.
+    let none = Stamp { mtime_ns: 0, len: 0 }
+    if s.good is .Some(m) && !m.routed && !same_stamp(stamp_of(routed_path(s.file)) ?? none, none) {
+        s.checked = ""
+        check(mut s)
+    }
+    let file = "${run_base(s.file)}.live.board.json"
+    let made: i64 = if stamp_of(file) is .Some(st) { st.mtime_ns } else { 0i64 }
+    if made == s.live.ghost_stamp || now_ms < s.live.ghost_ms + 400 {
+        return
+    }
+    s.live.ghost_stamp = made
+    s.live.ghost_ms = now_ms
+    let frames = Vec.new<Prim>()
+    let parsed: Option<mcp.BoardFile> = if text_of_file(file) is .Some(text) {
+        try { .Some(mcp.parse(text)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    if parsed is .Some(f) && s.good is .Some(m) {
+        let routing = Routing { routed: "", status: "", components: mcp.component_files(f, s.file) }
+        try {
+            let tried = from_files(file_name(s.file), mcp.format(f), 0i64, routing)?
+            for ref in displaced(part_boxes(m.board).view_of(), tried.board) {
+                for p in trial_frame(tried.board, ref) {
+                    frames.push(p.clone())
+                }
+            }
+        } catch {
+            _ => {}
+        }
+    }
+    s.live.prims = frames
+    s.live.n += 1
+}
+
+/// Follow the files of a run: the live file while it goes on, the result at
+/// its end. A run that was too short to be seen flashes its result.
+pub fn look_live(mut s: Viewer) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1000000
+    let status = text_of_file(status_path(s.file)) ?? ""
+    let parsed: Option<mcp.RunStatus> = try {
+        Option<mcp.RunStatus>.Some(std.json.decode<mcp.RunStatus>(status)?)
+    } catch {
+        _ => .None,
+    }
+    look_optimizer(mut s, parsed.clone())
+    s.status = parsed.clone()
+    let ended_at: i64 = if stamp_of(status_path(s.file)) is .Some(st) { st.mtime_ns } else { 0i64 }
+    // Seen for the first time: the run before the window opened is not shown.
+    if s.live_seen == 0 {
+        s.live_seen = if ended_at == 0 { 1i64 } else { ended_at }
+    }
+    // A new run while the bar of the last one is still there starts afresh.
+    if !s.live.on || s.run.running && s.live.ended {
+        let short = !s.run.running && ended_at > s.live_seen && parsed is .Some(st) && st.state == "done" && s.good is .Some(_)
+        if !s.run.running && !short {
+            return
+        }
+        s.live = Live { on: true, started_ms: now_ms }
+        s.live.plane = try {
+            mcp.plane_on(mcp.load(s.file)?)
+        } catch {
+            _ => false,
+        }
+        s.live_seen = ended_at
+    }
+    if parsed is .Some(st) {
+        if st.stage != s.live.status_stage && !st.stage.is_empty() {
+            s.live.status_stage = st.stage.clone()
+            s.live.stage = st.stage.clone()
+        }
+        if !st.stages.is_empty() {
+            s.live.first = step_of(st.stages[0])
+            s.live.last = step_of(st.stages[st.stages.len() - 1])
+        }
+    }
+    if s.run.running { search_line(mut s) }
+    if optimizing(s) {
+        s.live.seconds = (now_ms - s.live.started_ms) / 1000
+        s.live_seen = ended_at
+        look_trial(mut s, now_ms)
+        return
+    }
+    if look_ghost(mut s, now_ms) {
+        s.live.seconds = (now_ms - s.live.started_ms) / 1000
+        return
+    }
+    let file: str = if s.run.running { live_path(s.file) } else { routed_path(s.file) }
+    let made: i64 = if stamp_of(file) is .Some(st) { st.mtime_ns } else { 0i64 }
+    let last = !s.run.running && !s.live.ended
+    if s.run.running {
+        s.live_seen = ended_at
+        s.live.seconds = (now_ms - s.live.started_ms) / 1000
+    }
+    if (made != s.live.stamp || last) && read_copper_file(file) is .Some(c) {
+        s.live.flash_from = 0xfff3b0u32
+        s.live.stamp = made
+        if !c.stage.is_empty() {
+            s.live.stage = c.stage.clone()
+        }
+        // A file of the start of a stage has no count: the old one goes.
+        s.live.part_done = c.done
+        s.live.part_total = c.total
+        s.live.vias = c.vias.len()
+        s.live.mm = track_mm(c.routes)
+        let step = step_of(s.live.stage)
+        if step == 1 && s.live.vias_from == 0 {
+            s.live.vias_from = s.live.vias
+        }
+        if step == 2 && s.live.mm_from == 0 {
+            s.live.mm_from = s.live.mm
+        }
+        if s.good is .Some(m) {
+            show_copper(mut s.live, m.board, c, now_ms)
+        }
+    }
+    let try_file = "${run_base(s.file)}.live.try.json"
+    let tried: i64 = if stamp_of(try_file) is .Some(st) { st.mtime_ns } else { 0i64 }
+    if s.run.running && tried != s.live.try_stamp && s.good is .Some(m) {
+        s.live.try_stamp = tried
+        let change: Option<LiveTry> = if text_of_file(try_file) is .Some(text) {
+            try {
+                Option<LiveTry>.Some(std.json.decode<LiveTry>(text)?)
+            } catch {
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        if change is .Some(c) {
+            show_change(mut s.live, m.board, c, now_ms)
+        }
+    }
+    if last {
+        s.live.said = ""
+        s.live.ended = true
+        s.live.ended_ms = now_ms
+        s.live.router_s = 0.0
+        if parsed is .Some(st) {
+            for r in st.results {
+                s.live.router_s += r.seconds
+            }
+        }
+    }
+    s.live.step = step_of(s.live.stage)
+    if s.live.ended && s.live.last > 0 {
+        s.live.step = s.live.last
+    }
+}

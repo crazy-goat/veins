@@ -1,0 +1,290 @@
+namespace elastic
+
+fn board_of(j: str) -> board.Board fails { std.json.Bad } {
+    board.parse(j)?
+}
+
+fn with_route(b: board.Board, r: board.Route) -> board.Board {
+    let routes = Vec.new<board.Route>()
+    for old in b.routes {
+        routes.push(old.clone())
+    }
+    routes.push(r.clone())
+    board.Board {
+        name: b.name.clone(),
+        width: b.width,
+        height: b.height,
+        track_width: b.track_width,
+        clearance: b.clearance,
+        pads: b.pads.clone(),
+        nets: b.nets.clone(),
+        routes: routes,
+    }
+}
+
+fn has_beziers(ps: Vec<board.Piece>) -> bool {
+    for p in ps {
+        if p.kind == "bezier" {
+            return true
+        }
+    }
+    false
+}
+
+fn path_length(ps: Vec<board.Piece>) -> f64 {
+    let total = 0.0
+    for p in ps {
+        total = total + board.piece_len(p)
+    }
+    total
+}
+
+fn simple_board() -> board.Board {
+    board.Board {
+        name: "elastic",
+        width: 24.0,
+        height: 12.0,
+        track_width: 0.3,
+        clearance: 0.2,
+        pads: [
+            board.Pad { id: "A1", x: 2.0, y: 6.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "A" },
+            board.Pad { id: "A2", x: 22.0, y: 6.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "A" },
+            board.Pad { id: "B1", x: 12.0, y: 6.0, w: 2.0, h: 2.0, shape: "round", side: "top", net: "B" },
+        ],
+        nets: ["A", "B"],
+        routes: [],
+    }
+}
+
+test "straight line stays straight" {
+    let b = simple_board()
+    let pts = [geom.Pt { x: 2.0, y: 1.0 }, geom.Pt { x: 22.0, y: 1.0 }]
+    let ps = relax(b, "A", pts, 0.3)
+    assert ps.len() == 1
+    assert ps[0].kind == "line"
+    assert geom.dist(board.piece_start(ps[0]), pts[0]) < 1e-6
+    assert geom.dist(board.piece_end(ps[0]), pts[1]) < 1e-6
+    let cand = with_route(b, board.Route { net: "A", width: 0.3, pieces: ps })
+    assert board.validate(cand).is_empty()
+    assert board.drc(cand).is_empty()
+}
+
+test "smooth curve around a blocking pad with 0 DRC violations" {
+    let b = simple_board()
+    let pts = [
+        geom.Pt { x: 2.0, y: 6.0 },
+        geom.Pt { x: 10.0, y: 3.0 },
+        geom.Pt { x: 14.0, y: 3.0 },
+        geom.Pt { x: 22.0, y: 6.0 },
+    ]
+    let ps = relax(b, "A", pts, 0.3)
+    assert !ps.is_empty()
+    assert ps.len() >= 2
+    assert has_beziers(ps)
+    assert geom.dist(board.piece_start(ps[0]), pts[0]) < 0.02
+    assert geom.dist(board.piece_end(ps[ps.len() - 1]), pts[3]) < 0.02
+    assert geom.dist(board.piece_start(ps[0]), pts[0]) < 1e-6
+    assert geom.dist(board.piece_end(ps[ps.len() - 1]), pts[3]) < 1e-6
+    let cand = with_route(b, board.Route { net: "A", width: 0.3, pieces: ps.clone() })
+    assert board.validate(cand).is_empty()
+    assert board.drc(cand).is_empty()
+    assert path_length(ps) > 20.0
+}
+
+test "endpoints exact and continuity on a winding polyline" {
+    let b = board.Board {
+        name: "winding",
+        width: 30.0,
+        height: 20.0,
+        track_width: 0.3,
+        clearance: 0.2,
+        pads: [
+            board.Pad { id: "A1", x: 3.0, y: 3.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "A" },
+            board.Pad { id: "A2", x: 27.0, y: 17.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "A" },
+        ],
+        nets: ["A"],
+        routes: [],
+    }
+    let pts = [
+        geom.Pt { x: 3.0, y: 3.0 },
+        geom.Pt { x: 12.0, y: 4.0 },
+        geom.Pt { x: 15.0, y: 12.0 },
+        geom.Pt { x: 22.0, y: 13.0 },
+        geom.Pt { x: 27.0, y: 17.0 },
+    ]
+    let ps = relax(b, "A", pts, 0.3)
+    assert ps.len() >= 2
+    assert geom.dist(board.piece_start(ps[0]), pts[0]) < 1e-6
+    assert geom.dist(board.piece_end(ps[ps.len() - 1]), pts[4]) < 1e-6
+    for i in 1..ps.len() {
+        let gap = geom.dist(board.piece_end(ps[i - 1]), board.piece_start(ps[i]))
+        assert gap <= 0.02
+    }
+    let cand = with_route(b, board.Route { net: "A", width: 0.3, pieces: ps })
+    assert board.validate(cand).is_empty()
+    assert board.drc(cand).is_empty()
+}
+
+test "avoidance of an existing track of another net" {
+    let b = board.Board {
+        name: "track",
+        width: 20.0,
+        height: 10.0,
+        track_width: 0.3,
+        clearance: 0.2,
+        pads: [
+            board.Pad { id: "A1", x: 2.0, y: 5.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "A" },
+            board.Pad { id: "A2", x: 18.0, y: 5.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "A" },
+        ],
+        nets: ["A", "B"],
+        routes: [board.Route {
+            net: "B",
+            width: 0.3,
+            pieces: [board.Piece { kind: "line", x0: 10.0, y0: 1.5, x1: 10.0, y1: 8.5 }],
+        }],
+    }
+    let pts = [
+        geom.Pt { x: 2.0, y: 5.0 },
+        geom.Pt { x: 8.5, y: 0.8 },
+        geom.Pt { x: 11.5, y: 0.8 },
+        geom.Pt { x: 18.0, y: 5.0 },
+    ]
+    let ps = relax(b, "A", pts, 0.3)
+    assert !ps.is_empty()
+    let cand = with_route(b, board.Route { net: "A", width: 0.3, pieces: ps })
+    assert board.validate(cand).is_empty()
+    assert board.drc(cand).is_empty()
+}
+
+test "deterministic result" {
+    let b = simple_board()
+    let pts = [
+        geom.Pt { x: 2.0, y: 6.0 },
+        geom.Pt { x: 10.0, y: 3.0 },
+        geom.Pt { x: 14.0, y: 3.0 },
+        geom.Pt { x: 22.0, y: 6.0 },
+    ]
+    let a = relax(b, "A", pts, 0.3)
+    let c = relax(b, "A", pts, 0.3)
+    assert a.len() == c.len()
+    let i: u64 = 0
+    for p in a {
+        let q = c[i]
+        assert p.kind == q.kind
+        assert std.f64.abs(p.x0 - q.x0) < 1e-12
+        assert std.f64.abs(p.y0 - q.y0) < 1e-12
+        assert std.f64.abs(p.x1 - q.x1) < 1e-12
+        assert std.f64.abs(p.y1 - q.y1) < 1e-12
+        assert std.f64.abs(p.p1x - q.p1x) < 1e-12
+        assert std.f64.abs(p.p1y - q.p1y) < 1e-12
+        assert std.f64.abs(p.p2x - q.p2x) < 1e-12
+        assert std.f64.abs(p.p2y - q.p2y) < 1e-12
+        i = i + 1
+    }
+}
+
+test "twist board equivalent inline JSON" {
+    let j = r#"{
+        "name":"twist","width":12.0,"height":12.0,"track_width":0.3,"clearance":0.2,
+        "nets":["N1","N2"],
+        "pads":[
+            {"id":"J1.1","x":4.73,"y":4.73,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"N1","hole":1.0},
+            {"id":"J1.2","x":7.27,"y":4.73,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"N2","hole":1.0},
+            {"id":"J1.3","x":4.73,"y":7.27,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"N2","hole":1.0},
+            {"id":"J1.4","x":7.27,"y":7.27,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"N1","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+    let b = board_of(j)?
+    assert board.validate(b).is_empty()
+    let p1 = [
+        geom.Pt { x: 4.73, y: 4.73 },
+        geom.Pt { x: 7.27, y: 7.27 },
+    ]
+    let r1 = relax(b, "N1", p1, 0.3)
+    assert !r1.is_empty()
+    assert geom.dist(board.piece_start(r1[0]), p1[0]) < 1e-6
+    assert geom.dist(board.piece_end(r1[r1.len() - 1]), p1[1]) < 1e-6
+    let b2 = with_route(b, board.Route { net: "N1", width: 0.3, pieces: r1 })
+    assert board.validate(b2).is_empty()
+    assert board.drc(b2).is_empty()
+
+    let p2 = [
+        geom.Pt { x: 7.27, y: 4.73 },
+        geom.Pt { x: 9.5, y: 4.73 },
+        geom.Pt { x: 9.5, y: 9.5 },
+        geom.Pt { x: 4.73, y: 9.5 },
+        geom.Pt { x: 4.73, y: 7.27 },
+    ]
+    let r2 = relax(b2, "N2", p2, 0.3)
+    assert !r2.is_empty()
+    assert geom.dist(board.piece_start(r2[0]), p2[0]) < 0.02
+    assert geom.dist(board.piece_end(r2[r2.len() - 1]), p2[4]) < 0.02
+    let cand = with_route(b2, board.Route { net: "N2", width: 0.3, pieces: r2 })
+    assert board.validate(cand).is_empty()
+    assert board.drc(cand).is_empty()
+}
+
+/// Arc length position of q on the polyline, or -1.0 when q is off it.
+fn arc_pos(pts: [geom.Pt], q: geom.Pt) -> f64 {
+    let done = 0.0
+    for i in 1..pts.len() {
+        if geom.pt_seg_dist(q, pts[i - 1], pts[i]) < 1e-9 {
+            return done + geom.dist(pts[i - 1], q)
+        }
+        done = done + geom.dist(pts[i - 1], pts[i])
+    }
+    -1.0
+}
+
+test "resample L path gives exact points" {
+    let pts = [
+        geom.Pt { x: 0.0, y: 0.0 },
+        geom.Pt { x: 10.0, y: 0.0 },
+        geom.Pt { x: 10.0, y: 10.0 },
+    ]
+    let out = resample(pts, 5)
+    assert out.len() == 5
+    assert geom.dist(out[0], pts[0]) < 1e-9
+    assert geom.dist(out[1], geom.Pt { x: 5.0, y: 0.0 }) < 1e-9
+    assert geom.dist(out[2], geom.Pt { x: 10.0, y: 0.0 }) < 1e-9
+    assert geom.dist(out[3], geom.Pt { x: 10.0, y: 5.0 }) < 1e-9
+    assert geom.dist(out[4], pts[2]) < 1e-9
+}
+
+test "resample points lie on the polyline with equal spacing" {
+    let pts = [
+        geom.Pt { x: 3.0, y: 3.0 },
+        geom.Pt { x: 12.0, y: 4.0 },
+        geom.Pt { x: 15.0, y: 12.0 },
+        geom.Pt { x: 22.0, y: 13.0 },
+        geom.Pt { x: 27.0, y: 17.0 },
+    ]
+    let total = 0.0
+    for i in 1..pts.len() {
+        total = total + geom.dist(pts[i - 1], pts[i])
+    }
+    let k: u64 = 12
+    let out = resample(pts, k)
+    assert out.len() == 12
+    assert geom.dist(out[0], pts[0]) < 1e-9
+    assert geom.dist(out[11], pts[4]) < 1e-9
+    for j in 0..k {
+        let want = total * j.to_f64() / 11.0
+        assert std.f64.abs(arc_pos(pts, out[j]) - want) < 1e-9
+    }
+}
+
+test "route_ok rejects a track inside a keepout" {
+    let b = simple_board()
+    let ps = Vec.new<board.Piece>()
+    ps.push(board.Piece { kind: "line", x0: 2.0, y0: 1.0, x1: 22.0, y1: 1.0 })
+    assert board.route_ok(b, "A", 0.3, ps)
+    b.keepouts.push([
+        geom.Pt { x: 8.0, y: 0.0 },
+        geom.Pt { x: 16.0, y: 0.0 },
+        geom.Pt { x: 16.0, y: 2.0 },
+        geom.Pt { x: 8.0, y: 2.0 },
+    ])
+    assert !board.route_ok(b, "A", 0.3, ps)
+}

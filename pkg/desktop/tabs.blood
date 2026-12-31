@@ -1,0 +1,395 @@
+namespace desktop
+
+// The tabs of the one window: a list of views, one for each project. Only the
+// active one reads its files and is drawn. A background tab keeps its view,
+// zoom, selection, follow switch and undo; only its small state is looked at.
+// Here is the state; the drawing is in tabrow.blood.
+
+/// The small state of a tab.
+pub const TAB_QUIET: u8 = 0
+pub const TAB_WORKS: u8 = 1
+pub const TAB_YOU: u8 = 2
+pub const TAB_DONE: u8 = 3
+
+/// What the tab row shows of one tab.
+pub struct TabLabel {
+    name: str = ""
+    state: u8 = 0
+}
+
+pub struct App {
+    views: Vec<Viewer>
+    active: u64 = 0
+    /// Ticks, to look at the background tabs only now and then.
+    beat: u64 = 0
+    /// What the file of open tabs has; "" before the first write. Kept only
+    /// with `keeps` (not in a test or a headless picture).
+    saved: str = ""
+    keeps: bool = false
+    /// The window had the focus at the last turn.
+    front: bool = true
+    /// The projects that were seen (id, last use) and the folders whose tab
+    /// the person closed: a project used by a command gets a tab by itself.
+    seen: Vec<(str, u64)> = []
+    closed: Vec<str> = []
+}
+
+/// A new tab with the start page.
+pub fn blank_view(width: f32) -> Viewer needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let s = viewer("")
+    s.width = width
+    s.dir_mode = false
+    start_page(mut s)
+    s
+}
+
+pub fn app_of(move first: Viewer, keeps: bool) -> App needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let views = Vec.new<Viewer>()
+    views.push(first)
+    let a = App { views: views, keeps: keeps }
+    note_projects(mut a)
+    labels(mut a)
+    a
+}
+
+/// The key of a tab in the file: its board, or "wait:" and the folder.
+priv fn tab_key(s: Viewer) -> str needs { std.sys.Env } {
+    if !s.page.folder.is_empty() {
+        "wait:${s.page.folder}"
+    } else if on_start(s) {
+        "new"
+    } else {
+        let board = window_board(s)
+        if board.is_empty() { "new" } else { board }
+    }
+}
+
+priv fn state_of_status(kind: u8) -> u8 {
+    if kind == WHO_AGENT || kind == WHO_PROGRAM { TAB_WORKS } else if kind == WHO_YOU || kind == WHO_PROBLEM { TAB_YOU } else if kind == WHO_DONE { TAB_DONE } else { TAB_QUIET }
+}
+
+/// The state of a tab that is not shown, from the small file of the agent; the
+/// last known state when the file says nothing new.
+priv fn background_state(s: Viewer, was: u8) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let file = window_board(s)
+    if file.is_empty() {
+        return TAB_QUIET
+    }
+    if mcp.used_lately(file) {
+        return TAB_WORKS
+    }
+    let now = std.time.wall_ns() / 1000000000
+    match mcp.activity(file) {
+        .Some(a) => {
+            let age = now - a.time.to_i64()
+            if a.who == "agent" && (a.state == "running" && age < 600 || age < 20) { TAB_WORKS } else if a.session_done { TAB_DONE } else if a.who == "agent" && age < 86400 { TAB_YOU } else { was }
+        }
+        .None => was,
+    }
+}
+
+/// Give the active view the row of all tabs.
+pub fn labels(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let old: Vec<TabLabel> = a.views[a.active].row.clone()
+    let row = Vec.new<TabLabel>()
+    for i in 0..a.views.len() {
+        let was: u8 = a.views[i].tab_state
+        let state: u8 = if i == a.active {
+            let board = window_board(a.views[i])
+            if !board.is_empty() && mcp.used_lately(board) { TAB_WORKS } else if on_start(a.views[i]) { TAB_QUIET } else { state_of_status(status_of(a.views[i]).kind) }
+        } else if a.beat % 4 == 0 {
+            background_state(a.views[i], was)
+        } else {
+            was
+        }
+        a.views[i].tab_state = state
+        row.push(TabLabel { name: window_name(a.views[i]), state: state })
+    }
+    let at = a.active
+    a.views[at].row = row
+    a.views[at].row_at = at
+}
+
+priv fn go_tab(mut a: App, at: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if at >= a.views.len() || at == a.active {
+        return
+    }
+    let from = a.active
+    a.views[from].tab_hover = 0
+    a.views[from].menu = ""
+    a.active = at
+    // The theme is one for the whole window.
+    a.views[at].theme = a.views[from].theme.clone()
+    a.views[at].system_dark = a.views[from].system_dark
+    a.views[at].light = a.views[from].light
+    // Everything of the files is looked at again.
+    a.views[at].seen_valid = false
+    a.views[at].three.seen = ""
+    came_to_front(mut a.views[at].page)
+    // A tab that was not shown yet reads its board now.
+    if a.views[at].file.is_empty() && !a.views[at].target.is_empty() && !a.views[at].dir_mode {
+        a.views[at].page.title = ""
+        look(mut a.views[at])
+    }
+}
+
+/// A view of a board that is read when its tab is shown.
+priv fn unread_view(board: str, width: f32) -> Viewer needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let s = bare_viewer(board)
+    s.width = width
+    s.dir_mode = false
+    s.page.title = match mcp.project_of(board) {
+        .Some(p) => p.name.clone(),
+        .None => {
+            let name = file_name(board)
+            if name.ends_with(BOARD_SUFFIX) { name[0..name.len() - BOARD_SUFFIX.len()].clone() } else { name }
+        }
+    }
+    s
+}
+
+priv fn tab_of(a: App, board: str) -> Option<u64> needs { std.sys.Env } {
+    let full = mcp.full_path(board)
+    let found: Option<u64> = .None
+    for i in 0..a.views.len() {
+        if window_board(a.views[i]) == full {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Show the board that `veins open` named: its tab, the empty tab, or a new one.
+pub fn open_board(mut a: App, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let board: str = if is_directory(path) { newest_board(path) } else { path.clone() }
+    if board.is_empty() || !mcp.file_there(board) {
+        return
+    }
+    a.closed = Vec.new<str>()
+    if tab_of(a, board) is .Some(at) {
+        go_tab(mut a, at)
+        return
+    }
+    let now = a.active
+    let view = unread_view(mcp.full_path(board), a.views[now].width)
+    // A start page that nobody wrote on takes the board.
+    let words: str = a.views[now].page.idea.text.clone()
+    if tab_key(a.views[now]) == "new" && !a.views[now].page.name_mine && (words.is_empty() || words == IDEA) {
+        a.views[now] = view
+        a.views[now].page.title = ""
+        look(mut a.views[now])
+    } else {
+        a.views.push(view)
+        go_tab(mut a, a.views.len() - 1)
+    }
+}
+
+priv fn note_projects(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let seen = Vec.new<(str, u64)>()
+    for p in mcp.projects() {
+        seen.push((p.id.clone(), p.used))
+    }
+    a.seen = seen
+}
+
+/// A project that a command made or used gets a tab, quietly.
+pub fn add_quiet(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for p in mcp.projects() {
+        let news = true
+        for old in a.seen {
+            news = news && !(old.0 == p.id && old.1 >= p.used)
+        }
+        if !news || !mcp.file_there(p.board) || a.closed.contains(p.folder) {
+            continue
+        }
+        let there = tab_of(a, p.board) is .Some(_)
+        for i in 0..a.views.len() {
+            there = there || a.views[i].page.folder == p.folder
+        }
+        if !there {
+            let now = a.active
+            let width = a.views[now].width
+            a.views.push(unread_view(mcp.full_path(p.board), width))
+        }
+    }
+    note_projects(mut a)
+}
+
+pub fn new_tab(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let width = a.views[a.active].width
+    a.views.push(blank_view(width))
+    go_tab(mut a, a.views.len() - 1)
+}
+
+/// Close the view only: the project, its agent and its route go on. The last
+/// tab gives the start page.
+pub fn close_tab(mut a: App, at: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if at >= a.views.len() {
+        return
+    }
+    if dirty(a.views[at].editor) {
+        go_tab(mut a, at)
+        let now = a.active
+        a.views[now].notice = "save the text first"
+        return
+    }
+    if a.views.len() == 1 {
+        let width = a.views[0].width
+        a.views.push(blank_view(width))
+    }
+    if at == a.active {
+        go_tab(mut a, if at + 1 < a.views.len() { at + 1 } else { at - 1 })
+    }
+    let board = window_board(a.views[at])
+    if mcp.project_of(board) is .Some(p) {
+        a.closed.push(p.folder.clone())
+    }
+    let _ = try a.views.remove(at)
+    if a.active > at {
+        a.active -= 1
+    }
+}
+
+/// The open tabs in the file, one line each; the first line is the active one.
+priv fn keep(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !a.keeps {
+        return
+    }
+    let text = "${a.active}\n"
+    for i in 0..a.views.len() {
+        text = "${text}${tab_key(a.views[i])}\n"
+    }
+    if text != a.saved {
+        let _ = try std.sys.Fs.make_dir_all(mcp.state_dir())
+        let done = try std.sys.Fs.write_atomic("${mcp.state_dir()}/tabs", std.bytes.of_str(text).view_of())
+        if done.is_ok() {
+            a.saved = text
+        }
+    }
+}
+
+/// The tabs of the last time. `first` is what the window was started for: its
+/// tab is shown, a new one when no kept tab has it.
+pub fn restore(move first: Viewer) -> App needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text: Option<str> = try std.sys.Fs.read_text("${mcp.state_dir()}/tabs")
+    let lines = std.text.split((text ?? "").trim(), "\n")
+    let width = first.width
+    let wanted: str = if first.file.is_empty() { "" } else { mcp.full_path(first.file) }
+    let views = Vec.new<Viewer>()
+    let chosen: u64 = 0
+    let found: Option<u64> = .None
+    let active = std.num.parse_f64(lines[0]) ?? 0.0
+    for i in 1..lines.len() {
+        let key = lines[i].trim().clone()
+        let s = blank_view(width)
+        if key.starts_with("wait:") {
+            let folder: str = key[5..].clone()
+            let project = mcp.project_of(mcp.project_board_in(folder))
+            let .Some(p) = project else { continue }
+            open_waiting(mut s.page, p)
+        } else if key != "new" {
+            if !mcp.file_there(key) {
+                continue
+            }
+            s = unread_view(key, width)
+        }
+        if i - 1 == active.to_u64() {
+            chosen = views.len()
+        }
+        if !wanted.is_empty() && key == wanted {
+            found = .Some(views.len())
+        }
+        views.push(s)
+    }
+    if views.is_empty() {
+        return app_of(first, true)
+    }
+    if found is .Some(at) {
+        chosen = at
+    } else if !wanted.is_empty() {
+        chosen = views.len()
+        views.push(first)
+    }
+    let a = App { views: views, active: chosen, keeps: true }
+    // Only the shown tab reads its board now.
+    if a.views[chosen].file.is_empty() && !a.views[chosen].target.is_empty() && !a.views[chosen].dir_mode {
+        a.views[chosen].page.title = ""
+        look(mut a.views[chosen])
+    }
+    // One theme for the window.
+    let dark = system_dark()
+    let theme = read_theme()
+    let light = is_light(theme, dark)
+    for i in 0..a.views.len() {
+        a.views[i].theme = theme.clone()
+        a.views[i].system_dark = dark
+        a.views[i].light = light
+    }
+    note_projects(mut a)
+    labels(mut a)
+    a
+}
+
+/// The messages of the tabs; all others are for the active view.
+pub fn app_msg(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tick = msg is .Tick
+    match msg {
+        Msg.TabNew => new_tab(mut a),
+        Msg.TabClose { at } => close_tab(mut a, at),
+        Msg.TabGo { at } => go_tab(mut a, at),
+        Msg.TabStep { by } => {
+            let n = a.views.len()
+            go_tab(mut a, (a.active + by) % n)
+        }
+        Msg.TabHover { at } => {
+            let now = a.active
+            a.views[now].tab_hover = at
+        }
+        _ => {
+            // Quit: an unsaved text of another tab is shown first.
+            if msg is .Close {
+                for i in 0..a.views.len() {
+                    if dirty(a.views[i].editor) && !dirty(a.views[a.active].editor) {
+                        go_tab(mut a, i)
+                    }
+                }
+            }
+            let at = a.active
+            on_msg(mut a.views[at], move msg, mut cmds)
+        }
+    }
+    if tick {
+        a.beat += 1
+        if a.keeps {
+            for path in asked() {
+                open_board(mut a, path)
+            }
+            if a.beat % 8 == 4 {
+                add_quiet(mut a)
+            }
+        }
+        // A project can be renamed by a command at any time.
+        if a.beat % 8 == 0 {
+            for i in 0..a.views.len() {
+                let id: str = a.views[i].page.id.clone()
+                if !a.views[i].page.folder.is_empty() {
+                    if mcp.find_project(id) is .Some(p) {
+                        a.views[i].page.title = p.name.clone()
+                    }
+                } else if i == a.active && !a.views[i].file.is_empty() {
+                    a.views[i].page.seen_file = ""
+                }
+            }
+        }
+    }
+    labels(mut a)
+    keep(mut a)
+}
+
+pub fn app_shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    shell(a.views[a.active], mut sh)
+}
+
+pub fn app_draw(w: ui.app.Main, a: App, mut v: ui.View<Msg>) {
+    draw(w, a.views[a.active], mut v)
+}

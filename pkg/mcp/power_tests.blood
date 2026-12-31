@@ -1,0 +1,34 @@
+namespace mcp
+
+test "a coil net weighs most, converter parts get ties" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "L1", kind: "L_SWPA6045", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "D3", kind: "D-7.62", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "C1", kind: "C-5.0", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "SW", pins: ["L1.2", "D3.2"].to_vec() })
+    f.nets.push(Net { name: "VBAT", pins: ["L1.1", "C1.2"].to_vec() })
+    f.nets.push(Net { name: "PIR", pins: ["D3.1", "C1.2"].to_vec() })
+    assert net_weights(f)[0] == 6.0 && net_weights(f)[2] == 1.0
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 })
+    assert power_part(f, f.parts[0]) && !power_part(f, f.parts[3])
+    let tied = converter_ties(f)
+    assert tied.parts[1].near == "L1.2" && tied.parts[2].near == "L1.1"
+    assert f.parts[1].near == ""
+}
+
+test "a converter part turns while the straight supply lines get shorter" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "L1", kind: "D-7.62", x: 20.0, y: 15.0, placed: true })
+    f.parts.push(Part { ref: "C1", kind: "R-7.62", x: 30.0, y: 15.0, placed: true })
+    f.parts.push(Part { ref: "C2", kind: "R-7.62", x: 8.0, y: 15.0, placed: true })
+    f.nets.push(Net { name: "SW", pins: ["L1.1", "C1.2"].to_vec() })
+    f.nets.push(Net { name: "VBAT", pins: ["L1.2", "C2.2"].to_vec() })
+    let better = improve_converter(f, f)
+    assert line_score(better) < line_score(f) - 1.0
+}
+
+test "a usb connector opens away from its contacts" {
+    let pads = [TypePad { pin: "A9", x: 0.0, y: -3.2, w: 0.8, h: 1.6, drill: 0.0, shape: "rect" }].to_vec()
+    let usb = PartType { name: "USB_C_x", pads: pads, x0: -4.5, y0: -3.4, x1: 4.5, y1: 3.4 }
+    assert (mouth_side(usb) ?? 9) == 0
+}

@@ -1,0 +1,61 @@
+namespace mcp
+
+fn shop_board() -> BoardFile {
+    let f = new_file("t", 80.0, 60.0)
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 4.0, y: 4.0 })
+    f.parts.push(Part { ref: "H2", kind: "M3", x: 70.0, y: 4.0 })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0, value: "100" })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 0.0, y: 0.0, value: "100", why: "limits the current" })
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0, value: "12V in" })
+    f.parts.push(Part { ref: "J2", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0, value: "pump 1" })
+    f.parts.push(Part { ref: "J3", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0, value: "pump 2" })
+    f.manual_parts.push(ManualPart { ref: "J2", buy: "12 V water pump, under 1 A" })
+    f.manual_parts.push(ManualPart { ref: "J3", buy: "12 V water pump, under 1 A" })
+    f.manual_buy = [AlsoBuy { text: "12 V DC power adapter, wires to terminal J1" }, AlsoBuy { text: "two 12 V water pumps under 1 A" }, AlsoBuy { text: "M3 screws and standoffs" }, AlsoBuy { text: "Thin wire", qty: 3, what_for: "the pumps" }].to_vec()
+    f
+}
+
+test "one row for one product, a thing shows once, holes are screws" {
+    let list = buy_list(shop_board(), "en")
+    let all = ""
+    for r in list.rows {
+        all = "${all}${r.section} ${r.qty} ${r.name} [${std.text.join(r.refs, " ")}]; "
+    }
+    assert all == "solder 2 Resistor 100 Ω [R1 R2]; solder 3 Screw terminal, 2 pins [J1 J2 J3]; connect 2 12 V water pump, under 1 A [J2 J3]; connect 1 12 V DC power adapter, wires to terminal J1 [J1]; also 2 M3 screws and standoffs [H1 H2]; also 3 Thin wire []; "
+}
+
+test "missing data is empty and never guessed, and one next call is named" {
+    let list = buy_list(shop_board(), "en")
+    assert list.rows[0].why == "limits the current"
+    assert list.rows[1].why.is_empty() && list.rows[1].lcsc.is_empty() && list.rows[1].mpn.is_empty()
+    assert without_why(list).len() == 1
+    let next = why_next("b.board.json", list)
+    assert next.contains("part_set") && next.contains("\"ref\":\"J1\"")
+    assert buy_table(list, next).contains("why: not given")
+}
+
+test "the JSON has the rows, the CSV the same ones" {
+    let list = buy_list(shop_board(), "en")
+    let v = std.json.Value.parse(buy_json(list, "")) catch { _ => std.json.Value.Null }
+    match v.get_view("rows") {
+        .Some(rows) => assert rows.len() == 6,
+        .None => assert false,
+    }
+    assert buy_csv(list).split("\n").len() == 8
+}
+
+test "why, take_care and also_buy objects stay in the file" {
+    let f = shop_board()
+    f.parts[2].take_care = "not \"SMD\""
+    let back = parse(format(f)) catch { _ => new_file("x", 1.0, 1.0) }
+    assert back.parts[2].take_care == "not \"SMD\"" && back.parts[3].why == "limits the current"
+    assert back.manual_buy.len() == 4 && back.manual_buy[3].qty == 3 && back.manual_buy[3].what_for == "the pumps"
+}
+
+test "library words become plain words; numbers only from the text" {
+    assert volts_said("1A Step-Down Regulator, 7-28V input, 5V fixed Output Voltage") == "7-28 V in, 5 V out"
+    assert volts_said("1A Step-Down Regulator").is_empty()
+    assert clean_details("113004U 1130A6S 11300DR 1130A8G Potentiometer, vertical, Alps RK09K Single, https://a.b/c.pdf") == "Potentiometer, vertical, Alps RK09K Single"
+    assert clean_details("32-bit microcontroller module") == "32-bit microcontroller module"
+    assert param_words([("mount", "with wire legs, not SMD"), ("case", "TO-220"), ("voltage", "")].to_vec()) == "with wire legs, not SMD; TO-220 case; voltage not given"
+}

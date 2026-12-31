@@ -1,0 +1,209 @@
+namespace mcp
+
+// Who gives a net its level: a logic input needs an output, a supply, a plug
+// or a way through resistors and switches to one of these.
+
+/// Pins that the chip sets by itself (the control pin of a 555 with its
+/// capacitor) or that the library calls inputs and are none.
+fn own_level(name: str) -> bool {
+    ["cv", "ctrl", "cont", "control", "vref", "ref", "bypass", "byp", "nr", "ss", "comp", "dis", "disch", "discharge"].to_vec().contains(plain_name(name))
+}
+
+fn is_capacitor(p: Part) -> bool {
+    p.kind.starts_with("C-") || p.kind.starts_with("CP-") || p.kind.starts_with("C_") || p.kind.starts_with("CP_")
+}
+
+/// A part whose pins join their nets for a direct voltage.
+fn conducts(p: Part, pins: Vec<PinInfo>) -> bool {
+    if is_capacitor(p) || is_connector(p.kind) || is_battery(p) || is_holder(p) {
+        return false
+    }
+    for info in pins {
+        if ["input", "output", "power_in", "power_out", "open_collector", "open_emitter", "tri_state", "bidirectional"].to_vec().contains(info.kind) && !has_names(p, ["b", "c", "e"].to_vec()) && !has_names(p, ["g", "d", "s"].to_vec()) {
+            return false
+        }
+    }
+    let kind = p.kind.clone()
+    pins.len() == 2 || kind.starts_with("SW") || kind.starts_with("Button") || kind.starts_with("Relay") || kind.contains("Potentiometer") || kind.starts_with("R_Network") || kind.starts_with("Jumper") || has_names(p, ["b", "c", "e"].to_vec()) || has_names(p, ["g", "d", "s"].to_vec()) || is_case(kind) && pins.len() == 3
+}
+
+/// Pins of an oscillator or timer that the chip drives itself (the resistor and
+/// capacitor hang on them) and that the library calls inputs. Their real inputs
+/// (4060 pin 11, 4541 pin 3) are not here.
+fn oscillator_pin(p: Part, number: str) -> bool {
+    for (chip, pins) in [("4060", " 9 10 "), ("4541", " 1 2 "), ("4047", " 1 2 3 "), ("4046", " 6 7 11 12 ")] {
+        if p.kind.contains(chip) {
+            return pins.contains(" ${number} ")
+        }
+    }
+    false
+}
+
+/// True when this pin gives its net a level, or may do so (nothing is known).
+fn gives_level(p: Part, pins: Vec<PinInfo>, info: PinInfo) -> bool {
+    if info.kind == "input" && own_level(info.name) {
+        return true
+    }
+    if oscillator_pin(p, info.number) {
+        return true
+    }
+    if info.kind == "input" || info.kind == "power_in" || info.kind == "open_collector" || info.kind == "open_emitter" || info.kind == "no_connect" {
+        return false
+    }
+    !conducts(p, pins) && !is_capacitor(p)
+}
+
+/// The pins of one net, as (part, its pins, the pin).
+fn on_net(f: BoardFile, net: str) -> Vec<(Part, Vec<PinInfo>, PinInfo)> {
+    let out = Vec.new<(Part, Vec<PinInfo>, PinInfo)>()
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let words = pin.split(".")
+            for p in f.parts {
+                if words.len() == 2 && p.ref == words[0] {
+                    let pins = pins_of(p)
+                    let found = false
+                    for info in pins {
+                        if info.number == words[1] {
+                            out.push((p.clone(), pins.clone(), info.clone()))
+                            found = true
+                        }
+                    }
+                    if !found {
+                        out.push((p.clone(), pins.clone(), PinInfo { number: words[1].clone(), name: "", kind: "unspecified" }))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True when a level can reach the net: from its name, from a pin that gives
+/// one, or through parts that conduct.
+fn has_level(f: BoardFile, start: str) -> bool {
+    let seen = [start.clone()].to_vec()
+    let at: u64 = 0
+    while at < seen.len() {
+        let net = seen[at].clone()
+        at += 1
+        if is_ground(net) || is_supply(net) {
+            return true
+        }
+        for one in on_net(f, net) {
+            if gives_level(one.0, one.1, one.2) {
+                return true
+            }
+            if !conducts(one.0, one.1) {
+                continue
+            }
+            for info in one.1 {
+                let other = net_of(f, "${one.0.ref}.${info.number}")
+                if !other.is_empty() && !has_ref(seen, other) {
+                    seen.push(other.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+/// All pins of the parts of the net are in a net or marked not connected.
+fn decided(f: BoardFile, pins: Vec<(Part, Vec<PinInfo>, PinInfo)>) -> bool {
+    for one in pins {
+        for info in one.1 {
+            let pin = "${one.0.ref}.${info.number}"
+            if net_of(f, pin).is_empty() && !has_ref(f.nc, pin) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn check_drive(f: BoardFile, mut out: Vec<Finding>) {
+    for n in f.nets {
+        let pins = on_net(f, n.name)
+        let inputs = Vec.new<str>()
+        let capacitor = false
+        let collector = false
+        for one in pins {
+            if one.2.kind == "input" && !own_level(one.2.name) && !has_names(one.0, ["b", "c", "e"].to_vec()) && !has_names(one.0, ["g", "d", "s"].to_vec()) {
+                inputs.push("${one.0.ref}.${one.2.number}${if one.2.name.is_empty() { "" } else { " ${one.2.name}" }}")
+            }
+            capacitor = capacitor || is_capacitor(one.0)
+            collector = collector || one.2.kind == "open_collector"
+        }
+        if inputs.is_empty() || collector || !decided(f, pins) || has_level(f, n.name) {
+            continue
+        }
+        let cap = if capacitor { " (a capacitor alone gives no level)" } else { "" }
+        found(mut out, "input-undriven", "error", "net ${n.name}", "only inputs (${std.text.join(inputs, ", ")}), nothing gives them a level${cap}", "an input that floats reads anything, the circuit does not work", "Join it to GND, a supply, or an output, directly or through a resistor.")
+    }
+}
+
+/// Neutral lines: open collectors with no pull-up, and CMOS inputs left open.
+pub fn drive_hints(raw: BoardFile) -> Vec<str> {
+    let f = with_families(raw)
+    let out = Vec.new<str>()
+    for n in f.nets {
+        let collectors = Vec.new<str>()
+        for one in on_net(f, n.name) {
+            if one.2.kind == "open_collector" {
+                collectors.push("${one.0.ref}.${one.2.number}")
+            }
+        }
+        if !collectors.is_empty() && !has_level(f, n.name) {
+            out.push("net ${n.name}: only open collector outputs (${std.text.join(collectors, ", ")}) and no pull-up: they can pull it low but never high; add a resistor to the supply")
+        }
+    }
+    for p in f.parts {
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        if !"${t.description} ${t.name}".contains("CMOS") && !t.name.starts_with("40") && !t.name.starts_with("74HC") {
+            continue
+        }
+        let open = Vec.new<str>()
+        for info in pins_of(p) {
+            if info.kind == "input" && !own_level(info.name) && has_ref(f.nc, "${p.ref}.${info.number}") {
+                open.push("${info.name}")
+            }
+        }
+        if !open.is_empty() {
+            out.push("${p.ref}: an open CMOS input floats (${std.text.join(open, ", ")}): join each to GND or the supply, not \"nc\"")
+        }
+    }
+    out
+}
+
+test "two inputs alone are an error, a way to ground or a plug is a level" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "U1", kind: "DIP-8", x: 0.0, y: 0.0, value: "555" })
+    f.parts.push(Part { ref: "C1", kind: "C-5.0", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "SET", pins: ["U1.2", "U1.6", "C1.1"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["U1.1", "C1.2"].to_vec() })
+    f.nc = ["U1.3", "U1.4", "U1.5", "U1.7", "U1.8"].to_vec()
+    let out = Vec.new<Finding>()
+    check_drive(f, mut out)
+    assert out.len() == 1 && out[0].what.contains("capacitor alone")
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 })
+    f.nets[0].pins.push("R1.1")
+    f.nets[1].pins.push("R1.2")
+    let again = Vec.new<Finding>()
+    check_drive(f, mut again)
+    assert again.is_empty()
+}
+
+test "only the pins of an oscillator that the chip drives are no open inputs" {
+    for chip in ["74HC4060", "4060", "CD4541BE", "4047", "4046"] {
+        let p = Part { ref: "U1", kind: chip.clone(), x: 0.0, y: 0.0 }
+        assert oscillator_pin(p, if chip.contains("4060") { "10" } else if chip.contains("4046") { "11" } else { "1" })
+    }
+    let p = Part { ref: "U1", kind: "74HC4060", x: 0.0, y: 0.0 }
+    assert !oscillator_pin(p, "11") && !oscillator_pin(p, "12")
+    assert !oscillator_pin(Part { ref: "U2", kind: "DIP-16", x: 0.0, y: 0.0 }, "9")
+}

@@ -1,0 +1,43 @@
+namespace place
+
+/// 100 two-pin parts on a grid, 100 nets of two pins.
+priv fn many() -> Problem {
+    let items = Vec.new<Item>()
+    let weights = Vec.new<f64>()
+    for i in 0..100u64 {
+        let shapes = Vec.new<Shape>()
+        for _ in 0..4 {
+            let box = Rect { x0: -2.0, y0: -1.0, x1: 2.0, y1: 1.0 }
+            shapes.push(Shape { box: box, boxes: [box].to_vec(), covers: Vec.new<Rect>(), pins: [Pin { dx: -1.5, dy: 0.0, net: i }, Pin { dx: 1.5, dy: 0.0, net: (i * 37 + 11) % 100 }].to_vec() })
+        }
+        items.push(Item { shapes: shapes, x: 5.0 + 10.0 * (i % 10).to_f64(), y: 5.0 + 6.0 * (i / 10).to_f64() })
+        weights.push(1.0)
+    }
+    Problem { width: 100.0, height: 70.0, items: items, blocks: Vec.new<Rect>(), weights: weights }
+}
+
+test "the change of a shift is the change of the whole price, and undo takes it back" {
+    let q = quick(many())
+    let start = whole(q)
+    let d = shift(mut q, [(3u64, Spot { x: 52.0, y: 33.0, turn: 1u64 }), (4u64, Spot { x: 12.0, y: 9.0, turn: 2u64 })])
+    assert std.f64.abs(whole(q) - start - d) < 1.0e-6
+    undo(mut q)
+    assert std.f64.abs(whole(q) - start) < 1.0e-6
+}
+
+test "speed of the quick price in moves per second" {
+    provide { std.sys.Host } {
+        let q = quick(many())
+        let rng = std.rand.seeded(1u64)
+        let t = std.time.wall_ns()
+        let kept: u64 = 0
+        for _ in 0..20000 {
+            let i = std.rand.Rng.below(mut rng, 100)
+            let at = Spot { x: 3.0 + std.rand.Rng.unit(mut rng) * 94.0, y: 2.0 + std.rand.Rng.unit(mut rng) * 66.0, turn: std.rand.Rng.below(mut rng, 4) }
+            if shift(mut q, [(i, at)]) < 0.0 { kept += 1 } else { undo(mut q) }
+        }
+        let ms = (std.time.wall_ns() - t) / 1000000
+        std.sys.Stdio.eprintln("bench: 20000 moves in ${ms} ms, ${kept} kept")
+        assert kept > 0
+    }
+}

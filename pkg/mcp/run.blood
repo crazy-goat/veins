@@ -1,0 +1,1870 @@
+namespace mcp
+
+// Routing runs. A run is a separate worker process: this binary with the
+// argument route-worker. All files of a run are derived files next to the board
+// file, and anyone can delete them.
+//
+//   <name>.routed.json           the newest result, written after each stage
+//   <name>.straight.routed.json  the result before bending; board_bend starts here
+//   <name>.route-status.json     the state of the newest run
+//   <name>.route.log             stderr of the worker
+//   .<name>.route.lock           the worker holds this lock while it lives
+//
+// The worker holds the lock, so a dead worker is always seen: its lock is free.
+// The worker has its own session and survives the end of the server.
+// route_stop ends it.
+
+/// The first argument of the worker process.
+pub const WORKER_ARG: str = "route-worker"
+
+/// Same values as the defaults of the flow command.
+const BEND_TURNS: u64 = 32
+const BEND_MM: f64 = 2.0
+/// Bending after a move takes at most this long.
+const REROUTE_BEND_MS: u64 = 8000
+
+/// Track length (mm) that one via is worth to the clean-up (devia, relay). The
+/// order is: all connected, look, length, then vias.
+const CLEAN_VIA_MM: f64 = 20.0
+/// The longest that the stage devia or relay works on a board, in ms. The
+/// best board so far is the result; a badly placed board took minutes.
+const STAGE_MS: u64 = 60000
+/// "Connect pins" of a board up to LIMIT_PARTS parts ends after this time with
+/// the best state so far.
+const ROUTE_MS: u64 = 45000
+const LIMIT_PARTS: u64 = 120
+/// Past that time the open nets are still joined one by one, as long as each
+/// pass helps: no new step starts later than this after the limit.
+const MORE_MS: u64 = 45000
+const PLANE_SEW_PIECES: u64 = 8
+
+/// How long a start waits for the first status of the worker.
+const START_WAIT_MS: u64 = 10000
+
+@derive(std.Json) pub struct Missing {
+    net: str
+    missing: u64
+    /// The pins that are not joined, with their places.
+    pins: str = ""
+}
+
+@derive(std.Json) pub struct VerifyError {
+    location: str
+    reason: str
+    hint: str
+}
+
+/// The measurements of the board after one stage.
+@derive(std.Json) pub struct StageResult {
+    stage: str
+    seconds: f64
+    vias: u64
+    copper_mm: f64
+    missing: Vec<Missing>
+    verify_errors: Vec<VerifyError>
+}
+
+@derive(std.Json) pub struct RunStatus {
+    /// running, done or failed.
+    state: str
+    pid: u64
+    stages: Vec<str>
+    /// The stage that runs now.
+    stage: str
+    stage_started: u64
+    hash: str
+    reason: str
+    results: Vec<StageResult>
+    /// Only for a run of board_optimize.
+    optimize: Option<OptState> = .None
+    /// The results of the runs before this one on the same input, one for each
+    /// stage: a bend run goes on from the tracks of a route run.
+    earlier: Vec<StageResult> = []
+}
+
+/// What a new run on the same input keeps of the status before it.
+pub fn carried(old: RunStatus, hash: str) -> Vec<StageResult> {
+    let out = Vec.new<StageResult>()
+    if old.hash != hash { return out }
+    let all = old.earlier.clone()
+    for r in old.results {
+        all.push(r.clone())
+    }
+    for i in 0..all.len() {
+        let newest = true
+        for j in (i + 1)..all.len() {
+            if first_word(all[j].stage) == first_word(all[i].stage) { newest = false }
+        }
+        if newest { out.push(all[i].clone()) }
+    }
+    out
+}
+
+priv fn first_word(stage: str) -> str {
+    let word = stage.split(" ")[0]
+    if word.ends_with(",") { word[0..word.len() - 1].clone() } else { word.clone() }
+}
+
+/// Wall clock for the time limit of the router, as the veins command has it.
+/// Without the directory of the board the time is over: the worker stops.
+layer RunTimer(count: str, until: u64): route.Timer needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    fn watching() -> bool { true }
+    // The present tracks for the window: <name>.live.json.
+    fn solution(routes_vias_json: str, open: u64, phase: str) {
+        let base: str = if count.ends_with(".progress") { count[0..count.len() - ".progress".len()].clone() } else { count.clone() }
+        let _ = write_whole("${base}.live.json", "{\"stage\": ${std.json.encode(phase)}, \"open\": $open, ${routes_vias_json[1..]}")
+    }
+    // The present try for the window: <name>.live.try.json.
+    fn change(record_json: str) {
+        let base: str = if count.ends_with(".progress") { count[0..count.len() - ".progress".len()].clone() } else { count.clone() }
+        let _ = write_whole("${base}.live.try.json", record_json)
+    }
+    fn progress(done: u64, total: u64) {
+        // Several threads report: the highest count stays.
+        // Each fourth connection is enough, and writes cost route time.
+        if (done % 4 == 0 || done == total) && done > read_count(count).0 {
+            let now = std.time.wall_ns() / 1000000000
+            let _ = write_whole(count, "${done} ${total} ${if now < 0 { 0u64 } else { now.to_u64() }}")
+        }
+    }
+    fn now_ms() -> u64 {
+        if gone(count) { return 0xFFFFFFFFFFFF }
+        let ms = std.time.wall_ns() / 1000000
+        // Past `until` (0: none) the time is over: the router keeps what it has.
+        if until > 0 && ms > 0 && ms.to_u64() >= until { return 0xFFFFFFFFFFFF }
+        if ms < 0 { 0u64 } else { ms.to_u64() }
+    }
+    fn warn(msg: str) {
+        std.sys.Stdio.eprintln(msg)
+    }
+}
+
+/// True when the directory of the file does not exist any more.
+fn gone(path: str) -> bool needs { std.sys.Fs } {
+    let parts = path.split("/")
+    if parts.len() < 2 { return false }
+    let dir = path[0..path.len() - parts[parts.len() - 1].len() - 1].clone()
+    try {
+        !std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The routed and all connections of the run, from <name>.progress. (0, 0):
+/// none yet.
+fn read_count(path: str) -> (u64, u64) needs { std.sys.Fs } {
+    let .Some(text) = read_maybe(path) else {
+        return (0u64, 0u64)
+    }
+    let words = text.split(" ")
+    if words.len() < 2 {
+        return (0u64, 0u64)
+    }
+    (std.num.parse_u64(words[0]) ?? 0u64, std.num.parse_u64(words[1]) ?? 0u64)
+}
+
+fn now_s() -> u64 needs { std.sys.Clock } {
+    let s = std.time.wall_ns() / 1000000000
+    if s < 0 { 0u64 } else { s.to_u64() }
+}
+
+/// The path of the board file without .board.json or .json.
+pub fn run_base(path: str) -> str {
+    if path.ends_with(".board.json") {
+        path[0..path.len() - ".board.json".len()].clone()
+    } else {
+        stem(path)
+    }
+}
+
+/// A hash of all that matters for copper (FNV-1a). Values and the board name
+/// do not count.
+@overflow(wrap)
+pub fn input_hash(f: BoardFile) -> str {
+    let b = to_board(f)
+    b.name = ""
+    let text = std.json.encode(b)
+    // Only a choice in the file counts: the default keeps older routings.
+    text.push(f.ground_plane)
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211
+    }
+    "h${h}"
+}
+
+/// Write through a temporary file, so that a reader never sees a part.
+fn write_whole(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let tmp = "${path}.tmp-${std.sys.Process.pid()}"
+    try {
+        std.sys.Fs.write(tmp, bytes_of(text))?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The text of a file, or None when it is missing or cannot be read.
+fn read_maybe(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+/// Remove a derived file. False when there was nothing to remove.
+fn remove_file(path: str) -> bool needs { std.sys.Fs } {
+    let done = try std.sys.Fs.remove(path)
+    done.is_ok()
+}
+
+/// True when a worker holds the lock of this board.
+fn run_active(base: str) -> bool needs { std.sys.Fs } {
+    try {
+        match std.sys.Fs.try_lock_path("${base}.route")? {
+            .Some(lock) => {
+                std.sys.Fs.Lock.release(move lock)
+                false
+            }
+            .None => true,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Why the tracks of the file are not complete: a route run was killed or
+/// stopped before its last stage. Empty: no such fault.
+pub fn unfinished_run(path: str) -> str needs { std.sys.Fs } {
+    let base = run_base(path)
+    let .Some(s) = read_status(base) else {
+        return ""
+    }
+    let routing = false
+    for stage in s.stages {
+        if stage == "route" {
+            routing = true
+        }
+    }
+    if s.state == "done" || !routing || s.results.len() >= s.stages.len() {
+        return ""
+    }
+    if run_active(base) {
+        return "the route run is not finished yet: wait for it, then run this again"
+    }
+    "the last run did not finish: veins route ${path}"
+}
+
+fn read_status(base: str) -> Option<RunStatus> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${base}.route-status.json") else {
+        return .None
+    }
+    try {
+        .Some(std.json.decode<RunStatus>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn write_status(base: str, s: RunStatus) needs { std.sys.Fs, std.sys.Process } {
+    let _ = write_whole("${base}.route-status.json", std.json.encode(s))
+}
+
+/// The board of the file with the copper of a routing. The router does not
+/// keep all of the board (mounting holes, pads without a net).
+pub fn with_copper(f: BoardFile, routed: board.Board) -> board.Board {
+    let b = to_board(f)
+    b.routes = routed.routes.clone()
+    b.vias = routed.vias.clone()
+    b.fills = routed.fills.clone()
+    keep_locked(f, b)
+}
+
+/// The routed file as text: the board, with the hash of its input first.
+pub fn routed_text(b: board.Board, hash: str) -> str {
+    let out = b.clone()
+    for i in 0..out.net_rules.len() {
+        out.net_rules[i].neck = .None
+    }
+    let body = std.json.encode_pretty(out)
+    "{\n  \"input_hash\": ${std.json.encode(hash)},${body[1..]}\n"
+}
+
+/// A routed file and the hash of the board it was made from.
+fn read_routed(path: str) -> Option<(board.Board, str)> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe(path) else {
+        return .None
+    }
+    let hash = try {
+        text_or(std.json.Value.parse(text)?, "input_hash", "")
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    try {
+        .Some((board.parse(text)?, hash))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn hint_for(rule: str) -> str {
+    if rule == "connectivity" {
+        "Some pins have no copper. If width_hints names the net, make it narrower; else move parts to give more room. Then run board_route again."
+    } else {
+        "Move the parts near this place, then run board_route again."
+    }
+}
+
+/// The verify errors with a place and a reason, as board_check gives them.
+fn verify_errors(b: board.Board) -> Vec<VerifyError> {
+    let out = Vec.new<VerifyError>()
+    for v in verify.verify_board(b).violations {
+        let location = v.detail.clone()
+        let reason = v.rule.clone()
+        let parts = v.detail.split(": ")
+        if parts.len() >= 2 {
+            location = parts[0].clone()
+            reason = "${v.rule}: ${v.detail[parts[0].len() + 2..]}"
+        }
+        // A route number says little: add the ends of each named route.
+        if location.starts_with("route") {
+            let named = location.clone()
+            for i in 0..b.routes.len() {
+                if named.contains("route ${i} (") || named.contains("routes ${i} (") || named.contains("and ${i} (") {
+                    if !b.routes[i].pieces.is_empty() {
+                        let a = board.piece_start(b.routes[i].pieces[0])
+                        let z = board.piece_end(b.routes[i].pieces[b.routes[i].pieces.len() - 1])
+                        location.push(" [${i}: ${board.route_layer(b, b.routes[i])} from x ${num(a.x)}, y ${num(a.y)} to x ${num(z.x)}, y ${num(z.y)}]")
+                    }
+                }
+            }
+        }
+        out.push(VerifyError { location: location, reason: reason, hint: hint_for(v.rule) })
+    }
+    out
+}
+
+/// Copper length of the tracks. Drops do not count.
+fn track_mm(b: board.Board) -> f64 {
+    let total = 0.0
+    for r in b.routes {
+        if r.kind != "drop" {
+            total += board.route_len(r)
+        }
+    }
+    total
+}
+
+/// True when the route stage tries GND as a plane on the back: only when the
+/// file says yes or auto (the plane, or tracks when the other nets cut it into
+/// many pieces). Without the field GND is laid as tracks.
+pub fn plane_on(f: BoardFile) -> bool {
+    (f.ground_plane == "yes" || f.ground_plane == "auto") && plane.possible(to_board(f))
+}
+
+/// True when these laid tracks have the plane. A file without the field may
+/// have it from an earlier version: later steps keep it until the next route.
+pub fn plane_kept(f: BoardFile, b: board.Board) -> bool {
+    f.ground_plane != "no" && !b.fills.is_empty()
+}
+
+/// The way out when GND as tracks cannot be completed. "": not the case.
+pub fn gnd_way_out(path: str, f: BoardFile, open: u64) -> str {
+    if open == 0 || plane_on(f) || !plane.possible(to_board(f)) {
+        return ""
+    }
+    "${open} GND connections are open. A GND copper area on the back can connect them: board_set {\"file\": ${std.json.encode(path)}, \"ground_plane\": \"yes\"}, then board_route (window: GND copper, Whole back). It stays off until you choose it."
+}
+
+/// The open GND connections of the last run; 0 when there is nothing to say.
+pub fn gnd_open(path: str) -> u64 needs { std.sys.Fs } {
+    match try load(path) {
+        .Ok(f) => gnd_open_of(path, f),
+        .Err(_) => 0,
+    }
+}
+
+/// gnd_open for a caller that has read the board already.
+pub fn gnd_open_of(path: str, f: BoardFile) -> u64 needs { std.sys.Fs } {
+    if read_status(run_base(path)) is .Some(s) {
+        if s.state == "done" && !s.results.is_empty() {
+            for m in s.results[s.results.len() - 1].missing {
+                if m.net == "GND" && !gnd_way_out(path, f, m.missing).is_empty() {
+                    return m.missing
+                }
+            }
+        }
+    }
+    0
+}
+
+/// planar: the fill joins GND, so its pieces count with the fill.
+pub fn measure(stage: str, seconds: f64, b: board.Board) -> StageResult {
+    let planar = !b.fills.is_empty()
+    let missing = Vec.new<Missing>()
+    for net in b.nets {
+        let n = if planar && net == "GND" { plane.missing(b) } else { router.net_missing(b, net) }
+        if n > 0 {
+            missing.push(Missing { net: net.clone(), missing: n, pins: not_joined(b, net) })
+        }
+    }
+    StageResult { stage: stage.clone(), seconds: seconds, vias: b.vias.len(), copper_mm: std.f64.floor(track_mm(b) * 1000.0 + 0.5) / 1000.0, missing: missing, verify_errors: verify_errors(b) }
+}
+
+/// One stage of the router on a board, with the same calls as its commands.
+/// With ground_plane auto: more GND pieces than this before sewing mean that
+/// the tracks cut the plane too much; the track way is taken.
+const PLANE_PIECES: u64 = 10
+
+fn plane_stage(stage: str, b: board.Board, auto: bool, last: bool, count: str, bend_ms: u64 = 0, thinned: Vec<board.Via> = Vec.new<board.Via>()) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let from = b.clone()
+    if stage == "route" { from = plane.stitch(b) }
+    let hidden = plane.hide(from)
+    let done = run_stage(stage, mut hidden, count, bend_ms)
+    let shown = plane.show(done, from)
+    // Bending keeps the plane pieces as they were.
+    if stage == "flow" { shown = plane.keep_pieces(from, shown) }
+    let poured = shown.clone()
+    plane.pour(mut poured)
+    let smd: u64 = 0
+    for p in from.pads {
+        if p.net == "GND" && p.side != "through" { smd += 1 }
+    }
+    let pieces = plane.missing(poured)
+    let many = stage == "route" && auto && pieces > PLANE_PIECES
+    // Sewing has no clock and takes minutes on a plane in many pieces: with a
+    // time limit such a plane goes to the GND tracks at once.
+    let limited = stage == "route" && bend_ms > 0
+    let torn = limited && (pieces > PLANE_SEW_PIECES || now_ms() >= bend_ms)
+    let out = if many || torn { poured.clone() } else { plane.sew(poured) }
+    // Few open pads are worth more work than a second routing with GND tracks.
+    // Joining takes long and has no clock: not when the time is over.
+    let late = stage == "route" && bend_ms > 0 && now_ms() >= bend_ms
+    if !many && !late && !torn && plane.missing(out) > 0 {
+        let t = std.time.wall_ns()
+        out = plane.join(out)
+        std.sys.Stdio.eprintln("veins-mcp: plane join: ${(std.time.wall_ns() - t) / 1000000} ms")
+    }
+    // At the end of a run the vias that the fill replaces go.
+    if last && !many {
+        let t = std.time.wall_ns()
+        provide { RunTimer(count.clone(), 0) } {
+            out = plane.thin_watched(out, thinned.view_of())
+        }
+        std.sys.Stdio.eprintln("veins-mcp: plane thin: ${(std.time.wall_ns() - t) / 1000000} ms")
+    }
+    if last && !many && stage != "flow" {
+        out = plane.trim(out)
+    }
+    let open = if many { pieces } else { plane.missing(out) }
+    std.sys.Stdio.eprintln("veins-mcp: plane ${stage}: ${smd} SMD GND pads, ${from.vias.len()} vias before, GND open $pieces before sewing, $open after")
+    // A run never ends with open GND because of the plane.
+    if stage == "route" && (many || open > 0) {
+        std.sys.Stdio.eprintln("veins-mcp: GND pads open after the plane: ${open}")
+        std.sys.Stdio.eprintln("veins-mcp: the plane is cut into too many pieces; GND is routed as tracks")
+        // With a time limit the caller has the GND tracks already and takes
+        // the better of the two.
+        if bend_ms > 0 { return out }
+        return run_stage(stage, mut b.clone(), count, bend_ms)
+    }
+    out
+}
+
+/// `bend_ms`: the time that flow may take; 0: its own limit.
+fn run_stage(stage: str, mut b: board.Board, count: str, bend_ms: u64 = 0) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if stage == "route" {
+        // For this stage `bend_ms` is the end of its time.
+        provide { RunTimer(count.clone(), bend_ms) } {
+            router.route_parallel(b, "")
+        }
+    } else if stage == "devia" {
+        // A big SMD board would take minutes: stop on time, what is kept is complete.
+        let many = router.many_smd(b)
+        provide { RunTimer(count.clone(), 0) } {
+            let limit: u64 = if many { 25000 } else { STAGE_MS }
+            let until = route.Timer.now_ms() + limit
+            let out = devia.devia_board_until(b, devia.Config { max_units: 0, max_passes: 3, mm_per_via: CLEAN_VIA_MM, until_ms: until, idle_ms: if many { 10000 } else { 0 } }).board
+            if route.Timer.now_ms() >= until { std.sys.Stdio.eprintln("veins-mcp: devia stopped after ${limit / 1000} s; the best result so far is kept") }
+            out
+        }
+    } else if stage == "relay" {
+        let many = router.many_smd(b)
+        provide { RunTimer(count.clone(), 0) } {
+            let w = router.Weights { via: CLEAN_VIA_MM }
+            let limit: u64 = if many { 20000 } else { STAGE_MS }
+            let until = route.Timer.now_ms() + limit
+            // First each net as one tree, then each connection alone.
+            b = router.tree_pass(b, w, until)
+            let out = relay.relay_board_priced(b, until, if many { 10000 } else { 0 }, w).board
+            if route.Timer.now_ms() >= until { std.sys.Stdio.eprintln("veins-mcp: relay stopped after ${limit / 1000} s; the best result so far is kept") }
+            out
+        }
+    } else if stage == "drops" {
+        provide { RunTimer(count.clone(), 0) } {
+            let _ = drops.add_drops_watched(mut b)
+        }
+        b.clone()
+    } else {
+        provide { RunTimer(count.clone(), 0) } {
+            let _ = if bend_ms == 0 { flow.run_board_watched(mut b, BEND_TURNS, BEND_MM) } else { flow.run_board_limited(mut b, BEND_TURNS, BEND_MM, bend_ms) }
+        }
+        b.clone()
+    }
+}
+
+/// The stages of a run: "fast", "full" or "bend". Empty: unknown name.
+pub fn stage_list(kind: str) -> Vec<str> {
+    if kind == "fast" {
+        ["route"].to_vec()
+    } else if kind == "full" || kind == "try" {
+        ["route", "devia", "relay", "move"].to_vec()
+    } else if kind == "trial" {
+        // One candidate of the bold search: tracks as in a full run, no moves.
+        ["route", "devia", "relay"].to_vec()
+    } else if kind == "full:still" {
+        ["route", "devia", "relay"].to_vec()
+    } else if kind == "bend" {
+        ["flow", "drops"].to_vec()
+    } else if kind == "rest" {
+        // Round tracks that skipped the steps before the rounding.
+        ["devia", "relay", "flow", "drops"].to_vec()
+    } else if kind == "partial" {
+        ["partial"].to_vec()
+    } else if kind == "finish" {
+        // Every run that the window starts: to the finished board.
+        ["route", "devia", "relay", "move", "flow", "drops"].to_vec()
+    } else if kind.starts_with("optimize:") && opt_kind(kind).3 == 0 {
+        ["optimize"].to_vec()
+    } else if kind.starts_with("optimize:") {
+        ["optimize", "flow", "drops"].to_vec()
+    } else {
+        Vec.new<str>()
+    }
+}
+
+fn open_total(m: Vec<Missing>) -> u64 {
+    let n: u64 = 0
+    for x in m {
+        n += x.missing
+    }
+    n
+}
+
+/// True when the measure has more open connections or verify errors than before.
+fn worse(a: StageResult, z: StageResult) -> bool {
+    open_total(a.missing) > open_total(z.missing) || a.verify_errors.len() > z.verify_errors.len()
+}
+
+/// Rounds of give_back; each one may find new collisions.
+const ROUNDS_BACK: u64 = 20
+
+/// Keep what the stage did well: put back the old GND tracks of the pads that
+/// the plane lost, then the old tracks and vias of each net with a fault. None
+/// when the board still is worse than before.
+fn give_back(f: BoardFile, prev: board.Board, b: board.Board, was: StageResult) -> Option<(board.Board, StageResult, str)> {
+    let planar = plane_kept(f, b)
+    let out = b.clone()
+    if planar { out = plane.return_pads(prev, out) }
+    let nets = Vec.new<str>()
+    for round in 0..ROUNDS_BACK {
+        let now = measure("", 0.0, with_copper(f, out))
+        if !worse(now, was) {
+            let what = if nets.is_empty() { "old GND tracks kept at lost pads" } else { "old tracks kept for: ${std.text.join(nets, ", ")}" }
+            return .Some((out, now, what))
+        }
+        if round == ROUNDS_BACK - 1 { break }
+        // No fault to name: a track cuts a GND pad off. Look nearer first.
+        if planar && now.verify_errors.len() <= now.missing.len() && open_total(now.missing) > open_total(was.missing) {
+            for net in plane.cutting_nets(out, 0.75 * (round + 1).to_f64()) {
+                if !nets.contains(net) { nets.push(net.clone()) }
+            }
+        }
+        for m in now.missing {
+            if !(planar && m.net == "GND") && !nets.contains(m.net) { nets.push(m.net.clone()) }
+        }
+        old_tracks(mut out, prev, f, mut nets, planar)
+        if planar {
+            out = plane.return_pads(prev, plane.drop_colliding(out, nets.view_of()))
+            plane.pour(mut out)
+        }
+    }
+    .None
+}
+
+/// Put the tracks and vias before the stage back for each net that a finding
+/// names, and add these nets to `nets`. With `planar` GND stays as it is.
+fn old_tracks(mut now: board.Board, before: board.Board, f: BoardFile, mut nets: Vec<str>, planar: bool) {
+    for v in verify.verify_board(with_copper(f, now)).violations {
+        let parts = v.detail.split("net '")
+        for i in 1..parts.len() {
+            let name = parts[i].split("'")[0].clone()
+            if !name.is_empty() && !nets.contains(name) && !(planar && name == "GND") {
+                nets.push(name)
+            }
+        }
+    }
+    let routes = Vec.new<board.Route>()
+    for r in now.routes {
+        if !nets.contains(r.net) {
+            routes.push(r.clone())
+        }
+    }
+    for r in before.routes {
+        if nets.contains(r.net) {
+            routes.push(r.clone())
+        }
+    }
+    now.routes = routes
+    let vias = Vec.new<board.Via>()
+    for v in now.vias {
+        if !nets.contains(v.net) {
+            vias.push(v.clone())
+        }
+    }
+    for v in before.vias {
+        if nets.contains(v.net) {
+            vias.push(v.clone())
+        }
+    }
+    now.vias = vias
+}
+
+/// The board that the router sees: a plated pad with a thin ring is larger, so
+/// that the clearance to it also keeps the factory distance from a track to the
+/// hole. The files keep the true pads.
+fn holes_kept(path: str, b: board.Board) -> board.Board needs { std.sys.Fs } {
+    widened(b, hole_need(path))
+}
+
+/// The distance that the factory rules of this board ask from a plated hole to
+/// a track of another net.
+fn hole_need(path: str) -> f64 needs { std.sys.Fs } {
+    let name = (read_maybe("${run_base(path)}.factory") ?? "jlcpcb").trim().clone()
+    let .Some(text) = rules_text(name) else { return 0.0 }
+    let need = try {
+        verify.parse_rules(text)?.pth_to_track.min
+    } catch {
+        std.json.Bad { .. } => 0.0,
+    }
+    need
+}
+
+/// `b` with each through pad at least `need` wider than its hole, clearance included.
+fn widened(b: board.Board, need: f64) -> board.Board {
+    let out = b.clone()
+    for i in 0..out.pads.len() {
+        let p = out.pads[i].clone()
+        if p.side != "through" || p.hole <= 0.0 { continue }
+        // The check counts a slot as a circle of its length.
+        let long = std.f64.max(p.slot ?? p.hole, p.hole)
+        let ring = (std.f64.min(p.w, p.h) - long) / 2.0
+        let more = need + 0.005 - ring - board.net_clearance(out, p.net)
+        if more > 0.0 {
+            out.pads[i].w = p.w + 2.0 * more
+            out.pads[i].h = p.h + 2.0 * more
+        }
+    }
+    out
+}
+
+/// True when a net other than GND has an open connection.
+fn signal_open(f: BoardFile, b: board.Board) -> bool {
+    if optimize.quick_price(with_copper(f, b)).open == 0 { return false }
+    for m in measure("", 0.0, with_copper(f, b)).missing {
+        if m.net != "GND" { return true }
+    }
+    false
+}
+
+/// The open connections of the signal and power nets, linked where lifting a
+/// few tracks makes room.
+fn linked_open(f: BoardFile, b: board.Board) -> board.Board {
+    if optimize.quick_price(with_copper(f, b)).open == 0 { return b.clone() }
+    let nets = Vec.new<str>()
+    for m in measure("", 0.0, with_copper(f, b)).missing { nets.push(m.net.clone()) }
+    let out = plane.open_links(b, nets.view_of())
+    // Lifting a track may pour copper: a board with GND tracks stays without.
+    if b.fills.is_empty() { out.fills = [] }
+    out
+}
+
+/// The board with fewer open connections; the plane when both are equal.
+fn fewer_open(f: BoardFile, plane: board.Board, tracks: board.Board) -> board.Board needs { std.sys.Stdio } {
+    let p = optimize.quick_price(with_copper(f, plane)).open
+    let t = optimize.quick_price(with_copper(f, tracks)).open
+    std.sys.Stdio.eprintln("veins-mcp: open with the plane ${p}, with GND as tracks ${t}")
+    if p <= t { return plane.clone() }
+    std.sys.Stdio.eprintln("veins-mcp: the plane leaves ${p} open, GND as tracks ${t}: GND is routed as tracks")
+    tracks.clone()
+}
+
+/// Past the time limit: join the open nets one at a time while that helps.
+/// Each gain is kept in the routed file at once, so a stop of the person does
+/// not lose it. No step starts at or after `end`.
+fn more_steps(path: str, f: BoardFile, from: board.Board, hash: str, end: u64) -> board.Board needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = run_base(path)
+    let b = from.clone()
+    loop {
+        let open = optimize.quick_price(with_copper(f, b)).open
+        if open == 0 || now_ms() >= end || gone(path) { return b }
+        let _ = write_whole("${base}.routed.json", routed_text(keep_locked(f, with_copper(f, b)), hash))
+        write_live(base, "route", b)
+        let gain = false
+        for m in measure("", 0.0, with_copper(f, b)).missing {
+            if now_ms() >= end || gone(path) { return b }
+            let next = plane.open_links(b, [m.net.clone()].to_vec().view_of())
+            if b.fills.is_empty() { next.fills = [] }
+            let left = optimize.quick_price(with_copper(f, next)).open
+            if left < open {
+                b = next
+                open = left
+                gain = true
+                write_live(base, "route", b)
+            }
+        }
+        if !gain { return b }
+    }
+    b
+}
+
+/// The present tracks for the window, in <name>.live.json. Never a result.
+fn write_live(base: str, stage: str, b: board.Board) needs { std.sys.Fs, std.sys.Process } {
+    let _ = write_whole("${base}.live.json", "{\"stage\": ${std.json.encode(stage)}, \"routes\": ${std.json.encode(b.routes)}, \"vias\": ${std.json.encode(b.vias)}}")
+}
+
+/// The work of one run, in this process. The caller holds the lock.
+fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let base = run_base(path)
+    let optimizing = kind.starts_with("optimize:")
+    let bending = kind == "bend" || optimizing
+    let from_straight = bending || kind == "rest"
+    let routed = "${base}.routed.json"
+    let straight = "${base}.straight.routed.json"
+    let old: Option<RunStatus> = if read_maybe("${base}.route-before.json") is .Some(text) {
+        try {
+            Option<RunStatus>.Some(std.json.decode<RunStatus>(text)?)
+        } catch {
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    write_status(base, status)
+    if !bending {
+        let _ = remove_file("${base}.progress")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => {
+            status.state = "failed"
+            status.reason = message
+            write_status(base, status)
+            return
+        }
+    }
+    status.hash = input_hash(f)
+    // A new route starts afresh; the later runs go on from its tracks.
+    if from_straight && old is .Some(before) {
+        status.earlier = carried(before, status.hash)
+    }
+    let b = to_board(f)
+    if from_straight {
+        match read_routed(straight) {
+            .Some(r) => {
+                if r.1 != status.hash {
+                    status.state = "failed"
+                    status.reason = "the routing is out of date"
+                    write_status(base, status)
+                    return
+                }
+                b = r.0.clone()
+            }
+            .None => {
+                status.state = "failed"
+                status.reason = "there is no routing to bend"
+                write_status(base, status)
+                return
+            }
+        }
+    }
+    // board_optimize holds its time for everything, bending too.
+    let end_ms: u64 = if optimizing { time_end(kind) } else { 0 }
+    // The rounded board of before, when the run rounds: to compare at the end.
+    let was: Option<StageResult> = .None
+    if optimizing && status.stages.len() > 1 {
+        if read_routed(routed) is .Some(r) {
+            was = .Some(measure("", 0.0, with_copper(f, r.0)))
+        }
+    }
+    let mode = kind.clone()
+    if kind == "partial" {
+        status.stage = "partial"
+        status.stage_started = now_s()
+        write_status(base, status)
+        let before = std.time.wall_ns()
+        if reroute_changed(base, path, f, status.hash) is .Some(done) {
+            let seconds = ((std.time.wall_ns() - before) / 100000000).to_f64() / 10.0
+            status.results.push(measure(done.1, seconds, done.0))
+            status.state = "done"
+            status.stage = ""
+            write_status(base, status)
+            return
+        }
+        // No partial way: the whole route.
+        std.sys.Stdio.eprintln("veins-mcp: ${NOT_PARTIAL}")
+        status.reason = NOT_PARTIAL.clone()
+        // A rounded board gets its bends again.
+        // Without the finish steps before, only connect the pins again.
+        mode = if rounded_before(routed) { "finish" } else { "fast" }
+        status.stages = stage_list(mode)
+        let _ = remove_file(routed)
+        let _ = remove_file(straight)
+    }
+    let gained = false
+    // The vias of a bending run come from a board that was thinned already.
+    let thinned = if kind == "bend" { b.vias.clone() } else { Vec.new<board.Via>() }
+    let route_until: u64 = if f.parts.len() <= LIMIT_PARTS { now_ms() + ROUTE_MS } else { 0 }
+    for stage in status.stages.clone() {
+        if gone(path) { return }
+        status.stage = stage.clone()
+        status.stage_started = now_s()
+        write_status(base, status)
+        write_live(base, stage, b)
+        let before = std.time.wall_ns()
+        if stage == "move" {
+            let m = move_stage(path, f, b, now_ms() + MOVE_PASS_MS, "")
+            if m.kept > 0 {
+                f = m.file.clone()
+                status.hash = input_hash(f)
+                b = m.board.clone()
+                // A moved part may get new GND vias: the spare ones go again.
+                if plane_kept(f, b) { b = plane.thin(b) }
+                b = router.trim_loose(b)
+                let kept = holes_kept(path, b)
+                if !board.drc(kept).is_empty() { b = plane.cut_faults(kept) }
+            }
+            let seconds = ((std.time.wall_ns() - before) / 100000000).to_f64() / 10.0
+            status.results.push(measure(stage, seconds, with_copper(f, b)))
+            write_status(base, status)
+            write_live(base, stage, b)
+            continue
+        }
+        if stage == "optimize" {
+            let (best, better, moved) = optimize_stage(path, kind, base, f, b, mut status)
+            f = moved
+            let seconds = ((std.time.wall_ns() - before) / 100000000).to_f64() / 10.0
+            status.results.push(measure(stage, seconds, best))
+            write_status(base, status)
+            // No gain: the files stay as they are.
+            if !better { break }
+            gained = true
+            b = try {
+                board.parse(routed_text(keep_locked(f, best), status.hash))?
+            } catch {
+                std.json.Bad { .. } => {
+                    status.state = "failed"
+                    status.reason = "cannot read back the result of ${stage}"
+                    write_status(base, status)
+                    return
+                }
+            }
+            continue
+        }
+        // Drops are copper on the pads: they are made on the true pads, not on
+        // the larger ones that only keep the tracks away from holes.
+        b = if stage == "drops" { with_copper(f, b) } else { holes_kept(path, b) }
+        let prev = b.clone()
+        // flow and drops round the tracks: the straight file stays as it is.
+        let rounding = bending || stage == "flow" || stage == "drops"
+        if stage == "flow" && (mode == "finish" || mode == "rest") { thinned = b.vias.clone() }
+        // The fill replaces vias at the end of the straight stages too.
+        // relay ends the tracks: move and bending may follow and do not thin them.
+        let last = stage == status.stages[status.stages.len() - 1] || stage == "relay"
+        // The route stage chooses; a later stage sees the choice in the fill.
+        let planar = if stage == "route" { plane_on(f) } else { plane_kept(f, b) }
+        b = if planar && stage == "route" && route_until > 0 {
+            // The cheap and good way first, GND as tracks. The plane gets only
+            // the time that is left, and it is taken only when it is no worse.
+            let tracks = run_stage(stage, mut b.clone(), "${base}.progress", route_until)
+            if now_ms() >= route_until {
+                std.sys.Stdio.eprintln("veins-mcp: no time left for the plane: GND is routed as tracks")
+                tracks
+            } else {
+                fewer_open(f, plane_stage(stage, b, f.ground_plane != "yes", last, "${base}.progress", route_until, thinned.clone()), tracks)
+            }
+        } else if !planar {
+            run_stage(stage, mut b, "${base}.progress", if stage == "route" { route_until } else { bend_left(end_ms) })
+        } else if stage == "devia" && router.many_smd(b) {
+            // On a big plane board devia cuts the plane and is rejected: 45 s lost.
+            b.clone()
+        } else {
+            plane_stage(stage, b, f.ground_plane != "yes", last, "${base}.progress", if stage == "route" { route_until } else { bend_left(end_ms) }, thinned.clone())
+        }
+        // Lift the tracks around an open pad before any part is moved.
+        if stage == "route" {
+            b = if route_until == 0 { linked_open(f, b) } else { more_steps(path, f, b, status.hash.clone(), route_until + MORE_MS) }
+        }
+        // An open net after the route: a part that the program placed may
+        // stand in its lane. Move one and route all again.
+        // Open GND alone is no reason: the next stages join it, and a part
+        // move costs a whole routing.
+        if stage == "route" && signal_open(f, b) {
+            let until = now_ms() + RESCUE_MS
+            for place in rescue_places(f, b) {
+                if now_ms() >= until || route_until > 0 && now_ms() >= route_until || gone(path) { break }
+                let fresh = holes_kept(path, to_board(place.0))
+                let got = if plane_on(place.0) { plane_stage(stage, fresh, place.0.ground_plane != "yes", last, "${base}.progress", route_until) } else { run_stage(stage, mut fresh, "${base}.progress", route_until) }
+                got = linked_open(place.0, got)
+                if optimize.quick_price(with_copper(place.0, got)).open > 0 { continue }
+                if !save_moved(path, f, place.0) { break }
+                std.sys.Stdio.eprintln("veins-mcp: an open net: ${place.1}, all nets routed again")
+                f = place.0.clone()
+                status.hash = input_hash(f)
+                b = got
+                break
+            }
+        }
+        // No stage leaves a track that ends in nothing.
+        b = router.trim_loose(b)
+        let label = stage.clone()
+        if stage == "route" && route_until > 0 && now_ms() >= route_until { label = "route, stopped at the time limit with the best result so far" }
+        // The measure of a board takes seconds: each board is measured once.
+        let was = if status.results.is_empty() && stage == "route" {
+            // Nothing is compared with the board before the route.
+            StageResult { stage: "", seconds: 0.0, vias: 0, copper_mm: 0.0, missing: Vec.new<Missing>(), verify_errors: Vec.new<VerifyError>() }
+        } else if status.results.is_empty() { measure("", 0.0, with_copper(f, prev)) } else { status.results[status.results.len() - 1].clone() }
+        let now = measure("", 0.0, with_copper(f, b))
+        // A stage keeps its good changes and gives back what has the fault.
+        if stage != "route" && worse(now, was) {
+            if give_back(f, prev, b, was) is .Some(kept) {
+                b = kept.0
+                now = kept.1
+                label = "${stage}, ${kept.2}"
+                std.sys.Stdio.eprintln("veins-mcp: ${label}")
+            }
+        }
+        // No stage after the route may trade a connection or a rule for its gain.
+        if stage != "route" && label == stage && worse(now, was) {
+            b = prev
+            now = was.clone()
+            label = "${stage} rejected: it lost a connection or broke a rule; the tracks before it are kept. This is the final result of this stage; nothing to do"
+            std.sys.Stdio.eprintln("veins-mcp: ${label}")
+        }
+        // A result never breaks a rule.
+        if !board.drc(b).is_empty() {
+            b = plane.cut_faults(b)
+            now = measure("", 0.0, with_copper(f, b))
+        }
+        let text = routed_text(with_copper(f, b), status.hash)
+        let written = write_whole(routed, text) && (rounding || write_whole(straight, text))
+        if !written {
+            status.state = "failed"
+            status.reason = "cannot write ${routed}"
+            write_status(base, status)
+            return
+        }
+        // Continue from the file text, as the chain of commands does.
+        b = try {
+            board.parse(text)?
+        } catch {
+            std.json.Bad { .. } => {
+                status.state = "failed"
+                status.reason = "cannot read back the result of ${stage}"
+                write_status(base, status)
+                return
+            }
+        }
+        // A fast run stops here: it says what a full run does next.
+        if kind == "fast" && !now.missing.is_empty() && !signal_open(f, b) {
+            label = "${stage}, GND is still open: a full run (relay) usually closes it"
+        }
+        // The real time of the stage, with its check.
+        let seconds = ((std.time.wall_ns() - before) / 100000000).to_f64() / 10.0
+        status.results.push(StageResult { stage: label, seconds: seconds, vias: now.vias, copper_mm: now.copper_mm, missing: now.missing.clone(), verify_errors: now.verify_errors.clone() })
+        write_status(base, status)
+        write_live(base, stage, b)
+    }
+    if status.reason == NOT_PARTIAL && !status.results.is_empty() {
+        status.results[0].stage = "${status.results[0].stage}, ${NOT_PARTIAL}"
+    }
+    if gained && was is .Some(before) && status.optimize is .Some(o) {
+        status.optimize = .Some(rounded(o, before, measure("", 0.0, with_copper(f, b))))
+    }
+    status.state = "done"
+    status.stage = ""
+    write_status(base, status)
+}
+
+/// The worker process: take the lock of the board, then work. Returns the
+/// exit status. It writes nothing to stdout.
+pub fn run_worker(path: str, kind: str) -> u8 needs { std.sys.Env, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let base = run_base(path)
+    let stages = stage_list(kind)
+    if stages.is_empty() {
+        return 2
+    }
+    try {
+        match std.sys.Fs.try_lock_path("${base}.route")? {
+            .Some(lock) => {
+                let status = RunStatus { state: "running", pid: std.sys.Process.pid().to_u64(), stages: stages, stage: "", stage_started: now_s(), hash: "", reason: "", results: Vec.new<StageResult>() }
+                let tool = if kind == "try" { "places_try" } else if kind == "bend" || kind == "rest" { "board_bend" } else if kind.starts_with("optimize:") { "board_optimize" } else { "board_route" }
+                let trial = kind == "trial"
+                if !trial { note_activity(path, tool, std.json.object().finish(), "agent", "running", false) }
+                if kind == "try" { try_work(path, mut status) } else { work(path, kind, mut status) }
+                let _ = remove_file("${base}.live.json")
+                let _ = remove_file("${base}.live.try.json")
+                let _ = remove_file("${base}.live.board.json")
+                if !trial {
+                    note_activity(path, tool, std.json.object().finish(), "agent", "done", false)
+                    let _ = history_record(path, "program", "")
+                }
+                std.sys.Fs.Lock.release(move lock)
+                0
+            }
+            .None => {
+                std.sys.Stdio.eprintln("veins-mcp: a run is already active for ${path}")
+                1
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("veins-mcp: cannot lock ${base}.route")
+            1
+        }
+    }
+}
+
+/// Cores that a run leaves to the person at this computer.
+const FREE_CORES: u64 = 2
+
+/// Threads of a worker: all cores but FREE_CORES. 0: not known.
+fn worker_threads() -> u64 needs { std.sys.Process } {
+    let ask = std.sys.command("getconf")
+    std.sys.arg(mut ask, "_NPROCESSORS_ONLN")
+    try {
+        let out = std.sys.Process.run(ask)?
+        let cores = std.num.parse_u64(out.stdout.trim()) ?? 0
+        if cores > FREE_CORES { cores - FREE_CORES } else { 0 }
+    } catch {
+        std.sys.IoError { .. } => 0,
+        std.sys.Nonzero { .. } => 0,
+    }
+}
+
+/// Start the worker in its own session. Returns its pid, or 0.
+fn spawn_worker(program: str, path: str, kind: str) -> u64 needs { std.sys.Process } {
+    // env sets the thread count and then becomes the worker, with the same pid.
+    // Trials run side by side, one core each.
+    let threads = if kind == "trial" { 1u64 } else { worker_threads() }
+    let cmd = std.sys.command(if threads > 0 { "env" } else { program })
+    if threads > 0 {
+        std.sys.arg(mut cmd, "BLOOD_THREADS=$threads")
+        std.sys.arg(mut cmd, program)
+    }
+    std.sys.arg(mut cmd, WORKER_ARG)
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, kind)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: "${run_base(path)}.route.log" },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid.to_u64(),
+            .Err(std.sys.IoDetachError { child: left, .. }) => {
+                std.sys.IoChild.abort(move left)
+                0
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+/// Start a run of the given kind and return when the worker has its status.
+pub fn start_run(path: str, kind: str, program: str, wait_ms: u64) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = run_base(path)
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let problems = check(f)
+    if !problems.is_empty() {
+        return tool_error("{\"started\": false, \"message\": \"the board has errors; correct them first\", ${problems_fields(problems)}}")
+    }
+    if !has_size(f) {
+        return tool_error("{\"started\": false, \"message\": \"the board has no width and height; give them with board_set\"}")
+    }
+    if run_active(base) {
+        return tool_error("a run is already active for this board. Use route_status to follow it, or route_stop to end it.")
+    }
+    let routed = "${base}.routed.json"
+    let straight = "${base}.straight.routed.json"
+    if kind == "bend" || kind == "rest" {
+        match read_routed(straight) {
+            .Some(r) => {
+                if r.1 != input_hash(f) {
+                    return tool_error("the routing is out of date: the board changed after it. Run board_route again, then board_bend.")
+                }
+            }
+            .None => return tool_error("there is no routing to bend. Run board_route first."),
+        }
+    } else if !kind.starts_with("optimize:") && kind != "partial" && kind != "try" {
+        let _ = remove_file(routed)
+        let _ = remove_file(straight)
+    }
+    // The worker of a later run takes the numbers of the steps before it.
+    if read_maybe("${base}.route-status.json") is .Some(text) {
+        let _ = write_whole("${base}.route-before.json", text)
+    }
+    let _ = remove_file("${base}.route-status.json")
+    let pid = spawn_worker(program, path, kind)
+    if pid == 0 {
+        return tool_error("cannot start the worker process ${program}")
+    }
+    for _ in 0..wait_ms / 50 {
+        if read_status(base) is .Some(s) {
+            if s.pid == pid {
+                let stages = std.json.encode(stage_list(kind))
+                return ToolOut { text: "{\"started\": true, \"stages\": ${stages}, \"result\": ${std.json.encode(routed)}, \"message\": \"the run goes on in the background; use route_status\"}", is_error: false, image: "" }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    tool_error("the worker did not start; see ${base}.route.log")
+}
+
+fn arg_path(args: std.json.Value) -> str {
+    arg_text(args, "file") ?? ""
+}
+
+fn start_tool(args: std.json.Value, kind: str) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let program = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot find the path of the server program"),
+    }
+    start_run(path, kind, program, START_WAIT_MS)
+}
+
+/// What a run does with GND.
+fn ground_said(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
+    if plane_on(f) {
+        return "GND copper plane on the back side, with full copper fill on both sides. GND is routed as tracks only if the other tracks cut the plane too much (board_set ground_plane no: always tracks)"
+    }
+    "${fill_said(f, path)} (board_factory and board_export; the GND tracks stay)"
+}
+
+/// Route the tracks of a board file in the background.
+pub fn board_route(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Connect the pins only; the finish steps are board_finish.
+    let kind = arg_text(args, "stages") ?? "fast"
+    if kind != "fast" && kind != "full" {
+        return tool_error("stages must be fast or full")
+    }
+    if kind == "full" && !(args.get_view("move_parts").and_then({ move v => v.as_bool() }) ?? true) {
+        kind = "full:still"
+    }
+    let path = arg_path(args)
+    if arg_text(args, "ground_fill") is .Some(v) {
+        let ok = v == "auto" || v == "lines" || v == "small" || v == "medium" || v == "full"
+        if !ok {
+            return tool_error("ground_fill must be auto, lines, small, medium or full")
+        }
+        if owner_chose(path) {
+            return tool_error("the person chose the GND fill in the window; it stays. Call board_route without ground_fill.")
+        }
+        if v == "auto" {
+            let _ = try std.sys.Fs.remove(fill_file(path))
+        } else if !write_whole(fill_file(path), "agent ${v}") {
+            return tool_error("cannot write ${fill_file(path)}")
+        }
+    }
+    let again = match args.get_view("again") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    // Tracks with a plane that the file does not ask for are routed again.
+    let old_plane = match try load(path) {
+        .Ok(f) => planar(f, path) && !plane_on(f),
+        .Err(_) => false,
+    }
+    if !again && !old_plane && arg_text(args, "ground_fill") is .None {
+        let same = same_as_before(path, kind)
+        if !same.is_empty() {
+            return ToolOut { text: same, is_error: false, image: "" }
+        }
+    }
+    let full = args.get_view("full").and_then({ move v => v.as_bool() }) ?? false
+    let finished = rounding(path) == "round"
+    let run = if full { "finish" } else if !again && changed_since_route(path) { "partial" } else { kind.clone() }
+    let out = start_tool(args, run)
+    if !out.is_error {
+        let _ = write_whole("${run_base(path)}.route-program", "${kind} ${program_mark()}")
+    }
+    if !out.is_error && finished && run == "partial" && out.text.ends_with("}") {
+        out = ToolOut { text: std.text.replace(out.text, "\"message\": \"", "\"message\": \"tracks near the change are laid again, finish again at the end; "), is_error: false, image: "" }
+    }
+    if !out.is_error && out.text.ends_with("}") {
+        match try load(path) {
+            .Ok(f) => return ToolOut { text: "${out.text[..out.text.len() - 1]}, \"ground_fill\": ${std.json.encode(ground_said(f, path))}}", is_error: false, image: "" },
+            .Err(_) => (),
+        }
+    }
+    out
+}
+
+/// The board has tracks, and it changed after they were laid.
+fn changed_since_route(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(f) = try load(path) else {
+        return false
+    }
+    let .Some(old) = read_routed("${run_base(path)}.routed.json") else {
+        return false
+    }
+    old.1 != input_hash(f) && !old.0.routes.is_empty()
+}
+
+/// Route and then round: the run of the window.
+pub fn board_finish(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    start_tool(args, "finish")
+}
+
+/// The run after parts moved by hand: only their nets, when that works.
+pub fn board_reroute(path: str) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let program = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot find the path of the program"),
+    }
+    start_run(path, "partial", program, START_WAIT_MS)
+}
+
+/// The one rule of the window, the guide and the export for rounded tracks:
+/// "" no tracks, "round", "straight" (bend is to do) or "skipped" (the person
+/// wants them straight). The files tell it: before a bend both are equal.
+pub fn rounding(path: str) -> str needs { std.sys.Fs } {
+    let base = run_base(path)
+    let routed = read_maybe("${base}.routed.json") ?? ""
+    if routed.is_empty() {
+        return ""
+    }
+    if (read_maybe("${base}.straight.routed.json") ?? "") != routed {
+        return "round"
+    }
+    // A bend that found nothing to round leaves both equal.
+    if read_status(base) is .Some(s) && s.state == "done" {
+        for r in s.results {
+            if r.stage == "drops" {
+                return "round"
+            }
+        }
+    }
+    if read_maybe("${base}.leave-straight").is_some() { "skipped" } else { "straight" }
+}
+
+/// The person wants straight tracks for this board.
+pub fn leave_straight(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    write_whole("${run_base(path)}.leave-straight", "")
+}
+
+/// Bend the tracks of the present routing in the background.
+pub fn board_bend(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !needs_rest(arg_path(args)) {
+        return start_tool(args, "bend")
+    }
+    let out = start_tool(args, "rest")
+    if out.is_error {
+        return out
+    }
+    ToolOut { text: std.text.replace(out.text, "\"message\": \"", "\"message\": \"${RUNS_ALSO}; "), is_error: false, image: "" }
+}
+
+/// The state of the newest run of a board.
+pub fn route_status(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Clock } {
+    wait_for_change(args)
+    status_of(args, true)
+}
+
+/// With `wait` (seconds, at most 50): return when the run ends, when its stage
+/// changes, or after the wait.
+fn wait_for_change(args: std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let wait = std.f64.min(arg_num(args, "wait") ?? 0.0, 50.0)
+    let path = arg_path(args)
+    if !(wait > 0.0) || path.is_empty() {
+        return
+    }
+    let base = run_base(path)
+    let first: str = match read_status(base) {
+        .Some(s) => s.stage.clone(),
+        .None => "",
+    }
+    let steps = (wait * 2.0).to_u64()
+    for _ in 0..steps {
+        let same = match read_status(base) {
+            .Some(s) => s.stage == first,
+            .None => false,
+        }
+        if !same || !run_active(base) {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+/// The same without the next step and the width hints, which check the copper
+/// and take seconds: for the window, which asks often.
+pub fn route_state(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Clock } {
+    status_of(args, false)
+}
+
+fn status_of(args: std.json.Value, full: bool) -> ToolOut needs { std.sys.Fs, std.sys.Clock } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let base = run_base(path)
+    // Look at the lock first: a worker writes its last status before it ends.
+    let active = run_active(base)
+    let s = match read_status(base) {
+        .Some(v) => v.clone(),
+        .None => return ToolOut { text: "{\"state\": \"never started\"}", is_error: false, image: "" },
+    }
+    let state = s.state.clone()
+    let reason = s.reason.clone()
+    if state == "running" && !active {
+        state = "failed"
+        reason = "the worker process ended without a result; see ${base}.route.log"
+    }
+    let out = "{\"state\": ${std.json.encode(state)}"
+    if full {
+        out = "{\"says\": ${std.json.encode(said_of_run(path, s, state))}, \"state\": ${std.json.encode(state)}"
+    }
+    if state == "running" {
+        let now = now_s()
+        let secs = if now > s.stage_started { now - s.stage_started } else { 0u64 }
+        out.push(", \"stage\": ${std.json.encode(s.stage)}, \"stage_seconds\": ${secs}")
+        let count = read_count("${base}.progress")
+        if count.1 > 0 {
+            out.push(", \"connections_done\": ${count.0}, \"connections\": ${count.1}, \"progress\": \"${count.0} of ${count.1} connections\"")
+        }
+    }
+    if state == "failed" {
+        out.push(", \"reason\": ${std.json.encode(reason)}")
+    }
+    // A board that cannot be read does not match any routing.
+    // The window asks several times each second: it does not read a large
+    // board only for this while the run goes on.
+    let same = !full && state == "running" || match try load(path) {
+        .Ok(f) => input_hash(f) == s.hash,
+        .Err(_) => false,
+    }
+    if !s.hash.is_empty() && !same {
+        out.push(", \"out_of_date\": true")
+    }
+    if s.optimize is .Some(o) {
+        out.push(", \"optimize\": ${std.json.encode(o)}, \"optimize_says\": ${std.json.encode(opt_words(o))}")
+    }
+    out.push(", \"stages\": ${std.json.encode(s.stages)}, \"finished\": ${std.json.encode(s.results)}}")
+    if !full {
+        return ToolOut { text: out, is_error: false, image: "" }
+    }
+    let hinted = match try load(path) {
+        .Ok(f) => {
+            let hints = width_hints(resolved(f), out)
+            if hints != "[]" && out.ends_with("}") { "${out[..out.len() - 1]}, \"width_hints\": ${hints}}" } else { out.clone() }
+        }
+        .Err(_) => out.clone(),
+    }
+    ToolOut { text: hinted, is_error: false, image: "" }
+}
+
+/// Stop the worker of this board, and no other process.
+pub fn route_stop(args: std.json.Value) -> ToolOut needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let base = run_base(path)
+    let idle = ToolOut { text: "{\"stopped\": false, \"message\": \"no run is active for this board\"}", is_error: false, image: "" }
+    if !run_active(base) {
+        return idle
+    }
+    let s = match read_status(base) {
+        .Some(v) => v.clone(),
+        .None => return tool_error("a run is active but it has no status yet; try again"),
+    }
+    stop_try(path)
+    // The lock is held, so the worker lives and the pid is its own.
+    // A failure means that the process ended already: the lock shows it below.
+    let killed = try std.sys.Process.kill(s.pid, 9)
+    for _ in 0..(if killed.is_ok() { 100u64 } else { 1u64 }) {
+        if !run_active(base) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    for name in ["routed.json", "straight.routed.json", "route-status.json", "progress"] {
+        let _ = remove_file("${base}.${name}.tmp-${s.pid}")
+    }
+    s.state = "failed"
+    s.reason = "stopped by route_stop during stage ${s.stage}"
+    write_status(base, s)
+    // The killed process cannot say that it ended.
+    note_activity(path, "route_stop", std.json.object().finish(), "agent", "done", false)
+    ToolOut { text: "{\"stopped\": true, \"message\": ${std.json.encode(s.reason)}}", is_error: false, image: "" }
+}
+
+/// Calls after which the tracks of a run would not fit any more.
+const SPOILS: str = "part_add, part_move, part_set, part_remove, net_add, net_remove, net_set, board_set, board_place, zone_add"
+
+/// After a complete routing: better places first, the optimization later.
+fn after_route(path: str, s: RunStatus) -> str needs { std.sys.Fs } {
+    if rounding(path) == "straight" {
+        return " Look at the board. Not content: move parts, route again. Content: veins finish ${path} (tool board_finish)."
+    }
+    let places = places_line(path)
+    if places.starts_with("Next:") { " ${places}" } else { "${opt_offer(path, s)} ${places}" }
+}
+
+/// "front: 12 mm of tracks left" for a board with "clean_side", else "".
+pub fn clean_line(path: str) -> str needs { std.sys.Fs } {
+    let base = if path.ends_with(".board.json") { path[..path.len() - ".board.json".len()].clone() } else { path.clone() }
+    let .Some(r) = read_routed("${base}.routed.json") else {
+        return ""
+    }
+    let b = r.0
+    let layer = board.clean_layer(b)
+    if layer.is_empty() { return "" }
+    let mm = 0.0
+    for t in b.routes {
+        if t.kind != "drop" && board.route_layer(b, t) == layer { mm += board.route_len(t) }
+    }
+    " ${b.clean_side}: ${std.f64.floor(mm + 0.5).to_u64()} mm of tracks left."
+}
+
+/// The state of a run in plain words, with the same words as the window.
+fn said_of_run(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let last_open: u64 = 0
+    if !s.results.is_empty() {
+        let r = s.results[s.results.len() - 1].clone()
+        for m in r.missing {
+            last_open += m.missing
+        }
+    }
+    if state != "running" && s.reason.starts_with("try: ") {
+        return s.reason["try: ".len()..].clone()
+    }
+    let change = ""
+    if s.results.len() > 0 {
+        let a = s.results[0].clone()
+        let b = s.results[s.results.len() - 1].clone()
+        change = if s.results.len() > 1 { " Vias ${a.vias} → ${b.vias}, copper ${num(a.copper_mm)} → ${num(b.copper_mm)} mm." } else { " Vias ${b.vias}, copper ${num(b.copper_mm)} mm." }
+    }
+    change = "${change}${clean_line(path)}"
+    let open = if last_open > 0 { " ${last_open} connections are open. The later steps will not repair them." } else { "" }
+    if state == "failed" && s.optimize is .Some(o) && o.gains > 0 {
+        return "The optimization stopped early: ${s.reason}. The best complete board so far is kept (${o.vias} vias, ${num(o.mm)} mm), with straight tracks: run board_bend to round them. The factory files are old."
+    }
+    if state == "failed" && s.optimize is .Some(_) {
+        return "The optimization stopped early: ${s.reason}. Nothing got better; the files are unchanged."
+    }
+    if state == "failed" {
+        return "The router stopped without a result: ${if s.state == "running" { "its process ended" } else { s.reason.clone() }}. Call board_route again."
+    }
+    if state != "running" {
+        if s.optimize is .Some(o) {
+            return "The optimization is over. All pins are connected. ${opt_words(o)}. ${if o.gains > 0 { "The factory files are old now: run board_factory and board_export again." } else { "Nothing got better; the files are unchanged." }}"
+        }
+        if last_open == 0 {
+            return "The run is over. All pins are connected.${change}${after_route(path, s)}"
+        }
+        let pins = Vec.new<str>()
+        let nets: Vec<Net> = match try load(path) {
+            .Ok(f) => f.nets.clone(),
+            .Err(_) => Vec.new<Net>(),
+        }
+        let first_open = ""
+        let way_out = ""
+        for m in s.results[s.results.len() - 1].missing {
+            if m.net == "GND" {
+                way_out = match try load(path) {
+                    .Ok(f) => gnd_way_out(path, f, m.missing),
+                    .Err(_) => "",
+                }
+            }
+            if first_open.is_empty() {
+                first_open = m.net.clone()
+            }
+            for n in nets {
+                if n.name == m.net && pins.len() < 5 {
+                    pins.push("net ${m.net} (${std.text.join(n.pins, " ")}): ${m.missing} open")
+                }
+            }
+        }
+        return "The run is over. ${last_open} connections are open.${change} Open: ${std.text.join(pins, "; ")}. ${in_the_way(path, first_open)} ${places_line(path)}${if way_out.is_empty() { "" } else { " ${way_out}" }}"
+    }
+    if s.stage == "optimize" && s.optimize is .Some(o) {
+        return "The router works, nothing is wrong. It optimizes the board: ${opt_words(o)}. The board is complete all the time; call route_status again in about 20 s (or with wait). Do not call ${SPOILS}."
+    }
+    let now = now_s()
+    let secs = if now > s.stage_started { now - s.stage_started } else { 0u64 }
+    let at: u64 = 1
+    for i in 0..s.stages.len() {
+        if s.stages[i] == s.stage {
+            at = i + 1
+        }
+    }
+    let what = if s.stage == "route" { "connects all pins" } else if s.stage == "optimize" { "looks for gains" } else if s.stage == "devia" { "removes vias" } else if s.stage == "relay" { "shortens tracks" } else if s.stage == "move" { "moves parts to shorten tracks" } else if s.stage == "flow" { "bends tracks" } else if s.stage == "drops" { "rounds the pads" } else { "starts" }
+    let said = "The router works, nothing is wrong. Step ${at} of ${s.stages.len()} (${what}), ${secs / 60}:${if secs % 60 < 10 { "0" } else { "" }}${secs % 60}."
+    let count = read_count("${run_base(path)}.progress")
+    if s.stage == "route" && count.1 > 0 {
+        let words = (read_maybe("${run_base(path)}.progress") ?? "").split(" ")
+        let since = if words.len() > 2 { std.num.parse_u64(words[2]) ?? now } else { now }
+        let still = if now > since { now - since } else { 0u64 }
+        said.push(" ${count.0} of ${count.1} connections; the last new one ${still} s ago.")
+        if still >= STALL_S {
+            said.push(" Nothing got better for ${still} s. Choose: go on waiting, or route_stop (only the tracks of finished steps stay).")
+        }
+    }
+    said.push("${change}${open}")
+    let parts: u64 = match try load(path) {
+        .Ok(f) => f.parts.len(),
+        .Err(_) => 0u64,
+    }
+    let again: u64 = if parts < 20 { 5 } else if parts < 60 { 20 } else { 60 }
+    said.push(" This board has ${parts} parts. The run goes on by itself: call route_status again in about ${again} s (or with wait). Meanwhile you may use manual_note, block_set and board_check. Do not call ${SPOILS}: they make the tracks old.")
+    said
+}
+
+/// Seconds without a new connection after which the answer says so.
+const STALL_S: u64 = 120
+
+/// For an open net: the pin that is farthest from the others, the part that
+/// is nearest to its way, and one call. A guess, and said as one.
+fn in_the_way(path: str, net: str) -> str needs { std.sys.Fs } {
+    let other = "Give them room: a bigger board (board_set) or move the parts apart (part_move), then board_route."
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return other.clone(),
+    }
+    if !f.locked.is_empty() && read_routed("${run_base(path)}.routed.json") is .Some(r) {
+        let why = lock_blocker(f, r.0, net)
+        if !why.is_empty() { return why }
+    }
+    let now = resolved(f)
+    let pins = Vec.new<(str, f64, f64)>()
+    for n in now.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            for p in now.parts {
+                if type_of(p) is .Some(t) {
+                    for pad in t.pads {
+                        if "${p.ref}.${pad.pin}" == pin {
+                            let at = geom_place(p, pad.x, pad.y)
+                            pins.push((pin.clone(), at.x, at.y))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The pin with the farthest nearest neighbour.
+    let far = 0.0
+    let ends: Option<(u64, u64)> = .None
+    for i in 0..pins.len() {
+        let near = 1e30
+        let mate = i
+        for j in 0..pins.len() {
+            let dx = pins[i].1 - pins[j].1
+            let dy = pins[i].2 - pins[j].2
+            let d = dx * dx + dy * dy
+            if i != j && d < near {
+                near = d
+                mate = j
+            }
+        }
+        if mate != i && near > far {
+            far = near
+            ends = .Some((i, mate))
+        }
+    }
+    let .Some(e) = ends else {
+        return other.clone()
+    }
+    let a = pins[e.0].clone()
+    let b = pins[e.1].clone()
+    let mx = (a.1 + b.1) / 2.0
+    let my = (a.2 + b.2) / 2.0
+    let best = 1e30
+    let blocker = ""
+    let at: (f64, f64) = (0.0, 0.0)
+    for p in now.parts {
+        if "${a.0}.".starts_with("${p.ref}.") || "${b.0}.".starts_with("${p.ref}.") {
+            continue
+        }
+        let d = (p.x - mx) * (p.x - mx) + (p.y - my) * (p.y - my)
+        if d < best {
+            best = d
+            blocker = p.ref.clone()
+            at = (p.x, p.y)
+        }
+    }
+    if blocker.is_empty() {
+        return other.clone()
+    }
+    // Away from the middle of the way, 4 mm.
+    let x = at.0 + if at.0 >= mx { 4.0 } else { -4.0 }
+    let y = at.1 + if at.1 >= my { 4.0 } else { -4.0 }
+    "Most likely open: ${a.0} to ${b.0} (net ${net}); ${blocker} stands nearest to this way. Next: part_move {\"file\":${std.json.encode(path)},\"ref\":${std.json.encode(blocker)},\"x\":${num(x)},\"y\":${num(y)}}, then board_route. If that does not help, make the board larger (board_set)."
+}
+
+/// Bend the tracks of `nets`; the rest stays. A plane stays as it was.
+fn bend_nets(mut b: board.Board, nets: Vec<str>, count: str) -> board.Board needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let planar = !b.fills.is_empty()
+    let work = if planar { plane.hide(b.clone()) } else { b.clone() }
+    provide { RunTimer(count.clone(), 0) } {
+        let _ = flow.run_board_nets(mut work, BEND_TURNS, BEND_MM, REROUTE_BEND_MS, nets)
+    }
+    if planar { plane.keep_pieces(b, plane.show(work, b)) } else { work }
+}
+
+const NOT_PARTIAL: str = "the old tracks could not be kept: everything is routed again"
+
+/// True when the tracks in the file have curves.
+fn rounded_before(routed: str) -> bool needs { std.sys.Fs } {
+    let .Some(old) = read_routed(routed) else {
+        return false
+    }
+    for r in old.0.routes {
+        for p in r.pieces {
+            if p.kind != "line" { return true }
+        }
+    }
+    false
+}
+
+/// The routing of before the change, repaired: the board and what to say.
+/// Up to this many pads a new complete route takes only seconds.
+const QUICK_PADS: u64 = 200
+
+/// True when the tracks of `a` cost more than 3 % more than those of `b`: the
+/// copper, and 10 mm for each via.
+fn much_worse(a: board.Board, b: board.Board) -> bool {
+    board.total_len(a) + 10.0 * a.vias.len().to_f64() > 1.03 * (board.total_len(b) + 10.0 * b.vias.len().to_f64())
+}
+
+fn reroute_changed(base: str, path: str, f: BoardFile, hash: str) -> Option<(board.Board, str)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let routed = "${base}.routed.json"
+    let .Some(old) = read_routed(routed) else {
+        return .None
+    }
+    let fresh = holes_kept(path, to_board(f))
+    let planar = plane_kept(f, old.0)
+    let got = match optimize.partial(old.0.clone(), fresh, planar) {
+        .Ok(x) => x,
+        .Err(why) => {
+            std.sys.Stdio.eprintln("veins-mcp: partial: ${why}")
+            return .None
+        }
+    }
+    let part = got.board.clone()
+    let touched = got.touched.clone()
+    // A small board routes anew in seconds: the old tracks may not force a
+    // board that is much worse than a new one.
+    let anew = false
+    if !planar && fresh.pads.len() <= QUICK_PADS {
+        let full = run_stage("route", mut fresh.clone(), "${base}.progress")
+        let whole = with_copper(f, full.clone())
+        if router.missing_count(whole, "") <= router.missing_count(with_copper(f, part.clone()), "") && board.drc(whole).is_empty() && much_worse(with_copper(f, part.clone()), whole) {
+            part = full
+            touched = fresh.nets.clone()
+            anew = true
+        }
+    }
+    let plain = with_copper(f, part.clone())
+    if !measure("", 0.0, plain.clone()).verify_errors.is_empty() {
+        return .None
+    }
+    let done = plain.clone()
+    let rounded = rounded_before(routed)
+    let drops = false
+    for r in old.0.routes {
+        if r.kind == "drop" { drops = true }
+    }
+    // As after a route, but only the laid tracks take the new shape.
+    if rounded || drops {
+        let mut_part = part.clone()
+        let bent = if rounded { bend_nets(mut mut_part, touched.clone(), "${base}.progress") } else { mut_part }
+        let shaped = with_laid(done.clone(), bent.clone(), old.0.clone())
+        if drc_clean(f, shaped.clone()) { done = shaped }
+        if drops {
+            let again = with_copper(f, bent.clone())
+            let round = plane_stage_or_plain("drops", f, mut again, base, 0)
+            let more = done.clone()
+            for r in round.routes {
+                if r.kind == "drop" && touched.contains(r.net) { more.routes.push(r.clone()) }
+            }
+            if drc_clean(f, more.clone()) { done = more }
+        }
+    }
+    // The file before the bends: the nets that stayed as they were there.
+    let straight = plain.clone()
+    if read_routed("${base}.straight.routed.json") is .Some(s) {
+        let mixed = plain.clone()
+        mixed.routes = []
+        for r in plain.routes {
+            if touched.contains(r.net) { mixed.routes.push(r.clone()) }
+        }
+        for r in s.0.routes {
+            if !touched.contains(r.net) && plain.nets.contains(r.net) { mixed.routes.push(r.clone()) }
+        }
+        let checked = measure("", 0.0, mixed.clone())
+        if checked.verify_errors.is_empty() && checked.missing.is_empty() { straight = mixed }
+    }
+    if !write_whole(routed, routed_text(done.clone(), hash)) || !write_whole("${base}.straight.routed.json", routed_text(straight, hash)) {
+        return .None
+    }
+    let was: u64 = 0
+    for r in old.0.routes {
+        if r.kind != "drop" { was += 1 }
+    }
+    let said = "partial, ${optimize.same_tracks(done.clone(), old.0.clone())} of ${was} tracks kept as they were"
+    if anew {
+        said = "all tracks laid anew: keeping the old ones made the board more than 3 % worse"
+    } else if !got.neighbours.is_empty() {
+        said = "${said}; laid again to make room: ${std.text.join(got.neighbours.clone(), ", ")}"
+    }
+    .Some((done, said))
+}
+
+fn drc_clean(f: BoardFile, b: board.Board) -> bool {
+    measure("", 0.0, b).verify_errors.is_empty()
+}
+
+/// `b` with each track that is not in `old` replaced by the track of `shaped`
+/// between the same two ends.
+fn with_laid(b: board.Board, shaped: board.Board, old: board.Board) -> board.Board {
+    let have = Vec.new<str>()
+    for r in old.routes {
+        have.push(std.json.encode(r))
+    }
+    let out = b.clone()
+    out.routes = []
+    for r in b.routes {
+        let got = r.clone()
+        if !have.contains(std.json.encode(r)) && !r.pieces.is_empty() {
+            for s in shaped.routes {
+                if s.net == r.net && s.layer == r.layer && s.kind == r.kind && !s.pieces.is_empty() &&
+                    geom.dist(board.piece_start(s.pieces[0]), board.piece_start(r.pieces[0])) < 0.001 &&
+                    geom.dist(board.piece_end(s.pieces[s.pieces.len() - 1]), board.piece_end(r.pieces[r.pieces.len() - 1])) < 0.001 {
+                    got = s.clone()
+                    break
+                }
+            }
+        }
+        out.routes.push(got)
+    }
+    out
+}
+
+fn plane_stage_or_plain(stage: str, f: BoardFile, mut b: board.Board, base: str, bend_ms: u64) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if b.fills.is_empty() {
+        run_stage(stage, mut b, "${base}.progress", bend_ms)
+    } else {
+        plane_stage(stage, b, f.ground_plane != "yes", false, "${base}.progress", bend_ms)
+    }
+}
+
+/// The pins of the small open groups of a net and their places: "M31.4 at
+/// x 57 y 8 is not joined". At most four.
+pub fn not_joined(b: board.Board, net: str) -> str {
+    let groups = verify.net_groups(b, net)
+    let ids = Vec.new<u64>()
+    let sizes = Vec.new<u64>()
+    for g in groups.pads {
+        if g == verify.NO_GROUP {
+            continue
+        }
+        let found = false
+        for i in 0..ids.len() {
+            if ids[i] == g {
+                sizes[i] += 1
+                found = true
+            }
+        }
+        if !found {
+            ids.push(g)
+            sizes.push(1)
+        }
+    }
+    if ids.len() < 2 {
+        return ""
+    }
+    let main: u64 = 0
+    for i in 0..ids.len() {
+        if sizes[i] > sizes[main] {
+            main = i
+        }
+    }
+    let out = Vec.new<str>()
+    let seen = Vec.new<str>()
+    for i in 0..b.pads.len() {
+        let g = groups.pads[i]
+        if g != verify.NO_GROUP && g != ids[main] && out.len() < 4 && !seen.contains(b.pads[i].id) {
+            seen.push(b.pads[i].id.clone())
+            out.push("${b.pads[i].id} at x ${num(std.f64.round(b.pads[i].x * 10.0) / 10.0)} y ${num(std.f64.round(b.pads[i].y * 10.0) / 10.0)}")
+        }
+    }
+    if out.is_empty() {
+        return ""
+    }
+    "${std.text.join(out, ", ")} not joined"
+}
+
+/// The size of this program: another build may route another way.
+fn program_mark() -> str needs { std.sys.Fs, std.sys.Process } {
+    let size: u64 = try {
+        std.sys.Fs.read(std.sys.Process.self_path()?)?.len()
+    } catch {
+        _ => 0,
+    }
+    "${size}"
+}
+
+/// "" : route. Else the answer when nothing changed since a run with open nets:
+/// the same program would give the same result.
+fn same_as_before(path: str, kind: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let base = run_base(path)
+    if run_active(base) || (read_maybe("${base}.route-program") ?? "") != "${kind} ${program_mark()}" {
+        return ""
+    }
+    let .Some(s) = read_status(base) else {
+        return ""
+    }
+    let .Ok(f) = try load(path) else {
+        return ""
+    }
+    if s.state != "done" || s.hash != input_hash(f) {
+        return ""
+    }
+    let said = open_said(path)
+    if said.is_empty() {
+        return ""
+    }
+    "Nothing changed since the last run: the result would be the same. Change something first. (To route all the same: veins route --again; MCP \"again\": true.)\n${said}"
+}

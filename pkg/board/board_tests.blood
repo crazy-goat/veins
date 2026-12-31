@@ -1,0 +1,485 @@
+namespace board
+
+test "arc piece length and continuity" {
+    let a = Piece { kind: "arc", cx: 2.0, cy: 2.0, r: 2.0, a0: -90.0, sweep: 90.0 }
+    let len = piece_len(a)
+    let want = std.f64.PI
+    assert std.f64.abs(len - want) < 0.0001
+    let s = piece_start(a)
+    let e = piece_end(a)
+    assert geom.dist(s, geom.Pt { x: 2.0, y: 0.0 }) < 0.0001
+    assert geom.dist(e, geom.Pt { x: 4.0, y: 2.0 }) < 0.0001
+
+    let line = Piece { kind: "line", x0: 0.0, y0: 0.0, x1: 2.0, y1: 0.0 }
+    assert geom.dist(piece_end(line), piece_start(a)) < 0.0001
+}
+
+test "bezier ends and length" {
+    let p = Piece { kind: "bezier", x0: 4.0, y0: 6.0, p1x: 6.0, p1y: 3.5, p2x: 8.0, p2y: 3.5, x1: 10.0, y1: 6.0 }
+    let s = piece_start(p)
+    let e = piece_end(p)
+    assert geom.dist(s, geom.Pt { x: 4.0, y: 6.0 }) < 0.0001
+    assert geom.dist(e, geom.Pt { x: 10.0, y: 6.0 }) < 0.0001
+    let len = piece_len(p)
+    assert len > 6.0 && len < 7.5
+}
+
+test "valid board has no problems" {
+    let j = r#"{
+        "name":"spark","width":26.0,"height":18.0,
+        "nets":["VCC","GND"],
+        "pads":[
+            {"id":"P1","x":4.0,"y":6.0,"w":3.2,"h":3.2,"shape":"round","side":"through","net":"VCC","hole":1.2},
+            {"id":"R1","x":10.0,"y":6.0,"w":2.0,"h":1.5,"shape":"rect","side":"top","net":"VCC"}
+        ],
+        "routes":[
+            {"net":"VCC","width":0.35,"pieces":[{"kind":"line","x0":4.0,"y0":6.0,"x1":10.0,"y1":6.0}]}
+        ]
+    }"#
+    let b = parse(j)?
+    assert b.pads.len() == 2
+    assert validate(b).is_empty()
+    assert std.f64.abs(total_len(b) - 6.0) < 0.0001
+    assert piece_count(b) == 1
+}
+
+test "invalid pieces are reported" {
+    let j = r#"{
+        "name":"bad","width":20.0,"height":10.0,
+        "nets":["A","B"],
+        "pads":[{"id":"P1","x":2.0,"y":2.0,"w":2.0,"h":2.0,"shape":"rect","side":"top","net":"A"}],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[
+                {"kind":"line","x0":2.0,"y0":2.0,"x1":5.0,"y1":2.0},
+                {"kind":"spiral"},
+                {"kind":"line","x0":9.0,"y0":2.0,"x1":12.0,"y1":2.0}
+            ]},
+            {"net":"C","width":0.3,"pieces":[]}
+        ]
+    }"#
+    let b = parse(j)?
+    let problems = validate(b)
+    assert problems.len() >= 4
+}
+test "drc clean two-net board has no violations" {
+    let j = r#"{
+        "name":"clean","width":20.0,"height":20.0,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":2.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"B1","x":2.0,"y":16.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"B"}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[{"kind":"line","x0":2.0,"y0":2.0,"x1":12.0,"y1":2.0}]},
+            {"net":"B","width":0.3,"pieces":[{"kind":"line","x0":2.0,"y0":16.0,"x1":12.0,"y1":16.0}]}
+        ]
+    }"#
+    let b = parse(j)?
+    assert validate(b).is_empty()
+    let vs = drc(b)
+    assert vs.is_empty()
+}
+
+test "drc finds crossing lines of different nets" {
+    let j = r#"{
+        "name":"cross","width":20.0,"height":20.0,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"B1","x":7.0,"y":2.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"B"}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[{"kind":"line","x0":2.0,"y0":5.0,"x1":12.0,"y1":5.0}]},
+            {"net":"B","width":0.3,"pieces":[{"kind":"line","x0":7.0,"y0":2.0,"x1":7.0,"y1":12.0}]}
+        ]
+    }"#
+    let b = parse(j)?
+    let vs = drc(b)
+    assert vs.len() >= 1
+    let crossings: u64 = 0
+    for v in vs {
+        if v.rule == "crossing" {
+            crossings += 1
+        }
+    }
+    assert crossings >= 1
+}
+
+test "drc finds too-close parallel lines" {
+    let j = r#"{
+        "name":"close","width":20.0,"height":20.0,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":2.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"B1","x":2.0,"y":18.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"B"}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[{"kind":"line","x0":4.0,"y0":5.0,"x1":12.0,"y1":5.0}]},
+            {"net":"B","width":0.3,"pieces":[{"kind":"line","x0":4.0,"y0":5.4,"x1":12.0,"y1":5.4}]}
+        ]
+    }"#
+    let b = parse(j)?
+    let vs = drc(b)
+    assert vs.len() == 1
+    let v = vs[0]
+    assert v.rule == "clearance"
+    assert std.f64.abs(v.gap - 0.1) < 0.0001
+}
+
+test "drc ignores same-net touching copper" {
+    let j = r#"{
+        "name":"same","width":20.0,"height":20.0,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"A1","x":4.0,"y":5.0,"w":2.0,"h":2.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"A2","x":8.0,"y":5.0,"w":2.0,"h":2.0,"shape":"round","side":"top","net":"A"},
+            {"id":"B1","x":18.0,"y":18.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"B"}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[{"kind":"line","x0":4.0,"y0":5.0,"x1":12.0,"y1":5.0}]},
+            {"net":"A","width":0.3,"pieces":[{"kind":"line","x0":8.0,"y0":2.0,"x1":8.0,"y1":10.0}]}
+        ]
+    }"#
+    let b = parse(j)?
+    let vs = drc(b)
+    assert vs.is_empty()
+}
+
+test "drc checks arc clearance" {
+    let j = r#"{
+        "name":"arcdrc","width":20.0,"height":20.0,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":2.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"B1","x":18.0,"y":2.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"B"}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[{"kind":"arc","cx":10.0,"cy":10.0,"r":3.0,"a0":0.0,"sweep":180.0}]},
+            {"net":"B","width":0.3,"pieces":[{"kind":"line","x0":8.0,"y0":13.2,"x1":12.0,"y1":13.2}]}
+        ]
+    }"#
+    let b = parse(j)?
+    let vs = drc(b)
+    assert vs.len() >= 1
+    let v = vs[0]
+    assert v.rule == "clearance"
+    assert v.gap < 0.0
+}
+
+test "metrics json is deterministic and counts pieces" {
+    let j = r#"{
+        "name":"metrics","width":20.0,"height":20.0,
+        "nets":["A"],
+        "pads":[{"id":"A1","x":2.0,"y":2.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"}],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[
+                {"kind":"line","x0":0.0,"y0":0.0,"x1":1.0,"y1":0.0},
+                {"kind":"arc","cx":1.0,"cy":1.0,"r":1.0,"a0":-90.0,"sweep":90.0},
+                {"kind":"bezier","x0":2.0,"y0":1.0,"p1x":2.5,"p1y":2.0,"p2x":3.5,"p2y":2.0,"x1":4.0,"y1":1.0}
+            ]}
+        ]
+    }"#
+    let b = parse(j)?
+    let m1 = metrics_json(b, 0)
+    let m2 = metrics_json(b, 0)
+    assert m1 == m2
+    assert m1.contains("\"name\":\"metrics\"")
+    assert m1.contains("\"pads\":1")
+    assert m1.contains("\"nets\":1")
+    assert m1.contains("\"routes\":1")
+    assert m1.contains("\"pieces\":3")
+    assert m1.contains("\"arcs\":1")
+    assert m1.contains("\"lines\":1")
+    assert m1.contains("\"beziers\":1")
+    assert m1.contains("\"drc_violations\":0")
+    assert m1.contains("\"copper_mm\":")
+}
+
+test "drc flags a track outside the board" {
+    let j = r#"{
+        "name":"out","width":20.0,"height":20.0,"clearance":0.2,
+        "nets":["A"],"pads":[],
+        "routes":[{"net":"A","width":0.3,"pieces":[{"kind":"line","x0":25.0,"y0":2.0,"x1":25.0,"y1":12.0}]}]
+    }"#
+    let vs = drc(parse(j)?)
+    assert vs.len() == 1
+    let v = vs[0]
+    assert v.rule == "outside_board"
+    assert std.f64.abs(v.gap - -5.15) < 0.0001
+}
+
+test "drc board edge uses the arc extreme, not only its ends" {
+    let j = r#"{
+        "name":"bulge","width":20.0,"height":20.0,"clearance":0.2,
+        "nets":["A"],"pads":[],
+        "routes":[{"net":"A","width":0.3,"pieces":[{"kind":"arc","cx":17.0,"cy":10.0,"r":2.8,"a0":-90.0,"sweep":180.0}]}]
+    }"#
+    let vs = drc(parse(j)?)
+    assert vs.len() == 1
+    let v = vs[0]
+    assert v.rule == "outside_board"
+    assert std.f64.abs(v.gap - 0.05) < 0.0001
+}
+
+test "drc measures the oval pad gap in both axes" {
+    let j = r#"{
+        "name":"oval","width":20.0,"height":20.0,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[{"id":"O","x":10.0,"y":10.0,"w":1.9,"h":3.2,"shape":"oval","side":"top","net":"A"}],
+        "routes":[
+            {"net":"B","width":0.3,"pieces":[{"kind":"line","x0":11.2,"y0":9.0,"x1":11.2,"y1":11.0}]},
+            {"net":"B","width":0.3,"pieces":[{"kind":"line","x0":9.0,"y0":11.85,"x1":11.0,"y1":11.85}]}
+        ]
+    }"#
+    let b = parse(j)?
+    assert validate(b).is_empty()
+    let vs = drc(b)
+    assert vs.len() == 2
+    // x: 1.2 - 0.95 - 0.15. y: 1.85 - 1.6 - 0.15.
+    for v in vs {
+        assert std.f64.abs(v.gap - 0.1) < 0.0001
+    }
+}
+
+test "route_ok agrees with validate and drc on the extended board" {
+    let b = board.parse(r#"{
+        "name":"agree","width":20.0,"height":10.0,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"B1","x":10.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"B"},
+            {"id":"B2","x":15.0,"y":5.0,"w":1.0,"h":1.0,"shape":"round","side":"top","net":"B"}
+        ],
+        "routes":[
+            {"net":"B","width":0.3,"pieces":[{"kind":"line","x0":10.0,"y0":5.0,"x1":15.0,"y1":5.0}]}
+        ],
+        "keepouts":[[{"x":2.0,"y":6.0},{"x":4.0,"y":6.0},{"x":4.0,"y":8.0},{"x":2.0,"y":8.0}]]
+    }"#)?
+    for k in 0..200u64 {
+        let y = 0.05 * k.to_f64()
+        let ps = Vec.new<board.Piece>()
+        ps.push(board.Piece { kind: "line", x0: 1.0, y0: y, x1: 18.0, y1: 10.0 - y })
+        let routes = Vec.new<board.Route>()
+        for r in b.routes { routes.push(r.clone()) }
+        routes.push(board.Route { net: "A", width: 0.3, pieces: ps.clone() })
+        let full = board.Board {
+            name: "agree", width: b.width, height: b.height, track_width: b.track_width,
+            clearance: b.clearance, pads: b.pads.clone(), nets: b.nets.clone(),
+            routes: routes, keepouts: b.keepouts.clone(),
+        }
+        let bad = false
+        for v in board.drc(full) {
+            if v.a.starts_with("route 1 piece") || v.b.starts_with("route 1 piece") { bad = true }
+        }
+        assert board.route_ok(b, "A", 0.3, ps) == !bad
+    }
+}
+fn layered(routes: str, vias: str, side: str) -> Board {
+    let j = """
+    {"name":"two","width":20.0,"height":10.0,"nets":["A","B"],
+    "pads":[{"id":"A1","x":2.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"@","net":"A"},
+            {"id":"A2","x":18.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"@","net":"A"}],
+    "routes":[#R],"vias":[#V]}
+    """
+    let t = std.text.replace(std.text.replace(std.text.replace(j, "@", side), "#R", routes), "#V", vias)
+    parse(t) ?? { assert false; layered("", "", "bottom") }
+}
+
+fn line_route(net: str, layer: str, x0: f64, y0: f64, x1: f64, y1: f64) -> Route {
+    Route { net: net.clone(), width: 0.3, layer: layer.clone(), pieces: [Piece { kind: "line", x0: x0, y0: y0, x1: x1, y1: y1 }] }
+}
+
+test "old JSON loads with the bottom layer and no vias" {
+    let b = layered("{\"net\":\"A\",\"pieces\":[{\"kind\":\"line\",\"x0\":2.0,\"y0\":5.0,\"x1\":18.0,\"y1\":5.0}]}", "", "bottom")
+    assert b.routes[0].layer == "bottom"
+    assert b.vias.is_empty()
+}
+
+test "tracks at the same place on different layers do not cross" {
+    let b = layered("", "", "through")
+    b.routes.push(line_route("A", "bottom", 5.0, 2.0, 15.0, 8.0))
+    b.routes.push(line_route("B", "top", 5.0, 2.0, 15.0, 8.0))
+    assert drc(b).is_empty()
+    assert route_ok_on(b, "B", 0.3, b.routes[0].pieces, "top")
+    assert !route_ok_on(b, "B", 0.3, b.routes[0].pieces, "bottom")
+    b.routes[1].layer = "bottom"
+    assert !drc(b).is_empty()
+}
+
+test "an SMD pad blocks only its own side" {
+    for side in ["top", "bottom"] {
+        let other = if side == "top" { "bottom" } else { "top" }
+        let b = layered("", "", side)
+        let r = line_route("B", other, 1.0, 5.0, 4.0, 5.0)
+        assert route_ok_on(b, "B", 0.3, r.pieces, other)
+        assert !route_ok_on(b, "B", 0.3, r.pieces, side)
+        b.routes.push(r)
+        assert drc(b).is_empty()
+        b.routes[0].layer = side.clone()
+        assert !drc(b).is_empty()
+    }
+}
+
+fn via_at(x: f64, y: f64) -> Via {
+    Via { net: "B", x: x, y: y }
+}
+
+test "a via collides with copper on both layers, pads, keepouts and the edge" {
+    let b = layered("", "", "top")
+    b.keepouts.push([geom.Pt { x: 9.0, y: 0.0 }, geom.Pt { x: 11.0, y: 0.0 }, geom.Pt { x: 11.0, y: 2.0 }, geom.Pt { x: 9.0, y: 2.0 }])
+    assert via_ok(b, via_at(10.0, 5.0))
+    assert !via_ok(b, via_at(2.5, 5.0))
+    assert !via_ok(b, via_at(10.0, 2.2))
+    assert !via_ok(b, via_at(0.4, 5.0))
+    for layer in ["top", "bottom"] {
+        let c = layered("", "", "top")
+        c.routes.push(line_route("A", layer, 10.0, 1.0, 10.0, 9.0))
+        assert !via_ok(c, via_at(10.5, 5.0))
+        c.vias.push(via_at(10.5, 5.0))
+        assert !drc(c).is_empty()
+        let d = layered("", "", "top")
+        d.vias.push(via_at(10.5, 5.0))
+        assert drc(d).is_empty()
+        assert !route_ok_on(d, "A", 0.3, c.routes[0].pieces, layer)
+    }
+}
+
+test "layer view keeps one side and turns vias into through pads" {
+    let b = layered("", "{\"net\":\"B\",\"x\":10.0,\"y\":5.0}", "top")
+    assert layer_view(b, "top").pads.len() == 3
+    assert layer_view(b, "bottom").pads.len() == 1
+    assert b.vias[0].d == VIA_DIAMETER && b.vias[0].drill == VIA_DRILL
+}
+test "a via in a pad of its own net is a violation" {
+    let b = layered("", "", "top")
+    let v = Via { net: "A", x: 2.4, y: 5.0 }
+    assert !via_ok(b, v)
+    b.vias.push(v)
+    let found = drc(b)
+    assert found.len() == 1
+    assert found[0].rule == "via_in_pad"
+}
+
+test "route_ok on a layer view sees the copper of that layer" {
+    let b = layered("", "", "through")
+    b.routes.push(line_route("A", "top", 10.0, 1.0, 10.0, 9.0))
+    let across = line_route("B", "top", 5.0, 3.0, 15.0, 3.0)
+    assert !route_ok(layer_view(b, "top"), "B", 0.3, across.pieces)
+    assert route_ok(layer_view(b, "bottom"), "B", 0.3, across.pieces)
+}
+
+test "net rule sets the width of one net and keeps its clearance" {
+    let b = layered("", "", "top")
+    assert net_width(b, "A") == 0.3
+    assert net_clearance(b, "A") == 0.2
+    set_width(mut b, "A", 0.8)
+    assert net_width(b, "A") == 0.8
+    assert net_clearance(b, "A") == 0.2
+    assert net_width(b, "B") == 0.3
+    assert parse_width("GND=0.8") is .Some(w) && w.0 == "GND" && w.1 == 0.8
+    assert parse_width("=0.8").is_none()
+    assert parse_width("GND=0").is_none()
+    assert parse_width("GND").is_none()
+}
+
+test "drc uses the larger clearance of the two nets" {
+    let b = layered("", "", "top")
+    b.routes.push(line_route("A", "top", 5.0, 2.0, 15.0, 2.0))
+    b.routes.push(line_route("B", "top", 5.0, 2.65, 15.0, 2.65))
+    assert drc(b).len() == 0
+    b.net_rules.push(NetRule { net: "A", width: 0.3, clearance: 0.5 })
+    let found = drc(b)
+    assert found.len() >= 1
+    assert found[0].rule == "clearance"
+}
+
+test "copper closer than the edge clearance is a violation" {
+    let b = layered("", "", "top")
+    assert b.edge_clearance == 0.5
+    b.routes.push(line_route("A", "top", 0.4, 5.0, 4.0, 5.0))
+    let found = drc(b)
+    assert found.len() >= 1
+    assert found[0].rule == "outside_board"
+    assert !route_ok(b, "A", 0.3, line_route("A", "top", 0.4, 7.0, 4.0, 7.0).pieces)
+    assert route_ok(b, "A", 0.3, line_route("A", "top", 0.9, 7.0, 4.0, 7.0).pieces)
+}
+
+test "a via closer than the edge clearance is a violation" {
+    let b = layered("", "", "top")
+    b.vias.push(Via { net: "A", x: 0.4, y: 5.0 })
+    let found = drc(b)
+    assert found.len() >= 1
+    assert found[0].rule == "outside_board"
+    assert !via_ok(b, Via { net: "A", x: 0.4, y: 5.0 })
+    assert via_ok(b, Via { net: "A", x: 0.9, y: 5.0 })
+}
+
+test "edge clearance from the board JSON and a smaller value is accepted" {
+    let j = r#"{"name":"e","width":20.0,"height":10.0,"edge_clearance":0.2,"nets":["A"],"pads":[],"routes":[]}"#
+    let b = parse(j)?
+    assert b.edge_clearance == 0.2
+    let k = r#"{"name":"e","width":20.0,"height":10.0,"nets":["A"],"pads":[],"routes":[]}"#
+    assert parse(k)?.edge_clearance == 0.5
+    let bad = r#"{"name":"e","width":20.0,"height":10.0,"edge_clearance":-1.0,"nets":["A"],"pads":[],"routes":[]}"#
+    assert !validate(parse(bad)?).is_empty()
+}
+
+test "a track through a pad without a net is a keepout violation" {
+    let j = r#"{"name":"nn","width":20.0,"height":10.0,"track_width":0.3,"clearance":0.2,"nets":["A"],
+        "pads":[],"routes":[{"net":"A","width":0.3,"layer":"top","pieces":[{"kind":"line","x0":1.0,"y0":@Y,"x1":19.0,"y1":@Y}]}],
+        "keepouts":[[{"x":8.8,"y":3.8},{"x":11.2,"y":3.8},{"x":11.2,"y":6.2},{"x":8.8,"y":6.2}]],
+        "nonet_pads":[{"id":"J1.1","x":10.0,"y":5.0,"w":1.7,"h":1.7,"shape":"round","side":"through","net":"","hole":1.0}]}"#
+    let through = board.parse(std.text.replace(j, "@Y", "5.0"))?
+    // The track also runs through the pad: drc reports that as a clearance too.
+    let found = drc(through)
+    assert found.len() == 2
+    let keepouts: u64 = 0
+    for v in found {
+        if v.rule == "keepout" { keepouts = keepouts + 1 }
+    }
+    assert keepouts == 1
+    let clear = board.parse(std.text.replace(j, "@Y", "8.0"))?
+    assert drc(clear).is_empty()
+}
+
+test "route_ok checks pads without a net like drc does" {
+    let j = r#"{"name":"nn","width":20.0,"height":10.0,"track_width":0.3,"clearance":0.2,"nets":["A"],
+        "pads":[],"routes":[],
+        "nonet_pads":[{"id":"J1.1","x":10.0,"y":5.0,"w":1.7,"h":1.7,"shape":"round","side":"through","net":"","hole":1.0}]}"#
+    let b = board.parse(j)?
+    // The gap is 0.1 mm for the first track and 0.5 mm for the second.
+    let near = Vec.new<Piece>()
+    near.push(Piece { kind: "line", x0: 3.0, y0: 6.1, x1: 17.0, y1: 6.1 })
+    let far = Vec.new<Piece>()
+    far.push(Piece { kind: "line", x0: 3.0, y0: 6.5, x1: 17.0, y1: 6.5 })
+    assert !route_ok_on(b, "A", 0.3, near, "top")
+    assert route_ok_on(b, "A", 0.3, far, "top")
+}
+
+test "layer view keeps holes and pads without a net" {
+    let b = layered("", "", "top")
+    b.holes.push(Hole { x: 10.0, y: 1.5, drill: 3.2, keepout: 3.5, ref: "H1" })
+    b.nonet_pads.push(Pad { id: "J1.1", x: 10.0, y: 8.0, w: 1.7, h: 1.7, shape: "round", side: "through", net: "", hole: 1.0 })
+    let v = layer_view(b, "bottom")
+    assert v.holes.len() == 1
+    assert v.nonet_pads.len() == 1
+}
+
+test "the keepout box test keeps a track that just touches from outside" {
+    let near = layered("", "", "top")
+    near.keepouts.push([geom.Pt { x: 9.0, y: 0.0 }, geom.Pt { x: 11.0, y: 0.0 }, geom.Pt { x: 11.0, y: 2.0 }, geom.Pt { x: 9.0, y: 2.0 }])
+    let far = near.clone()
+    near.routes.push(line_route("A", "top", 8.0, 2.149, 12.0, 2.149))
+    far.routes.push(line_route("A", "top", 8.0, 2.5, 12.0, 2.5))
+    assert drc(near).len() > drc(far).len()
+}
+
+test "track pairs are reported in board order, not from left to right" {
+    let b = layered("", "", "top")
+    b.routes.push(line_route("A", "top", 9.0, 2.0, 9.0, 8.0))
+    b.routes.push(line_route("B", "top", 3.0, 3.0, 12.0, 3.0))
+    b.routes.push(line_route("B", "top", 4.0, 7.0, 12.0, 7.0))
+    let found = drc(b)
+    assert found.len() == 2
+    assert found[0].a == "route 0 piece 0" && found[0].b == "route 1 piece 0"
+    assert found[1].a == "route 0 piece 0" && found[1].b == "route 2 piece 0"
+}

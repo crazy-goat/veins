@@ -1,0 +1,293 @@
+namespace cdt
+
+fn seg_crosses_rect(a: geom.Pt, b: geom.Pt, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    let r0 = geom.Pt { x: x0, y: y0 }
+    let r1 = geom.Pt { x: x1, y: y0 }
+    let r2 = geom.Pt { x: x1, y: y1 }
+    let r3 = geom.Pt { x: x0, y: y1 }
+    if geom.seg_intersect(a, b, r0, r1) { return true }
+    if geom.seg_intersect(a, b, r1, r2) { return true }
+    if geom.seg_intersect(a, b, r2, r3) { return true }
+    if geom.seg_intersect(a, b, r3, r0) { return true }
+    let mx = (a.x + b.x) / 2.0
+    let my = (a.y + b.y) / 2.0
+    mx >= x0 && mx <= x1 && my >= y0 && my <= y1
+}
+
+test "triangulation of four points" {
+    let c = build(1.0, 1.0, 0.0, Vec.new<Poly>())
+    assert c.pts.len() == 4
+    assert c.tris.len() == 2
+    assert free_count(c) == 2
+    assert c.cons.len() == 4
+}
+
+fn hole_board() -> Cdt {
+    let poly = Poly { pts: Vec.new<geom.Pt>() }
+    poly.pts.push(geom.Pt { x: 4.0, y: 4.0 })
+    poly.pts.push(geom.Pt { x: 6.0, y: 4.0 })
+    poly.pts.push(geom.Pt { x: 6.0, y: 6.0 })
+    poly.pts.push(geom.Pt { x: 4.0, y: 6.0 })
+    let polys = Vec.new<Poly>()
+    polys.push(poly)
+    build(10.0, 10.0, 0.0, move polys)
+}
+
+test "square with hole has free triangles around it" {
+    let c = hole_board()
+    assert c.pts.len() == 8
+    assert c.tris.len() == 10
+    assert free_count(c) == 8
+    assert locate(c, geom.Pt { x: 5.0, y: 5.0 }).is_none()
+    assert locate(c, geom.Pt { x: 2.0, y: 2.0 }).is_some()
+    assert locate(c, geom.Pt { x: 8.0, y: 2.0 }).is_some()
+    assert locate(c, geom.Pt { x: 8.0, y: 8.0 }).is_some()
+    assert locate(c, geom.Pt { x: 2.0, y: 8.0 }).is_some()
+}
+
+test "straight path across empty board" {
+    let j = r#"{"name":"s","width":20.0,"height":10.0,"clearance":0.2,"track_width":0.3,"nets":["A"],"pads":[],"routes":[]}"#
+    let b = board.parse(j)?
+    let from = geom.Pt { x: 1.0, y: 5.0 }
+    let to = geom.Pt { x: 19.0, y: 5.0 }
+    let path = plan_path(b, "A", from, to, 0.3) ?? { assert false; Vec.new<geom.Pt>() }
+    assert path.len() >= 2
+    assert geom.dist(path[0], from) < 1e-9
+    assert geom.dist(path[path.len() - 1u64], to) < 1e-9
+    let total = 0.0
+    for i in 1..path.len() {
+        total = total + geom.dist(path[i - 1u64], path[i])
+    }
+    assert total < 25.0
+}
+
+fn rect_pad(id: str, x: f64, y: f64, w: f64, h: f64, net: str) -> board.Pad {
+    board.Pad { id: id.clone(), x: x, y: y, w: w, h: h, shape: "rect", side: "top", net: net.clone(), hole: 0.0 }
+}
+
+test "path goes around blocking rectangle" {
+    let pads = Vec.new<board.Pad>()
+    pads.push(rect_pad("A1", 2.0, 5.0, 1.0, 1.0, "A"))
+    pads.push(rect_pad("A2", 18.0, 5.0, 1.0, 1.0, "A"))
+    pads.push(rect_pad("B1", 10.0, 5.0, 2.0, 4.0, "B"))
+    let b = board.Board {
+        name: "block", width: 20.0, height: 10.0, track_width: 0.3, clearance: 0.2,
+        pads: pads, nets: Vec.new<str>(), routes: Vec.new<board.Route>(),
+    }
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let path = plan_path(b, "A", from, to, 0.3) ?? { assert false; Vec.new<geom.Pt>() }
+    assert path.len() >= 3
+    // Inflated obstacle of B1: x in [8.65, 11.35], y in [2.65, 7.35].
+    let outside = false
+    for i in 1..path.len() {
+        let a = path[i - 1u64]
+        let bpt = path[i]
+        assert !seg_crosses_rect(a, bpt, 8.66, 2.66, 11.34, 7.34)
+        if a.y > 7.4 || a.y < 2.6 {
+            outside = true
+        }
+    }
+    assert outside
+    let total = 0.0
+    for i in 1..path.len() {
+        total = total + geom.dist(path[i - 1u64], path[i])
+    }
+    assert total > 16.0
+}
+
+test "unreachable behind wall of obstacles" {
+    let pads = Vec.new<board.Pad>()
+    pads.push(rect_pad("A1", 2.0, 5.0, 1.0, 1.0, "A"))
+    pads.push(rect_pad("A2", 18.0, 5.0, 1.0, 1.0, "A"))
+    pads.push(rect_pad("B1", 10.0, 2.5, 2.0, 5.0, "B"))
+    pads.push(rect_pad("B2", 10.0, 7.5, 2.0, 5.0, "B"))
+    let b = board.Board {
+        name: "wall", width: 20.0, height: 10.0, track_width: 0.3, clearance: 0.2,
+        pads: pads, nets: Vec.new<str>(), routes: Vec.new<board.Route>(),
+    }
+    let path = plan_path(b, "A", geom.Pt { x: 2.0, y: 5.0 }, geom.Pt { x: 18.0, y: 5.0 }, 0.3)
+    assert path.is_none()
+}
+
+fn twist_board() -> board.Board {
+    let j = r#"{
+      "name":"twist","width":12,"height":12,"track_width":0.3,"clearance":0.2,
+      "nets":["N1","N2"],
+      "pads":[
+        {"id":"J1.1","x":4.73,"y":4.73,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"N1","hole":1.0},
+        {"id":"J1.2","x":7.27,"y":4.73,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"N2","hole":1.0},
+        {"id":"J1.3","x":4.73,"y":7.27,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"N2","hole":1.0},
+        {"id":"J1.4","x":7.27,"y":7.27,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"N1","hole":1.0}
+      ],"routes":[]}"#
+    board.parse(j) ?? { assert false; board.Board {
+        name: "", width: 0.0, height: 0.0, pads: Vec.new<board.Pad>(), nets: Vec.new<str>(), routes: Vec.new<board.Route>(),
+    } }
+}
+
+test "twist board routes and is deterministic" {
+    let b = twist_board()
+    let from = geom.Pt { x: 4.73, y: 4.73 }
+    let to = geom.Pt { x: 7.27, y: 7.27 }
+    let p1 = plan_path(b, "N1", from, to, 0.3) ?? { assert false; Vec.new<geom.Pt>() }
+    let p2 = plan_path(b, "N1", from, to, 0.3) ?? { assert false; Vec.new<geom.Pt>() }
+    assert p1.len() == p2.len()
+    for i in 0..p1.len() {
+        assert p1[i].x == p2[i].x
+        assert p1[i].y == p2[i].y
+    }
+    // Obstacles are N2 pads at (7.27,4.73) and (4.73,7.27), inflated radius 1.15.
+    for p in p1 {
+        let d1 = geom.dist(p, geom.Pt { x: 7.27, y: 4.73 })
+        let d2 = geom.dist(p, geom.Pt { x: 4.73, y: 7.27 })
+        assert d1 > 1.0
+        assert d2 > 1.0
+    }
+    let c = build_for_board(b, "N1", 0.3)
+    assert c.pts.len() == 28
+    assert free_count(c) > 0
+}
+
+test "perf: 128 round pads build" {
+    let pads = Vec.new<board.Pad>()
+    for i in 0..128u64 {
+        let ix = i % 16u64
+        let iy = i / 16u64
+        let net = if i % 2u64 == 0u64 { "GND" } else { "SIG" }
+        pads.push(board.Pad {
+            id: "P", x: 4.0 + ix.to_f64() * 4.0, y: 4.0 + iy.to_f64() * 8.0,
+            w: 1.6, h: 1.6, shape: "round", side: "through", net: net, hole: 1.0,
+        })
+    }
+    let b = board.Board {
+        name: "big", width: 72.0, height: 70.76, track_width: 0.3, clearance: 0.2,
+        pads: pads, nets: Vec.new<str>(), routes: Vec.new<board.Route>(),
+    }
+    let c = build_for_board(b, "NONE", 0.3)
+    assert c.pts.len() == 128u64 * 12u64 + 4u64
+    assert free_count(c) > 0
+}
+
+fn line_piece(x0: f64, y0: f64, x1: f64, y1: f64) -> board.Piece {
+    board.Piece { kind: "line", x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+fn track_board(net: str, move pieces: Vec<board.Piece>) -> board.Board {
+    let routes = Vec.new<board.Route>()
+    routes.push(board.Route { net: net.clone(), width: 0.3, pieces: pieces })
+    board.Board {
+        name: "tracks", width: 20.0, height: 10.0, track_width: 0.3, clearance: 0.2,
+        pads: Vec.new<board.Pad>(), nets: Vec.new<str>(), routes: routes,
+    }
+}
+
+fn run_path(b: board.Board) -> Option<Vec<geom.Pt>> {
+    plan_path(b, "A", geom.Pt { x: 2.0, y: 5.0 }, geom.Pt { x: 18.0, y: 5.0 }, 0.3)
+}
+
+// Checks points and whole segments against the true (not polygonal) geometry:
+// half widths 0.15 + 0.15 plus clearance 0.2.
+fn check_clear(path: Vec<geom.Pt>, b: board.Board) {
+    assert path.len() >= 2
+    for p in path {
+        assert p.x >= 0.35 - 1e-9 && p.x <= b.width - 0.35 + 1e-9
+        assert p.y >= 0.35 - 1e-9 && p.y <= b.height - 0.35 + 1e-9
+    }
+    for i in 1..path.len() {
+        for r in b.routes {
+            for piece in r.pieces {
+                let line = flatten_piece(piece)
+                for k in 1..line.len() {
+                    assert geom.seg_seg_dist(path[i - 1u64], path[i], line[k - 1u64], line[k]) >= 0.5 - 1e-6
+                }
+            }
+        }
+    }
+}
+
+test "path goes around a track of another net" {
+    let pieces = Vec.new<board.Piece>()
+    pieces.push(line_piece(10.0, 2.0, 10.0, 8.0))
+    let b = track_board("B", move pieces)
+    let path = run_path(b) ?? { assert false; Vec.new<geom.Pt>() }
+    check_clear(path, b)
+    let around = false
+    for p in path {
+        if p.y < 2.0 || p.y > 8.0 { around = true }
+    }
+    assert around
+}
+
+test "overlapping tracks, arc and bezier are obstacles" {
+    let pieces = Vec.new<board.Piece>()
+    pieces.push(line_piece(10.0, 2.0, 10.0, 8.0))
+    pieces.push(line_piece(8.0, 3.0, 12.0, 7.0))
+    pieces.push(line_piece(8.0, 7.0, 12.0, 3.0))
+    pieces.push(line_piece(10.0, 4.0, 10.0, 6.0))
+    pieces.push(board.Piece { kind: "arc", cx: 5.0, cy: 5.0, r: 1.5, a0: -90.0, sweep: 180.0 })
+    pieces.push(board.Piece {
+        kind: "bezier", x0: 14.0, y0: 2.5, p1x: 17.0, p1y: 4.0, p2x: 13.0, p2y: 6.0, x1: 15.0, y1: 7.5,
+    })
+    let b = track_board("B", move pieces)
+    // Constraint recovery drops an edge here, so the CDT is degraded and
+    // plan_path gives no path. A returned path must still be clear.
+    let c = build_for_board(b, "A", 0.3)
+    let res = run_path(b)
+    assert res.is_none() == c.degraded
+    if res is .Some(path) {
+        check_clear(path, b)
+    }
+}
+
+test "track across the whole board blocks" {
+    let pieces = Vec.new<board.Piece>()
+    pieces.push(line_piece(10.0, 0.0, 10.0, 10.0))
+    let b = track_board("B", move pieces)
+    assert run_path(b).is_none()
+}
+
+test "same-net track does not block" {
+    let pieces = Vec.new<board.Piece>()
+    pieces.push(line_piece(10.0, 0.0, 10.0, 10.0))
+    let b = track_board("A", move pieces)
+    assert obstacle_polys(b, "A", 0.3).is_empty()
+    assert run_path(b).is_some()
+}
+
+test "segment check rejects a cut corner" {
+    let c = hole_board()
+    // Both ends are outside the square 4..6, but the segment cuts its corner.
+    assert !seg_free(geom.Pt { x: 3.0, y: 5.0 }, geom.Pt { x: 5.0, y: 3.5 }, c.polys, 0.0, 0.0, 10.0, 10.0)
+    assert !seg_free(geom.Pt { x: 5.0, y: 3.5 }, geom.Pt { x: 6.5, y: 5.0 }, c.polys, 0.0, 0.0, 10.0, 10.0)
+    // Through two opposite vertices.
+    assert !seg_free(geom.Pt { x: 3.0, y: 3.0 }, geom.Pt { x: 7.0, y: 7.0 }, c.polys, 0.0, 0.0, 10.0, 10.0)
+    // Touching a vertex or running along an edge is allowed.
+    assert seg_free(geom.Pt { x: 3.0, y: 5.0 }, geom.Pt { x: 5.0, y: 3.0 }, c.polys, 0.0, 0.0, 10.0, 10.0)
+    assert seg_free(geom.Pt { x: 3.0, y: 4.0 }, geom.Pt { x: 7.0, y: 4.0 }, c.polys, 0.0, 0.0, 10.0, 10.0)
+}
+
+test "collinear vertex just past an end does not loop" {
+    let pts = Vec.new<geom.Pt>()
+    pts.push(geom.Pt { x: 0.0, y: 0.0 })
+    pts.push(geom.Pt { x: 1.0, y: 0.0 })
+    pts.push(geom.Pt { x: 1.0000005, y: 0.0 })
+    assert find_collinear(pts, 0u64, 1u64).is_none()
+}
+
+test "unrecoverable constraint marks degraded and gives no path" {
+    let verts = Vec.new<geom.Pt>()
+    verts.push(geom.Pt { x: 1.0, y: 1.0 })
+    verts.push(geom.Pt { x: 9.0, y: 1.0 })
+    verts.push(geom.Pt { x: 9.0, y: 9.0 })
+    verts.push(geom.Pt { x: 1.0, y: 9.0 })
+    let edges = Vec.new<(u64, u64)>()
+    // The two diagonals cross, so the second one cannot be recovered.
+    edges.push((0u64, 2u64))
+    edges.push((1u64, 3u64))
+    let res = constrained_checked(move verts, edges, 10.0, 10.0)
+    assert res.3
+    let c = build(10.0, 10.0, 0.0, Vec.new<Poly>())
+    assert !c.degraded
+    c.degraded = true
+    assert plan_on(c, geom.Pt { x: 2.0, y: 2.0 }, geom.Pt { x: 8.0, y: 8.0 }).is_none()
+}

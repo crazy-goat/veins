@@ -1,0 +1,27 @@
+namespace mcp
+
+test "an export removes the files of an earlier one" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/stale-files-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all("${dir}/a-gerber")
+        let path = "${dir}/a.board.json"
+        let file = "\"file\":${std.json.encode(path)}"
+        let _ = robot_call(path, "board_new", "{${file},\"name\":\"a\",\"width\":30,\"height\":20}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R1\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R2\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}")
+        let _ = robot_call(path, "board_place", "{${file}}")
+        assert run_worker(path, "fast") == 0
+        try std.sys.Fs.write("${dir}/a-gerber/a-F_Paste.gtp", bytes_of("old"))
+        try std.sys.Fs.write("${dir}/a-gerber/mine.txt", bytes_of("keep"))
+        let _ = robot_call(path, "board_export", "{${file}}")
+        let paste: Option<bool> = try std.sys.Fs.exists("${dir}/a-gerber/a-F_Paste.gtp")
+        let mine: Option<bool> = try std.sys.Fs.exists("${dir}/a-gerber/mine.txt")
+        assert !(paste ?? true) && (mine ?? false)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

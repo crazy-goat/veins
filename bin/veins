@@ -1,0 +1,166 @@
+#!/bin/sh
+# Veins - route a board with live browser animation.
+# Usage:
+#   veins <board.json | board.kicad_pcb> [out-dir]
+#   veins <command> ...        (see `veins help`)
+#   veins pick                 (macOS: choose a file in a dialog)
+# Set VEINS_NO_OPEN=1 to skip opening the browser.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BLOOD="${BLOOD:-$HOME/.blood/bin/blood}"
+# A board with parts (made for MCP or `veins new`) has no live view: route it.
+case "${1:-}" in
+    *.json)
+        if grep -q '"parts"' "$1" 2>/dev/null; then
+            echo "veins: a board with parts has no live view; running: veins route $1" >&2
+            exec "$0" route "$1"
+        fi
+        ;;
+esac
+
+# Subcommands are one binary, built again when the sources are newer. A board
+# file or `pick` routes with the live view, as before.
+case "${1:-}" in
+    *.json|*.kicad_pcb|pick) ;;
+    *)
+        BIN="$ROOT/out/veins"
+        if [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/pkg" -name '*.blood' -newer "$BIN" 2>/dev/null | head -n 1)" ]; then
+            mkdir -p "$ROOT/out"
+            echo "veins: building $BIN" >&2
+            # A new machine has no packages yet (needs the network once).
+            (cd "$ROOT" && "$BLOOD" pkg fetch >"$ROOT/out/veins-fetch.log" 2>&1) || true
+            if ! (cd "$ROOT" && "$BLOOD" build --release veins.main -o "$BIN" >"$ROOT/out/veins-build.log" 2>&1); then
+                cat "$ROOT/out/veins-build.log" >&2
+                exit 2
+            fi
+        fi
+        exec "$BIN" "$@"
+        ;;
+esac
+
+if [ $# -eq 0 ]; then
+    echo "usage: veins <board.json | board.kicad_pcb> [out-dir]" >&2
+    echo "       veins pick" >&2
+    exit 2
+fi
+
+if [ "$1" = "pick" ]; then
+    FILE=$(osascript -e 'POSIX path of (choose file with prompt "Wybierz płytkę (.board.json albo .kicad_pcb)")' 2>/dev/null) || exit 0
+    set -- "$FILE"
+fi
+
+if [ ! -x "$BLOOD" ]; then
+    echo "veins: Blood compiler not found at $BLOOD (set BLOOD=/path/to/blood)" >&2
+    exit 1
+fi
+IN=$1
+if [ -d "$IN" ] || [ ! -r "$IN" ]; then
+    echo "veins: cannot read the board file $IN (you are in $(pwd)); give a .board.json or .kicad_pcb file" >&2
+    exit 2
+fi
+# Blood runs from the Veins directory, so the paths of the user become absolute.
+case "$IN" in /*) ;; *) IN="$PWD/$IN" ;; esac
+OUT=${2:-$ROOT/out}
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+if ! mkdir -p "$OUT" || [ ! -w "$OUT" ]; then
+    echo "veins: cannot write to the output directory $OUT" >&2
+    exit 2
+fi
+cd "$ROOT"
+case "$IN" in
+    *.kicad_pcb)
+        BASE=$(basename "$IN" .kicad_pcb)
+        JSON="$OUT/$BASE.board.json"
+        "$BLOOD" run --release kicad.main -- "$IN" "$JSON" --name "$BASE" >/dev/null
+        ;;
+    *)
+        JSON=$IN
+        ;;
+esac
+
+NAME=$(sed -n 's/^[[:space:]]*"name": "\(.*\)",*$/\1/p' "$JSON" | head -n 1)
+if [ -z "$NAME" ]; then
+    echo "veins: cannot read board name from $JSON" >&2
+    exit 1
+fi
+EV="$OUT/$NAME.events.jsonl"
+rm -f "$EV"
+
+PORT=""
+for p in 8765 8766 8767 8768 8769 8770 8771 8772 8773 8774 8775; do
+    if ! curl -s --max-time 0.3 -o /dev/null "http://127.0.0.1:$p/" 2>/dev/null; then
+        PORT=$p
+        break
+    fi
+done
+if [ -z "$PORT" ]; then
+    PORT=8765
+fi
+
+LOG="$OUT/$NAME.live.log"
+"$BLOOD" run --release live.main -- "$EV" "$PORT" >"$LOG" 2>&1 &
+SERVER=$!
+cleanup() {
+    if [ -n "${SERVER:-}" ] && kill -0 "$SERVER" 2>/dev/null; then
+        kill "$SERVER" 2>/dev/null || true
+        wait "$SERVER" 2>/dev/null || true
+    fi
+    SERVER=""
+}
+trap 'cleanup; exit 130' INT TERM
+
+READY=0
+i=0
+while [ "$i" -lt 300 ]; do
+    if ! kill -0 "$SERVER" 2>/dev/null; then
+        break
+    fi
+    if curl -fsS --max-time 0.5 -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null; then
+        READY=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ "$READY" != "1" ]; then
+    echo "veins: live server did not start; using static output" >&2
+    cat "$LOG" >&2 || true
+    cleanup
+    trap - INT TERM
+    "$BLOOD" run --release cli.main -- route "$JSON" "$OUT"
+    HTML="$OUT/$NAME.html"
+    echo "veins: open $HTML"
+    if [ "${VEINS_NO_OPEN:-0}" != "1" ] && command -v open >/dev/null 2>&1; then
+        open "$HTML"
+    fi
+    exit 0
+fi
+
+URL="http://127.0.0.1:$PORT/"
+echo "veins: live $URL"
+if [ "${VEINS_NO_OPEN:-0}" != "1" ] && command -v open >/dev/null 2>&1; then
+    open "$URL"
+fi
+
+STATUS=0
+VEINS_EVENTS="$EV" "$BLOOD" run --release cli.main -- live "$JSON" "$OUT" || STATUS=$?
+if [ "$STATUS" -ne 0 ]; then
+    cleanup
+    trap - INT TERM
+    exit "$STATUS"
+fi
+
+if [ "${VEINS_NO_OPEN:-0}" = "1" ]; then
+    sleep 0.2
+    cleanup
+    trap - INT TERM
+    exit 0
+fi
+echo "veins: live page stays at $URL"
+echo "veins: final board $OUT/$NAME.html"
+echo "veins: press Ctrl+C to stop the live server"
+wait "$SERVER" 2>/dev/null || true
+cleanup
+trap - INT TERM
+exit 0

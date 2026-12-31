@@ -1,0 +1,150 @@
+namespace mcp
+
+priv fn small_file() -> BoardFile {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 4.0, y: 4.0 })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 20.0, y: 20.0 })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0, placed: false })
+    f.nets.push(Net { name: "A", pins: ["R1.1", "R2.1", "J1.1"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["R1.2", "R2.2", "J1.2"].to_vec() })
+    f
+}
+
+test "placement is legal, repeats, and writes only the overrides" {
+    provide { std.tasks.PoolTasks } {
+    let f = small_file()
+    let a = place_board(f, false)
+    assert check(a.file).is_empty()
+    assert a.unplaced.is_empty()
+    assert a.moved == 2
+    assert a.file.overrides.len() == 2
+    assert !a.file.parts[2].placed
+    assert format(a.file) == format(place_board(f, false).file)
+    }
+}
+
+test "all moves the parts but not holes and fixed parts" {
+    provide { std.tasks.PoolTasks } {
+    let f = small_file()
+    f.parts[1].fixed = true
+    let a = place_board(f, true)
+    assert a.moved == 2
+    assert resolved(a.file).parts[0].x == 4.0
+    assert resolved(a.file).parts[1].x == 20.0
+    }
+}
+
+test "a group moves as one and a terminal goes to the edge, cable side out" {
+    provide { std.tasks.PoolTasks } {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "A", kind: "PinSocket-1x4", x: 0.0, y: 0.0, placed: false })
+    f.parts.push(Part { ref: "B", kind: "PinSocket-1x4", x: 0.0, y: 0.0, placed: false })
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0, placed: false })
+    f.groups.push(Group { name: "m", parts: ["A", "B"].to_vec(), at: [Pose { dx: 0.0, dy: 0.0 }, Pose { dx: 10.16, dy: 0.0 }].to_vec() })
+    let done = place_board(f, false)
+    assert done.unplaced.is_empty()
+    assert check(done.file).is_empty()
+    let r = resolved(done.file)
+    assert std.f64.abs(geom.dist(geom.Pt { x: r.parts[0].x, y: r.parts[0].y }, geom.Pt { x: r.parts[1].x, y: r.parts[1].y }) - 10.16) < 0.001
+    // The cable side of the terminal is 4.5 mm from pin 1.
+    let out = place(r.parts[2], 0.0, 4.5)
+    assert std.f64.min(std.f64.min(out.x, 40.0 - out.x), std.f64.min(out.y, 30.0 - out.y)) <= 1.5
+    }
+}
+
+test "a button does not go under a module" {
+    provide { std.tasks.PoolTasks } {
+    let f = new_file("t", 50.0, 30.0)
+    f.parts.push(Part { ref: "A", kind: "PinSocket-1x4", x: 10.0, y: 8.0 })
+    f.parts.push(Part { ref: "B", kind: "PinSocket-1x4", x: 30.0, y: 8.0 })
+    f.parts.push(Part { ref: "S", kind: "Button-12mm", x: 14.0, y: 12.0 })
+    f.groups.push(Group { name: "m", parts: ["A", "B"].to_vec(), at: [Pose { dx: 0.0, dy: 0.0 }, Pose { dx: 20.0, dy: 0.0 }].to_vec(), max_height: 8.5 })
+    assert check(f).len() == 1
+    assert check(f)[0].reason.contains("under the module")
+    f.parts[2].placed = false
+    let done = place_board(f, false)
+    assert done.unplaced.is_empty()
+    assert check(done.file).is_empty()
+    }
+}
+
+test "two equal rows with one value and no group are a module" {
+    let f = new_file("m", 50.0, 50.0)
+    for r in ["J1", "J2"] {
+        f.parts.push(Part { ref: r.clone(), kind: "PinSocket-1x19", x: 0.0, y: 0.0, value: "ESP32", placed: false })
+    }
+    assert module_hint(f, false).starts_with("J1 and J2 look like one module")
+    f.parts[1].value = "spare"
+    assert module_hint(f, false).is_empty()
+}
+
+test "a part may be under a body with free height only when the switch is on" {
+    let f = new_file("u", 40.0, 40.0)
+    f.parts.push(Part { ref: "K1", kind: "DIP-14", x: 10.0, y: 10.0, under: 8.5 })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 12.0 })
+    assert !may_cover(f, f.parts[0], f.parts[1])
+    f.place_under = "auto"
+    assert may_cover(f, f.parts[0], f.parts[1])
+    assert under_list(f).len() == 1
+}
+
+test "an edge that is too short is named; a plug without a place keeps none of another" {
+    let f = new_file("t", 30.0, 30.0)
+    for r in ["J1", "J2", "J3", "J4"] {
+        f.parts.push(Part { ref: r.clone(), kind: "PinHeader-1x3", x: 0.0, y: 0.0, placed: false, edge_side: "bottom" })
+        f.overrides.push(Placement { ref: r.clone(), x: 1.0, y: 1.0, rotation: 0.0 })
+    }
+    let text = std.text.join(no_room_why(f, ["J4"].to_vec()), "\n")
+    assert text.contains("the bottom edge is too short: J1, J2, J3, J4 need")
+    f.overrides[3].x = -5.0
+    order_plugs(mut f, ["J4"].to_vec())
+    for o in f.overrides {
+        assert o.ref != "J4" || o.x == -5.0
+    }
+}
+
+test "a full board is not spread, as the clock is not" {
+    provide { std.tasks.PoolTasks } {
+    let f = new_file("t", 40.0, 30.0)
+    for n in 1..19u64 {
+        f.parts.push(Part { ref: "R${n}", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
+    }
+    assert fill_of(f) >= SPARSE
+    assert !place_board(f, true).spread
+    }
+}
+
+test "a board too small for its parts names a size that was tried" {
+    let f = new_file("t", 20.0, 20.0)
+    for n in 1..13u64 {
+        f.parts.push(Part { ref: "R${n}", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
+    }
+    assert !holds(f, 20.0, 20.0)
+    assert tried_size(f).contains("all parts fit (tried)")
+}
+
+test "a board with room gets no word about a larger one" {
+    provide { std.tasks.PoolTasks } {
+    let f = new_file("t", 60.0, 40.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 20.0, y: 20.0 })
+    assert roomier(f).is_empty()
+    }
+}
+
+test "the own words of a screw terminal are a wish; words by hand keep their strip" {
+    let f = new_file("t", 60.0, 40.0)
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 20.0, y: 20.0 })
+    f.nets.push(Net { name: "GND", pins: ["J1.1"].to_vec() })
+    f.nets.push(Net { name: "+5V", pins: ["J1.2"].to_vec() })
+    f.bare_words = true
+    assert type_of(f.parts[0]) is .Some(t) && word_strip(f, f.parts[0], t) is .None
+    f.pin_words.push(PinWords { ref: "J1", words: ["BAT", "GND"].to_vec() })
+    assert type_of(f.parts[0]) is .Some(u) && word_strip(f, f.parts[0], u) is .Some(_)
+}
+
+test "the six light plugs of dusk-light ask for one edge" {
+    for n in 1..7u64 {
+        assert BLOCK_DUSK.contains("\"ref\": \"TL${n}\", \"type\": \"Terminal-3.5-1x2\", \"value\": \"LED${n} long leg +\", \"edge\": \"bottom\"")
+    }
+}

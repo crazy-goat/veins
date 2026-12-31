@@ -1,0 +1,66 @@
+namespace mcp
+
+// Take the tracks away. The history keeps the state before, so history_back
+// returns the same routed file.
+
+/// What a clear did; `why` is "" when it worked. `back` is the history id
+/// with the tracks, 0 when the board had none.
+pub struct Cleared { why: str = "", segments: u64 = 0, vias: u64 = 0, back: u64 = 0 }
+
+/// Remove the tracks, vias, drops and fill of a board; parts, outline and
+/// zones stay.
+pub fn clear_tracks(path: str) -> Cleared needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let file = "${run_base(path)}.routed.json"
+    let .Some(text) = read_maybe(file) else {
+        return Cleared {}
+    }
+    let out = Cleared {}
+    let json: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(text)?) } catch { _ => .None }
+    if json is .Some(v) {
+        if v.get_view("routes") is .Some(a) {
+            out.segments = a.len()
+        }
+        if v.get_view("vias") is .Some(a) {
+            out.vias = a.len()
+        }
+    }
+    // The state with the tracks goes to the history first.
+    let _ = history_record(path, "person", "")
+    let kept = read_history(path)
+    if kept.is_empty() {
+        out.why = "cannot keep the tracks in the history"
+        return out
+    }
+    out.back = kept[kept.len() - 1].id
+    if !remove_file(file) {
+        out.why = "cannot remove ${file}"
+    }
+    out
+}
+
+/// The tool. A board has no tracks laid by hand: "all" and "automatic" do the
+/// same.
+pub fn tracks_clear(args: std.json.Value) -> ToolOut needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let which = arg_text(args, "which") ?? "automatic"
+    if which != "automatic" && which != "all" {
+        return tool_error("which is automatic or all")
+    }
+    let stop = route_stop(args)
+    if stop.is_error {
+        return stop
+    }
+    let done = clear_tracks(path)
+    if !done.why.is_empty() {
+        return tool_error("not done: ${done.why}")
+    }
+    let text = if done.back == 0 {
+        "{\"cleared\": false, \"message\": \"this board has no tracks\"}"
+    } else {
+        "{\"cleared\": true, \"segments\": ${done.segments}, \"vias\": ${done.vias}, \"back\": ${done.back}, \"message\": \"the tracks are away; history_back with id ${done.back} returns them; board_route draws new ones; locked tracks stay\"}"
+    }
+    ToolOut { text: text, is_error: false, image: "" }
+}

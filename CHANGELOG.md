@@ -1,0 +1,14 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/). Versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- `veins` command: make, check, place, route, bend, optimize and show a two-layer board.
+- MCP server: an LLM designs a board in stages (parts, schematic, board, placement, tracks, factory files).
+- Window for macOS: watch and control the board, schematic, 3D view and soldering steps.
+- Factory files (Gerber, drill, parts list, order text) and limits of ten PCB factories.
+- Assembly manual in English and Polish.
+- Parts from the KiCad libraries, on request.

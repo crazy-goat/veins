@@ -1,0 +1,237 @@
+namespace mcp
+
+// Can a supply reach a load at all, and can a capacitor behind a button empty
+// again? Both rules stay silent when a part is not known well enough.
+
+/// The words of a plug value that name a thing which only takes power.
+fn is_load(p: Part) -> bool {
+    if !is_connector(p.kind) || pins_of(p).len() != 2 || is_holder(p) || is_battery(p) {
+        return false
+    }
+    for word in fold_case(p.value).split(" ") {
+        if ["pump", "motor", "fan", "solenoid", "valve", "heater", "lamp", "pompa", "silnik", "wentylator", "elektrozawór"].to_vec().contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_diode_part(p: Part) -> bool {
+    p.kind.starts_with("LED") || p.kind.starts_with("D-") || p.kind.starts_with("D_") || has_names(p, ["a", "k"].to_vec())
+}
+
+/// The nets of a part, one for each pin that is in a net.
+fn nets_of(f: BoardFile, p: Part) -> Vec<str> {
+    let out = Vec.new<str>()
+    for info in pins_of(p) {
+        let net = net_of(f, "${p.ref}.${info.number}")
+        if !net.is_empty() && !has_ref(out, net) {
+            out.push(net.clone())
+        }
+    }
+    out
+}
+
+/// The nets that a part drives by itself, or that come from outside through it.
+fn given_by(f: BoardFile, p: Part) -> Vec<str> {
+    if is_load(p) || is_capacitor(p) || is_switch(p) {
+        return Vec.new<str>()
+    }
+    let pins = pins_of(p)
+    if pins.is_empty() || is_connector(p.kind) || is_holder(p) || is_battery(p) {
+        return nets_of(f, p)
+    }
+    if is_diode_part(p) || pins.len() == 2 || has_names(p, ["b", "c", "e"].to_vec()) || has_names(p, ["g", "d", "s"].to_vec()) || p.kind.starts_with("Relay") || p.kind.contains("Potentiometer") || p.kind.starts_with("R_Network") {
+        return Vec.new<str>()
+    }
+    let out = Vec.new<str>()
+    for info in pins {
+        if !["input", "power_in", "open_collector", "no_connect"].to_vec().contains(info.kind) {
+            let net = net_of(f, "${p.ref}.${info.number}")
+            if !net.is_empty() {
+                out.push(net.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The steps that a supply can take through one part, from net to net.
+fn passed_on(f: BoardFile, p: Part, lights: bool) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    if is_capacitor(p) || is_connector(p.kind) && is_load(p) || !lights && p.kind.starts_with("LED") {
+        return out
+    }
+    if is_diode_part(p) {
+        let (k, a) = two_nets(f, p.ref)
+        // Pin 1 is the cathode. A zener may pass it backwards.
+        out.push((a.clone(), k.clone()))
+        if is_clamp(fold_case("${p.kind} ${p.value} ${p.origin}")) {
+            out.push((k, a))
+        }
+        return out
+    }
+    let pins = pins_of(p)
+    let joins = pins.len() == 2 || is_switch(p) || has_names(p, ["b", "c", "e"].to_vec()) || has_names(p, ["g", "d", "s"].to_vec()) || p.kind.starts_with("Relay") || p.kind.contains("Potentiometer") || p.kind.starts_with("R_Network")
+    if joins {
+        let gate = named_net(f, p, "g")
+        let nets = nets_of(f, p)
+        for a in nets {
+            for b in nets {
+                if a != b && a != gate && b != gate {
+                    out.push((a.clone(), b.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The nets that a supply can reach.
+fn reached(f: BoardFile, lights: bool) -> Vec<str> {
+    let seen = Vec.new<str>()
+    let steps = Vec.new<(str, str)>()
+    for n in f.nets {
+        if is_supply(n.name) {
+            seen.push(n.name.clone())
+        }
+    }
+    for p in f.parts {
+        for net in given_by(f, p) {
+            if !is_ground(net) && !has_ref(seen, net) {
+                seen.push(net.clone())
+            }
+        }
+        for s in passed_on(f, p, lights) {
+            steps.push(s.clone())
+        }
+    }
+    let at: u64 = 0
+    while at < seen.len() {
+        let net = seen[at].clone()
+        at += 1
+        for s in steps {
+            if s.0 == net && !is_ground(s.1) && !has_ref(seen, s.1) {
+                seen.push(s.1.clone())
+            }
+        }
+    }
+    seen
+}
+
+/// "JP1 pump, DFLY cathode": what hangs on a net.
+fn what_is_on(f: BoardFile, net: str) -> str {
+    let said = Vec.new<str>()
+    for one in on_net(f, net) {
+        let p = one.0.clone()
+        let more: str = if is_load(p) { " ${p.value}" } else if is_diode_part(p) { if one.2.number == "1" { " cathode" } else { " anode" } } else { " ${one.2.name}" }
+        said.push("${p.ref}${more}".trim().clone())
+    }
+    std.text.join(said, ", ")
+}
+
+fn unfed(f: BoardFile, net: str, mut told: Vec<str>, mut out: Vec<Finding>) {
+    if has_ref(told, net) {
+        return
+    }
+    told.push(net.clone())
+    found(mut out, "no-supply", "error", "net ${net}", "nothing connects it to a supply (${what_is_on(f, net)})", "the part never gets power", "Join it to the supply net, directly or through the part that switches it.")
+}
+
+fn check_supply_reach(f: BoardFile, mut out: Vec<Finding>) {
+    let hard = reached(f, false)
+    let soft = reached(f, true)
+    let told = Vec.new<str>()
+    for p in f.parts {
+        if is_load(p) {
+            let (a, b) = two_nets(f, p.ref)
+            if a.is_empty() || b.is_empty() || has_ref(hard, a) || has_ref(hard, b) {
+                continue
+            }
+            // The side that a diode guards is the side of the supply.
+            let guarded = false
+            for one in on_net(f, b) {
+                guarded = guarded || is_diode_part(one.0) && !one.0.kind.starts_with("LED") && one.2.number == "1"
+            }
+            unfed(f, if guarded { b } else { a }, mut told, mut out)
+        } else if p.kind.starts_with("LED") {
+            let (k, a) = two_nets(f, p.ref)
+            if !a.is_empty() && !k.is_empty() && !is_ground(a) && !has_ref(soft, a) && !has_ref(soft, k) {
+                unfed(f, a, mut told, mut out)
+            }
+        }
+        for info in pins_of(p) {
+            let net = net_of(f, "${p.ref}.${info.number}")
+            if info.kind == "power_in" && !net.is_empty() && !is_ground(net) && !has_ref(soft, net) && !own_level(info.name) && !["v-", "vee", "vss", "gnd"].to_vec().contains(plain_name(info.name)) {
+                unfed(f, net, mut told, mut out)
+            }
+        }
+    }
+}
+
+/// A net with only capacitors and buttons: the charge stays after a press.
+fn check_works_once(f: BoardFile, mut out: Vec<Finding>) {
+    for n in f.nets {
+        let capacitors = Vec.new<str>()
+        let buttons = Vec.new<str>()
+        let other = false
+        for one in on_net(f, n.name) {
+            if is_capacitor(one.0) {
+                capacitors.push(one.0.ref.clone())
+            } else if is_switch(one.0) && one.1.len() == 2 {
+                buttons.push(one.0.ref.clone())
+            } else {
+                other = true
+            }
+        }
+        if !other && !capacitors.is_empty() && !buttons.is_empty() && !is_ground(n.name) && !is_supply(n.name) {
+            found(mut out, "works-once", "warning", "net ${n.name}", "works only once: ${std.text.join(capacitors, ", ")} stays charged after the first press of ${std.text.join(buttons, ", ")}", "the next press does nothing", "Add for example 100k across ${capacitors[0]}, so that it can empty.")
+        }
+    }
+}
+
+fn pump_board(led: bool) -> BoardFile {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "J1", kind: "Barrel_Jack", x: 0.0, y: 0.0, value: "5V" })
+    f.parts.push(Part { ref: "JP1", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0, value: "pump" })
+    f.parts.push(Part { ref: "D1", kind: "D-7.62", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0, value: "330" })
+    f.parts.push(Part { ref: "D2", kind: "LED-5mm", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "VCC", pins: ["R1.1"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["J1.2"].to_vec() })
+    f.nets.push(Net { name: "POS", pins: ["JP1.1", "D1.1"].to_vec() })
+    f.nets.push(Net { name: "NEG", pins: ["JP1.2", "D1.2"].to_vec() })
+    f.nets.push(Net { name: "LA", pins: ["R1.2", "D2.2"].to_vec() })
+    if led {
+        f.nets[3].pins.push("D2.1")
+    }
+    f
+}
+
+test "a pump that only a light and its own diode reach has no supply; on the rail it has" {
+    let f = pump_board(true)
+    let out = Vec.new<Finding>()
+    check_supply_reach(f, mut out)
+    assert out.len() == 1 && out[0].at == "net POS" && out[0].what.contains("JP1 pump")
+    f.nets[0].pins.push("JP1.1")
+    f.nets[2].pins = ["D1.1"].to_vec()
+    f.nets[0].pins.push("D1.1")
+    let none = Vec.new<Finding>()
+    check_supply_reach(f, mut none)
+    assert none.is_empty()
+}
+
+test "a capacitor behind a button works once until a resistor can empty it" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "S1", kind: "Button-12mm", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "C1", kind: "C-5.0", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "BTN", pins: ["S1.1", "C1.2"].to_vec() })
+    let out = Vec.new<Finding>()
+    check_works_once(f, mut out)
+    assert out.len() == 1 && out[0].what.contains("works only once")
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 })
+    f.nets[0].pins.push("R1.1")
+    let none = Vec.new<Finding>()
+    check_works_once(f, mut none)
+    assert none.is_empty()
+}

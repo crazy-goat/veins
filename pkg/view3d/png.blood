@@ -1,0 +1,144 @@
+namespace view3d
+
+// A PNG writer: one deflate block with the fixed codes, and only repeats of
+// the last pixel. Flat areas become small.
+
+struct Bits {
+    out: Vec<u8>
+    hold: u64 = 0
+    n: u64 = 0
+}
+
+/// Add `count` bits, the lowest first.
+fn put(mut b: Bits, value: u64, count: u64) {
+    let v = value
+    for _ in 0..count {
+        b.hold += (v % 2) << b.n
+        v /= 2
+        b.n += 1
+        if b.n == 8 {
+            b.out.push(b.hold.to_u8())
+            b.hold = 0
+            b.n = 0
+        }
+    }
+}
+
+/// Add a code of the fixed tables: its highest bit comes first.
+fn code(mut b: Bits, value: u64, count: u64) {
+    for i in 0..count {
+        put(mut b, (value >> (count - 1 - i)) % 2, 1)
+    }
+}
+
+fn literal(mut b: Bits, v: u64) {
+    if v < 144 {
+        code(mut b, 48 + v, 8)
+    } else if v < 256 {
+        code(mut b, 400 + v - 144, 9)
+    } else if v < 280 {
+        code(mut b, v - 256, 7)
+    } else {
+        code(mut b, 192 + v - 280, 8)
+    }
+}
+
+/// Repeat `length` (3 to 258) bytes from 3 bytes back.
+fn repeat(mut b: Bits, length: u64) {
+    let base = [3u64, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258].to_vec()
+    let extra = [0u64, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0].to_vec()
+    let k: u64 = 0
+    while k + 1 < base.len() && base[k + 1] <= length {
+        k += 1
+    }
+    literal(mut b, 257 + k)
+    put(mut b, length - base[k], extra[k])
+    // Distance code 2 is a distance of 3.
+    code(mut b, 2, 5)
+}
+
+fn zlib(data: Vec<u8>) -> Vec<u8> {
+    let b = Bits { out: [120u8, 1].to_vec() }
+    put(mut b, 1, 1)
+    put(mut b, 1, 2)
+    let i: u64 = 0
+    while i < data.len() {
+        let n: u64 = 0
+        while i >= 3 && i + n < data.len() && n < 258 && data[i + n] == data[i + n - 3] {
+            n += 1
+        }
+        if n >= 3 {
+            repeat(mut b, n)
+            i += n
+        } else {
+            literal(mut b, data[i].to_u64())
+            i += 1
+        }
+    }
+    literal(mut b, 256)
+    put(mut b, 0, 7)
+    let s1: u64 = 1
+    let s2: u64 = 0
+    for byte in data {
+        s1 = (s1 + byte.to_u64()) % 65521
+        s2 = (s2 + s1) % 65521
+    }
+    let out = b.out.clone()
+    push_u32(mut out, s2 * 65536 + s1)
+    out
+}
+
+fn push_u32(mut out: Vec<u8>, v: u64) {
+    for shift in [16777216u64, 65536, 256, 1] {
+        out.push(((v / shift) % 256).to_u8())
+    }
+}
+
+fn chunk(mut out: Vec<u8>, table: Vec<u64>, name: str, data: Vec<u8>) {
+    push_u32(mut out, data.len())
+    let body = Vec.new<u8>()
+    for i in 0..name.len() {
+        body.push(name.byte(i))
+    }
+    for x in data {
+        body.push(x)
+    }
+    let crc: u64 = 0xffffffff
+    for x in body {
+        crc = (crc >> 8) ^ table[(crc ^ x.to_u64()) % 256]
+    }
+    for x in body {
+        out.push(x)
+    }
+    push_u32(mut out, crc ^ 0xffffffff)
+}
+
+/// The picture as a PNG file.
+pub fn png(img: Image) -> Vec<u8> {
+    let table = Vec.new<u64>()
+    for n: u64 in 0..256 {
+        let c = n
+        for _ in 0..8 {
+            c = if c % 2 == 1 { 0xedb88320 ^ (c >> 1) } else { c >> 1 }
+        }
+        table.push(c)
+    }
+    let rows = Vec.with_capacity<u8>((img.width * 3 + 1) * img.height)
+    for y in 0..img.height {
+        rows.push(0)
+        for x in 0..img.width * 3 {
+            rows.push(img.rgb[y * img.width * 3 + x])
+        }
+    }
+    let head = Vec.new<u8>()
+    push_u32(mut head, img.width)
+    push_u32(mut head, img.height)
+    for x in [8u8, 2, 0, 0, 0] {
+        head.push(x)
+    }
+    let out = [137u8, 80, 78, 71, 13, 10, 26, 10].to_vec()
+    chunk(mut out, table, "IHDR", head)
+    chunk(mut out, table, "IDAT", zlib(rows))
+    chunk(mut out, table, "IEND", Vec.new<u8>())
+    out
+}

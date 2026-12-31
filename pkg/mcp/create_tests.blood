@@ -1,0 +1,37 @@
+namespace mcp
+
+fn call_text(name: str, args: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}")
+}
+
+test "an incomplete part stops the board until component_create makes it" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-libs/tests/${std.sys.Process.pid()}/create"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/t.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\": \"t\", \"width\": 30, \"height\": 30, \"parts\": [{\"ref\": \"U1\", \"type\": \"X555\"}]}"))
+        assert call_text("board_place", "{\"file\":\"${path}\"}").contains("incomplete component")
+        assert call_text("board_check", "{\"file\":\"${path}\"}").contains("component_create")
+        let pins = Vec.new<str>()
+        for i in 1..=8 {
+            pins.push("{\"number\":\"${i}\",\"name\":\"${i}\",\"type\":\"passive\"}")
+        }
+        let made = call_text("component_create", "{\"file\":\"${path}\",\"name\":\"X555\",\"template\":\"dip\",\"params\":{\"pins\":8},\"pins\":[${std.text.join(pins, ",")}],\"source\":\"test\",\"confidence\":\"estimated\",\"refs\":[\"U1\"]}")
+        assert made.contains("file:parts/X555.part.json")
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert incomplete(f).is_empty()
+        assert estimated(f).len() == 1
+    }
+    }
+}
+
+test "bodies that cut in space and a body over the edge are errors" {
+    let parts = "[{\"ref\": \"K1\", \"type\": \"Relay-SRD\", \"x\": 15, \"y\": 15}, {\"ref\": \"C1\", \"type\": \"CP-6.3\", \"x\": 17, \"y\": 15}, {\"ref\": \"R1\", \"type\": \"R-7.62\", \"x\": 34, \"y\": 30}]"
+    let f = parse("{\"name\": \"t\", \"width\": 40, \"height\": 40, \"parts\": ${parts}}") catch { _ => new_file("x", 1.0, 1.0) }
+    let found = collisions(f)
+    assert found.len() == 2
+    assert found[0].1.contains("cut each other")
+    assert found[1].1.contains("over the board edge")
+}

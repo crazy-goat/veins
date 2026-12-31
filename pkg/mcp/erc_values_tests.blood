@@ -1,0 +1,62 @@
+namespace mcp
+
+test "erc: values are read, a 1 ohm LED resistor and a fan terminal are no source" {
+    assert value_of("4.7k") == .Some(4700.0) && value_of("4R7") == .Some(4.7) && value_of("banana") == .None && value_of("4,7 kΩ ±5 %") == .Some(4700.0)
+    assert value_of("100u/16V") is .Some(_) && value_of("10uF") is .Some(_) && volts_of("+3V3") == .Some(3.3)
+    let f = new_file("t", 50.0, 40.0)
+    f.parts.push(Part { ref: "J7", kind: "Terminal-3.5-1x2", value: "fan", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "D2", kind: "LED-5mm", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", value: "1", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "+5V", pins: ["J7.1", "R1.1"].to_vec() })
+    f.nets.push(Net { name: "A", pins: ["R1.2", "D2.2"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["D2.1"].to_vec() })
+    f.nets.push(Net { name: "X", pins: ["J7.2"].to_vec() })
+    let all = Vec.new<str>()
+    for x in electrical(f) {
+        all.push("${x.rule}@${x.at}")
+    }
+    let text = std.text.join(all, " ")
+    assert text.contains("supply-no-source@net +5V") && text.contains("led-current@part D2")
+}
+
+fn value_rules(f: BoardFile) -> str {
+    let all = Vec.new<str>()
+    for x in electrical(f) {
+        all.push("${x.rule}@${x.at}")
+    }
+    std.text.join(all, " ")
+}
+
+test "erc: a supply behind a switch is supplied; a chain with a shared resistor gets no LED current" {
+    let f = new_file("t", 50.0, 40.0)
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "SW1", kind: "SW_Slide_SPDT", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", value: "10", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "D1", kind: "LED-5mm", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "D2", kind: "LED-5mm", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "VIN", pins: ["J1.1", "SW1.2"].to_vec() })
+    f.nets.push(Net { name: "+5V", pins: ["SW1.1", "R1.1"].to_vec() })
+    f.nets.push(Net { name: "A", pins: ["R1.2", "D1.2", "D2.2"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["J1.2", "D1.1", "D2.1"].to_vec() })
+    let text = value_rules(f)
+    assert !text.contains("supply-no-source") && !text.contains("led-current")
+}
+
+test "erc: a rail behind a transistor is supplied; a round board names its ring" {
+    let f = new_file("t", 60.0, 60.0)
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 30.0, y: 30.0 })
+    f.parts.push(Part { ref: "Q1", kind: "BC547", x: 0.0, y: 0.0, placed: false })
+    f.nets.push(Net { name: "VIN", pins: ["J1.1", "Q1.1"].to_vec() })
+    f.nets.push(Net { name: "+5V", pins: ["Q1.3"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["J1.2"].to_vec() })
+    assert !value_rules(f).contains("supply-no-source")
+    f.shape = "round"
+    f.parts = [f.parts[0].clone()].to_vec()
+    let out = Vec.new<Hint>()
+    room_hints(f, .None, mut out)
+    let ring = false
+    for h in out {
+        ring = ring || h.text.contains("ring of")
+    }
+    assert ring
+}

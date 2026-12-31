@@ -1,0 +1,747 @@
+namespace veins
+
+// `veins check`: the board check as a compiler. The findings of the board file
+// are those of the MCP tool board_check: this program asks that tool and prints
+// its answer with line numbers. The tracks are measured as route_status does.
+
+const CHECK_USAGE: str = "usage: veins check <file.board.json> [--json] [--factory <name|rules.json>] [--stage parts|schematic|placement|tracks] [--no-hints]"
+const STAGES: [str; 4] = ["parts", "schematic", "placement", "tracks"]
+
+struct Finding {
+    line: u64
+    column: u64
+    level: str
+    rule: str
+    message: str
+    hint: str
+    stage: u64
+}
+
+struct Report {
+    path: str
+    lines: Vec<str>
+    findings: Vec<Finding>
+    /// Work to do, one list of texts and one count for each stage.
+    todo: Vec<(u64, str, u64)>
+    accepted: Vec<str>
+    /// Line, text and rule, the most useful first.
+    hints: Vec<(u64, str, str)>
+    /// The track types in use, when the board has own types.
+    types: str
+}
+
+fn squeeze(s: str) -> str {
+    std.text.replace(std.text.replace(s, " ", ""), "\t", "")
+}
+
+/// The first line (from 1) that holds the text without spaces, at or after `from`.
+fn line_with(r: Report, text: str, from: u64) -> Option<u64> {
+    let want = squeeze(text)
+    for i in from..r.lines.len() {
+        if squeeze(r.lines[i]).contains(want) {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+/// The line of the part, net, zone or group that a location names.
+fn line_of(r: Report, at: str) -> u64 {
+    let words = std.text.replace(std.text.replace(at, ",", ""), ":", "").split(" ")
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        let before: str = if i > 0 { words[i - 1].clone() } else { "" }
+        if before == "net" || before == "zone" || before == "group" {
+            if line_with(r, "\"name\":${std.json.encode(w)}", 0) is .Some(n) {
+                return n
+            }
+        }
+        if before == "nc" {
+            if line_with(r, "\"nc\":", 0) is .Some(n) {
+                return line_with(r, std.json.encode(w), n - 1) ?? n
+            }
+        }
+        let ref = w.split(".")[0].clone()
+        if line_with(r, "\"ref\":${std.json.encode(ref)}", 0) is .Some(n) {
+            return n
+        }
+    }
+    1
+}
+
+/// The problem without the place: 8 pads of one part say it once.
+fn tail(message: str) -> str {
+    let at = try {
+        message.find(": ")?
+    } catch {
+        std.NotFound { .. } => return message.clone(),
+    }
+    message[at..].clone()
+}
+
+fn add(mut r: Report, line: u64, level: str, rule: str, message: str, hint: str, stage: u64) {
+    for f in r.findings {
+        if f.line == line && f.level == level && tail(f.message) == tail(message) {
+            return
+        }
+    }
+    r.findings.push(Finding { line: line, column: 0, level: level.clone(), rule: rule.clone(), message: std.text.replace(message, "\n", " "), hint: std.text.replace(hint, "\n", " "), stage: stage })
+}
+
+fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) {
+                out.push(x.to_owned())
+            }
+        }
+    }
+    out
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    mcp.text_or(v, key, "")
+}
+
+/// A place and its problem as one message.
+fn said(location: str, reason: str) -> str {
+    if location == "board" && reason.starts_with("net ") { reason.clone() } else { "${location}: ${reason}" }
+}
+
+/// True when the place has an overlap or edge error without "3D:".
+fn told_flat(errors: Vec<std.json.Value>, at: str) -> bool {
+    let start = at.split(" at ")[0].clone()
+    for e in errors {
+        let why = text(e, "reason")
+        if text(e, "location").starts_with(start) && (why.starts_with("the part bodies overlap") || why.starts_with("the body of the part goes over")) {
+            return true
+        }
+    }
+    false
+}
+
+/// The findings of the answer of board_check.
+fn from_answer(mut r: Report, a: std.json.Value) {
+    let electrical = items(a, "electrical")
+    let errors = items(a, "errors")
+    for e in errors {
+        let at = text(e, "location")
+        let why = text(e, "reason")
+        // The same problem once: the unknown type is told, and a 2D overlap
+        // says what the 3D one says.
+        if why.ends_with("has no pins") || why.starts_with("3D:") && told_flat(errors, at) {
+            continue
+        }
+        let parts = why.starts_with("incomplete part") || why.starts_with("unknown type") || why.contains("element") || why.starts_with("footprint")
+        let wiring = at.starts_with("net ") || at.starts_with("nc ")
+        let stage: u64 = if parts { 0 } else if wiring { 1 } else { 2 }
+        let rule = if parts { "parts" } else if wiring { "wiring" } else { "placement" }
+        add(mut r, line_of(r, at), "error", rule, said(at, why), text(e, "hint"), stage)
+    }
+    for e in electrical {
+        let at = text(e, "where")
+        add(mut r, line_of(r, at), text(e, "severity"), text(e, "rule"), said(at, text(e, "what")), text(e, "do"), 1)
+    }
+    for w in items(a, "warnings") {
+        let at = text(w, "location")
+        let why = text(w, "reason")
+        let electric = false
+        for e in electrical {
+            if why.starts_with("${text(e, "rule")}: ") {
+                electric = true
+            }
+        }
+        if electric {
+            continue
+        }
+        let open = why.starts_with("open pins")
+        let footprint = why.starts_with("footprint") || why.starts_with("check the dimensions")
+        let stage: u64 = if open { 1 } else if footprint { 0 } else { 2 }
+        let rule = if open { "open-pin" } else if footprint { "footprint" } else if why.contains("track width") { "width" } else { "placement" }
+        add(mut r, line_of(r, if at == "board" { why } else { at }), "warning", rule, said(at, why), text(w, "hint"), stage)
+        if open {
+            let list = why.split(";")[0].split(",")
+            r.todo.push((1, "", list.len()))
+        }
+    }
+    for h in items(a, "hints") {
+        r.hints.push((line_of(r, text(h, "location")), text(h, "text"), text(h, "rule")))
+    }
+    for k in mcp.texts(a, "unknown_fields_lost_on_write") {
+        let fix: str = if k == "mounting" { "It belongs at board level, not in a part: remove it there and add the line \"mounting\": \"none\", after the first {." } else { "Veins does not read it and a write loses it." }
+        add(mut r, line_with(r, "\"${k}\":", 0) ?? 1, "warning", "unknown-field", "unknown field '${k}'", fix, 0)
+    }
+    for x in items(a, "accepted") {
+        r.accepted.push("${text(x, "where")}: ${text(x, "rule")}, ${text(x, "reason")}")
+    }
+    for t in mcp.texts(a, "todo") {
+        let count = std.num.parse_u64(t.split(" ")[0]) ?? 1
+        if t.contains("not placed") || t.contains("width and height") {
+            r.todo.push((2, t.clone(), count))
+        } else if t.contains("incomplete") {
+            r.todo.push((0, t.clone(), count))
+        } else if t.contains("open pins") {
+            r.todo.push((1, t.clone(), 0))
+        }
+    }
+    for m in mcp.texts(a, "missing") {
+        if m.starts_with("no electronic part") {
+            r.todo.push((0, m.clone(), 1))
+        }
+    }
+}
+
+/// Ask the MCP tool board_check. The text of its answer and the error flag.
+fn ask(path: str) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let line = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board_check\",\"arguments\":{\"file\":${std.json.encode(path)}}}}")
+    try {
+        let root = std.json.Value.parse(line)?
+        if root.get_view("result") is .Some(result) {
+            let failed = mcp.text_or(result, "isError", "") == "true" || line.contains("\"isError\":true")
+            if result.get_view("content") is .Some(content) {
+                if content.at_view(0) is .Some(first) {
+                    return (text(first, "text"), failed)
+                }
+            }
+        }
+        (line.clone(), true)
+    } catch {
+        std.json.Bad { .. } => (line.clone(), true),
+    }
+}
+
+/// The routed file beside the board: missing connections, clearances, shorts
+/// and the factory limits.
+fn tracks(mut r: Report, rules: str) needs { std.sys.Fs, std.sys.Process } {
+    let f = try {
+        mcp.load(r.path)?
+    } catch {
+        mcp.FileError { .. } => return,
+    }
+    let routed = "${mcp.run_base(r.path)}.routed.json"
+    let body = try {
+        std.sys.Fs.read_text(routed)?
+    } catch {
+        _ => {
+            r.todo.push((3, "no routed file (board_route or veins <file>)", 1))
+            return
+        }
+    }
+    let got: Option<(board.Board, str)> = try {
+        .Some((board.parse(body)?, text(std.json.Value.parse(body)?, "input_hash")))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(g) = got else {
+        add(mut r, 1, "error", "tracks", "the routed file ${routed} cannot be read", "Route the board again.", 3)
+        return
+    }
+    let unfinished = mcp.unfinished_run(r.path)
+    if !unfinished.is_empty() {
+        add(mut r, 1, "error", "unfinished-run", unfinished, "Route the board again.", 3)
+        r.todo.push((3, unfinished, 1))
+        return
+    }
+    let now = mcp.to_board(f)
+    let change: Option<str> = if g.1 == mcp.input_hash(f) { .None } else { mcp.copper_change(now, g.0) }
+    if change is .Some(what) {
+        add(mut r, 1, "warning", "tracks-outdated", "the routed file is outdated: ${what}", "Route the board again.", 3)
+        r.todo.push((3, "the routed file is outdated", 1))
+    } else {
+        for w in mcp.width_differences(now, g.0) {
+            add(mut r, line_of(r, "net ${w.0}"), "warning", "width-changed", w.1, "Route again to get the new width.", 3)
+        }
+    }
+    let b = mcp.with_copper(f, g.0)
+    if change.is_some() {
+        // Old tracks on a new board: only the open connections are sure.
+        for net in b.nets {
+            let n = router.net_missing(b, net)
+            if n > 0 {
+                add(mut r, line_of(r, "net ${net}"), "error", "missing-connection", "net ${net}: ${n} missing connections: ${mcp.not_joined(b, net)}", "Route the board again.", 3)
+            }
+        }
+        return
+    }
+    let measured = std.json.encode(mcp.measure("check", 0.0, b))
+    try {
+        let m = std.json.Value.parse(measured)?
+        for x in items(m, "missing") {
+            let n = mcp.num_or(x, "missing", 1.0)
+            let net = text(x, "net")
+            add(mut r, line_of(r, "net ${net}"), "error", "missing-connection", "net ${net}: ${mcp.num(n)} missing connections: ${text(x, "pins")}", "Give more room near its pins and route again.", 3)
+        }
+        for x in items(m, "verify_errors") {
+            // Already told as a missing connection.
+            if text(x, "reason").contains("unconnected_net") {
+                continue
+            }
+            add(mut r, line_of(r, "${text(x, "location")} ${text(x, "reason")}"), "error", "clearance", said(text(x, "location"), text(x, "reason")), text(x, "hint"), 3)
+        }
+    } catch {
+        std.json.Bad { .. } => add(mut r, 1, "error", "tracks", "the tracks cannot be measured", "", 3),
+    }
+    // The same rules as export: without --factory only its errors are told.
+    let name: str = if rules.is_empty() { "jlcpcb" } else { rules.clone() }
+    let .Some(report) = mcp.factory_findings(r.path, name) else {
+        if !rules.is_empty() {
+            add(mut r, 1, "error", "factory", "cannot read the rules file ${rules}", "Give a profile name (${mcp.profile_names()}) or a .json rules file.", 3)
+        }
+        return
+    }
+    try {
+        let made = std.json.encode(report)
+        for x in items(std.json.Value.parse(made)?, "findings") {
+            if rules.is_empty() && text(x, "level") != "error" {
+                continue
+            }
+            add(mut r, line_of(r, text(x, "item")), text(x, "level"), "factory-${text(x, "rule")}", "${text(x, "item")}: ${mcp.num(mcp.num_or(x, "value", 0.0))} mm, limit ${mcp.num(mcp.num_or(x, "limit", 0.0))} mm, at x ${mcp.num(mcp.num_or(x, "x", 0.0))}, y ${mcp.num(mcp.num_or(x, "y", 0.0))}", "Change the tracks or the parts.", 3)
+        }
+    } catch {
+        std.json.Bad { .. } => add(mut r, 1, "error", "factory", "the factory findings cannot be read", "", 3),
+    }
+}
+
+/// The last stage that the file has reached.
+fn reached(path: str) -> u64 needs { std.sys.Fs } {
+    let routed: Option<str> = try std.sys.Fs.read_text("${mcp.run_base(path)}.routed.json")
+    if routed.is_some() {
+        return 3
+    }
+    let f = try {
+        mcp.load(path)?
+    } catch {
+        mcp.FileError { .. } => return 0,
+    }
+    let waiting = false
+    for p in mcp.resolved(f).parts {
+        if !p.placed {
+            waiting = true
+        }
+    }
+    if !waiting && !f.parts.is_empty() && !f.nets.is_empty() {
+        2
+    } else if !f.nets.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+/// `text` with each pair replaced, in order.
+/// A text of a tool for a person at the command line: the tools are not there,
+/// so it names the command or the place in the file.
+fn cli_words(path: str, text: str) -> str {
+    replaced(text, [("board_place size ", "veins place ${path} --size "), ("part_remove, then part_add with another type (part_search)", "give the part another \"type\" (veins parts find)"), ("with part_add, one call for each part", "to \"parts\""), ("add parts with part_add", "add parts to \"parts\""), ("with part_add", "to \"parts\""), ("part_add", "a new entry in \"parts\""), ("part_remove", "a change of \"parts\""), ("call board_place with all true", "run `veins place ${path} --all`"), ("board_place with all true", "`veins place ${path} --all`"), ("call board_place", "run `veins place ${path}`"), ("board_place", "`veins place ${path}`"), ("board_route", "`veins route ${path}`"), ("board_show view 3d", "`veins show ${path} --view 3d`"), (" (part_move)", " (change x and y)"), (" with part_move", ": change x and y"), ("part_move", "a change of x and y"), (" with part_set", " in the file"), ("part_set", "the part in the file:"), ("net_add or pin_nc; board_check lists them", "a net or nc"), ("net_add", "\"nets\""), ("pin_nc (remove: true)", "a change of \"nc\""), ("pin_nc", "\"nc\""), ("board_set", "\"width\" and \"height\""), ("part_search, library_request, component_create", "veins find <words>"), ("group_add", "\"groups\""), ("net_set", "the net in the file:")])
+}
+
+fn replaced(text: str, pairs: [(str, str)]) -> str {
+    let out = text.clone()
+    for p in pairs {
+        out = std.text.replace(out, p.0, p.1)
+    }
+    out
+}
+
+/// The names that the print of the board cannot hold.
+fn names_printed(mut r: Report) needs { std.sys.Fs } {
+    try {
+        let f = mcp.load(r.path)?
+        for said in [mcp.list_value_hint(f), mcp.same_text_hint(f), mcp.capacitor_size_hint(f)] {
+            if !said.is_empty() {
+                r.hints.push((1, said.clone(), "part-words"))
+            }
+        }
+        for said in mcp.drive_hints(f) {
+            r.hints.push((1, said.clone(), "floating"))
+        }
+        let codes = mcp.pin_names_hint(f)
+        if !codes.is_empty() {
+            r.hints.push((1, codes.clone(), "pin-names"))
+        }
+        let modules = mcp.body_hint(f)
+        if !modules.is_empty() {
+            r.hints.push((1, modules.clone(), "module-size"))
+        }
+        let b = mcp.to_board(f)
+        let front = mcp.silkscreen(f, b, 0.15, 1.0).1
+        if mcp.back_silkscreen(f, b, 0.15, 1.0) is .Some(under) {
+            for line in under.1 {
+                front.push(line.clone())
+            }
+        }
+        // One line for all: each warning names its part before the colon.
+        let refs = Vec.new<str>()
+        let other = Vec.new<str>()
+        let unnamed = Vec.new<str>()
+        for line in front {
+            let ref: str = line.split(":")[0].clone()
+            if line.contains("' of pin ") {
+                if !unnamed.contains(ref) {
+                    unnamed.push(ref)
+                }
+            } else if ref.contains(" ") || ref == "panel" {
+                other.push(line.clone())
+            } else if !refs.contains(ref) {
+                refs.push(ref)
+            }
+        }
+        if !refs.is_empty() {
+            other.push("the print cannot hold the names of ${std.text.join(refs, ", ")} well; the manual shows where each part goes")
+        }
+        if !unnamed.is_empty() {
+            other.push("no room beside the pins for some pin names of ${std.text.join(unnamed, ", ")}; the Connect page of the manual gives them")
+        }
+        if !other.is_empty() {
+            add(mut r, 1, "warning", "printed-name", std.text.join(other, "; "), "Give the parts more room, or accept it and use the manual.", 2)
+        }
+    } catch {
+        mcp.FileError { .. } => (),
+    }
+}
+
+/// The text of `s` before the first `mark`, or all of it.
+fn before(s: str, mark: str) -> str {
+    let at = try {
+        s.find(mark)?
+    } catch {
+        std.NotFound { .. } => return s.clone(),
+    }
+    s[..at].clone()
+}
+
+/// The same finding for a person at the command line: what to change in the
+/// file or which veins command to run. MCP keeps its own texts.
+fn friendly(f: Finding, path: str) -> (str, str) {
+    let message = f.message.clone()
+    let advice = f.hint.clone()
+    if f.rule == "width" {
+        message = "${before(f.message, "; call")}"
+        let value = if f.message.contains("relay_contact") || f.hint.contains("relay_contact") { "relay_contact" } else { "power" }
+        advice = "add \"track\": \"${value}\" to this net"
+    } else if f.rule == "open-pin" {
+        advice = "add the pin to a net in \"nets\", or to the list \"nc\""
+    } else if f.rule == "pin-order-unconfirmed" {
+        advice = "add \"pins\": {\"1\": .., \"2\": .., \"3\": ..} from the data sheet and \"pins_source\" to this part"
+    } else if f.rule == "tracks-outdated" || f.rule == "missing-connection" || f.rule == "clearance" {
+        advice = "run `veins route ${path}`"
+    } else if f.rule == "decoupling-far" {
+        message = before(f.message, ": part_set")
+        // "capacitor C2 is ...: part_set ref C2 near {..}, then board_place"
+        let words = f.message.split(" ")
+        let part: str = if words.len() > 1 { words[1].clone() } else { "" }
+        let pieces = before(f.message, ", then board_place").split(" near ")
+        let near: str = pieces[pieces.len() - 1].clone()
+        advice = "add \"near\": ${near} to part ${part}, then run `veins place ${path} --all`"
+    } else if f.message.contains("antenna end") {
+        advice = "move the part to a board edge, or run `veins place ${path} --all`"
+    } else if f.message.contains("no board size") || f.message.contains("width and height") {
+        advice = "add \"width\" and \"height\" to the file, or run `veins place ${path}`"
+    }
+    (cli_words(path, message), cli_words(path, advice))
+}
+
+/// The path from the current directory, when that is shorter.
+fn short_path(path: str) -> str needs { std.sys.Env } {
+    let here = std.sys.Env.var("PWD") ?? ""
+    if !here.is_empty() && path.starts_with("${here}/") { path[here.len() + 1..].clone() } else { path.clone() }
+}
+
+fn painted(level: str, color: bool) -> str {
+    if !color {
+        return level.clone()
+    }
+    let code = if level == "error" { "31" } else if level == "warning" { "33" } else { "36" }
+    "\u{1b}[1;${code}m${level}\u{1b}[0m"
+}
+
+/// Findings with the same rule, problem and advice on one line.
+fn grouped_lines(shown: Vec<Finding>, path: str, at_path: str, color: bool) -> str {
+    let out = ""
+    let done = Vec.new<u64>()
+    for i in 0..shown.len() {
+        if done.contains(i) {
+            continue
+        }
+        let a = shown[i].clone()
+        let ta = friendly(a, at_path)
+        let names = Vec.new<str>()
+        let lines = Vec.new<str>()
+        for j in i + 1..shown.len() {
+            let b = shown[j].clone()
+            let tb = friendly(b, at_path)
+            if b.rule == a.rule && b.level == a.level && tb.1 == ta.1 && tb.0.starts_with("net ") && ta.0.starts_with("net ") && tail(tb.0) == tail(ta.0) {
+                names.push(before(tb.0, ": ")[4..].clone())
+                lines.push("${b.line}")
+                done.push(j)
+            }
+        }
+        let message = if names.is_empty() { ta.0.clone() } else { "nets ${before(ta.0, ": ")[4..]}, ${std.text.join(names, ", ")} (also lines ${std.text.join(lines, ", ")})${tail(ta.0)}" }
+        let at = if a.column > 0 { "${a.line}:${a.column}" } else { "${a.line}" }
+        let advice = if ta.1.is_empty() { "" } else { " -> ${ta.1}" }
+        out.push("${path}:${at}: ${painted(a.level, color)}: ${message} (${a.rule})${advice}\n")
+    }
+    out
+}
+
+fn print_report(mut r: Report, target: u64, chosen: bool, json: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let at_path = short_path(r.path)
+    let color = !json && std.sys.Stdio.is_tty(1)
+    let shown = Vec.new<Finding>()
+    for level in ["error", "warning"] {
+        for f in r.findings {
+            if f.level == level && (!chosen || f.stage <= target) {
+                shown.push(f.clone())
+            }
+        }
+    }
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for f in shown {
+        if f.level == "error" { errors += 1 } else { warnings += 1 }
+    }
+    let open: u64 = 0
+    let table = Vec.new<str>()
+    let unread = false
+    for f in r.findings {
+        unread = unread || f.rule == "syntax" || f.rule == "file"
+    }
+    for s: u64 in 0..4 {
+        if unread {
+            table.push("${STAGES[s]}: not checked")
+            continue
+        }
+        let wrong: u64 = 0
+        for f in r.findings {
+            if f.stage == s && f.level == "error" {
+                wrong += 1
+            }
+        }
+        let todo = Vec.new<str>()
+        let count: u64 = 0
+        for t in r.todo {
+            if t.0 == s {
+                count += t.2
+                if !t.1.is_empty() {
+                    todo.push(t.1.clone())
+                }
+            }
+        }
+        if s <= target {
+            open += count
+        }
+        let state = if s > target && s == 3 && wrong == 0 { "not checked" } else if wrong > 0 { "${wrong} errors" } else if count > 0 || !todo.is_empty() { "to do: ${std.text.join(todo, "; ")}" } else { "done" }
+        table.push("${STAGES[s]}: ${state}")
+        if s == 3 && state == "done" && mcp.places_unseen(r.path) {
+            table.push("places: not looked at yet -> veins try ${at_path}")
+        }
+    }
+    if !unread && !r.types.is_empty() {
+        table.push("track types: ${r.types}")
+    }
+    let code: u8 = if errors > 0 || open > 0 { 1 } else { 0 }
+    let unplaced = false
+    for t in r.todo {
+        unplaced = unplaced || t.1.contains("not placed")
+    }
+    let last = if code == 0 && unplaced { "NOT DONE: some parts have no place (see placement above)" } else if code == 0 && warnings == 0 { "OK" } else if code == 0 {
+        let said = Vec.new<str>()
+        for f in shown {
+            if f.level == "warning" && said.len() < 3 {
+                said.push(friendly(f, at_path).0.clone())
+            }
+        }
+        "OK, ${counted(warnings, "warning")}: ${std.text.join(said, " | ")}"
+    } else { "${counted(errors, "error")}, ${counted(warnings, "warning")}, ${open} open" }
+    let out = ""
+    if json {
+        let rows = Vec.new<str>()
+        for f in shown {
+            let t = friendly(f, at_path)
+            rows.push("{\"line\": ${f.line}, \"level\": ${std.json.encode(f.level)}, \"rule\": ${std.json.encode(f.rule)}, \"message\": ${std.json.encode(t.0)}, \"hint\": ${std.json.encode(t.1)}}")
+        }
+        let advice = Vec.new<str>()
+        for h in r.hints {
+            let t = friendly(Finding { line: h.0, column: 0, level: "hint", rule: h.2.clone(), message: h.1.clone(), hint: "", stage: 2 }, at_path)
+            advice.push("{\"line\": ${h.0}, \"hint\": ${std.json.encode(t.1)}, \"message\": ${std.json.encode(t.0)}, \"rule\": ${std.json.encode(h.2)}}")
+        }
+        out.push("{\"hints\": [${std.text.join(advice, ", ")}], \"file\": ${std.json.encode(r.path)}, \"stage\": ${std.json.encode(STAGES[target])}, \"ok\": ${code == 0}, \"errors\": ${errors}, \"warnings\": ${warnings}, \"open\": ${open}, \"findings\": [${std.text.join(rows, ", ")}], \"stages\": ${std.json.encode(table)}, \"accepted\": ${std.json.encode(r.accepted)}}\n")
+    } else {
+        out.push(grouped_lines(shown, at_path, at_path, color))
+        for h in r.hints {
+            let t = friendly(Finding { line: h.0, column: 0, level: "hint", rule: h.2.clone(), message: h.1.clone(), hint: "", stage: 2 }, at_path)
+            let next = if t.1.is_empty() { "" } else { " -> ${t.1}" }
+            out.push("${at_path}:${h.0}: ${painted("hint", color)}: ${t.0} (${h.2})${next}\n")
+        }
+        for a in r.accepted {
+            out.push("accepted: ${a}\n")
+        }
+        if errors > 0 {
+            out.push("see: veins help json ${chapter_of(shown)}\n")
+        }
+        out.push("checked up to stage ${STAGES[target]}${if chosen { "" } else { " (the last one that the file has reached)" }}\n")
+        for t in table {
+            out.push("  ${replaced(t, [("net_add or pin_nc; board_check lists them", "add them to a net or to nc"), ("with part_add", "to \"parts\""), ("board_place", "veins place"), ("board_set", "add them to the file"), ("board_route or veins <file>", "veins route"), ("part_search, library_request, component_create", "veins find")])}\n")
+        }
+        out.push("${last}\n")
+        let sound = !unread
+        for x in r.findings {
+            sound = sound && !(x.stage <= 1 && x.level == "error")
+        }
+        for t in r.todo {
+            sound = sound && !(t.0 <= 1 && t.2 > 0)
+        }
+        if sound && mcp.review_due(r.path) && !mcp.guide(r.path, "board_check").complete {
+            let then = if target < 2 { ", then veins place ${at_path}" } else { "" }
+            out.push("Next: veins review ${at_path}${then}\n")
+        }
+    }
+    let _ = try std.sys.Stdio.write_out(out)
+    code
+}
+
+fn check_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let path = ""
+    let rules = ""
+    let json = false
+    let advise = true
+    let stage: Option<u64> = .None
+    let bad = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--json" {
+            json = true
+        } else if a == "--no-hints" {
+            advise = false
+        } else if a == "--factory" && i + 1 < args.len() {
+            i += 1
+            rules = args[i].clone()
+        } else if a == "--stage" && i + 1 < args.len() {
+            i += 1
+            for s: u64 in 0..4 {
+                if args[i] == STAGES[s] {
+                    stage = .Some(s)
+                }
+            }
+            bad = bad || stage.is_none()
+        } else if a.starts_with("--") || !path.is_empty() {
+            bad = true
+        } else {
+            path = a
+        }
+        i += 1
+    }
+    if bad || path.is_empty() {
+        std.sys.Stdio.eprintln(CHECK_USAGE)
+        return 2
+    }
+    if !rules.is_empty() && !mcp.rules_known(rules) {
+        std.sys.Stdio.eprintln("veins check: unknown rules '${rules}'; the profiles are: ${mcp.profile_names()}; or give the path of a .json rules file")
+        return 2
+    }
+    let why = not_a_board(path)
+    if !why.is_empty() {
+        std.sys.Stdio.eprintln("veins check: ${why}")
+        return 2
+    }
+    let source = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("veins check: cannot read ${path}")
+            return 2
+        }
+    }
+    let lines = Vec.new<str>()
+    for l in source.split("\n") {
+        lines.push(l.clone())
+    }
+    let r = Report { path: path.clone(), lines: lines, findings: [], todo: [], accepted: [], hints: [], types: "" }
+    let syntax: Option<std.json.Location> = try {
+        let _ = std.json.Value.parse(source)?
+        .None
+    } catch {
+        std.json.Bad { at, field, expected, found } => .Some(std.json.Bad { at: at, field: field, expected: expected, found: found }.location(std.bytes.of_str(source).view_of())),
+    }
+    if syntax is .Some(at) {
+        add(mut r, at.line, "error", "syntax", "the file is not valid JSON", "Look at this place for a missing comma, quote or bracket.", 0)
+        r.findings[0].column = at.column
+        return print_report(mut r, 0, false, json)
+    }
+    if mcp.is_router_file(source) {
+        add(mut r, 1, "error", "file", "this is an old router file, not a board design", "", 0)
+        return print_report(mut r, 0, false, json)
+    }
+    let answer = ask(path)
+    if answer.1 {
+        add(mut r, 1, "error", "file", answer.0, "", 0)
+        return print_report(mut r, 0, false, json)
+    }
+    try {
+        from_answer(mut r, std.json.Value.parse(answer.0)?)
+    } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("veins check: the answer of board_check cannot be read")
+            return 2
+        }
+    }
+    try {
+        r.types = mcp.types_in_use(mcp.load(path)?)
+    } catch {
+        mcp.FileError { .. } => (),
+    }
+    let target = stage ?? reached(path)
+    if target >= 3 {
+        tracks(mut r, rules)
+    } else if !rules.is_empty() {
+        std.sys.Stdio.eprintln("veins check: --factory needs the tracks stage; no routed file is checked")
+    }
+    if target >= 2 {
+        names_printed(mut r)
+        let sized = true
+        for t in r.todo {
+            if t.1.contains("width and height") {
+                sized = false
+            }
+        }
+        let told = false
+        for f in r.findings {
+            if f.message.contains("no board size") {
+                told = true
+            }
+        }
+        if !sized && !told {
+            add(mut r, 1, "error", "placement", "board: there is no board size (width and height)", "Give them with board_set, or call board_place to propose them.", 2)
+        }
+    }
+    if !advise || target < 2 {
+        r.hints = []
+    }
+    print_report(mut r, target, stage.is_some(), json)
+}
+
+/// The help chapter that fits the first error.
+fn chapter_of(shown: Vec<Finding>) -> str {
+    for f in shown {
+        if f.level == "error" {
+            let m = f.message.clone()
+            if m.contains("no net") || m.contains("does not exist") || m.contains("outputs") {
+                return "nets"
+            }
+            if m.contains("unknown type") || m.contains("copper ring") || m.contains("element") {
+                return "parts"
+            }
+            if m.contains("near") || m.contains("overlap") || m.contains("edge") {
+                return "place"
+            }
+            break
+        }
+    }
+    "check"
+}
+
+fn counted(n: u64, what: str) -> str {
+    if n == 1 { "1 ${what}" } else { "${n} ${what}s" }
+}

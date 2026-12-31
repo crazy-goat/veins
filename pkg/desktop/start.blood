@@ -1,0 +1,800 @@
+namespace desktop
+
+// The start page: no board yet, or a project with no part. It makes a project
+// and gives the text for the agent.
+
+/// The command that connects Claude Code to Veins by MCP (menu "...").
+pub const CONNECT: str = "claude mcp add veins -- veins mcp"
+
+/// True while the window shows the start page.
+pub fn on_start(s: Viewer) -> bool {
+    s.good is .None && !s.broken && !s.show_code
+}
+
+priv fn at_home(path: str, home: str) -> str {
+    if !home.is_empty() && path.starts_with("${home}/") { "~${path[home.len()..]}" } else { path.clone() }
+}
+
+/// Lines of a text with line ends; a word wider than the line is cut.
+priv fn wrapped(mut v: ui.View<Msg>, text: str, size: f32, width: f64) -> Vec<str> {
+    let font = ui.Font.sized(size, ui.FACE_REGULAR)
+    let out = Vec.new<str>()
+    for part in std.text.split(text, "\n") {
+        if part.is_empty() {
+            out.push(" ")
+            continue
+        }
+        let line = ""
+        let taken = 0.0
+        for word in std.text.split(part, " ") {
+            let next: str = if line.is_empty() { word.clone() } else { "$line $word" }
+            let more = wide_of(mut v, word, font) + if line.is_empty() { 0.0 } else { wide_of(mut v, " ", font) }
+            if taken + more <= width {
+                line = next
+                taken += more
+                continue
+            }
+            if !line.is_empty() {
+                out.push(line.clone())
+            }
+            let rest = word.clone()
+            while rest.len() > 1 && wide_of(mut v, rest, font) > width {
+                let cut = rest.len() - 1
+                while cut > 1 && (rest.byte(cut).to_u64() >= 128 && rest.byte(cut).to_u64() < 192 || wide_of(mut v, rest[0..cut].clone(), font) > width) {
+                    cut -= 1
+                }
+                out.push(rest[0..cut].clone())
+                let left: str = rest[cut..].clone()
+                rest = left
+            }
+            taken = wide_of(mut v, rest, font)
+            line = rest
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn note(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32, width: f64) {
+    let look = v.style(ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(ui.Color.from_rgb(color, 1.0)))
+    let lines = wrapped(mut v, text, size, width)
+    v.col(key, ui.Box { w: ui.Sizing.fixed(width.to_f32()), gap: 1.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.text("l$i", lines[i].clone(), look)
+        }
+    }
+}
+
+// Design B (out/show/start-design/b-spec.md): the form at the left, the text
+// for the agent at the right, copper tracks from the fields to the text, the
+// choices in a row, the projects below. All y values here are from the lower
+// edge of the row of tabs.
+
+@derive(Copy) struct Tones {
+    copper: u32
+    quiet: u32
+    words: u32
+    pad: u32
+    pad_quiet: u32
+    placeholder: u32
+    ink: u32
+    object: u32
+    edge: u32
+    select: u32
+    blue: u32
+}
+
+priv fn tones_of(light: bool) -> Tones {
+    if light {
+        Tones { copper: 0xcf6a1e, quiet: 0xdda67e, words: 0x9a4a10, pad: 0xd9a43a, pad_quiet: 0xd6c8a6, placeholder: 0x5c6c64, ink: 0x3c4c45, object: 0xfbfdfb, edge: 0x93a69c, select: 0x14201b, blue: 0x0b5fc0 }
+    } else {
+        Tones { copper: 0xf6a45c, quiet: 0x7a5638, words: 0xf9b97f, pad: 0xffd98a, pad_quiet: 0x6f6246, placeholder: 0x84928c, ink: 0xc9d8d0, object: 0x16241f, edge: 0x4a5f56, select: 0xf4fff9, blue: 0x4fa3ff }
+    }
+}
+
+/// Where the parts of the page stand in this window.
+struct Grid {
+    small: bool
+    w: f64
+    h: f64
+    left: f64
+    left_w: f64
+    right: f64
+    right_w: f64
+    /// The top of the columns, and the y of the spec that stands there.
+    top: f64
+    base: f64
+}
+
+priv fn page_grid(w: f64, h: f64) -> Grid {
+    let small = w <= 1240.0 || h <= 800.0
+    let margin = if small { 30.0 } else { 88.0 }
+    let page = std.f64.min(w, if small { 1160.0 } else { 1500.0 })
+    let room = page - 2.0 * margin
+    let gap = if small { 48.0 } else { 90.0 }
+    let most = if small { 480.0 } else { 560.0 }
+    let other = if small { 460.0 } else { 560.0 }
+    let share = std.f64.min((room - gap) / (most + other), 1.0)
+    let left_w = most * share
+    let right_w = other * share
+    let left = (w - page) / 2.0 + margin
+    let top = if small { std.f64.max(54.0, 0.3 * (h - 566.0)) } else { std.f64.max(72.0, 0.4 * (h - 780.0)) }
+    Grid { small: small, w: w, h: h, left: left, left_w: left_w, right: left + room - right_w, right_w: right_w, top: top, base: if small { 88.0 } else { 106.0 } }
+}
+
+/// The large or the small measure.
+priv fn m(g: Grid, large: f64, small: f64) -> f64 {
+    if g.small { small } else { large }
+}
+
+/// A y of the spec (large, small) in this window.
+priv fn at_y(g: Grid, large: f64, small: f64) -> f64 {
+    m(g, large, small) - g.base + g.top
+}
+
+priv fn pos(x: f64, y: f64) -> ui.Box {
+    ui.Box { pad: ui.Insets { left: std.f64.max(x, 0.0).to_f32(), top: std.f64.max(y, 0.0).to_f32() }, w: ui.Sizing.hug(), h: ui.Sizing.Hug }
+}
+
+priv fn words(mut v: ui.View<Msg>, key: str, x: f64, y: f64, text: str, size: f64, face: u8, color: u32, width: f64) {
+    v.col(key, pos(x, y)) { mut v =>
+        note(mut v, "t", text, size.to_f32(), face, color, width)
+    }
+}
+
+priv fn point(x: f64, y: f64) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x.to_f32(), y.to_f32())
+}
+
+priv fn stroke_of(width: f64, rgb: u32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: width.to_f32(), ink: ui.Color.from_rgb(rgb, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
+}
+
+priv fn bend(t: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let u = 1.0 - t
+    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+}
+
+/// The last part of a track: a cubic that widens into its pad (the drop).
+priv fn drop_to(mut ctx: ui.canvas.Ctx, p: [f64; 8], end_x: f64, end_y: f64, width: f64, radius: f64, rgb: u32) {
+    ctx.cubic_bezier(point(p[0], p[1]), point(p[2], p[3]), point(p[4], p[5]), point(p[6], p[7]), stroke_of(width, rgb))
+    // Where the drop starts, then its own small steps: a smooth widening.
+    let start = 1.0
+    for i in 0..64u64 {
+        let t = 1.0 - i.to_f64() / 64.0
+        let x = bend(t, p[0], p[2], p[4], p[6])
+        let y = bend(t, p[1], p[3], p[5], p[7])
+        if std.f64.sqrt((x - end_x) * (x - end_x) + (y - end_y) * (y - end_y)) >= 3.0 * radius {
+            break
+        }
+        start = t
+    }
+    if start >= 1.0 {
+        return
+    }
+    let last_x = bend(start, p[0], p[2], p[4], p[6])
+    let last_y = bend(start, p[1], p[3], p[5], p[7])
+    for i in 1..25u64 {
+        let t = start + (1.0 - start) * i.to_f64() / 24.0
+        let x = bend(t, p[0], p[2], p[4], p[6])
+        let y = bend(t, p[1], p[3], p[5], p[7])
+        let far = std.f64.sqrt((x - end_x) * (x - end_x) + (y - end_y) * (y - end_y))
+        let k = std.f64.max(1.0 - far / (3.0 * radius), 0.0)
+        let wide = width + (1.7 * radius - width) * k * k * (1.6 - 0.6 * k)
+        ctx.line(point(last_x, last_y), point(x, y), stroke_of(wide, rgb))
+        last_x = x
+        last_y = y
+    }
+}
+
+/// A pad: a ring with a hole of the colour behind it.
+priv fn pad_at(mut ctx: ui.canvas.Ctx, x: f64, y: f64, radius: f64, rgb: u32, hole: u32) {
+    stroke_circle(mut ctx, x, y, radius * 0.69, radius * 0.62, rgb)
+    stroke_circle(mut ctx, x, y, radius * 0.19, radius * 0.38, hole)
+}
+
+/// The track of a field: its lower line, and on into the letter.
+priv fn track(mut ctx: ui.canvas.Ctx, from: f64, turn: f64, y0: f64, to: f64, y1: f64, scale: f64, rgb: u32, pad: u32, hole: u32) {
+    ctx.line(point(from, y0), point(turn, y0), stroke_of(4.0 * scale, rgb))
+    let gap = to - turn
+    let end = to + 20.0 * scale
+    drop_to(mut ctx, [turn, y0, turn + 0.62 * gap, y0, turn + 0.38 * gap, y1, to, y1], end, y1, 4.0 * scale, 7.0 * scale, rgb)
+    drop_to(mut ctx, [to, y1, to + 7.0 * scale, y1, to + 13.0 * scale, y1, end, y1], end, y1, 4.0 * scale, 7.0 * scale, rgb)
+    pad_at(mut ctx, to + 20.0 * scale, y1, 7.0 * scale, pad, hole)
+}
+
+/// A drawing of the design at (x, y), each of its units `unit` pixels.
+priv fn drawing(mut ctx: ui.canvas.Ctx, at: u64, x: f64, y: f64, unit: f64, c: Tones, k: Colors) {
+    for line in std.text.split(DRAWINGS[at], "\n") {
+        let part = std.text.split(line, " ")
+        let role = part[1].byte(0)
+        let rgb: u32 = if role == 'i' { c.ink } else if role == 'c' { c.copper } else if role == 'b' { c.blue } else if role == 'p' { c.pad } else if role == 'o' { c.object } else if role == 'a' { k.agent } else { k.back }
+        if part[0] == "o" {
+            let radius = std.num.parse_f64(part[2]) ?? 0.0
+            let width = std.num.parse_f64(part[3]) ?? 0.0
+            let cx = std.num.parse_f64(part[4]) ?? 0.0
+            let cy = std.num.parse_f64(part[5]) ?? 0.0
+            stroke_circle(mut ctx, x + cx * unit, y + cy * unit, radius * unit, width * unit, rgb)
+        } else {
+            let width = std.num.parse_f64(part[2]) ?? 0.0
+            let d: str = line[part[0].len() + part[1].len() + part[2].len() + part[3].len() + 4..].clone()
+            if part[3] == "d" {
+                // A dashed outline: short pieces of each line.
+                for p in path_pieces(d) {
+                    let long = std.f64.abs(p.x3 - p.x0) + std.f64.abs(p.y3 - p.y0)
+                    let n = std.num.max((long / 14.0).to_u64(), 1)
+                    for i in 0..n {
+                        let a = i.to_f64() / n.to_f64()
+                        let b = a + 0.55 / n.to_f64()
+                        let from = point(x + bend(a, p.x0, p.x1, p.x2, p.x3) * unit, y + bend(a, p.y0, p.y1, p.y2, p.y3) * unit)
+                        let to = point(x + bend(b, p.x0, p.x1, p.x2, p.x3) * unit, y + bend(b, p.y0, p.y1, p.y2, p.y3) * unit)
+                        ctx.line(from, to, stroke_of(width * unit, rgb))
+                    }
+                }
+            } else {
+                stroke_path(mut ctx, d, x, y, unit, width * unit, rgb)
+            }
+        }
+    }
+}
+
+priv fn start_button(mut v: ui.View<Msg>, g: Grid, bg: u32, hover: u32, color: u32, border: u32, size: f64, pad: f64, tall: f64) -> ui.StyleId {
+    v.style(ui.Style.plain().with_pad_xy(pad.to_f32(), ((tall - size * 1.3) / 2.0).to_f32()).with_radius(m(g, 11.0, 10.0).to_f32()).with_font(ui.Font.aligned(size.to_f32(), ui.FACE_SEMIBOLD, ui.TextAlign.Center)).with_bg(ui.Color.from_rgb(bg, 1.0)).with_hover_bg(ui.Color.from_rgb(hover, 1.0)).with_color(ui.Color.from_rgb(color, 1.0)).with_border(1.0, ui.Color.from_rgb(border, 1.0)))
+}
+
+priv fn main_look(mut v: ui.View<Msg>, g: Grid, k: Colors, light: bool) -> ui.StyleId {
+    start_button(mut v, g, k.you, k.you_hover, k.you_text, if light { k.you_border } else { k.you }, m(g, 15.0, 14.0), m(g, 24.0, 18.0), m(g, 44.0, 40.0))
+}
+
+priv fn quiet_look(mut v: ui.View<Msg>, g: Grid, k: Colors) -> ui.StyleId {
+    start_button(mut v, g, k.column, k.card, k.text, k.line, 13.0, m(g, 18.0, 13.0), m(g, 44.0, 36.0))
+}
+
+priv fn small_look(mut v: ui.View<Msg>, k: Colors) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_pad_xy(10.0, 5.0).with_radius(7.0).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+}
+
+/// A part of a line of the letter.
+struct Piece {
+    text: str
+    color: u32
+    face: u8
+}
+
+priv fn piece(text: str, color: u32, face: u8) -> Piece {
+    Piece { text: text.clone(), color: color, face: face }
+}
+
+struct Letter {
+    /// The y of the lines "Project:" and "What I want:", and the lower edge.
+    name: f64
+    want: f64
+    low: f64
+}
+
+/// The card at the right: the text for the agent, with the words of the person
+/// in the copper of the tracks.
+priv fn letter(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, y: f64, room: f64) -> Letter {
+    let p = s.page
+    let c = tones_of(s.light)
+    let waits = !p.folder.is_empty()
+    let name: str = if waits { p.title.clone() } else if p.name.value.trim().is_empty() && p.idea.text.trim().is_empty() { "" } else { p.free.clone() }
+    let size = m(g, 15.0, 12.0)
+    let step = m(g, 25.0, 17.0)
+    let left = m(g, 46.0, 32.0)
+    let inner = g.right_w - left - m(g, 22.0, 14.0)
+    let font = ui.Font.sized(size.to_f32(), ui.FACE_REGULAR)
+    let medium = ui.Font.sized(size.to_f32(), ui.FACE_SEMIBOLD)
+    let id: str = if waits { p.id.clone() } else { "" }
+    let parts = std.text.split(agent_text(if name.is_empty() { "name of your project" } else { name.clone() }, id, "\u{1}"), "\n")
+    let rows = Vec.new<Vec<Piece>>()
+    let at_name: u64 = 0
+    let at_want: u64 = 0
+    for part in parts {
+        if part.starts_with("Project: ") {
+            at_name = rows.len()
+            let shown: str = if name.is_empty() { "name of your project" } else { name.clone() }
+            let tail: str = part["Project: ".len() + shown.len()..].clone()
+            let row = [piece("Project: ", k.muted, ui.FACE_REGULAR), piece(shown, if name.is_empty() { c.placeholder } else { c.words }, ui.FACE_SEMIBOLD)].to_vec()
+            if waits && wide_of(mut v, "Project: ", font) + wide_of(mut v, shown, medium) + wide_of(mut v, tail, font) <= inner {
+                row.push(piece(tail, k.muted, ui.FACE_REGULAR))
+                rows.push(row)
+            } else {
+                rows.push(row)
+                for line in wrapped(mut v, tail.trim().clone(), size.to_f32(), inner) {
+                    rows.push([piece(line, k.muted, ui.FACE_REGULAR)].to_vec())
+                }
+            }
+        } else if part.starts_with("What I want: ") {
+            at_want = rows.len()
+            let lead = "What I want: "
+            let own = p.idea.text.trim().clone()
+            if own.is_empty() {
+                rows.push([piece(lead, k.muted, ui.FACE_REGULAR), piece("your words", c.placeholder, ui.FACE_SEMIBOLD)].to_vec())
+                continue
+            }
+            let first = true
+            let space = wide_of(mut v, " ", medium)
+            for para in std.text.split(own, "\n") {
+                let used = if first { wide_of(mut v, lead, font) } else { 0.0 }
+                let line = ""
+                for word in std.text.split(para, " ") {
+                    let wide = wide_of(mut v, word, medium)
+                    if !line.is_empty() && used + space + wide > inner {
+                        rows.push(if first { [piece(lead, k.muted, ui.FACE_REGULAR), piece(line, c.words, ui.FACE_SEMIBOLD)].to_vec() } else { [piece(line, c.words, ui.FACE_SEMIBOLD)].to_vec() })
+                        first = false
+                        used = wide
+                        line = word.clone()
+                    } else {
+                        used += if line.is_empty() { wide } else { space + wide }
+                        line = if line.is_empty() { word.clone() } else { "$line $word" }
+                    }
+                }
+                rows.push(if first { [piece(lead, k.muted, ui.FACE_REGULAR), piece(line, c.words, ui.FACE_SEMIBOLD)].to_vec() } else { [piece(line, c.words, ui.FACE_SEMIBOLD)].to_vec() })
+                first = false
+            }
+        } else {
+            for line in wrapped(mut v, part.clone(), size.to_f32(), inner) {
+                rows.push([piece(line, k.muted, ui.FACE_REGULAR)].to_vec())
+            }
+        }
+    }
+    let pad_top = m(g, 34.0, 16.0)
+    let pad_low = m(g, 32.0, 14.0)
+    // One height for every text: the button and the veins never move.
+    let tall = std.f64.max(std.f64.min(m(g, 460.0, 360.0), room), 160.0)
+    let fits = std.num.max(((tall - pad_top - 8.0) / step).to_u64(), 3)
+    let most: u64 = if rows.len() > fits { rows.len() - fits } else { 0 }
+    let top = std.num.min((std.f64.max(p.letter_px, 0.0) / step + 0.5).to_u64(), most)
+    let card = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(if p.copy_failed { k.selection } else { k.column }, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_radius(6.0))
+    v.col("card", pos(g.right, y)) { mut v =>
+        v.col("in", ui.Box { style: card, w: ui.Sizing.fixed(g.right_w.to_f32()), h: ui.Sizing.fixed(tall.to_f32()), pad: ui.Insets { left: left.to_f32(), top: pad_top.to_f32() } }) { mut v =>
+            for n in 0..least(rows.len() - top, fits) {
+                let i = top + n
+                v.row("r$n", ui.Box { h: ui.Sizing.fixed(step.to_f32()), w: ui.Sizing.hug() }) { mut v =>
+                    for j in 0..rows[i].len() {
+                        let one = rows[i][j].clone()
+                        let look = v.style(ui.Style.plain().with_font(ui.Font.sized(size.to_f32(), one.face)).with_color(ui.Color.from_rgb(one.color, 1.0)))
+                        v.text("t$j", one.text.clone(), look)
+                    }
+                }
+            }
+            // A thin mark at the right edge: there is more above or below.
+            v.on_input({ move e => letter_wheel(e, top, most, step) })
+        }
+    }
+    if most > 0 {
+        let thumb = std.f64.max((tall - 16.0) * fits.to_f64() / rows.len().to_f64(), 24.0)
+        let down = 8.0 + (tall - 16.0 - thumb) * top.to_f64() / most.to_f64()
+        let bar = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.muted, 0.6)).with_radius(2.0))
+        v.col("bar", pos(g.right + g.right_w - 9.0, y + down)) { mut v =>
+            v.col("b", ui.Box { style: bar, w: ui.Sizing.fixed(4.0), h: ui.Sizing.fixed(thumb.to_f32()) }) { mut v => }
+        }
+    }
+    let first = y + pad_top + step / 2.0
+    // A line that is scrolled away: its vein ends at the edge of the letter.
+    // A line that is scrolled away: its vein ends above the first line.
+    let line_of = if at_name < top { first - step } else { first + std.num.min(at_name - top, fits - 1).to_f64() * step }
+    let want_line = if at_want < top { first } else { first + std.num.min(at_want - top, fits - 1).to_f64() * step }
+    Letter { name: line_of, want: want_line, low: y + tall }
+}
+
+priv fn letter_wheel(e: ui.InputEvent, top: u64, most: u64, step: f64) -> ui.Reply<Msg> {
+    let .Wheel { dy, precise, .. } = e.kind else { return ui.Reply.Pass }
+    let lines = if precise { dy.to_f64() / step } else { dy.to_f64() * 3.0 }
+    ui.Reply.Send(Msg.PageScroll { letter: true, px: scrolled(top, lines, most).to_f64() * step })
+}
+
+priv fn name_of_choice(at: u64, own: bool) -> str {
+    if at == 0 && own { "Your own text" } else { IDEAS[at].0.clone() }
+}
+
+priv fn choices(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, grown: f64) {
+    let c = tones_of(s.light)
+    let y = at_y(g, 468.0, 364.0) + grown
+    let side = m(g, 86.0, 64.0)
+    let art = m(g, 72.0, 54.0)
+    let each = std.f64.min(m(g, 95.0, 74.0), (g.left_w + m(g, 9.0, 8.0)) / 6.0)
+    let box = std.f64.min(side, each - 4.0)
+    let own = !(if s.page.pick == 0 { s.page.idea.text.clone() } else { s.page.texts[0].clone() }).trim().is_empty()
+    for i in 0..6u64 {
+        let here = s.page.pick == i
+        let at: u64 = if i == 0 && own { 6 } else { i }
+        let frame = v.style(ui.Style.plain().with_radius(m(g, 14.0, 11.0).to_f32()).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_border(if here { 1.5 } else { 0.0 }, ui.Color.from_rgb(c.select, 1.0)))
+        v.col("choice$i", pos(g.left + i.to_f64() * each, y)) { mut v =>
+            v.col("c", ui.Box { w: ui.Sizing.fixed(box.to_f32()), gap: m(g, 6.0, 4.0).to_f32() }) { mut v =>
+                v.col("f", ui.Box { style: frame, w: ui.Sizing.fixed(box.to_f32()), h: ui.Sizing.fixed(side.to_f32()), pad: ui.Insets { left: std.f64.max((box - art) / 2.0, 0.0).to_f32(), top: ((side - art) / 2.0).to_f32() } }) { mut v =>
+                    let light = s.light
+                    v.canvas_static("i-$at-$light-$art", ui.Size { w: art.to_f32(), h: art.to_f32() }, { ctx => drawing(mut ctx, at, 0.0, 0.0, art / 120.0, c, k) })
+                }
+                v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "idea$i" }) } else { ui.Reply.Pass } })
+            }
+        }
+        let label = name_of_choice(i, own)
+        let size = m(g, 13.0, 10.0)
+        let face: u8 = if here { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+        centred(mut v, "label$i", g.left + i.to_f64() * each + box / 2.0, y + side + m(g, 6.0, 4.0), label, size, face, if here { k.text } else { k.muted })
+    }
+    if s.page.undo > 0 {
+        let look = small_look(mut v, k)
+        let said: str = if s.page.undo == 1 { "Your own text is kept." } else { "Your changes are kept." }
+        v.col("undo", pos(g.left, at_y(g, 594.0, 419.0) + grown)) { mut v =>
+            v.row("r", ui.Box { gap: 10.0 }) { mut v =>
+                note(mut v, "s", said, 12.0, ui.FACE_REGULAR, k.muted, 160.0)
+                v.button_styled("u", "Undo", look, Msg.Page { act: "undo" })
+            }
+        }
+    }
+}
+
+priv fn projects_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid) {
+    let p = s.page
+    let c_ = tones_of(s.light)
+    let y = g.h - m(g, 160.0, 62.0)
+    let small = small_look(mut v, k)
+    v.col("po", pos(g.left, y + m(g, 46.0, 0.0))) { mut v =>
+        v.col("c", ui.Box { w: ui.Sizing.hug(), gap: m(g, 10.0, 4.0).to_f32() }) { mut v =>
+            note(mut v, "yl", if p.projects.is_empty() { "No projects yet" } else { "Your projects" }, 13.0, ui.FACE_SEMIBOLD, k.text, 120.0)
+            v.button_styled("open", if p.projects.is_empty() { "Open a project…" } else { "Open another…" }, small, Msg.Page { act: "open" })
+            if p.projects.is_empty() {
+                v.button_styled("example", "Look at an example", small, Msg.Page { act: "example" })
+                note(mut v, "ex", "A finished board for a night light", 12.0, ui.FACE_REGULAR, k.muted, 220.0)
+            }
+        }
+    }
+    let x = g.left + m(g, 210.0, 130.0)
+    let room = g.right + g.right_w - x
+    let tw = m(g, THUMB_W, 46.0)
+    let th = m(g, THUMB_H, 36.0)
+    let each = std.f64.max(std.f64.min(room / m(g, 5.0, 4.0), 210.0), m(g, THUMB_W + 12.0, 150.0))
+    let count = least(least(p.cards.len(), std.num.max((room / each).to_u64(), 1)), if g.small { 4 } else { 6 })
+    let front: u32 = if s.light { 0xc24e0a } else { 0xf28c4c }
+    let back: u32 = if s.light { 0x0b5fc0 } else { 0x4fa3ff }
+    let pad: u32 = if s.light { 0xa98737 } else { 0xe9d29a }
+    let edge = c_.edge
+    for i in 0..count {
+        let c = p.cards[i].clone()
+        let letters: u64 = if g.small { 14 } else { 17 }
+        let name: str = if c.name.len() > letters { "${c.name[0..letters - 2]}…" } else { c.name.clone() }
+        let mark: u32 = if c.state == CARD_WORKS { k.agent } else if c.state == CARD_DONE { k.ok } else { k.muted }
+        let said: str = if c.state == CARD_TIME { c.words.clone() } else { "● ${c.words}" }
+        v.col("pr$i", pos(x + i.to_f64() * each, y)) { mut v =>
+            v.row("c", ui.Box { gap: 6.0 }) { mut v =>
+                v.col("p", ui.Box { w: ui.Sizing.fixed(tw.to_f32()), gap: 4.0 }) { mut v =>
+                    let lines = c.lines.clone()
+                    let (width, height) = (c.width, c.height)
+                    // One canvas takes only some hundred marks: several, on top
+                    // of each other.
+                    v.stack("th", ui.Box { w: ui.Sizing.fixed(tw.to_f32()), h: ui.Sizing.fixed(th.to_f32()) }) { mut v =>
+                        for part in 0..std.num.max((lines.len() + THUMB_CHUNK - 1) / THUMB_CHUNK, 1) {
+                            let some = Vec.new<ThumbLine>()
+                            for j in part * THUMB_CHUNK..std.num.min((part + 1) * THUMB_CHUNK, lines.len()) {
+                                some.push(lines[j])
+                            }
+                            v.canvas_static("th-${c.id}-${c.stamp}-${s.light}-$part-$tw", ui.Size { w: tw.to_f32(), h: th.to_f32() }, { ctx => draw_thumb(mut ctx, some, tw, th, width, height, edge, front, back, pad) })
+                        }
+                    }
+                    v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "p$i" }) } else { ui.Reply.Pass } })
+                    if !g.small {
+                        note(mut v, "n", name.clone(), 12.5, ui.FACE_SEMIBOLD, k.text, tw)
+                        note(mut v, "s", said.clone(), 12.0, ui.FACE_REGULAR, mark, tw)
+                    }
+                }
+                if g.small {
+                    v.col("w", ui.Box { w: ui.Sizing.hug(), gap: 2.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                        note(mut v, "n", name.clone(), 12.0, ui.FACE_SEMIBOLD, k.text, 100.0)
+                        note(mut v, "s", said.clone(), 11.0, ui.FACE_REGULAR, mark, 100.0)
+                    }
+                    v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "p$i" }) } else { ui.Reply.Pass } })
+                }
+            }
+        }
+    }
+}
+
+/// "New project": the name, the description, the choices and the projects.
+priv fn form_side(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, tall: f64) {
+    let p = s.page
+    let c = tones_of(s.light)
+    let small = small_look(mut v, k)
+    let typed = !p.name.value.trim().is_empty()
+    let has_words = !p.idea.text.trim().is_empty()
+    words(mut v, "nl", g.left, at_y(g, 106.0, 88.0), "Project name", 13.0, ui.FACE_SEMIBOLD, k.muted, 200.0)
+    let name_pt = m(g, 25.0, 19.0)
+    let name_y = at_y(g, 124.0, 104.0)
+    let field = v.style(ui.Style.plain().with_pad_xy(0.0, m(g, 6.0, 4.0).to_f32()).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_font(ui.Font.sized(name_pt.to_f32(), ui.FACE_SEMIBOLD)))
+    v.col("name-at", pos(g.left, name_y)) { mut v =>
+        v.text_field("name", "", p.name, ui.FieldSpec { w: ui.Sizing.fixed((g.left_w - if has_words && !typed { 108.0 } else { 0.0 }).to_f32()), h: ui.Sizing.fixed(m(g, 42.0, 31.0).to_f32()), style: field }, { move change => Msg.NameEdit { change: change } })
+    }
+    if !typed {
+        let said: str = if has_words { p.free.clone() } else { "for example water-plants" }
+        words(mut v, "ph", g.left, name_y + m(g, 7.0, 5.0), said, name_pt, ui.FACE_REGULAR, c.placeholder, g.left_w)
+        if has_words {
+            words(mut v, "from", g.left + g.left_w - 100.0, name_y + m(g, 16.0, 10.0), "from your words", 12.0, ui.FACE_REGULAR, k.muted, 100.0)
+        }
+    }
+    let parent: str = if p.parent.is_empty() { p.default_home.clone() } else { p.parent.clone() }
+    let folder = "${at_home(parent, p.home)}/${if typed || has_words { p.free.clone() } else { "…" }}"
+    let fy = at_y(g, 181.0, 146.0)
+    v.col("where", pos(g.left, fy)) { mut v =>
+        v.row("r", ui.Box { gap: 8.0 }) { mut v =>
+            v.col("i", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 6.0 } }) { mut v =>
+                let ink = k.muted
+                v.canvas_static("folder-$ink", ui.Size { w: 14.0, h: 12.0 }, { ctx => stroke_path(mut ctx, "M1 2H5L7 4H13V11H1Z", 0.0, 0.0, 1.0, 1.3, ink) })
+            }
+            v.col("t", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 4.0 } }) { mut v =>
+                let room = g.left_w - 130.0
+                let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+                let shown = folder.clone()
+                while shown.len() > 8 && wide_of(mut v, shown, font) > room {
+                    let less: str = "…${shown[shown.len() * 1 / 8 + 4..]}"
+                    shown = less
+                }
+                note(mut v, "p", shown, 13.0, ui.FACE_REGULAR, k.muted, room + 20.0)
+            }
+            v.button_styled("change", "Change…", small, Msg.Page { act: "change" })
+        }
+    }
+    words(mut v, "q", g.left, at_y(g, 253.0, 188.0), "What do you want to build?", m(g, 29.0, 20.0), ui.FACE_SEMIBOLD, k.text, g.left_w)
+    words(mut v, "qs", g.left, at_y(g, 292.0, 214.0), "Say it in your own words. You do not need to know electronics.", m(g, 15.0, 12.5), ui.FACE_REGULAR, k.muted, g.left_w)
+    let looks = BoxLooks { pt: m(g, 19.0, 15.0).to_f32(), lh: m(g, 28.0, 20.0), hint: if p.want_words { "Say what you want to build." } else { "Write here, or click a picture below." }, hint_color: if p.want_words { k.problem } else { c.placeholder } }
+    v.col("box-at", pos(g.left - 10.0, at_y(g, 328.0, 238.0))) { mut v =>
+        draw_text_box(mut v, p.idea, p.box_focus, p.dragging, g.left_w + 20.0, tall, k, looks, p.box_px, p.wheeled)
+    }
+}
+
+/// The page "New project".
+priv fn new_side(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, low: f64, grown: f64) {
+    let p = s.page
+    let ready = !p.idea.text.trim().is_empty()
+    let look = if ready { main_look(mut v, g, k, s.light) } else { start_button(mut v, g, k.column, k.card, k.muted, k.line, m(g, 15.0, 14.0), m(g, 24.0, 18.0), m(g, 44.0, 40.0)) }
+    let y = low + m(g, 22.0, 12.0)
+    v.col("go", pos(g.right, y)) { mut v =>
+        v.button_styled("create", "Create project and copy the text", look, Msg.Page { act: "create" })
+    }
+    let said: str = if p.notice.is_empty() { "Then paste it into your agent: Claude Code, Codex or another one that can run commands." } else { p.notice.clone() }
+    words(mut v, "note", g.right, y + m(g, 56.0, 48.0), said, m(g, 13.0, 12.0), ui.FACE_REGULAR, if p.notice.is_empty() { k.muted } else { k.text }, g.right_w)
+    choices(mut v, s, k, g, grown)
+    projects_row(mut v, s, k, g)
+}
+
+/// The page of a project with no part: copied, later, or the agent works.
+/// Here the view starts below the second row, 40 lower.
+priv fn project_side(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid, low: f64, want_y: f64) {
+    let p = s.page
+    let c = tones_of(s.light)
+    let later = p.later && !p.works
+    let quiet = quiet_look(mut v, g, k)
+    let small = small_look(mut v, k)
+    let by = low + m(g, 22.0, 12.0)
+    v.col("go", pos(g.right, by)) { mut v =>
+        if later {
+            let main = main_look(mut v, g, k, s.light)
+            v.button_styled("copy", "Copy the text", main, Msg.Page { act: "copy" })
+        } else {
+            v.row("r", ui.Box { gap: 10.0 }) { mut v =>
+                v.button_styled("copy", "Copy again", quiet, Msg.Page { act: "copy" })
+                if !p.works {
+                    v.button_styled("change-text", "Change the text", quiet, Msg.Page { act: "change-text" })
+                }
+            }
+        }
+    }
+    let under = by + m(g, 56.0, 46.0)
+    let said: str = if p.copy_failed { "Copying did not work. The text is marked: press the button again." } else if later && p.notice.starts_with("Command") { p.notice.clone() } else if later { "Then paste it into your agent: Claude Code, Codex or another one that can run commands." } else { "" }
+    if !said.is_empty() {
+        words(mut v, "said", g.right, under, said, m(g, 13.0, 12.0), ui.FACE_REGULAR, if p.copy_failed { k.problem } else { k.muted }, g.right_w)
+    }
+    if !p.repair.is_empty() {
+        v.col("repair", pos(g.right, under + 40.0)) { mut v =>
+            v.col("c", ui.Box { w: ui.Sizing.hug(), gap: 6.0 }) { mut v =>
+                note(mut v, "l", "A new terminal does not find veins. Run this one command in it first:", 12.0, ui.FACE_REGULAR, k.problem, g.right_w)
+                for line in wrapped(mut v, p.repair, 12.0, g.right_w - 70.0) {
+                    note(mut v, "c", line.clone(), 12.0, ui.FACE_REGULAR, k.text, g.right_w)
+                }
+                v.button_styled("b", "Copy", small, Msg.Page { act: "repair" })
+            }
+        }
+    }
+    // The y values of this side are 40 lower in the spec than in this view.
+    let x = g.left + m(g, 44.0, 34.0)
+    let folder = at_home(p.folder, p.home)
+    let place_x = if later { g.left } else { x }
+    let place_w = std.f64.min(g.left_w - (place_x - g.left), m(g, 560.0, 396.0) - if later { 0.0 } else { m(g, 44.0, 34.0) })
+    let place_y = if later { at_y(g, 356.0, 254.0) } else { at_y(g, 356.0, 254.0) }
+    let place_h = std.f64.max(std.f64.min(g.h - place_y - m(g, 72.0, 30.0), m(g, 400.0, 300.0)), 160.0)
+    let sign_x = place_x + place_w / 2.0
+    let sign_y = place_y + place_h * m(g, 0.42, 0.33)
+    let one = at_y(g, 155.0, 115.0)
+    let two = at_y(g, 247.0, 179.0)
+    let step_w = m(g, 104.0, 72.0)
+    let step_h = m(g, 78.0, 54.0)
+    let check_y = at_y(g, 79.0, 59.0)
+    let vx = g.left + m(g, 13.0, 9.0)
+    let sc = m(g, 1.0, 0.8)
+    let works = p.works
+    let light = s.light
+    let w = g.w
+    let h = g.h
+    let from_x = g.left
+    let turn = g.left + g.left_w + 4.0
+    let dot = g.right + 2.0
+    let field_low = at_y(g, 289.0, 204.0)
+    v.col("art", pos(0.0, 0.0)) { mut v =>
+        v.canvas_static("art-$w-$h-$later-$works-$light-$field_low-$want_y", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx =>
+            place_marks(mut ctx, place_x, place_y, place_w, place_h, works, sc, c, k)
+        })
+    }
+    // One canvas takes only some hundred marks: each part has its own.
+    v.col("art2", pos(0.0, 0.0)) { mut v =>
+        v.canvas_static("art2-$w-$h-$later-$works-$light-$field_low-$want_y", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx =>
+            vein_marks(mut ctx, later, works, x, vx, check_y, sign_x, sign_y, one, two, step_h, from_x, turn, field_low, dot, want_y, sc, c, k)
+        })
+    }
+    // One canvas takes only some hundred marks: each part has its own.
+    v.col("art3", pos(0.0, 0.0)) { mut v =>
+        v.canvas_static("art3-$w-$h-$later-$works-$light-$field_low-$want_y", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx =>
+            if works {
+                stroke_path(mut ctx, "M0 -13L11.3 -6.5V6.5L0 13L-11.3 6.5V-6.5Z", sign_x, sign_y, sc, 4.0, k.agent)
+                stroke_circle(mut ctx, sign_x, sign_y, 7.0 * sc, 7.0 * sc, k.agent)
+                stroke_circle(mut ctx, sign_x, sign_y, 2.4 * sc, 4.8 * sc, k.back)
+            } else {
+                pad_at(mut ctx, sign_x, sign_y, 13.0 * sc, k.agent, k.back)
+            }
+            if !later {
+                let dim = works
+                let unit = step_h / 90.0
+                let inks: Tones = if dim { Tones { copper: c.quiet, pad: c.pad_quiet, ink: c.edge, object: c.object, quiet: c.quiet, words: c.words, pad_quiet: c.pad_quiet, placeholder: c.placeholder, edge: c.edge, select: c.select, blue: c.blue } } else { c }
+                drawing(mut ctx, 7, x - 4.5 * unit, one, unit, inks, k)
+            }
+        })
+    }
+    // One canvas takes only some hundred marks: each part has its own.
+    v.col("art4", pos(0.0, 0.0)) { mut v =>
+        v.canvas_static("art4-$w-$h-$later-$works-$light-$field_low-$want_y", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx =>
+            if !later {
+                let unit = step_h / 90.0
+                let inks: Tones = if works { Tones { copper: c.quiet, pad: c.pad_quiet, ink: c.edge, object: c.object, quiet: c.quiet, words: c.words, pad_quiet: c.pad_quiet, placeholder: c.placeholder, edge: c.edge, select: c.select, blue: c.blue } } else { c }
+                drawing(mut ctx, 8, x - 2.5 * unit, two, unit, inks, k)
+            }
+        })
+    }
+    let head_pt = m(g, 29.0, 20.0)
+    let title_pt = m(g, 17.0, 15.0)
+    let text_pt = m(g, 14.0, 12.5)
+    if later {
+        words(mut v, "h1", g.left, at_y(g, 61.0, 46.0), "This project is empty.", head_pt, ui.FACE_SEMIBOLD, k.text, g.left_w)
+        words(mut v, "h2", g.left, at_y(g, 61.0, 46.0) + m(g, 36.0, 25.0), "Give this text to your agent.", head_pt, ui.FACE_SEMIBOLD, k.text, g.left_w)
+        words(mut v, "wl", g.left, at_y(g, 155.0, 108.0), "What you want to build", 13.0, ui.FACE_SEMIBOLD, k.muted, 200.0)
+        words(mut v, "wc", g.left + 190.0, at_y(g, 155.0, 108.0), "You can still change it.", 13.0, ui.FACE_REGULAR, k.muted, 200.0)
+        let looks = BoxLooks { pt: m(g, 19.0, 15.0).to_f32(), lh: m(g, 28.0, 22.0), hint: "Write here what you want to build.", hint_color: c.placeholder }
+        v.col("box-at", pos(g.left - 10.0, at_y(g, 177.0, 126.0))) { mut v =>
+            draw_text_box(mut v, p.idea, p.box_focus, p.dragging, g.left_w + 20.0, m(g, 108.0, 76.0), k, looks, p.box_px, p.wheeled)
+        }
+    } else {
+        words(mut v, "h1", x, at_y(g, 61.0, 46.0), if works { "Your agent has the text." } else { "Copied. Now paste it into your agent." }, head_pt, ui.FACE_SEMIBOLD, k.text, g.left_w)
+        let mute = k.muted
+        v.col("fi", pos(x, at_y(g, 107.0, 77.0) + 7.0)) { mut v =>
+            v.canvas_static("folder-$mute", ui.Size { w: 14.0, h: 12.0 }, { ctx => stroke_path(mut ctx, "M1 2H5L7 4H13V11H1Z", 0.0, 0.0, 1.0, 1.3, mute) })
+        }
+        words(mut v, "folder", x + 22.0, at_y(g, 107.0, 77.0) + 4.0, folder, 13.0, ui.FACE_REGULAR, k.muted, g.left_w)
+        let tx = x + step_w + m(g, 24.0, 14.0)
+        let tw = g.right - tx - 10.0
+        let step_color: u32 = if works { k.muted } else { k.text }
+        words(mut v, "t1", tx, one + step_h / 2.0 - m(g, 22.0, 19.0), "Open your agent", title_pt, ui.FACE_SEMIBOLD, step_color, tw)
+        words(mut v, "u1", tx, one + step_h / 2.0 + 2.0, "Its app or its terminal. Claude Code, Codex or another one.", text_pt, ui.FACE_REGULAR, k.muted, tw)
+        words(mut v, "t2", tx, two + step_h / 2.0 - m(g, 22.0, 19.0), "Paste the text", title_pt, ui.FACE_SEMIBOLD, step_color, tw)
+        words(mut v, "u2", tx, two + step_h / 2.0 + 2.0, "Press Cmd+V, then Return.", text_pt, ui.FACE_REGULAR, k.muted, tw)
+    }
+    let title: str = if works { "Your agent works" } else if later { "Your board grows here" } else { "Watch your board grow here" }
+    let ty = sign_y + m(g, 30.0, 20.0)
+    centred(mut v, "pt", sign_x, ty, title, title_pt, ui.FACE_SEMIBOLD, if works { k.agent } else { k.text })
+    if works {
+        centred(mut v, "w1", sign_x, ty + 28.0, "You do not need to do anything.", text_pt, ui.FACE_REGULAR, k.muted)
+        centred(mut v, "w2", sign_x, ty + 48.0, "The board opens here by itself.", text_pt, ui.FACE_REGULAR, k.muted)
+    } else {
+        centred(mut v, "w1", sign_x, ty + 28.0, "Waiting for your agent…", m(g, 15.0, 13.5), ui.FACE_SEMIBOLD, k.agent)
+    }
+}
+
+priv fn centred(mut v: ui.View<Msg>, key: str, middle: f64, y: f64, text: str, size: f64, face: u8, color: u32) {
+    let wide = wide_of(mut v, text, ui.Font.sized(size.to_f32(), face))
+    words(mut v, key, middle - wide / 2.0, y, text, size, face, color, wide + 8.0)
+}
+
+pub fn draw_start(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64, h: f64) {
+    let p = s.page
+    let waits = !p.folder.is_empty()
+    // The grid is that of the window below the tabs.
+    let g = page_grid(w, if waits { h + 40.0 } else { h })
+    let shown = Grid { small: g.small, w: g.w, h: h, left: g.left, left_w: g.left_w, right: g.right, right_w: g.right_w, top: g.top, base: g.base }
+    let c = tones_of(s.light)
+    let card_y = if waits { at_y(g, 134.0 - 40.0, 110.0 - 40.0) } else { at_y(g, 134.0, 110.0) }
+    let keep = if waits { m(g, 176.0, 134.0) } else { m(g, 312.0, 184.0) }
+    let room = h + (if waits { 40.0 } else { 0.0 }) - g.top - keep
+    v.col("start", ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()) }) { mut v =>
+        v.stack("form", ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()) }) { mut v =>
+            let ends = letter(mut v, s, k, shown, card_y, room)
+            words(mut v, "tl", g.right, card_y - m(g, 28.0, 22.0), if waits && p.works { "Your agent has this text" } else { "Your agent gets this text" }, 13.0, ui.FACE_SEMIBOLD, k.muted, g.right_w)
+            if !waits {
+                let turn = g.left + g.left_w + 4.0
+                let dot = g.right + 2.0
+                let line1 = at_y(g, 169.0, 138.0)
+                // The box grows with a long text, the pictures move down with it.
+                let base = m(g, 110.0, 82.0)
+                let tall = box_height(mut v, p.idea.text, g.left_w + 20.0, m(g, 19.0, 15.0).to_f32(), m(g, 28.0, 20.0), base, m(g, 146.0, 114.0))
+                let grown = tall - base
+                let line2 = at_y(g, 440.0, 322.0) + grown
+                let sc = m(g, 1.0, 0.8)
+                let (y_name, y_want) = (ends.name, ends.want)
+                let named = !p.name.value.trim().is_empty() || !p.idea.text.trim().is_empty()
+                let written = !p.idea.text.trim().is_empty()
+                let left = g.left
+                let back = k.column
+                let light = s.light
+                v.col("veins", pos(0.0, 0.0)) { mut v =>
+                    v.canvas_static("veins-$w-$h-$light-$y_name-$y_want-$named-$written", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx =>
+                        track(mut ctx, left, turn, line1, dot, y_name, sc, if named { c.copper } else { c.quiet }, if named { c.pad } else { c.pad_quiet }, back)
+                        track(mut ctx, left, turn, line2, dot, y_want, sc, if written { c.copper } else { c.quiet }, if written { c.pad } else { c.pad_quiet }, back)
+                    })
+                }
+                form_side(mut v, s, k, shown, tall)
+                new_side(mut v, s, k, shown, ends.low, grown)
+            } else {
+                project_side(mut v, s, k, shown, ends.low, ends.want)
+            }
+        }
+    }
+}
+
+fn place_marks(mut ctx: ui.canvas.Ctx, place_x: f64, place_y: f64, place_w: f64, place_h: f64, works: bool, sc: f64, c: Tones, k: Colors) {
+    // The place of the board: a dashed outline with four holes.
+    let ink: u32 = if works { k.agent } else { c.edge }
+    let r = 16.0
+    let right = place_x + place_w
+    let bottom = place_y + place_h
+    let across = ((place_w - 2.0 * r) / 11.0).to_u64()
+    for i in 0..across {
+        let x0 = place_x + r + i.to_f64() * 11.0
+        ctx.line(point(x0, place_y), point(x0 + 6.0, place_y), stroke_of(1.5, ink))
+        ctx.line(point(x0, bottom), point(x0 + 6.0, bottom), stroke_of(1.5, ink))
+    }
+    for i in 0..((place_h - 2.0 * r) / 11.0).to_u64() {
+        let y0 = place_y + r + i.to_f64() * 11.0
+        ctx.line(point(place_x, y0), point(place_x, y0 + 6.0), stroke_of(1.5, ink))
+        ctx.line(point(right, y0), point(right, y0 + 6.0), stroke_of(1.5, ink))
+    }
+    for corner in [(place_x + r, place_y + r, 3.14159f64), (right - r, place_y + r, 4.71239), (right - r, bottom - r, 0.0), (place_x + r, bottom - r, 1.5708)] {
+        ctx.arc(point(corner.0, corner.1), r.to_f32(), corner.2.to_f32(), (corner.2 + 1.5708).to_f32(), stroke_of(1.5, ink))
+    }
+    for hole in [(place_x + 22.0, place_y + 22.0), (right - 22.0, place_y + 22.0), (right - 22.0, bottom - 22.0), (place_x + 22.0, bottom - 22.0)] {
+        stroke_circle(mut ctx, hole.0, hole.1, 7.0 * sc, 1.5, c.edge)
+    }
+}
+
+fn vein_marks(mut ctx: ui.canvas.Ctx, later: bool, works: bool, x: f64, vx: f64, check_y: f64, sign_x: f64, sign_y: f64, one: f64, two: f64, step_h: f64, from_x: f64, turn: f64, field_low: f64, dot: f64, want_y: f64, sc: f64, c: Tones, k: Colors) {
+    if later {
+        track(mut ctx, from_x, turn, field_low, dot, want_y, sc, c.copper, c.pad, k.column)
+    } else {
+        let start = check_y + 19.0 * sc
+        let from = sign_y - 96.0 * sc
+        for i in 0..8u64 {
+            let a = start + (from - start) * i.to_f64() / 8.0
+            let b = start + (from - start) * (i + 1).to_f64() / 8.0
+            ctx.line(point(vx, a), point(vx, b), stroke_of((7.0 - 0.25 * i.to_f64()) * sc, c.copper))
+        }
+        drop_to(mut ctx, [vx, from, vx, sign_y - 22.0 * sc, vx + 46.0 * sc, sign_y, sign_x, sign_y], sign_x, sign_y, 5.0 * sc, 9.0 * sc, c.copper)
+        for middle in [one + step_h / 2.0, two + step_h / 2.0] {
+            let end = x - 10.0 * sc
+            drop_to(mut ctx, [vx, middle - 34.0 * sc, vx, middle - 8.0 * sc, vx + 6.0 * sc, middle, end, middle], end, middle, 4.5 * sc, 6.5 * sc, c.copper)
+            if works {
+                stroke_circle(mut ctx, end, middle, 4.0 * sc, 8.0 * sc, k.ok)
+                stroke_path(mut ctx, "M-3.5 0L-1 2.5L4 -2.5", end, middle, sc, 1.8, k.back)
+            } else {
+                pad_at(mut ctx, end, middle, 7.0 * sc, c.pad, k.back)
+            }
+        }
+        stroke_circle(mut ctx, vx, check_y, 7.0 * sc, 14.0 * sc, k.ok)
+        stroke_path(mut ctx, "M-6 0L-2 4.5L6.5 -4", vx, check_y, sc, 3.0, k.back)
+    }
+}

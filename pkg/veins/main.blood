@@ -1,0 +1,1495 @@
+namespace veins
+
+// The one command of Veins. Each subcommand calls the same tool that MCP and
+// the window call; there is no second logic here.
+
+const VERSION: str = "0.1.0"
+const NAMES: [str; 27] = ["clear", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects"]
+
+const HELP: str = """
+usage: veins <command> [arguments]      veins <board file>   route with the live view
+First list all parts that you need, then ask once: veins parts find "need 1" "need 2" ...
+The answer has the pins; no other search is needed.
+Three ways, same result. JSON, the usual way for a new board: write the
+whole design, check, repair until 0 errors. A Lua script (veins build), for
+many repeats or calculated places. Single MCP calls, for small changes.
+Read: veins help json start, or veins help lua start
+One task: veins help repair (check errors), own-part (no library has it), change (old project).
+<board> is a file (name.board.json) or the ID or name of a project: veins check p-7k2m.
+The answer starts with "name (id)" and says the path of the file. To write a whole
+design to a project: write the JSON into that path, then veins check <id>.
+  parts find "need" ... [--all] [--json]   the best parts for all needs, with pins
+  parts pins NAME ...   the pins of parts by name, many in one call
+  check <board> [--json] [--no-hints] [--stage S] [--factory rules.json]   errors, warnings, hints
+  review <board>        the circuit in words and questions to answer (no judgement)
+  build <script.lua> [--out name.board.json]   make a board file with a Lua script
+  place <board> [--all] [--size 90x55] [--restore] [--json]   place the parts (--all: start new; only places that you wrote stay; --restore: bring back places that a new write of the file dropped)
+  route <board> [--fast] [--again] [--full] [--json]   connect the pins (enough to make the board); --full: all steps
+  finish <board> [--json]             when content: remove vias, shorten and round tracks, round pads; then check
+  bend <board> [--json]               the old word for finish
+  optimize <board> [--moves vias,length,parts] [--goal shorter|fewer_vias|both] [--percent 20] [--minutes 2] [--json]
+                                      make a finished board better
+  export <board> [--out dir] [--rules jlcpcb] [--json]   factory files
+  manual <board> [--lang en|pl] [--out file] [--open]   assembly manual (HTML)
+  note <board> <json> [<json> ...]    add texts to the manual (also a list): {"ref","text","buy"} or first_power, also_buy, program
+  lock <board> <net> | <pin> <pin>    keep these tracks: no command moves or changes them [--json]
+  unlock <board> <net> | <pin> <pin>  the tracks may move again [--json]
+  clear <board>                       take the tracks away; locked tracks stay [--json]
+  history <board> [--back <n>]        list the changes; --back goes to change n [--json]
+  component <file.json|-> [--board <board>] [--user] [--replace]   make a part that no library has: footprint, symbol, 3D body (veins help own-part)
+  show <board> [--view board|schematic|3d] [--out file]   draw a picture
+  try <board> [moves]                 look at parts that may move; moves (JSON): kept only if better
+  open [board] [--no-focus]           show the board in the window, in a tab of its own
+  new <name> ["description"] [--json]   make a new project (a path name.board.json: an empty board file there)
+  projects [--json] | rename <id> <name> | forget <id>   the projects: id, name, stage, state, folder
+  find <words> [--json]               search parts on the web
+  parts [list | fetch <name>...] [--json]   part libraries
+  parts buy <board> [--json] [--csv]   the shopping list: what to buy
+  mcp                                 MCP server (for an agent that cannot run commands) on stdin and stdout
+  help [command]                      this text
+  version                             version
+You can check the schematic in the window (veins open). No command waits for it.
+exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file
+"""
+
+/// Why a path is not a board file that can be read, or "" when it is one.
+fn not_a_board(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if is_directory(path) {
+        return "${path} is a directory, not a board file; give a file name.board.json"
+    }
+    if path.ends_with(".kicad_pcb") {
+        return "${path} is a KiCad board; route it with the script of the Veins directory: bin/veins ${path}"
+    }
+    if !exists(path) {
+        if mcp.bare_name(path) && !exists("${path}.board.json") {
+            return "there is no file and no project ${path}; ${mcp.projects_hint()}"
+        }
+        if mcp.project_of(path) is .Some(_) {
+            return "the project has no board yet: write the design as JSON into ${path} (see veins help json start), then check it by name"
+        }
+        if exists("${path}.board.json") {
+            return "there is no file ${path}; did you mean ${path}.board.json?"
+        }
+        let here: str = std.sys.Env.var("PWD") ?? "."
+        return "there is no file ${path} (you are in ${here}); make a board with veins new"
+    }
+    if !path.ends_with(".json") {
+        return "${path} is not a board file; a board file ends in .board.json"
+    }
+    let body: Option<str> = try std.sys.Fs.read_text(path)
+    if body.is_none() {
+        return "cannot read ${path} (look at its permissions)"
+    }
+    ""
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.stat(path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match kind {
+        .Some(k) => k is .Dir,
+        .None => false,
+    }
+}
+
+/// The directory of a path, "." for a bare name.
+fn parent(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() < 2 { "." } else { path[..path.len() - parts[parts.len() - 1].len() - 1].clone() }
+}
+
+/// The reason why `new` cannot make this file, or "".
+fn cannot_make(path: str) -> str needs { std.sys.Fs } {
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1].clone()
+    if file == ".board.json" || file == "..board.json" || file == "...board.json" {
+        return "give a name for the board, for example: veins new myboard"
+    }
+    let dir = parent(path)
+    if !dir.is_empty() && !is_directory(dir) {
+        return "the directory ${dir} does not exist; make it first (mkdir -p ${dir})"
+    }
+    ""
+}
+
+/// How far two words are from each other (edit distance).
+fn nearest(word: str) -> str {
+    let best = 0u64
+    let far: u64 = 1000
+    for i in 0..NAMES.len() {
+        let d = mcp.edit_distance(word, NAMES[i])
+        if d < far {
+            far = d
+            best = i
+        }
+    }
+    "${NAMES[best]}"
+}
+
+/// One text field of the JSON answer of a tool.
+fn field_words(answer: str, key: str) -> str {
+    try {
+        text(std.json.Value.parse(answer)?, key)
+    } catch {
+        std.json.Bad { .. } => answer.clone(),
+    }
+}
+
+/// What veins clear says: the message without the names of the tools.
+fn cleared_words(answer: str, path: str) -> str {
+    try {
+        let v = std.json.Value.parse(answer)?
+        if field(v, "cleared") != "true" { return text(v, "message") }
+        "the tracks are away; locked tracks stay. Way back: veins history ${path} --back ${field(v, "back")}. New tracks: veins route ${path}"
+    } catch {
+        std.json.Bad { .. } => answer.clone(),
+    }
+}
+
+/// The changes of a board, newest first: number, time (UTC), who, what.
+fn history_words(answer: str) -> str {
+    try {
+        let v = std.json.Value.parse(answer)?
+        let lines = Vec.new<str>()
+        for e in items(v, "changes") {
+            let at = std.num.parse_u64(field(e, "time")) ?? 0
+            let day = at % 86400
+            let minute = day % 3600 / 60
+            lines.push("${field(e, "id")}  ${day / 3600}:${if minute < 10 { "0" } else { "" }}${minute} UTC  ${text(e, "who")}  ${text(e, "text")}")
+        }
+        if lines.is_empty() { "no changes yet" } else { std.text.join(lines, "\n") }
+    } catch {
+        std.json.Bad { .. } => answer.clone(),
+    }
+}
+
+/// Call one MCP tool: the text of its answer and the error flag.
+fn tool(name: str, args: str) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let line = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":{${args}}}}")
+    try {
+        let root = std.json.Value.parse(line)?
+        if root.get_view("result") is .Some(result) {
+            if result.get_view("content") is .Some(content) {
+                // A picture comes before its text.
+                for i in 0..content.len() {
+                    if content.at_view(i) is .Some(part) {
+                        let words = mcp.text_or(part, "text", "")
+                        if !words.is_empty() {
+                            return (words, line.contains("\"isError\":true"))
+                        }
+                    }
+                }
+            }
+        }
+        (line.clone(), true)
+    } catch {
+        std.json.Bad { .. } => (line.clone(), true),
+    }
+}
+
+/// What a subcommand got after its name.
+struct Given {
+    words: Vec<str>
+    json: bool
+    all: bool
+    fast: bool
+    out: str
+    view: str
+    rules: str
+    lang: str
+    open: bool
+    restore: bool
+    size: str
+    /// The options of optimize, as JSON fields for the tool.
+    tune: str
+    /// open: the window does not come to the front.
+    no_focus: bool
+}
+
+fn given(args: Vec<str>) -> Option<Given> {
+    let g = Given { words: [], json: false, all: false, fast: false, out: "", view: "board", rules: "", lang: "en", open: false, restore: false, size: "", tune: "", no_focus: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let value: str = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if a == "--json" {
+            g.json = true
+        } else if a == "--size" && !value.is_empty() {
+            g.size = value.clone()
+            i += 1
+        } else if a == "--back" && !value.is_empty() {
+            // veins history reads it itself.
+            i += 1
+        } else if a == "--csv" {
+            // parts buy reads it from the arguments.
+        } else if a == "--restore" {
+            g.restore = true
+        } else if a == "--all" {
+            g.all = true
+        } else if a == "--fast" {
+            g.fast = true
+        } else if a == "--moves" && !value.is_empty() {
+            let list = Vec.new<str>()
+            for m in value.split(",") {
+                list.push(std.json.encode(m.clone()))
+            }
+            g.tune.push(",\"moves\":[${std.text.join(list, ",")}]")
+            i += 1
+        } else if a == "--goal" && !value.is_empty() {
+            g.tune.push(",\"goal\":${std.json.encode(value)}")
+            i += 1
+        } else if (a == "--percent" || a == "--minutes") && (std.num.parse_u64(value) ?? 0) > 0 {
+            g.tune.push(",\"${a[2..]}\":${std.num.parse_u64(value) ?? 0}")
+            i += 1
+        } else if a == "--again" {
+            g.tune.push(",\"again\":true")
+        } else if a == "--full" {
+            g.tune.push(",\"full\":true")
+        } else if a == "--open" {
+            g.open = true
+        } else if a == "--no-focus" {
+            g.no_focus = true
+        } else if a == "--lang" && (value == "pl" || value == "en") {
+            g.lang = value
+            i += 1
+        } else if (a == "--out" || a == "--view" || a == "--rules") && !value.is_empty() {
+            if a == "--out" {
+                g.out = value
+            } else if a == "--view" {
+                g.view = value
+            } else {
+                g.rules = value
+            }
+            i += 1
+        } else if a.starts_with("--") {
+            return .None
+        } else {
+            g.words.push(a)
+        }
+        i += 1
+    }
+    .Some(g)
+}
+
+fn say(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${s}\n")
+}
+
+/// A refusal or an error of a tool, for a person, on stderr.
+fn refused(path: str, answer: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${path}:1: error: ${cli_words(path, answer)}")
+    if answer.starts_with("{") {
+        std.sys.Stdio.eprintln("see: veins check ${path}")
+    }
+    1
+}
+
+/// The reason why a command must not write now, or "".
+fn held(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let parts = path.split("/")
+    let dir: str = if parts.len() > 1 { path[..path.len() - parts[parts.len() - 1].len() - 1].clone() } else { "." }
+    if mcp.holding_mark(dir) is .Some(m) {
+        return "an agent (${m.client}, process ${m.pid}) holds ${m.file}; nothing is changed. Wait until it ends."
+    }
+    ""
+}
+
+fn field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => std.json.Value.encode(x.to_owned()),
+        .None => "",
+    }
+}
+
+/// try with moves: wait for the run and print its answer.
+fn wait_try(path: str) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    std.sys.Stdio.eprintln("routing a copy with the moves; this can take minutes")
+    loop {
+        std.sys.Clock.sleep(std.time.millis(500))
+        let now = tool("route_status", "\"file\":${std.json.encode(path)}")
+        if now.1 {
+            return refused(path, now.0)
+        }
+        try {
+            let v = std.json.Value.parse(now.0)?
+            if text(v, "state") != "running" {
+                say(text(v, "says"))
+                return if text(v, "state") == "done" { 0 } else { 1 }
+            }
+        } catch {
+            std.json.Bad { .. } => return refused(path, now.0),
+        }
+    }
+}
+
+/// Route or bend: start the run and wait for its end.
+fn run_tracks(path: str, name: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let stages: str = if name == "board_optimize" { g.tune.clone() } else { "${if g.fast { ",\"stages\":\"fast\"" } else { "" }}${g.tune}" }
+    let finished = name == "board_route" && mcp.rounding(path) == "round"
+    let started = tool(name, "\"file\":${std.json.encode(path)}${stages}")
+    if started.1 {
+        return refused(path, started.0)
+    }
+    if started.0.starts_with("Nothing changed") {
+        say(started.0)
+        return 1
+    }
+    let places = try {
+        text(std.json.Value.parse(started.0)?, "places")
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+    std.sys.Stdio.eprintln("${if name == "board_optimize" { "optimizing" } else { "routing" }} ${path}; this can take minutes")
+    let said_at: u64 = 0
+    let shown = ""
+    loop {
+        std.sys.Clock.sleep(std.time.millis(500))
+        let now = tool("route_status", "\"file\":${std.json.encode(path)}")
+        if now.1 {
+            return refused(path, now.0)
+        }
+        let got: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(now.0)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(v) = got else {
+            return refused(path, now.0)
+        }
+        let state = text(v, "state")
+        if state == "running" {
+            said_at += 1
+            if said_at % 40 == 0 && text(v, "stage") == "optimize" && !text(v, "optimize_says").is_empty() {
+                std.sys.Stdio.eprintln("  ${text(v, "optimize_says")}")
+            }
+            let stage = text(v, "stage")
+            if stage != shown && !stage.is_empty() {
+                std.sys.Stdio.eprintln("  stage ${stage}")
+                shown = stage
+            }
+            continue
+        }
+        if state != "done" {
+            return refused(path, "the run ${state}: ${text(v, "reason")}")
+        }
+        let open = false
+        let unjoined = Vec.new<str>()
+        let rows = items(v, "finished")
+        for r in rows {
+            let missing = items(r, "missing")
+            let wrong = items(r, "verify_errors")
+            open = !missing.is_empty() || !wrong.is_empty()
+            unjoined = Vec.new<str>()
+            for m in missing {
+                unjoined.push("${text(m, "net")}: ${text(m, "pins")}")
+            }
+            if !g.json {
+                say("${text(r, "stage")}: ${field(r, "vias")} vias, ${field(r, "copper_mm")} mm copper, ${missing.len()} nets with missing connections, ${wrong.len()} rule errors")
+            }
+        }
+        if !g.json && !mcp.clean_line(path).is_empty() {
+            say(mcp.clean_line(path).trim().clone())
+        }
+        if !g.json && !text(v, "optimize_says").is_empty() {
+            say(text(v, "optimize_says"))
+        }
+        if g.json {
+            say(now.0)
+        } else if open {
+            if !unjoined.is_empty() {
+                let few = Vec.new<str>()
+                let gnd = false
+                for line in unjoined {
+                    gnd = gnd || line.starts_with("GND: ")
+                    if few.len() < 5 { few.push(if line.len() > 90 { "${line[0..line.find(" at ") ?? 0]} and more" } else { line.clone() }) }
+                }
+                let area: str = if gnd { " The GND area is cut: \"ground_plane\": \"no\" in the board file lays GND as tracks." } else { "" }
+                say("open: ${std.text.join(few, "; ")}. Helps: more space around these pins, move a part beside them, or a larger board (veins place ${path} --size WxH).${area}")
+            }
+            say("see: veins check ${path}")
+        }
+        if !g.json && !places.is_empty() {
+            say(places)
+        }
+        if !g.json && name == "board_route" && !mcp.places_line(path).is_empty() {
+            say(mcp.places_line(path))
+        }
+        if !g.json && !open && mcp.rounding(path) == "straight" {
+            say("Look at the board (veins show ${path}). Not content: move parts, veins route again. Content: veins finish ${path}")
+        }
+        if !g.json && finished {
+            say("Tracks near the change are laid again; finish again at the end: veins finish ${path}")
+        }
+        return if open { 1 } else { 0 }
+    }
+}
+
+fn export(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rules = if g.rules.is_empty() { "" } else { ",\"rules\":${std.json.encode(g.rules)}" }
+    let found = try std.sys.Fs.list("${mcp.run_base(path)}-gerber")
+    let had = found.is_ok()
+    let answer = tool("board_export", "\"file\":${std.json.encode(path)}${rules}")
+    if answer.1 {
+        let why: str = if answer.0.contains("no tracks") { "${answer.0} The tracks are in <name>.routed.json beside the board file: copy that file too, or route." } else { answer.0.clone() }
+        return refused(path, why)
+    }
+    let got: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(answer.0)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = got else {
+        return refused(path, answer.0)
+    }
+    let dir = text(v, "directory")
+    let files = mcp.texts(v, "files")
+    if !g.out.is_empty() && g.out != dir {
+        try {
+            std.sys.Fs.make_dir_all(g.out)?
+            for f in files {
+                let body = std.sys.Fs.read_text("${dir}/${f}")?
+                // The zip goes into this folder too: the order text must name a file that is there.
+                let said: str = if f.ends_with("-order.txt") { std.text.join(std.text.split(body, ", in the directory above this file"), ", in the same directory as this file") } else { body.clone() }
+                std.sys.Fs.write_atomic("${g.out}/${f}", std.bytes.of_str(said).view_of())?
+            }
+            let zip = "${mcp.run_base(path)}-upload-to-factory.zip"
+            let parts_of_zip = std.text.split(zip, "/")
+            let bytes: Vec<u8> = std.sys.Fs.read(zip)?
+            std.sys.Fs.write_atomic("${g.out}/${parts_of_zip[parts_of_zip.len() - 1]}", bytes.view_of())?
+            // One folder only: a default folder that this call made goes. A
+            // folder of an earlier export stays.
+            if !had {
+                for f in files {
+                    let _ = try std.sys.Fs.remove("${dir}/${f}")
+                }
+                // Only an empty folder goes: a file of the person stays.
+                let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+                if left.is_empty() {
+                    let _ = try std.sys.Fs.remove_tree(dir)
+                }
+            }
+            dir = g.out.clone()
+        } catch {
+            _ => return refused(path, "cannot write to ${g.out} (a file has this name, or you have no permission); the files are in ${text(v, "directory")}"),
+        }
+    }
+    if g.json {
+        say(answer.0)
+    } else {
+        if !text(v, "first").is_empty() {
+            say(text(v, "first"))
+        }
+        say("${files.len()} files in ${dir}: ${std.text.join(files, ", ")}")
+        say(text(v, "order"))
+        say(text(v, "tell"))
+        if !text(v, "missing_texts").is_empty() {
+            std.sys.Stdio.eprintln(text(v, "missing_texts"))
+        }
+    }
+    0
+}
+
+fn show(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if g.view != "board" && g.view != "schematic" && g.view != "3d" {
+        return misuse("--view must be board, schematic or 3d, not ${g.view}")
+    }
+    if !g.out.is_empty() && !g.out.ends_with(".png") && !g.out.ends_with(".svg") {
+        return misuse("--out must end in .png or .svg; nothing is written to ${g.out}")
+    }
+    let view: str = if g.view == "board" { "routed" } else { g.view.clone() }
+    let answer = if view == "schematic" {
+        tool("schematic_show", "\"file\":${std.json.encode(path)}")
+    } else {
+        tool("board_show", "\"file\":${std.json.encode(path)},\"view\":${std.json.encode(view)}")
+    }
+    if answer.1 {
+        return refused(path, answer.0)
+    }
+    let got: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(answer.0)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = got else {
+        return refused(path, answer.0)
+    }
+    let png = text(v, "png")
+    let svg = text(v, "svg")
+    let made: str = if png.is_empty() { svg.clone() } else { png.clone() }
+    if !g.out.is_empty() {
+        let from: str = if g.out.ends_with(".svg") { svg.clone() } else { png.clone() }
+        if from.is_empty() {
+            return refused(path, "this view gives no ${if g.out.ends_with(".svg") { "SVG" } else { "PNG (install rsvg-convert)" }}; the picture is ${made}")
+        }
+        try {
+            std.sys.Fs.write(g.out, std.sys.Fs.read(from)?)?
+            made = g.out.clone()
+        } catch {
+            _ => return refused(path, "cannot write ${g.out}"),
+        }
+    }
+    say(if g.json { answer.0.clone() } else { made })
+    let note = text(v, "names")
+    if !g.json && !note.is_empty() {
+        say(note)
+    }
+    0
+}
+
+fn manual(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out = if g.out.is_empty() { "" } else { ",\"out\":${std.json.encode(g.out)}" }
+    let answer = tool("board_manual", "\"file\":${std.json.encode(path)},\"lang\":${std.json.encode(g.lang)}${out}")
+    if answer.1 {
+        return refused(path, answer.0)
+    }
+    let got: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(answer.0)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = got else {
+        return refused(path, answer.0)
+    }
+    let html = text(v, "html")
+    if g.json {
+        say(answer.0)
+    } else {
+        say(html)
+        if !text(v, "missing_texts").is_empty() {
+            std.sys.Stdio.eprintln(text(v, "missing_texts"))
+        }
+        if !text(v, "not_written").is_empty() {
+            std.sys.Stdio.eprintln(text(v, "not_written"))
+        }
+        for w in mcp.texts(v, "warnings") {
+            std.sys.Stdio.eprintln("${path}: warning: ${w}")
+        }
+        if !text(v, "ask_for_the_manual").is_empty() {
+            std.sys.Stdio.eprintln(cli_words(path, text(v, "ask_for_the_manual").replace("call manual_note", "use veins note ${path} '{...}' (it keeps the rest of the file)")))
+        }
+        if !text(v, "use_text").is_empty() {
+            std.sys.Stdio.eprintln(text(v, "use_text"))
+        }
+    }
+    if g.open {
+        let cmd = std.sys.command("/usr/bin/open")
+        std.sys.arg(mut cmd, html)
+        let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
+        try {
+            let child = std.sys.spawn_io(cmd, options)?
+            match move std.sys.IoChild.detach(move child) {
+                .Ok(_) => (),
+                .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left),
+            }
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("veins: cannot open ${html}"),
+        }
+    }
+    0
+}
+
+/// Start the window that lies beside this program.
+fn open_window(board: str, focus: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    // A wrong path must not open an empty window and take the focus.
+    if !board.is_empty() && !is_directory(board) {
+        let why = not_a_board(board)
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("veins open: ${why}")
+            return 2
+        }
+    }
+    let me = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => "veins",
+    }
+    let parts = me.split("/")
+    let program = "${me[..me.len() - parts[parts.len() - 1].len()]}veins-desktop"
+    let there = try std.sys.Fs.read(program)
+    if there.is_err() {
+        std.sys.Stdio.eprintln("veins: the window program ${program} is not built (blood build --release desktop.main -o out/veins-desktop)")
+        return 1
+    }
+    let dir: str = std.sys.Env.var("PWD") ?? ""
+    let full: str = if !board.is_empty() { board.clone() } else if is_directory("boards") { "boards" } else { "." }
+    if !full.starts_with("/") && !dir.is_empty() {
+        full = "${dir}/${full}"
+    }
+    // What the window prints on stderr stays in this log.
+    let logs: str = "${std.sys.Env.var_non_empty("HOME") ?? "."}/.cache/veins"
+    let _ = try std.sys.Fs.make_dir_all(logs)
+    let log = "${logs}/window.log"
+    let why = ""
+    // A window that is gone at once is tried once more: a new build of the
+    // program may have replaced the file during the start.
+    for _ in 0..2u64 {
+        why = start_window(program, full, log, focus)
+        if why.is_empty() {
+            return 0
+        }
+    }
+    std.sys.Stdio.eprintln("veins open: the window did not start: ${why}. See ${log}")
+    1
+}
+
+/// Start the window; "" when it still runs after a second.
+fn start_window(program: str, board: str, log: str, focus: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, board)
+    // A person asked for the window: it comes to the front.
+    if focus {
+        std.sys.arg(mut cmd, "--front")
+    }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.File { path: log.clone(), append: true }, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let gone: Option<std.sys.Exit> = match try std.sys.IoChild.wait_within(mut child, 1000000000) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        // A window that is gone has no detach to wait for.
+        if gone is .Some(end) {
+            std.sys.IoChild.abort(move child)
+            match end {
+                // Code 0: another window took the board.
+                .Code { code } => if code == 0 { "" } else { "it ended with code ${code}" },
+                .Signal { number } => "signal ${number} stopped it",
+                .Unknown => "it ended",
+            }
+        } else {
+            match move std.sys.IoChild.detach(move child) {
+                .Ok(_) => "",
+                .Err(std.sys.IoDetachError { child: left, .. }) => {
+                    std.sys.IoChild.abort(move left)
+                    "it could not be detached"
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => "${program} cannot be started",
+    }
+}
+
+fn wrong_use(name: str) -> u8 needs { std.sys.Stdio } {
+    for l in HELP.split("\n") {
+        if l.starts_with("  ${name} ") {
+            std.sys.Stdio.eprintln("usage: veins ${l.trim()}")
+            return 2
+        }
+    }
+    std.sys.Stdio.eprintln("veins: wrong use; see veins help")
+    2
+}
+
+fn misuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("veins: ${why}")
+    2
+}
+
+/// The options of a command: those that its lines of HELP name, and --json.
+fn options_of(name: str) -> Vec<str> {
+    let out = ["--json"].to_vec()
+    for l in HELP.split("\n") {
+        if !l.starts_with("  ${name} ") { continue }
+        for w in l.split(" ") {
+            let word = std.text.replace(std.text.replace(std.text.replace(w.clone(), "[", ""), "]", ""), ":", "")
+            for one in word.split("|") {
+                if one.starts_with("--") && !out.contains(one) { out.push(one.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// "--name=value" is "--name value".
+fn split_equals(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for a in args {
+        let parts = a.split("=")
+        if a.starts_with("--") && parts.len() > 1 {
+            out.push(parts[0].clone())
+            out.push(a[parts[0].len() + 1..a.len()].clone())
+        } else {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// The first option that the command does not have, or "".
+fn foreign_option(name: str, args: Vec<str>) -> str {
+    let known = options_of(name)
+    for a in args {
+        if a.starts_with("--") && !known.contains(a) { return a.clone() }
+    }
+    ""
+}
+
+/// What is wrong with the options.
+fn bad_option(args: Vec<str>) -> str {
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if a == "--lang" {
+            if i + 1 >= args.len() || (args[i + 1] != "en" && args[i + 1] != "pl") {
+                return "--lang must be en or pl"
+            }
+        } else if a == "--out" || a == "--view" || a == "--rules" {
+            if i + 1 >= args.len() {
+                return "${a} needs a value"
+            }
+        } else if a == "--percent" || a == "--minutes" {
+            if i + 1 >= args.len() || (std.num.parse_u64(args[i + 1]) ?? 0) == 0 {
+                return "${a} needs a whole number above 0"
+            }
+        } else if a == "--moves" || a == "--goal" || a == "--size" || a == "--back" {
+            if i + 1 >= args.len() {
+                return "${a} needs a value"
+            }
+        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--no-focus" && a != "--csv" {
+            return "unknown option ${a}"
+        }
+    }
+    "wrong options"
+}
+
+/// Letters in a UTF-8 text.
+fn width_of(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u64()
+        if b < 128 || b >= 192 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// A table with the columns as wide as their widest text.
+fn table(rows: Vec<Vec<str>>) needs { std.sys.Stdio } {
+    let wide = Vec.new<u64>()
+    for r in rows {
+        for i in 0..r.len() {
+            if wide.len() <= i {
+                wide.push(0)
+            }
+            wide[i] = std.num.max(wide[i], width_of(r[i]))
+        }
+    }
+    for r in rows {
+        let line = ""
+        for i in 0..r.len() {
+            let cell = r[i].clone()
+            if i + 1 < r.len() {
+                for _ in width_of(cell)..wide[i] + 2 {
+                    cell = "${cell} "
+                }
+            }
+            line = "${line}${cell}"
+        }
+        say(line)
+    }
+}
+
+fn cut(s: str, most: u64) -> str {
+    if width_of(s) <= most {
+        return s.clone()
+    }
+    let end: u64 = 0
+    let n: u64 = 0
+    while end < s.len() && n + 3 < most {
+        end += 1
+        while end < s.len() && s.byte(end).to_u64() >= 128 && s.byte(end).to_u64() < 192 {
+            end += 1
+        }
+        n += 1
+    }
+    let out: str = s[..end].clone()
+    "${out}..."
+}
+
+fn found_table(v: std.json.Value) -> u8 needs { std.sys.Stdio } {
+    let found = items(v, "found")
+    let own = items(v, "veins_only")
+    let failed = mcp.texts(v, "not_answered")
+    for f in failed {
+        std.sys.Stdio.eprintln("veins find: no answer from ${f}")
+    }
+    if !failed.is_empty() {
+        std.sys.Stdio.eprintln("veins find: check the network; parts of Veins and saved answers still work")
+    }
+    if !found.is_empty() {
+        let rows: Vec<Vec<str>> = [["LCSC", "PART NUMBER", "PACKAGE", "MAKER", "STOCK", "USD", "IN VEINS"]]
+        for p in found {
+            let have = text(p, "component")
+            rows.push([text(p, "lcsc"), cut(text(p, "part_number"), 28), cut(text(p, "package"), 20), cut(text(p, "maker"), 20), field(p, "stock"), field(p, "price_usd"), if have.is_empty() { "-" } else { have }])
+        }
+        table(rows)
+        say("")
+        say("data sheets:")
+        for p in found {
+            let link = text(p, "pdf")
+            if !link.is_empty() {
+                say("  ${text(p, "lcsc")}  ${link}")
+            }
+        }
+        say("Data from the web: check the data sheet. Stock and price are of JLCPCB/LCSC.")
+    }
+    for o in own {
+        say("in Veins: ${text(o, "name")}  (part from: ${text(o, "component")})")
+    }
+    if found.is_empty() && own.is_empty() {
+        say("no part found")
+        return if failed.is_empty() { 0 } else { 1 }
+    }
+    0
+}
+
+fn library_table(v: std.json.Value) -> u8 needs { std.sys.Stdio } {
+    let rows: Vec<Vec<str>> = [["NAME", "KIND", "FETCHED", "MB", "DESCRIPTION"]]
+    let inside: u64 = 0
+    for l in items(v, "libraries") {
+        let fetched = field(l, "fetched") == "true"
+        let bytes = field(l, "bytes")
+        // A library that came with an "all" archive has no size of its own.
+        if fetched && bytes == "0" {
+            inside += 1
+            continue
+        }
+        let size = if !fetched { "-" } else { megabytes(bytes) }
+        rows.push([text(l, "name"), text(l, "kind"), if fetched { "yes" } else { "no" }, size, cut(text(l, "description"), 50)])
+    }
+    table(rows)
+    if inside > 0 {
+        say("${inside} more libraries are fetched as parts of the \"all\" archives.")
+    }
+    for r in items(v, "requests") {
+        say("asked for: ${text(r, "name")}  ${text(r, "reason")}")
+    }
+    say("directory: ${text(v, "directory")}")
+    say("licence: CC-BY-SA-4.0 with the KiCad library exception. Fetch with: veins parts fetch <name>")
+    0
+}
+
+/// Bytes as megabytes with one decimal.
+fn megabytes(bytes: str) -> str {
+    let n: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes.byte(i)
+        if c >= '0' && c <= '9' {
+            n = n * 10 + (c - '0').to_u64()
+        }
+    }
+    let tenths = (n + 50000) / 100000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// The usage of one command on stdout (0), or what there is instead (2).
+fn help_for(name: str) -> u8 needs { std.sys.Stdio } {
+    for l in HELP.split("\n") {
+        if l.starts_with("  ${name} ") {
+            say("usage: veins ${l.trim()}")
+            return 0
+        }
+    }
+    misuse("there is no command '${name}'; see veins help")
+}
+
+fn read_text_or(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+/// "veins note": texts of the manual, without writing the file by hand. One
+/// JSON object for each note, several or a list in one call.
+fn note_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let usage = "usage: veins note <board> '{\"ref\":\"J1\",\"text\":\"...\",\"buy\":\"...\"}' ... (or first_power, also_buy, program; several objects or a list)"
+    if args.len() < 2 {
+        return misuse(usage)
+    }
+    let notes = Vec.new<str>()
+    for i in 1..args.len() {
+        let said = args[i].trim().clone()
+        let got: Option<std.json.Value> = try { .Some(std.json.Value.parse(said)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(v) = got else {
+            return misuse(usage)
+        }
+        if said.starts_with("[") {
+            for k in 0..v.len() {
+                if v.at_view(k) is .Some(one) {
+                    notes.push(std.json.encode(one.to_owned()))
+                }
+            }
+        } else if said.starts_with("{") {
+            notes.push(said.clone())
+        } else {
+            return misuse(usage)
+        }
+    }
+    let done: u64 = 0
+    for body in notes {
+        let answer = tool("manual_note", "\"file\":${std.json.encode(args[0])},${body[1..body.len() - 1]}")
+        if answer.1 {
+            return refused(args[0], "note ${done + 1} of ${notes.len()}: ${answer.0}")
+        }
+        done += 1
+    }
+    say("noted ${done} in ${args[0]}")
+    0
+}
+
+const COMPONENT_USAGE: str = "veins component <file.json|-> [--board <board>] [--user] [--replace]"
+
+/// The whole standard input as one text.
+fn read_stdin() -> Option<str> needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(1048576))
+    let lines = Vec.new<str>()
+    loop {
+        let next = try {
+            std.io.StdinLineReader.next_line_bytes(mut reader)?
+        } catch {
+            _ => return .None,
+        }
+        let .Some(bytes) = next else { break }
+        lines.push(std.text.from_utf8_lossy(bytes.view_of()))
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// veins component: component_create from a JSON file or stdin.
+fn component_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let usage = COMPONENT_USAGE.clone()
+    let from = ""
+    let board = ""
+    let user = false
+    let replace = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--json" {
+            // The answer is JSON already.
+        } else if a == "--user" {
+            user = true
+        } else if a == "--replace" {
+            replace = true
+        } else if a == "--board" && i + 1 < args.len() {
+            i += 1
+            board = args[i].clone()
+        } else if from.is_empty() && (a == "-" || !a.starts_with("-")) {
+            from = a
+        } else {
+            return misuse(usage)
+        }
+        i += 1
+    }
+    if from.is_empty() || board.is_empty() && !user {
+        return misuse("${usage}: give the file, and --board <board> or --user")
+    }
+    let given: Option<str> = if from == "-" { read_stdin() } else { try std.sys.Fs.read_text(from) }
+    let .Some(text) = given else {
+        return misuse("cannot read ${from}")
+    }
+    let body: str = text.trim().clone()
+    let name: Option<str> = try {
+        .Some(mcp.text_or(std.json.Value.parse(body)?, "name", ""))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(name) = name else {
+        return misuse("${from} is not JSON: write one object with name, template or pads, pins, source, confidence (veins help own-part)")
+    }
+    if !body.starts_with("{") || body.len() < 3 {
+        return misuse("${from} must be one JSON object")
+    }
+    if board.is_empty() {
+        board = "${if name.is_empty() { "component" } else { name }}.board.json"
+    }
+    let answer = tool("component_create", "\"file\":${std.json.encode(board)},\"shared\":${user},\"replace\":${replace},${body[1..body.len() - 1]}")
+    if answer.1 {
+        std.sys.Stdio.eprintln("veins component: ${answer.0}")
+        return 1
+    }
+    say(answer.0)
+    let picture = "${std.text.replace(board, ".board.json", "")}.component.png"
+    if std.sys.Fs.exists(picture) ?? false {
+        say("picture: ${picture}")
+    } else {
+        say("no picture: install rsvg-convert, or open the .svg beside it")
+    }
+    0
+}
+
+fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let args = words.clone()
+    if name == "--help" || name == "-h" {
+        say(HELP)
+        return 0
+    }
+    if args.contains("--help") || args.contains("-h") {
+        return help_for(name)
+    }
+    if name == "projects" {
+        return projects_command(args)
+    }
+    args = split_equals(by_name(name, args))
+    if name == "component" {
+        return component_command(args)
+    }
+    if name == "note" {
+        return note_command(args)
+    }
+    let json = args.contains("--json")
+    if name == "clear" || name == "history" || name == "lock" || name == "unlock" {
+        let kept = Vec.new<str>()
+        for a in args {
+            if a != "--json" { kept.push(a.clone()) }
+        }
+        args = kept
+    }
+    if name == "clear" {
+        if args.len() != 1 {
+            return misuse("veins clear <board>")
+        }
+        let answer = tool("tracks_clear", "\"file\":${std.json.encode(args[0])}")
+        if answer.1 {
+            std.sys.Stdio.eprintln("veins clear: ${answer.0}")
+            return 1
+        }
+        say(if json { answer.0.clone() } else { cleared_words(answer.0, args[0]) })
+        return 0
+    }
+    if name == "history" {
+        let back = args.len() == 3 && args[1] == "--back"
+        if args.len() != 1 && !back || args[0].starts_with("-") {
+            return misuse("veins history <board> [--back <n>]")
+        }
+        let id: u64 = if back { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+        if back && id == 0 {
+            return misuse("--back needs the number of a change (veins history <board>)")
+        }
+        let answer = tool(if back { "board_back" } else { "board_history" }, "\"file\":${std.json.encode(args[0])}${if back { ",\"id\":${id}" } else { "" }}")
+        if answer.1 {
+            std.sys.Stdio.eprintln("veins history: ${answer.0}")
+            return 1
+        }
+        say(if json { answer.0.clone() } else if back { "back to change ${args[2]}; see: veins history ${args[0]}" } else { history_words(answer.0) })
+        return 0
+    }
+    if name == "lock" || name == "unlock" {
+        if args.len() < 2 || args.len() > 3 || args[1].starts_with("-") {
+            return misuse("veins ${name} <board> <net> | <pin> <pin>")
+        }
+        let what = if args.len() == 2 { "\"net\":${std.json.encode(args[1])}" } else { "\"pins\":[${std.json.encode(args[1])},${std.json.encode(args[2])}]" }
+        let answer = tool("track_lock", "\"file\":${std.json.encode(args[0])},${what},\"unlock\":${name == "unlock"}")
+        if answer.1 {
+            std.sys.Stdio.eprintln("veins ${name}: ${answer.0}")
+            return 1
+        }
+        say(if json { answer.0.clone() } else { field_words(answer.0, "message") })
+        return 0
+    }
+    if name == "check" {
+        for a in args {
+            let gone: str = if a.ends_with(".board.json") { mcp.lost_line(a) } else { "" }
+            if !gone.is_empty() {
+                std.sys.Stdio.eprintln(gone)
+            }
+            if a.ends_with(".board.json") && mcp.uses_library(read_text_or(a)) && parts.library_missing(parts.default_dir()) {
+                std.sys.Stdio.eprintln(parts.LIBRARY_GET)
+            }
+        }
+        let code = check_command(args)
+        for a in args {
+            if code == 0 && a.ends_with(".board.json") && mcp.rounding(a) == "straight" {
+                std.sys.Stdio.eprintln("hint: tracks: connected (finish not done); optional: veins finish ${a}")
+            }
+        }
+        return code
+    }
+    if name == "build" {
+        return build_command(args)
+    }
+    if name == "mcp" {
+        return mcp.serve()
+    }
+    if name == "parts" && args.len() >= 2 && args[0] == "fetch" {
+        return mcp.fetch_command(args.slice(1, args.len()))
+    }
+    let foreign = foreign_option(name, args)
+    if NAMES.to_vec().contains(name) && !foreign.is_empty() {
+        let _ = misuse("${name}: unknown option ${foreign}")
+        return wrong_use(name)
+    }
+    let .Some(g) = given(args) else {
+        let _ = misuse("${name}: ${bad_option(args)}")
+        return wrong_use(name)
+    }
+    if name == "version" {
+        say("veins ${VERSION}")
+        return 0
+    }
+    if name == "help" {
+        if g.words.is_empty() || std.text.join(g.words, " ") == "start" {
+            let step = mcp.step_zero("")
+            if !step.is_empty() {
+                say(step)
+            }
+            say(HELP)
+            return 0
+        }
+        let topic = std.text.join(g.words, " ")
+        if mcp.howto(topic) is .Some(text) {
+            let step = mcp.step_zero(topic)
+            if !step.is_empty() {
+                say(step)
+            }
+            let _ = if NAMES.to_vec().contains(topic) { help_for(topic) } else { 0 }
+            say(text)
+            return 0
+        }
+        return help_for(g.words[0])
+    }
+    if name == "try" {
+        if g.words.is_empty() || g.words.len() > 2 {
+            return wrong_use(name)
+        }
+        let path = g.words[0].clone()
+        let why = not_a_board(path)
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("veins try: ${why}")
+            return 2
+        }
+        if g.words.len() == 1 {
+            say("nothing changed; this is only a list")
+        }
+        let answer = if g.words.len() == 1 {
+            tool("places_look", "\"file\":${std.json.encode(path)}")
+        } else {
+            let holder = held(path)
+            if !holder.is_empty() {
+                return refused(path, holder)
+            }
+            // The moves must be JSON before they go into the message.
+            let moves = try std.json.Value.parse(g.words[1])
+            let .Ok(list) = moves else {
+                return misuse("try: the moves are not JSON; example: '[{\"ref\":\"R1\",\"dx\":-5}]'")
+            }
+            tool("places_try", "\"file\":${std.json.encode(path)},\"moves\":${std.json.Value.encode(list)}")
+        }
+        if answer.1 {
+            std.sys.Stdio.eprintln(answer.0)
+            return 1
+        }
+        if g.words.len() == 1 {
+            say(answer.0)
+            return 0
+        }
+        return wait_try(path)
+    }
+    if name == "open" {
+        return open_window(if g.words.is_empty() { "" } else { g.words[0].clone() }, !g.no_focus)
+    }
+    if name == "parts" && g.words.len() >= 2 && g.words[0] == "pins" {
+        let answer = mcp.pins_text(g.words.slice(1, g.words.len()))
+        say(answer.0)
+        return if answer.1 { 1 } else { 0 }
+    }
+    if name == "parts" && g.words.len() >= 2 && g.words[0] == "find" {
+        let needs_list = g.words.slice(1, g.words.len())
+        let all = g.all
+        let list = Vec.new<str>()
+        for w in needs_list {
+            list.push(std.json.encode(w))
+        }
+        let call = if needs_list.len() == 1 { "\"words\":${list[0]}" } else { "\"needs\":[${std.text.join(list, ",")}]" }
+        let answer = tool("part_search", if all { "\"words\":${std.json.encode(std.text.join(needs_list, " "))},\"all\":true" } else { call })
+        if g.json && !all {
+            say(mcp.find_json(needs_list))
+        } else {
+            say(answer.0)
+        }
+        return if answer.1 { 1 } else { 0 }
+    }
+    if name == "parts" && !g.words.is_empty() && g.words[0] == "buy" {
+        if g.words.len() != 2 {
+            return wrong_use(name)
+        }
+        let path = mcp.resolve_board(g.words[1])
+        let why = not_a_board(path)
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("veins parts buy: ${why}")
+            return 2
+        }
+        let format = if g.json { "json" } else if args.contains("--csv") { "csv" } else { "table" }
+        let answer = tool("parts_buy", "\"file\":${std.json.encode(path)},\"format\":\"${format}\"")
+        if answer.1 {
+            return refused(path, answer.0)
+        }
+        say(answer.0)
+        return 0
+    }
+    if name != "parts" {
+        mcp.searches_end()
+    }
+    if name == "find" || name == "parts" {
+        if name == "find" && g.words.is_empty() || name == "parts" && !g.words.is_empty() && g.words[0] != "list" {
+            return wrong_use(name)
+        }
+        let answer = if name == "find" { tool("part_find", "\"words\":${std.json.encode(std.text.join(g.words, " "))}") } else { tool("library_list", "") }
+        if answer.1 {
+            std.sys.Stdio.eprintln("veins ${name}: ${answer.0}")
+            return 1
+        }
+        if g.json {
+            say(answer.0)
+            return 0
+        }
+        return try {
+            let v = std.json.Value.parse(answer.0)?
+            if name == "find" { found_table(v) } else { library_table(v) }
+        } catch {
+            std.json.Bad { .. } => {
+                say(answer.0)
+                1
+            }
+        }
+    }
+    if name == "new" || name == "finish" || name == "place" || name == "route" || name == "bend" || name == "optimize" || name == "export" || name == "show" || name == "manual" || name == "review" {
+        if g.words.len() != 1 {
+            return wrong_use(name)
+        }
+        let path = g.words[0].clone()
+        if name == "new" && !path.ends_with(".board.json") {
+            path = "${path}.board.json"
+        }
+        let why = if name == "new" { cannot_make(path) } else { not_a_board(path) }
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("veins ${name}: ${why}")
+            return 2
+        }
+        if name != "show" && name != "manual" && name != "review" {
+            let holder = held(path)
+            if !holder.is_empty() {
+                return refused(path, holder)
+            }
+        }
+        if name == "show" {
+            return show(path, g)
+        }
+        if name == "review" {
+            let answer = tool("review", "\"file\":${std.json.encode(path)}")
+            if answer.1 {
+                return refused(path, answer.0)
+            }
+            say(answer.0)
+            return 0
+        }
+        if name == "manual" {
+            return manual(path, g)
+        }
+        if name == "export" {
+            return export(path, g)
+        }
+        if name == "route" || name == "bend" || name == "optimize" {
+            return run_tracks(path, "board_${name}", g)
+        }
+        if name == "finish" {
+            let code = run_tracks(path, "board_bend", g)
+            return if code != 0 || g.json { code } else { command("check", [path.clone()].to_vec()) }
+        }
+        let answer = if name == "place" {
+            tool("board_place", "\"file\":${std.json.encode(path)},\"all\":${if g.all { "true" } else { "false" }}${if g.restore { ",\"restore\":true" } else { "" }}${if g.size.is_empty() { "" } else { ",\"size\":${std.json.encode(g.size)}" }}")
+        } else {
+            let parts = path.split("/")
+            let file = parts[parts.len() - 1].clone()
+            tool("board_new", "\"file\":${std.json.encode(path)},\"name\":${std.json.encode(file[..file.len() - ".board.json".len()])}")
+        }
+        if answer.1 {
+            return refused(path, answer.0)
+        }
+        if name == "place" && !g.json {
+            return placed_said(path, answer.0)
+        }
+        say(if g.json { answer.0.clone() } else if name == "new" { "made ${path}" } else { "placed; see: veins check ${path}" })
+        return 0
+    }
+    if name.ends_with(".board.json") || name.ends_with(".kicad_pcb") {
+        return misuse("the live view of a board file is the script of the Veins directory: bin/veins ${name} (or: veins route ${name})")
+    }
+    if name.contains(".") || name.contains("/") {
+        return misuse("'${name}' is not a command and not a board file (.board.json or .kicad_pcb). See veins help.")
+    }
+    misuse("unknown command '${name}'; did you mean '${nearest(name)}'? See veins help.")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let args = std.os.args()
+            if args.len() == 3 && args[0] == mcp.WORKER_ARG {
+                mcp.run_worker(args[1], args[2])
+            } else if args.is_empty() {
+                say(HELP)
+                2
+            } else {
+                command(args[0], args.slice(1, args.len()))
+            }
+        }
+    }
+}
+
+
+/// What "veins place" says: each part without a place, and where the places are.
+fn placed_said(path: str, answer: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let lost = Vec.new<str>()
+    let why = Vec.new<str>()
+    try {
+        let v = std.json.Value.parse(answer)?
+        if v.get_view("resized") is .Some(line) && line.as_str() is .Some(said) {
+            say(said)
+        }
+        if v.get_view("placed_again") is .Some(line) && line.as_str() is .Some(said) {
+            say(said)
+        }
+        if v.get_view("space") is .Some(line) && line.as_str() is .Some(said) {
+            say(said)
+        }
+        if v.get_view("smaller") is .Some(line) && line.as_str() is .Some(said) {
+            say(said)
+        }
+        if v.get_view("roomier") is .Some(line) && line.as_str() is .Some(said) {
+            say(said)
+        }
+        if v.get_view("loosened") is .Some(line) && line.as_str() is .Some(said) {
+            say(said)
+        }
+        if v.get_view("your_positions_changed") is .Some(line) && line.as_str() is .Some(said) {
+            say(said)
+        }
+        for x in mcp.texts(v, "rules_not_kept") {
+            say("NOT KEPT: ${x}")
+        }
+        lost = mcp.texts(v, "no_place")
+        why = mcp.texts(v, "why")
+        for x in mcp.texts(v, "no_room") {
+            why.push(x.clone())
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    if !lost.is_empty() {
+        say("NOT PLACED: ${std.text.join(lost, ", ")}")
+        for x in why {
+            say("  ${x}")
+        }
+    }
+    say(std.text.replace(mcp.places_note(path), "board_place size ", "veins place ${path} --size "))
+    say("see: veins check ${path}")
+    if lost.is_empty() { 0 } else { 1 }
+}
+
+/// The ids and names of projects in the arguments of a command that takes a
+/// board file become their board files. `veins new <name>` enters the project.
+fn by_name(name: str, args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let takes = name == "clear" || name == "history" || name == "finish" || name == "lock" || name == "unlock" || name == "check" || name == "review" || name == "place" || name == "route" || name == "bend" || name == "optimize" || name == "export" || name == "manual" || name == "note" || name == "show" || name == "try" || name == "open" || name == "new"
+    if mcp.registry_damaged() {
+        std.sys.Stdio.eprintln("veins: the list of projects was damaged; it is made again from the folders in ${mcp.projects_home()}")
+    }
+    let out = Vec.new<str>()
+    let first = true
+    let described = ""
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        let after = if i > 0 { args[i - 1].clone() } else { "" }
+        let out_name = name == "build" && after == "--out"
+        if name == "component" && after == "--board" {
+            out.push(mcp.resolve_board(a))
+            continue
+        }
+        let word = takes && !a.starts_with("-") && (first || name == "check" && after != "--stage" && after != "--factory")
+        if !word && !out_name {
+            // The second word of "new" describes the project.
+            if name == "new" && !a.starts_with("-") {
+                continue
+            }
+            out.push(a)
+            continue
+        }
+        first = false
+        if name == "new" && mcp.bare_name(a) {
+            if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                described = args[i + 1].clone()
+            }
+            let want = mcp.folder_name(a)
+            let project = mcp.find_project(a)
+            if project is .None && !want.is_empty() {
+                let folder = "${mcp.projects_home()}/${want}"
+                let made = try std.sys.Fs.make_dir_all(folder)
+                if made.is_ok() {
+                    project = mcp.register_project(want, "${folder}/${want}.board.json", described)
+                }
+            }
+            if project is .Some(p) {
+                say("${p.name} (${p.id})")
+                mcp.note_use(p.board)
+                out.push(p.board.clone())
+                continue
+            }
+            std.sys.Stdio.eprintln("veins new: cannot make the project ${a}; give a path name.board.json")
+        }
+        let path = mcp.resolve_board(a)
+        if path != a {
+            mcp.note_use(path)
+            if mcp.find_project(a) is .Some(p) {
+                std.sys.Stdio.eprintln("${p.name} (${p.id})  board file: ${path}")
+            }
+        } else if takes && mcp.file_there(a) && mcp.project_of(mcp.full_path(a)) is .Some(p) {
+            std.sys.Stdio.eprintln("${p.name} (${p.id})")
+        }
+        // A board that a person opens is entered.
+        if name == "open" && path.ends_with(".board.json") && mcp.file_there(path) {
+            let full = mcp.full_path(path)
+            let parts = full.split("/")
+            let file = parts[parts.len() - 1].clone()
+            let _ = mcp.register_project(mcp.folder_name(file[0..file.len() - 11].clone()), full, "")
+        }
+        out.push(path)
+    }
+    out
+}
+
+/// "veins projects": the list, rename, forget.
+fn projects_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if args.is_empty() || args.len() == 1 && args[0] == "--json" {
+        if mcp.registry_damaged() {
+            std.sys.Stdio.eprintln("veins: the list of projects was damaged; it is made again from the folders in ${mcp.projects_home()}")
+        }
+        say(mcp.projects_text(!args.is_empty()))
+        return 0
+    }
+    let rename = args.len() == 3 && args[0] == "rename"
+    if !rename && !(args.len() == 2 && args[0] == "forget") {
+        return misuse("usage: veins projects [--json] | rename <id> <name> | forget <id>")
+    }
+    let id: str = match mcp.find_project(args[1]) {
+        .Some(p) => p.id.clone(),
+        .None => args[1].clone(),
+    }
+    let why = mcp.change_project(id, if rename { args[2].clone() } else { "" })
+    if !why.is_empty() {
+        std.sys.Stdio.eprintln("veins projects: ${why}")
+        return 1
+    }
+    say(if rename { "renamed" } else { "forgotten; no file was deleted" })
+    0
+}

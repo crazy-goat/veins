@@ -1,0 +1,44 @@
+namespace place
+
+priv fn one_pin(x: f64, y: f64, plug: bool) -> Item {
+    let shapes = Vec.new<Shape>()
+    for _ in 0..4 {
+        let box = Rect { x0: -1.0, y0: -1.0, x1: 1.0, y1: 1.0 }
+        shapes.push(Shape { box: box, boxes: [box].to_vec(), covers: Vec.new<Rect>(), pins: [Pin { dx: 0.0, dy: 0.0, net: 0 }].to_vec() })
+    }
+    Item { shapes: shapes, x: x, y: y, plug: plug }
+}
+
+/// A plug at the top, a load 20 mm below it, and between them a row of nine
+/// pins with 2.54 mm pitch and 1.7 mm pads: gaps of 0.84 mm.
+priv fn behind_a_row(need: f64) -> Problem {
+    let shapes = Vec.new<Shape>()
+    for _ in 0..4 {
+        let legs = Vec.new<Rect>()
+        let pins = Vec.new<Pin>()
+        for k in 0..9u64 {
+            let x = 2.54 * k.to_f64()
+            legs.push(Rect { x0: x - 0.85, y0: -0.85, x1: x + 0.85, y1: 0.85 })
+            pins.push(Pin { dx: x, dy: 0.0, net: 1 })
+        }
+        let box = Rect { x0: -1.0, y0: -1.0, x1: 21.5, y1: 1.0 }
+        shapes.push(Shape { box: box, boxes: [box].to_vec(), covers: Vec.new<Rect>(), pins: pins, legs: legs })
+    }
+    let row = Item { shapes: shapes, x: 9.84, y: 20.0 }
+    Problem { width: 40.0, height: 40.0, items: [one_pin(20.0, 10.0, true), one_pin(20.0, 30.0, false), row].to_vec(), blocks: Vec.new<Rect>(), weights: [1.0f64, 1.0f64].to_vec(), wide: [need, 0.0f64].to_vec() }
+}
+
+test "a pin row is a wall for a wide supply track, not for a thin one" {
+    // Thin: straight through a gap, 20 mm. Only the mean way counts.
+    let thin = supply_price(behind_a_row(0.7))
+    assert std.f64.abs(thin - SUPPLY_WAY * 20.0) < 1.0e-6
+    // Wide: round an end of the row, which is 10.16 mm to each side.
+    let wide = supply_price(behind_a_row(1.7))
+    assert wide > thin + 10.0
+}
+
+test "a board without a wide supply net has no supply price" {
+    let p = behind_a_row(1.7)
+    p.wide = Vec.new<f64>()
+    assert supply_price(p) == 0.0
+}

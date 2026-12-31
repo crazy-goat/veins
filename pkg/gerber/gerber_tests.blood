@@ -1,0 +1,57 @@
+namespace gerber
+
+priv fn sample() -> board.Board fails { std.json.Bad } {
+    board.parse(r#"{"name":"t","width":20.0,"height":10.0,"nets":["A"],"pads":[{"id":"J1.1","x":4.0,"y":3.0,"w":1.0,"h":2.0,"shape":"oval","side":"through","net":"A","hole":0.8}],"routes":[{"net":"A","width":0.3,"layer":"top","pieces":[{"kind":"line","x0":4.0,"y0":3.0,"x1":9.0,"y1":1.0}]}]}"#)?
+}
+
+priv fn text_of(name: str) -> str fails { std.json.Bad, std.Malformed } {
+    for f in files(sample()?)? {
+        if f.name == name {
+            return f.text.clone()
+        }
+    }
+    ""
+}
+
+test "a track is on its layer with y up" {
+    let top = text_of("t-F_Cu.gtl")?
+    assert top.contains("%ADD10C,0.300000*%")
+    assert top.contains("X4000000Y7000000D02*\nX9000000Y9000000D01*\n")
+    assert !text_of("t-B_Cu.gbl")?.contains("D01*")
+}
+
+test "a turned pad keeps its board size and is not mirrored" {
+    let back = text_of("t-B_Cu.gbl")?
+    assert back.contains("%ADD10O,1.000000X2.000000*%")
+    assert back.contains("X4000000Y7000000D03*")
+    assert text_of("t-B_Mask.gbs")?.contains("%ADD10O,1.100000X2.100000*%")
+}
+
+test "a plated hole is in the drill file with y up" {
+    let drill = text_of("t-PTH.drl")?
+    assert drill.contains("T1C0.800000\n")
+    assert drill.contains("T1\nX4.000000Y7.000000\nM30\n")
+}
+
+test "paste opens SMD pads, and a thermal pad only through its windows" {
+    let b = board.parse(r#"{"name":"t","width":20.0,"height":10.0,"nets":["A"],"pads":[{"id":"U1.9","x":10.0,"y":5.0,"w":4.0,"h":4.0,"shape":"rect","side":"top","net":"A"},{"id":"U1.9#2","x":9.0,"y":4.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},{"id":"J1.1","x":3.0,"y":3.0,"w":2.0,"h":2.0,"shape":"round","side":"through","net":"A","hole":0.8}],"routes":[]}"#)?
+    let found = ""
+    for f in files(b)? {
+        if f.name == "t-F_Paste.gtp" {
+            found = f.text.clone()
+        }
+        assert f.name != "t-B_Paste.gbp"
+    }
+    assert found.contains("X9000000Y6000000D03*") && !found.contains("X10000000Y5000000D03*") && !found.contains("X3000000Y7000000D03*")
+}
+
+test "a plated slot is a G85 line along the long side of its pad" {
+    let b = board.parse(r#"{"name":"t","width":20.0,"height":10.0,"nets":["A"],"pads":[{"id":"J1.1","x":4.0,"y":3.0,"w":1.2,"h":2.2,"shape":"oval","side":"through","net":"A","hole":0.6,"slot":1.6}],"routes":[]}"#)?
+    let found = ""
+    for f in files(b)? {
+        if f.name == "t-PTH.drl" {
+            found = f.text.clone()
+        }
+    }
+    assert found.contains("T1C0.600000\n") && found.contains("X4.000000Y7.500000G85X4.000000Y6.500000\n")
+}

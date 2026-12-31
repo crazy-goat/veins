@@ -1,0 +1,133 @@
+namespace desktop
+
+/// Facts of a file that show a change: its modification time and its size.
+@derive(Copy) pub struct Stamp {
+    mtime_ns: i64
+    len: u64
+}
+
+/// Suffix of the board files that the window looks for in a directory.
+pub const BOARD_SUFFIX: str = ".board.json"
+
+/// Stamp of a file, or None when the file cannot be read.
+pub fn stamp_of(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(Stamp { mtime_ns: st.modified.ns, len: st.len })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// True when both stamps are equal: no change.
+pub fn same_stamp(a: Stamp, b: Stamp) -> bool {
+    a.mtime_ns == b.mtime_ns && a.len == b.len
+}
+
+/// The name with the largest modification time. The first one wins a tie.
+/// Returns "" when there is no name. names[i] has the time mtimes[i].
+pub fn pick_newest(names: Vec<str>, mtimes: Vec<i64>) -> str {
+    let best = ""
+    let best_time: i64 = 0
+    for i in 0..names.len() {
+        if best.is_empty() || mtimes[i] > best_time {
+            best = names[i].clone()
+            best_time = mtimes[i]
+        }
+    }
+    best
+}
+
+/// Path of the newest board file (name ends with BOARD_SUFFIX) in a directory.
+/// Returns "" when the directory has no such file or cannot be listed.
+pub fn newest_board(dir: str) -> str needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    let names = Vec.new<str>()
+    let times = Vec.new<i64>()
+    for e in entries {
+        if e.kind is .File && std.text.ends_with(e.name, BOARD_SUFFIX) {
+            let path = "${dir}/${e.name}"
+            match stamp_of(path) {
+                .Some(st) => {
+                    names.push(path)
+                    times.push(st.mtime_ns)
+                }
+                .None => (),
+            }
+        }
+    }
+    pick_newest(names, times)
+}
+
+/// Clock text HH:MM:SS of a time in ns since the Unix epoch, shifted by an offset in seconds.
+pub fn clock_text(ns: i64, offset_s: i64) -> str {
+    let secs = ns / 1000000000 + offset_s
+    let day = ((secs % 86400) + 86400) % 86400
+    let h = day / 3600
+    let m = (day % 3600) / 60
+    let s = day % 60
+    "${two(h)}:${two(m)}:${two(s)}"
+}
+
+priv fn two(v: i64) -> str {
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+/// Clock text of a time in the local time zone of the machine.
+pub fn local_clock(ns: i64) -> str needs { std.sys.Clock } {
+    let offset = try {
+        std.sys.Clock.zone_offset(std.time.Timestamp { ns: ns })?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    clock_text(ns, offset)
+}
+
+/// True when the path is a directory. False when it is a file or cannot be read.
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.stat(path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st {
+        .Some(k) => k is .Dir,
+        .None => false,
+    }
+}
+
+/// The directory of a path.
+pub fn dir_of(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' {
+        cut -= 1
+    }
+    if cut > 1 { path[0..cut - 1].clone() } else if cut == 1 { "/" } else { "." }
+}
+
+/// The paths of the board files in a directory, by name.
+pub fn board_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    for e in entries {
+        if e.kind is .File && std.text.ends_with(e.name, BOARD_SUFFIX) && !std.text.ends_with(e.name, ".unsaved${BOARD_SUFFIX}") {
+            out.push("${dir}/${e.name}")
+            let k = out.len() - 1
+            while k > 0 && out[k] < out[k - 1] {
+                let low = out[k].clone()
+                out[k] = out[k - 1].clone()
+                out[k - 1] = low
+                k -= 1
+            }
+        }
+    }
+    out
+}

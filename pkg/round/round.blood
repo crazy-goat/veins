@@ -1,0 +1,719 @@
+namespace round
+
+// Corner rounding for finished tracks.
+//
+// A track is read as a polyline. Its corners are the points where two straight
+// lines meet, with an optional tangent arc in between. Each corner gets the
+// largest tangent arc that the exact route check accepts. Tracks with a Bezier
+// piece, or any other shape this model does not describe, are left unchanged.
+//
+// Topology, layers, widths, pads, vias and the two ends of a track do not change.
+// A same-net joint (another route, a via or a pad of the same net) can touch a
+// track in its middle, so no change is made when such a joint lies in reach of
+// the copper that would move.
+
+/// Corners whose turn is below this angle (radians) are not corners.
+const MIN_TURN: f64 = 1e-3
+
+/// Extra distance, in mm, that a same-net joint must keep from a corner change.
+const JOINT_MARGIN: f64 = 1.0
+
+/// Counts of one rounding run.
+@derive(Copy)
+pub struct Counts {
+    corners: u64
+    changed: u64
+    kept: u64
+}
+
+/// A track as a polyline. pts[0] and the last point are the track ends.
+/// tl[k] is the tangent length of the corner at pts[k]; it is 0 at the ends
+/// and at sharp joints that have no arc.
+struct Model {
+    pts: Vec<geom.Pt>
+    tl: Vec<f64>
+}
+
+/// A same-net copper item that a corner change must not disturb.
+/// pts is a polyline (one point for a pad or a via); reach is its half size.
+struct Joint {
+    pts: Vec<geom.Pt>
+    reach: f64
+}
+
+/// Radii tried for each corner, largest first. The tangent length is capped at
+/// half of each neighbour line, so long lines still give large arcs.
+pub fn radius_steps() -> Vec<f64> {
+    let s = Vec.new<f64>()
+    for r in [15.0f64, 10.0, 7.0, 5.0, 4.0, 3.0, 2.5, 2.0, 1.5, 1.2, 1.0, 0.8, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1] {
+        s.push(r)
+    }
+    s
+}
+
+fn unit(a: geom.Pt, b: geom.Pt) -> geom.Pt {
+    let l = geom.dist(a, b)
+    geom.Pt { x: (b.x - a.x) / l, y: (b.y - a.y) / l }
+}
+
+/// Signed turn in radians from direction u to direction v.
+fn turn(u: geom.Pt, v: geom.Pt) -> f64 {
+    std.f64.atan2(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y)
+}
+
+/// Crossing point of the infinite lines through two line pieces, or None when they are parallel.
+fn intersect(a: board.Piece, b: board.Piece) -> Option<geom.Pt> {
+    let s0 = board.piece_start(a)
+    let u = unit(s0, board.piece_end(a))
+    let t0 = board.piece_start(b)
+    let v = unit(t0, board.piece_end(b))
+    let den = u.x * v.y - u.y * v.x
+    if std.f64.abs(den) < 1e-9 {
+        return .None
+    }
+    let k = ((t0.x - s0.x) * v.y - (t0.y - s0.y) * v.x) / den
+    .Some(geom.Pt { x: s0.x + u.x * k, y: s0.y + u.y * k })
+}
+
+fn push_line(mut out: Vec<board.Piece>, a: geom.Pt, b: geom.Pt) {
+    if geom.dist(a, b) > 1e-9 {
+        out.push(board.Piece { kind: "line", x0: a.x, y0: a.y, x1: b.x, y1: b.y })
+    }
+}
+
+/// Rebuild the copper of a model: one line per segment, one tangent arc per corner.
+/// The arc formula is the one that pkg/smooth uses for its fillets.
+fn build(pts: [geom.Pt], tl: [f64]) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    let n = pts.len()
+    let cur = pts[0]
+    for k in 1..(n - 1) {
+        let v = pts[k]
+        let u = unit(pts[k - 1], v)
+        let w = unit(v, pts[k + 1])
+        let th = turn(u, w)
+        let t = tl[k]
+        if t > 1e-9 && std.f64.abs(th) > 1e-6 {
+            let a = geom.Pt { x: v.x - u.x * t, y: v.y - u.y * t }
+            let b = geom.Pt { x: v.x + w.x * t, y: v.y + w.y * t }
+            push_line(mut out, cur, a)
+            let r = t / std.f64.tan(std.f64.abs(th) / 2.0)
+            let sgn = if th > 0.0 { 1.0 } else { -1.0 }
+            let cx = a.x - u.y * sgn * r
+            let cy = a.y + u.x * sgn * r
+            let a0 = std.f64.atan2(a.y - cy, a.x - cx) * 180.0 / std.f64.PI
+            out.push(board.Piece { kind: "arc", cx: cx, cy: cy, r: r, a0: a0, sweep: th * 180.0 / std.f64.PI })
+            cur = b
+        } else {
+            push_line(mut out, cur, v)
+            cur = v
+        }
+    }
+    push_line(mut out, cur, pts[n - 1])
+    out
+}
+
+/// True when two copper lists have the same kinds and the same end points.
+fn same_pieces(a: [board.Piece], b: [board.Piece]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].kind != b[i].kind {
+            return false
+        }
+        if geom.dist(board.piece_start(a[i]), board.piece_start(b[i])) > 1e-5 {
+            return false
+        }
+        if geom.dist(board.piece_end(a[i]), board.piece_end(b[i])) > 1e-5 {
+            return false
+        }
+    }
+    true
+}
+
+/// Read a track as a polyline with tangent corners. None when the track has a
+/// Bezier, two arcs in a row, an arc at an end, a gap, or an arc that is not a
+/// tangent fillet. A track is only modelled when the model rebuilds its copper.
+fn model_of(pieces: [board.Piece]) -> Option<Model> {
+    let n = pieces.len()
+    if n == 0 || pieces[0].kind != "line" || pieces[n - 1].kind != "line" {
+        return .None
+    }
+    let pts = Vec.new<geom.Pt>()
+    let tl = Vec.new<f64>()
+    pts.push(board.piece_start(pieces[0]))
+    tl.push(0.0)
+    let i: u64 = 0
+    while i < n {
+        let p = pieces[i]
+        if p.kind != "line" {
+            return .None
+        }
+        if i + 1 == n {
+            break
+        }
+        let q = pieces[i + 1]
+        if q.kind == "line" {
+            if geom.dist(board.piece_end(p), board.piece_start(q)) > 1e-6 {
+                return .None
+            }
+            pts.push(board.piece_end(p))
+            tl.push(0.0)
+            i += 1
+        } else {
+            if i + 2 >= n || pieces[i + 2].kind != "line" {
+                return .None
+            }
+            let l2 = pieces[i + 2]
+            let .Some(v) = intersect(p, l2) else {
+                return .None
+            }
+            let ta = geom.dist(v, board.piece_start(q))
+            let tb = geom.dist(v, board.piece_end(q))
+            if geom.dist(board.piece_end(p), board.piece_start(q)) > 1e-6 {
+                return .None
+            }
+            if geom.dist(board.piece_end(q), board.piece_start(l2)) > 1e-6 {
+                return .None
+            }
+            if std.f64.abs(ta - tb) > 1e-6 {
+                return .None
+            }
+            pts.push(v)
+            tl.push(ta)
+            i += 2
+        }
+    }
+    pts.push(board.piece_end(pieces[n - 1]))
+    tl.push(0.0)
+    for k in 1..pts.len() {
+        if geom.dist(pts[k - 1], pts[k]) < 1e-6 {
+            return .None
+        }
+    }
+    let m = Model { pts: pts, tl: tl }
+    if !same_pieces(build(m.pts.view_of(), m.tl.view_of()).view_of(), pieces) {
+        return .None
+    }
+    .Some(m)
+}
+
+/// Corners of a modelled track: interior points with a turn of at least MIN_TURN.
+fn corner_count(m: Model) -> u64 {
+    let n: u64 = 0
+    for k in 1..(m.pts.len() - 1) {
+        let th = turn(unit(m.pts[k - 1], m.pts[k]), unit(m.pts[k], m.pts[k + 1]))
+        if std.f64.abs(th) >= MIN_TURN {
+            n += 1
+        }
+    }
+    n
+}
+
+fn one_point(x: f64, y: f64) -> Vec<geom.Pt> {
+    let v = Vec.new<geom.Pt>()
+    v.push(geom.Pt { x: x, y: y })
+    v
+}
+
+/// Same-net copper of other routes, vias and pads: the joints that must keep their contact.
+fn joints_of(b: board.Board, ri: u64) -> Vec<Joint> {
+    let net = b.routes[ri].net.clone()
+    let out = Vec.new<Joint>()
+    for j in 0..b.routes.len() {
+        if j != ri && b.routes[j].net == net {
+            out.push(Joint { pts: smooth.sample(b.routes[j].pieces), reach: b.routes[j].width / 2.0 })
+        }
+    }
+    for v in b.vias {
+        if v.net == net {
+            out.push(Joint { pts: one_point(v.x, v.y), reach: v.d / 2.0 })
+        }
+    }
+    for p in b.pads {
+        if p.net == net {
+            out.push(Joint { pts: one_point(p.x, p.y), reach: std.f64.max(p.w, p.h) / 2.0 })
+        }
+    }
+    out
+}
+
+/// True when the joint lies within lim (plus its own half size) of the point v.
+fn joint_near(j: Joint, v: geom.Pt, lim: f64) -> bool {
+    let n = j.pts.len()
+    if n == 0 {
+        return false
+    }
+    if n == 1 {
+        return geom.dist(j.pts[0], v) <= lim + j.reach
+    }
+    for i in 1..n {
+        if geom.pt_seg_dist(v, j.pts[i - 1], j.pts[i]) <= lim + j.reach {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a same-net joint is close enough to a corner with tangent length t
+/// that the copper of the corner could move away from it.
+fn joint_in_reach(joints: [Joint], v: geom.Pt, t: f64) -> bool {
+    for j in joints {
+        if joint_near(j, v, t + JOINT_MARGIN) {
+            return true
+        }
+    }
+    false
+}
+
+/// Margin, in mm, around the track when the nearby copper is collected.
+const NEAR_MARGIN: f64 = 1.5
+
+/// Tolerance for clearance checks, as in pkg/verify.
+const CLEAR_EPS: f64 = 1e-6
+
+/// A copper segment with its owner, sampled the way pkg/verify samples it.
+pub struct Item {
+    pub a: geom.Pt
+    pub b: geom.Pt
+    pub net: str
+    pub w: f64
+    pub layer: str
+}
+
+/// Piece points as pkg/verify samples them: arcs every 5 degrees, Beziers with
+/// chords within 0.0005 mm of the curve.
+fn verify_points(p: board.Piece) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    if p.kind == "line" {
+        out.push(geom.Pt { x: p.x0, y: p.y0 })
+        out.push(geom.Pt { x: p.x1, y: p.y1 })
+    } else if p.kind == "arc" {
+        let nf = std.f64.ceil(std.f64.abs(p.sweep) / 5.0)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            out.push(geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * i.to_f64() / n.to_f64()))
+        }
+    } else if p.kind == "bezier" {
+        // The same chords as pkg/verify and the KiCad export.
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        return geom.bez_flat(p0, p1, p2, p3, geom.CURVE_TOL)
+    }
+    out
+}
+
+/// True when the piece bounding box overlaps the box lo..hi (conservative).
+fn piece_near(p: board.Piece, lo: geom.Pt, hi: geom.Pt) -> bool {
+    let x0 = 0.0
+    let x1 = 0.0
+    let y0 = 0.0
+    let y1 = 0.0
+    if p.kind == "arc" {
+        x0 = p.cx - p.r
+        x1 = p.cx + p.r
+        y0 = p.cy - p.r
+        y1 = p.cy + p.r
+    } else if p.kind == "bezier" {
+        x0 = std.f64.min(std.f64.min(p.x0, p.x1), std.f64.min(p.p1x, p.p2x))
+        x1 = std.f64.max(std.f64.max(p.x0, p.x1), std.f64.max(p.p1x, p.p2x))
+        y0 = std.f64.min(std.f64.min(p.y0, p.y1), std.f64.min(p.p1y, p.p2y))
+        y1 = std.f64.max(std.f64.max(p.y0, p.y1), std.f64.max(p.p1y, p.p2y))
+    } else {
+        x0 = std.f64.min(p.x0, p.x1)
+        x1 = std.f64.max(p.x0, p.x1)
+        y0 = std.f64.min(p.y0, p.y1)
+        y1 = std.f64.max(p.y0, p.y1)
+    }
+    x0 <= hi.x && x1 >= lo.x && y0 <= hi.y && y1 >= lo.y
+}
+
+/// Copper of the other routes near the box lo..hi, as pkg/verify sees it.
+pub fn near_items(b: board.Board, ri: u64, lo: geom.Pt, hi: geom.Pt) -> Vec<Item> {
+    let out = Vec.new<Item>()
+    for j in 0..b.routes.len() {
+        if j == ri || b.routes[j].width <= 0.0 {
+            continue
+        }
+        let layer = board.route_layer(b, b.routes[j].clone())
+        for p in b.routes[j].pieces {
+            if !piece_near(p, lo, hi) || (p.kind != "line" && p.kind != "arc" && p.kind != "bezier") {
+                continue
+            }
+            let pts = verify_points(p)
+            for k in 1..pts.len() {
+                out.push(Item { a: pts[k - 1], b: pts[k], net: b.routes[j].net.clone(), w: b.routes[j].width, layer: layer.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Distance from the segment a..b to a pad, minus the pad size, as pkg/verify measures it.
+fn seg_pad_gap(a: geom.Pt, b: geom.Pt, p: board.Pad) -> f64 {
+    if p.shape == "round" {
+        geom.pt_seg_dist(geom.Pt { x: p.x, y: p.y }, a, b) - std.f64.min(p.w, p.h) / 2.0
+    } else {
+        seg_rect_dist(a, b, p.x, p.y, p.w, p.h)
+    }
+}
+
+fn point_rect_dist(p: geom.Pt, cx: f64, cy: f64, w: f64, h: f64) -> f64 {
+    let dx = std.f64.max(std.f64.abs(p.x - cx) - w / 2.0, 0.0)
+    let dy = std.f64.max(std.f64.abs(p.y - cy) - h / 2.0, 0.0)
+    std.f64.hypot(dx, dy)
+}
+
+fn point_in_rect(p: geom.Pt, cx: f64, cy: f64, w: f64, h: f64) -> bool {
+    std.f64.abs(p.x - cx) <= w / 2.0 + 1e-9 && std.f64.abs(p.y - cy) <= h / 2.0 + 1e-9
+}
+
+/// Distance from a segment to a rectangle (0 when they touch).
+fn seg_rect_dist(a: geom.Pt, b: geom.Pt, cx: f64, cy: f64, w: f64, h: f64) -> f64 {
+    if point_in_rect(a, cx, cy, w, h) || point_in_rect(b, cx, cy, w, h) {
+        return 0.0
+    }
+    let best = std.f64.min(point_rect_dist(a, cx, cy, w, h), point_rect_dist(b, cx, cy, w, h))
+    let x0 = cx - w / 2.0
+    let x1 = cx + w / 2.0
+    let y0 = cy - h / 2.0
+    let y1 = cy + h / 2.0
+    let c0 = geom.Pt { x: x0, y: y0 }
+    let c1 = geom.Pt { x: x1, y: y0 }
+    let c2 = geom.Pt { x: x1, y: y1 }
+    let c3 = geom.Pt { x: x0, y: y1 }
+    let m = std.f64.min(best, geom.seg_seg_dist(a, b, c0, c1))
+    let m1 = std.f64.min(m, geom.seg_seg_dist(a, b, c1, c2))
+    let m2 = std.f64.min(m1, geom.seg_seg_dist(a, b, c2, c3))
+    std.f64.min(m2, geom.seg_seg_dist(a, b, c3, c0))
+}
+
+/// A foreign copper segment for one net and layer: its width, the clearance that
+/// the pair needs and its box. Built once, so the hot loops compare no names.
+pub struct Obst {
+    pub a: geom.Pt
+    pub b: geom.Pt
+    pub w: f64
+    pub need: f64
+    pub x0: f64
+    pub x1: f64
+    pub y0: f64
+    pub y1: f64
+}
+
+/// The items that copper of this net on this layer must keep clear of, in item order.
+pub fn obstacles(b: board.Board, net: str, layer: str, items: [Item]) -> Vec<Obst> {
+    let out = Vec.new<Obst>()
+    let own = board.net_clearance(b, net)
+    for it in items {
+        if it.net == net || it.layer != layer {
+            continue
+        }
+        let need = std.f64.max(own, board.net_clearance(b, it.net))
+        out.push(Obst { a: it.a, b: it.b, w: it.w, need: need, x0: std.f64.min(it.a.x, it.b.x), x1: std.f64.max(it.a.x, it.b.x), y0: std.f64.min(it.a.y, it.b.y), y1: std.f64.max(it.a.y, it.b.y) })
+    }
+    out
+}
+
+/// True when the candidate copper keeps the clearance that pkg/verify checks:
+/// tracks of other nets on the same layer, pads and vias of other nets.
+/// The candidate and the items are sampled the way pkg/verify samples them.
+/// A pair whose boxes lie farther apart than the needed distance is not measured.
+fn verify_clear(b: board.Board, net: str, width: f64, layer: str, cand: [board.Piece], items: [Item], pads: [board.Pad], vias: [board.Via]) -> bool {
+    let obst = obstacles(b, net, layer, items)
+    let own = board.net_clearance(b, net)
+    let near_pads = Vec.new<board.Pad>()
+    let pad_need = Vec.new<f64>()
+    for p in pads {
+        if p.net != net && board.pad_on(p.side, layer) {
+            near_pads.push(p.clone())
+            pad_need.push(std.f64.max(own, board.net_clearance(b, p.net)))
+        }
+    }
+    let near_vias = Vec.new<board.Via>()
+    let via_need = Vec.new<f64>()
+    for v in vias {
+        if v.net != net {
+            near_vias.push(v.clone())
+            via_need.push(std.f64.max(own, board.net_clearance(b, v.net)))
+        }
+    }
+    for piece in cand {
+        let pts = verify_points(piece)
+        for k in 1..pts.len() {
+            let a = pts[k - 1]
+            let c = pts[k]
+            let x0 = std.f64.min(a.x, c.x)
+            let x1 = std.f64.max(a.x, c.x)
+            let y0 = std.f64.min(a.y, c.y)
+            let y1 = std.f64.max(a.y, c.y)
+            for o in obst {
+                let reach = width / 2.0 + o.w / 2.0 + o.need
+                if o.x0 - x1 > reach || x0 - o.x1 > reach || o.y0 - y1 > reach || y0 - o.y1 > reach {
+                    continue
+                }
+                let gap = geom.seg_seg_dist(a, c, o.a, o.b) - width / 2.0 - o.w / 2.0
+                if gap < o.need - CLEAR_EPS {
+                    return false
+                }
+            }
+            for i in 0..near_pads.len() {
+                let need = pad_need[i]
+                let rx = near_pads[i].w / 2.0 + width / 2.0 + need
+                let ry = near_pads[i].h / 2.0 + width / 2.0 + need
+                if near_pads[i].x - x1 > rx || x0 - near_pads[i].x > rx || near_pads[i].y - y1 > ry || y0 - near_pads[i].y > ry {
+                    continue
+                }
+                let gap = seg_pad_gap(a, c, near_pads[i]) - width / 2.0
+                if gap < need - CLEAR_EPS {
+                    return false
+                }
+            }
+            for i in 0..near_vias.len() {
+                let need = via_need[i]
+                let r = near_vias[i].d / 2.0 + width / 2.0 + need
+                if near_vias[i].x - x1 > r || x0 - near_vias[i].x > r || near_vias[i].y - y1 > r || y0 - near_vias[i].y > r {
+                    continue
+                }
+                let gap = geom.pt_seg_dist(geom.Pt { x: near_vias[i].x, y: near_vias[i].y }, a, c) - near_vias[i].d / 2.0 - width / 2.0
+                if gap < need - CLEAR_EPS {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// True when route ri, with its copper replaced by pieces, passes the checks that
+/// round_route uses: no loop, the exact route check, and the clearance check of
+/// pkg/verify against the other copper, pads and vias. The board is not changed.
+pub fn change_ok(b: board.Board, ri: u64, pieces: Vec<board.Piece>) -> bool {
+    let net = b.routes[ri].net.clone()
+    let width = b.routes[ri].width
+    let layer = board.route_layer(b, b.routes[ri].clone())
+    !smooth.self_intersects(pieces) && board.route_ok_on(b, net, width, pieces, layer) && clear_ok(b, ri, pieces)
+}
+
+/// The clearance part of change_ok, for a caller that already did the loop test
+/// and the exact route check.
+pub fn clear_ok(b: board.Board, ri: u64, pieces: Vec<board.Piece>) -> bool {
+    let net = b.routes[ri].net.clone()
+    let width = b.routes[ri].width
+    let layer = board.route_layer(b, b.routes[ri].clone())
+    let pts = smooth.sample(pieces)
+    let lo = geom.Pt { x: 1e30, y: 1e30 }
+    let hi = geom.Pt { x: -1e30, y: -1e30 }
+    for q in pts {
+        lo = geom.Pt { x: std.f64.min(lo.x, q.x - NEAR_MARGIN), y: std.f64.min(lo.y, q.y - NEAR_MARGIN) }
+        hi = geom.Pt { x: std.f64.max(hi.x, q.x + NEAR_MARGIN), y: std.f64.max(hi.y, q.y + NEAR_MARGIN) }
+    }
+    let items = near_items(b, ri, lo, hi)
+    let pads = Vec.new<board.Pad>()
+    for p in b.pads {
+        if p.x + p.w / 2.0 >= lo.x && p.x - p.w / 2.0 <= hi.x && p.y + p.h / 2.0 >= lo.y && p.y - p.h / 2.0 <= hi.y {
+            pads.push(p.clone())
+        }
+    }
+    let vias = Vec.new<board.Via>()
+    for v in b.vias {
+        if v.x + v.d / 2.0 >= lo.x && v.x - v.d / 2.0 <= hi.x && v.y + v.d / 2.0 >= lo.y && v.y - v.d / 2.0 <= hi.y {
+            vias.push(v.clone())
+        }
+    }
+    verify_clear(b, net, width, layer, pieces.view_of(), items.view_of(), pads.view_of(), vias.view_of())
+}
+
+/// Round every corner of one route of the board. The board is changed in place:
+/// a corner keeps its new arc only when the exact route check and the
+/// clearance check of pkg/verify both pass.
+pub fn round_route(mut b: board.Board, ri: u64, mut c: Counts) {
+    let net = b.routes[ri].net.clone()
+    let width = b.routes[ri].width
+    let layer = board.route_layer(b, b.routes[ri].clone())
+    let .Some(model) = model_of(b.routes[ri].pieces) else {
+        return
+    }
+    let lo = geom.Pt { x: 1e30, y: 1e30 }
+    let hi = geom.Pt { x: -1e30, y: -1e30 }
+    for q in model.pts {
+        lo = geom.Pt { x: std.f64.min(lo.x, q.x - NEAR_MARGIN), y: std.f64.min(lo.y, q.y - NEAR_MARGIN) }
+        hi = geom.Pt { x: std.f64.max(hi.x, q.x + NEAR_MARGIN), y: std.f64.max(hi.y, q.y + NEAR_MARGIN) }
+    }
+    let items = near_items(b, ri, lo, hi)
+    let pads = Vec.new<board.Pad>()
+    for p in b.pads {
+        if p.x + p.w / 2.0 >= lo.x && p.x - p.w / 2.0 <= hi.x && p.y + p.h / 2.0 >= lo.y && p.y - p.h / 2.0 <= hi.y {
+            pads.push(p.clone())
+        }
+    }
+    let vias = Vec.new<board.Via>()
+    for v in b.vias {
+        if v.x + v.d / 2.0 >= lo.x && v.x - v.d / 2.0 <= hi.x && v.y + v.d / 2.0 >= lo.y && v.y - v.d / 2.0 <= hi.y {
+            vias.push(v.clone())
+        }
+    }
+    let joints = joints_of(b, ri)
+    let steps = radius_steps()
+    let pts = model.pts.clone()
+    let tl = model.tl.clone()
+    let k: u64 = 1
+    while k + 1 < pts.len() {
+        let th = turn(unit(pts[k - 1], pts[k]), unit(pts[k], pts[k + 1]))
+        if std.f64.abs(th) >= MIN_TURN {
+            c.corners += 1
+            let tan_h = std.f64.tan(std.f64.abs(th) / 2.0)
+            // Half of the room that the neighbour corners leave on each adjacent line. Two
+            // corners on one line then never use all of it, so no zero-length line appears.
+            let room_in = geom.dist(pts[k - 1], pts[k]) - tl[k - 1]
+            let room_out = geom.dist(pts[k], pts[k + 1]) - tl[k + 1]
+            let tmax = 0.5 * std.f64.min(room_in, room_out)
+            let cur_t = tl[k]
+            let prev = -1.0
+            let changed = false
+            for si in 0..steps.len() {
+                let tc = std.f64.min(steps[si] * tan_h, tmax)
+                if tc <= cur_t + 1e-9 {
+                    break
+                }
+                if std.f64.abs(tc - prev) < 1e-9 {
+                    continue
+                }
+                prev = tc
+                if joint_in_reach(joints, pts[k], tc) {
+                    continue
+                }
+                tl[k] = tc
+                let pieces = build(pts.view_of(), tl.view_of())
+                if !smooth.self_intersects(pieces) && board.route_ok_on(b, net, width, pieces, layer) && verify_clear(b, net, width, layer, pieces.view_of(), items.view_of(), pads.view_of(), vias.view_of()) {
+                    b.routes[ri].pieces = pieces
+                    changed = true
+                    break
+                }
+                tl[k] = cur_t
+            }
+            if changed {
+                c.changed += 1
+            } else {
+                c.kept += 1
+            }
+        }
+        k += 1
+    }
+}
+
+/// Round all routes of the board, in route order.
+pub fn round_board(mut b: board.Board, mut c: Counts) {
+    for ri in 0..b.routes.len() {
+        round_route(mut b, ri, mut c)
+    }
+}
+
+/// Number of routes that the model reads, and the corners they hold.
+pub fn census(b: board.Board) -> (u64, u64) {
+    let modelled: u64 = 0
+    let corners: u64 = 0
+    for r in b.routes {
+        if model_of(r.pieces) is .Some(m) {
+            modelled += 1
+            corners += corner_count(m)
+        }
+    }
+    (modelled, corners)
+}
+
+/// Median radius of all arcs on the board, in mm. 0 when there is no arc.
+pub fn median_arc_radius(b: board.Board) -> f64 {
+    let rs = Vec.new<f64>()
+    for r in b.routes {
+        for p in r.pieces {
+            if p.kind == "arc" {
+                rs.push(p.r)
+            }
+        }
+    }
+    let n = rs.len()
+    if n == 0 {
+        return 0.0
+    }
+    for i in 1..n {
+        let j = i
+        while j > 0 && rs[j - 1] > rs[j] {
+            let tmp = rs[j - 1]
+            rs[j - 1] = rs[j]
+            rs[j] = tmp
+            j = j - 1
+        }
+    }
+    if n % 2 == 1 {
+        rs[n / 2]
+    } else {
+        (rs[n / 2 - 1] + rs[n / 2]) / 2.0
+    }
+}
+
+/// Share of the copper length that lies on arcs or Beziers.
+pub fn curve_share(b: board.Board) -> f64 {
+    let total = board.total_len(b)
+    let curved = 0.0
+    for r in b.routes {
+        for p in r.pieces {
+            if p.kind != "line" {
+                curved = curved + board.piece_len(p)
+            }
+        }
+    }
+    if total <= 0.0 {
+        0.0
+    } else {
+        curved / total
+    }
+}
+
+fn flag(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// One line of measurements for a board.
+pub fn summary(tag: str, b: board.Board, c: Counts) -> str {
+    let (modelled, corners) = census(b)
+    let vr = verify.verify_board(b)
+    let s = "round: $tag routes=${b.routes.len()} modelled=$modelled corners=$corners changed=${c.changed} kept=${c.kept}"
+    s.push(" median_arc_r=${render.fmt3(median_arc_radius(b))} curve_share=${render.fmt3(curve_share(b))}")
+    s.push(" copper_mm=${render.fmt3(board.total_len(b))} drc=${board.drc(b).len()}")
+    s.push(" verify_ok=${flag(vr.ok)} verify_violations=${vr.violations.len()}")
+    s
+}
+
+fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: round measure <in.routed.json>")
+    std.sys.Stdio.eprintln("usage: round round <in.routed.json> <out.routed.json>")
+    std.sys.Stdio.eprintln("usage: round draw <in.routed.json> <out-dir> <label>")
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "measure" {
+            let b = board.parse(std.sys.Fs.read_text(args[1])?)?
+            std.sys.Stdio.write_out("${summary("input", b, Counts { corners: 0, changed: 0, kept: 0 })}\n")?
+        } else if args.len() == 3 && args[0] == "round" {
+            let b = board.parse(std.sys.Fs.read_text(args[1])?)?
+            let c = Counts { corners: 0, changed: 0, kept: 0 }
+            round_board(mut b, mut c)
+            std.sys.write_text(args[2], "${std.json.encode_pretty(b)}\n")?
+            std.sys.Stdio.write_out("${summary("output", b, c)}\n")?
+        } else if args.len() == 4 && args[0] == "draw" {
+            let b = board.parse(std.sys.Fs.read_text(args[1])?)?
+            std.sys.Fs.make_dir_all(args[2])?
+            std.sys.write_text(std.path.join(args[2], "${args[3]}.svg"), render.static_svg(b))?
+            std.sys.write_text(std.path.join(args[2], "${args[3]}.html"), render.board_html(b))?
+        } else {
+            usage()
+            fail std.Malformed { at: 0 }
+        }
+    }
+}

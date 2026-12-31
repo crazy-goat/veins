@@ -1,0 +1,250 @@
+namespace mcp
+
+// What the model needs to see and to decide: the numbers of the board, the
+// next step, and the error marks of the picture.
+
+/// Where the routing of a board stands.
+struct Routing {
+    /// none, running, outdated or routed.
+    state: str
+    routed: Option<board.Board>
+    bent: bool
+}
+
+fn routing_of(path: str, f: BoardFile) -> Routing needs { std.sys.Fs } {
+    let base = run_base(path)
+    let status = read_status(base)
+    if run_active(base) {
+        return Routing { state: "running", routed: .None, bent: false }
+    }
+    match read_routed("${base}.routed.json") {
+        .Some(r) => {
+            if r.1 != input_hash(f) && copper_change(to_board(f), r.0).is_some() {
+                return Routing { state: "outdated", routed: .None, bent: false }
+            }
+            let bent = false
+            for route in r.0.routes {
+                if route.kind == "drop" {
+                    bent = true
+                }
+            }
+            if status is .Some(s) {
+                for stage in s.stages {
+                    if stage == "flow" {
+                        bent = true
+                    }
+                }
+            }
+            Routing { state: "routed", routed: .Some(with_copper(f, r.0)), bent: bent }
+        }
+        .None => Routing { state: "none", routed: .None, bent: false },
+    }
+}
+
+fn missing_total(b: board.Board) -> u64 {
+    let n: u64 = 0
+    for net in b.nets {
+        // GND may be joined by the fill (the plane), not by tracks.
+        n += if net == "GND" && !b.fills.is_empty() { plane.missing(b) } else { router.net_missing(b, net) }
+    }
+    n
+}
+
+/// The group of an error, for the counts of board_measure.
+fn rule_of(reason: str) -> str {
+    for (word, rule) in [("not placed", "not_placed"), ("overlap", "overlap"), ("copper-free", "hole_zone"), ("too near", "clearance"), ("edge", "outside_board"), ("outside", "outside_board"), ("zone", "zone"), ("pin", "nets"), ("net", "nets")] {
+        if reason.contains(word) {
+            return rule.clone()
+        }
+    }
+    "file"
+}
+
+/// The counts of equal texts, as a JSON object.
+fn counted(keys: Vec<str>) -> str {
+    let out = Vec.new<str>()
+    for i in 0..keys.len() {
+        let first = true
+        for j in 0..i {
+            if keys[j] == keys[i] {
+                first = false
+            }
+        }
+        if first {
+            let n: u64 = 0
+            for k in keys {
+                if k == keys[i] {
+                    n += 1
+                }
+            }
+            out.push("${std.json.encode(keys[i])}: ${n}")
+        }
+    }
+    "{${std.text.join(out, ", ")}}"
+}
+
+fn wire_crossings(w: Vec<(geom.Pt, geom.Pt)>) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.len() {
+        for j in i + 1..w.len() {
+            if turn(w[i].0, w[i].1, w[j].0) * turn(w[i].0, w[i].1, w[j].1) < -1e-9 && turn(w[j].0, w[j].1, w[i].0) * turn(w[j].0, w[j].1, w[i].1) < -1e-9 {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+fn turn(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// The numbers that board_measure compares with the run before.
+@derive(std.Json) struct Numbers {
+    airwire_mm: f64
+    crossings: u64
+    open: u64
+    vias: u64
+    copper_mm: f64
+    errors: u64
+}
+
+@derive(std.Json) struct History {
+    now: Numbers
+    before: Numbers
+}
+
+fn tenth(v: f64) -> f64 {
+    std.f64.floor(v * 10.0 + 0.5) / 10.0
+}
+
+/// Numbers of the board in one short answer.
+pub fn board_measure(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let now = resolved(f)
+    let problems = check(f)
+    let routing = routing_of(path, f)
+    let placed: u64 = 0
+    let waiting = Vec.new<str>()
+    for p in now.parts {
+        if p.placed {
+            placed += 1
+        } else {
+            waiting.push(p.ref.clone())
+        }
+    }
+    let lo = geom.Pt { x: 1e30, y: 1e30 }
+    let hi = geom.Pt { x: -1e30, y: -1e30 }
+    for q in placed_pads(f) {
+        lo = geom.Pt { x: std.f64.min(lo.x, q.at.x - q.w / 2.0), y: std.f64.min(lo.y, q.at.y - q.h / 2.0) }
+        hi = geom.Pt { x: std.f64.max(hi.x, q.at.x + q.w / 2.0), y: std.f64.max(hi.y, q.at.y + q.h / 2.0) }
+    }
+    let used = if hi.x > lo.x { "\"${num(tenth(hi.x - lo.x))} x ${num(tenth(hi.y - lo.y))} mm of ${num(f.width)} x ${num(f.height)} mm\"" } else { "\"nothing placed\"" }
+    let wires = airwires(f)
+    let numbers = Numbers { airwire_mm: tenth(airwire_mm(f)), crossings: wire_crossings(wires), open: wires.len(), vias: 0, copper_mm: 0.0, errors: problems.len() }
+    let rules = Vec.new<str>()
+    for p in problems {
+        rules.push(rule_of(p.reason))
+    }
+    let routed_part = ""
+    let connections = wires.len()
+    if routing.routed is .Some(b) {
+        numbers.open = missing_total(b)
+        numbers.vias = b.vias.len()
+        let top = 0.0
+        let bottom = 0.0
+        let lengths = Vec.new<(f64, str)>()
+        for net in b.nets {
+            let total = 0.0
+            for r in b.routes {
+                if r.net == net && r.kind != "drop" {
+                    let len = board.route_len(r)
+                    total += len
+                    if board.route_layer(b, r) == "top" {
+                        top += len
+                    } else {
+                        bottom += len
+                    }
+                }
+            }
+            lengths.push((total, net.clone()))
+        }
+        numbers.copper_mm = tenth(top + bottom)
+        let longest = Vec.new<str>()
+        let done = Vec.new<str>()
+        for _ in 0..(if lengths.len() < 10 { lengths.len() } else { 10u64 }) {
+            let best: f64 = -1.0
+            let name = ""
+            for l in lengths {
+                if l.0 > best && !has_ref(done, l.1) {
+                    best = l.0
+                    name = l.1.clone()
+                }
+            }
+            done.push(name.clone())
+            longest.push("[${std.json.encode(name)}, ${num(tenth(best))}]")
+        }
+        routed_part = ", \"copper_front_mm\": ${num(tenth(top))}, \"copper_back_mm\": ${num(tenth(bottom))}, \"longest_nets_mm\": [${std.text.join(longest, ", ")}]"
+        for e in verify_errors(b) {
+            let parts = e.reason.split(":")
+            rules.push(parts[0].clone())
+        }
+        numbers.errors = rules.len()
+    }
+    let routed_count = if connections > numbers.open && routing.routed is .Some(_) { connections - numbers.open } else { 0u64 }
+    let store = "${run_base(path)}.measure.json"
+    let history = History { now: numbers.clone(), before: numbers.clone() }
+    if read_maybe(store) is .Some(text) {
+        try {
+            let old = std.json.decode<History>(text)?
+            history.before = if std.json.encode(old.now) == std.json.encode(numbers) { old.before.clone() } else { old.now.clone() }
+        } catch {
+            std.json.Bad { .. } => (),
+        }
+    }
+    let _ = write_whole(store, std.json.encode(history))
+    let b = history.before.clone()
+    let diff = "{\"airwire_mm\": ${num(tenth(numbers.airwire_mm - b.airwire_mm))}, \"crossings\": ${numbers.crossings.to_i64() - b.crossings.to_i64()}, \"open\": ${numbers.open.to_i64() - b.open.to_i64()}, \"vias\": ${numbers.vias.to_i64() - b.vias.to_i64()}, \"copper_mm\": ${num(tenth(numbers.copper_mm - b.copper_mm))}, \"errors\": ${numbers.errors.to_i64() - b.errors.to_i64()}}"
+    let text = "{\"suggested_size\": ${std.json.encode(smallest_size(f))}, \"parts_placed\": ${placed}, \"parts_not_placed\": ${std.json.encode(waiting)}, \"used_area\": ${used}, \"airwire_mm\": ${num(numbers.airwire_mm)}, \"airwire_crossings\": ${numbers.crossings}, \"routing\": ${std.json.encode(routing.state)}, \"connections_routed\": ${routed_count}, \"connections_open\": ${numbers.open}, \"vias\": ${numbers.vias}, \"copper_mm\": ${num(numbers.copper_mm)}${routed_part}, \"errors_by_rule\": ${counted(rules)}, \"change\": ${diff}, \"stage\": ${std.json.encode(stage_of(f).name)}}"
+    ToolOut { text: text, is_error: false, image: "" }
+}
+
+/// The place on the board that a problem names: its first pin or part.
+fn mark_point(f: BoardFile, location: str) -> Option<geom.Pt> {
+    let pads = placed_pads(f)
+    for word in location.split(" ") {
+        let w = if word.ends_with(",") { word[0..word.len() - 1].clone() } else { word.clone() }
+        for q in pads {
+            if q.pin == w || q.id == w {
+                return .Some(q.at)
+            }
+        }
+        for p in f.parts {
+            if p.ref == w && p.placed {
+                return .Some(geom.Pt { x: p.x, y: p.y })
+            }
+        }
+    }
+    .None
+}
+
+/// A circle with the number of each error that has a place.
+fn marks_svg(f: BoardFile, problems: Vec<Problem>) -> str {
+    let now = resolved(f)
+    let s = ""
+    for i in 0..problems.len() {
+        if mark_point(now, problems[i].location) is .Some(at) {
+            s.push("<circle cx=\"${render.fmt3(at.x)}\" cy=\"${render.fmt3(at.y)}\" r=\"1.8\" fill=\"#ffffff\" fill-opacity=\"0.85\" stroke=\"#d00000\" stroke-width=\"0.35\"/><text x=\"${render.fmt3(at.x)}\" y=\"${render.fmt3(at.y + 0.7)}\" font-size=\"2\" text-anchor=\"middle\" fill=\"#d00000\">${i + 1}</text>")
+        }
+    }
+    s
+}
+

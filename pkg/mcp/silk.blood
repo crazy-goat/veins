@@ -1,0 +1,1263 @@
+namespace mcp
+
+// The silkscreen of the front side (a Gerber file) and the parts list (CSV)
+// that board_export writes beside the files of pkg/gerber.
+
+/// Gap between silkscreen and a pad or a hole, in mm.
+const SILK_GAP: f64 = 0.15
+/// Nothing is printed nearer to the board edge than this, mm: the print is
+/// cut there, for example the outline of a USB connector.
+const EDGE_PRINT: f64 = 0.3
+
+/// An upright rectangle where nothing is printed, or a text that is there.
+@derive(Copy)
+struct Keep {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+/// The strokes of a character on a grid 4 wide and 6 high, y down: polylines
+/// of "xy" points, separated by spaces.
+fn glyph(c: u8, small: bool) -> str {
+    if c == '(' { return "30 12 14 36" }
+    if c == ')' { return "10 32 34 16" }
+    // Unit letters after a digit keep their case: m and M are not the same.
+    if small {
+        if c == 'u' { return "02 05 16 36 45,42 46" }
+        if c == 'n' { return "02 06,03 12 32 43 46" }
+        if c == 'm' { return "06 02 12 23 26,23 32 42 46" }
+        if c == 'p' { return "02 08,02 32 43 44 35 05" }
+        if c == 'k' { return "00 06,42 04,23 46" }
+    }
+    let all: [(u8, str); 43] = [
+        ('0', "10 30 41 45 36 16 05 01 10"), ('1', "11 20 26"), ('2', "01 10 30 41 42 06 46"), ('3', "00 40 23 43 45 36 06"),
+        ('4', "36 30 04 44"), ('5', "40 00 03 33 44 45 36 06"), ('6', "40 10 01 05 16 36 45 44 33 03"), ('7', "00 40 16"),
+        ('8', "13 02 01 10 30 41 42 33 13 04 05 16 36 45 44 33"), ('9', "43 13 02 01 10 30 41 45 36 06"),
+        ('A', "06 01 10 30 41 46,03 43"), ('B', "06 00 30 41 42 33 03,33 44 45 36 06"), ('C', "41 30 10 01 05 16 36 45"),
+        ('D', "00 30 41 45 36 06 00"), ('E', "40 00 06 46,03 33"), ('F', "40 00 06,03 33"), ('G', "41 30 10 01 05 16 36 45 43 23"),
+        ('H', "00 06,40 46,03 43"), ('I', "10 30,20 26,16 36"), ('J', "40 45 36 16 05"), ('K', "00 06,40 04,22 46"),
+        ('L', "00 06 46"), ('M', "06 00 23 40 46"), ('N', "06 00 46 40"), ('O', "10 30 41 45 36 16 05 01 10"),
+        ('P', "06 00 30 41 42 33 03"), ('Q', "10 30 41 45 36 16 05 01 10,24 46"), ('R', "06 00 30 41 42 33 03,23 46"),
+        ('S', "41 30 10 01 02 13 33 44 45 36 16 05"), ('T', "00 40,20 26"), ('U', "00 05 16 36 45 40"), ('V', "00 26 40"),
+        ('W', "00 16 23 36 40"), ('X', "00 46,40 06"), ('Y', "00 23 40,23 26"), ('Z', "00 40 06 46"),
+        ('.', "25 26"), ('-', "13 33"), ('+', "13 33,22 24"), ('/', "06 40"), ('_', "06 46"), (',', "25 17"), (':', "22 23,25 26")
+    ]
+    let u = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    for g in all {
+        if g.0 == u {
+            return g.1.clone()
+        }
+    }
+    ""
+}
+
+struct Silk {
+    keep: Vec<Keep>
+    texts: Vec<Keep>
+    /// The outline of each printed part: the name of another one never lies
+    /// in it, or a person puts that part there.
+    bodies: Vec<(str, Keep)> = []
+    /// The names that are printed, with their part.
+    names: Vec<(str, Keep)> = []
+    width: f64
+    /// The loops of a board of any shape.
+    edges: Vec<Vec<geom.Pt>> = []
+    height: f64
+    line: f64
+    /// Height of the board, to turn y.
+    board_h: f64
+    /// The back side: the drawing is made as seen from below and each x is
+    /// turned at the end, so texts read right with the board turned over.
+    turn: bool = false
+    /// Pads ("ref.pin") beside which the word of a plug says the ground.
+    worded: Vec<str> = []
+    radii: (f64, f64)
+    body: str = ""
+}
+
+fn nm(v: f64) -> i64 {
+    (v * 1000000.0).round().to_i64()
+}
+
+fn blocked(s: Silk, x: f64, y: f64) -> bool {
+    let h = s.line / 2.0
+    let e = EDGE_PRINT + h
+    if !board.inside_outline(s.width, s.height, s.radii, s.edges.view_of(), x, y, e) {
+        return true
+    }
+    for k in s.keep {
+        if x > k.x0 - h && x < k.x1 + h && y > k.y0 - h && y < k.y1 + h {
+            return true
+        }
+    }
+    false
+}
+
+fn put_op(mut s: Silk, x: f64, y: f64, code: str) {
+    let at = if s.turn { s.width - x } else { x }
+    s.body.push("X${nm(at)}Y${nm(s.board_h - y)}${code}*\n")
+}
+
+/// A line without the parts of it that would be on a pad, a hole or outside.
+fn stroke(mut s: Silk, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let length = geom.dist(geom.Pt { x: x0, y: y0 }, geom.Pt { x: x1, y: y1 })
+    let steps = std.f64.floor(length / 0.05) + 1.0
+    let n = steps.to_u64()
+    let open = false
+    let from = (x0, y0)
+    let last = (x0, y0)
+    for i in 0..n + 1 {
+        let t = i.to_f64() / n.to_f64()
+        let p = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+        let hidden = blocked(s, p.0, p.1)
+        if !hidden && !open {
+            from = p
+            open = true
+        }
+        if open && (hidden || i == n) {
+            let to = if hidden { last } else { p }
+            if to.0 != from.0 || to.1 != from.1 {
+                put_op(mut s, from.0, from.1, "D02")
+                put_op(mut s, to.0, to.1, "D01")
+            }
+            open = false
+        }
+        last = p
+    }
+}
+
+fn frame_strokes(mut s: Silk, k: Keep) {
+    stroke(mut s, k.x0, k.y0, k.x1, k.y0)
+    stroke(mut s, k.x1, k.y0, k.x1, k.y1)
+    stroke(mut s, k.x1, k.y1, k.x0, k.y1)
+    stroke(mut s, k.x0, k.y1, k.x0, k.y0)
+}
+
+fn meets(a: Keep, b: Keep) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+fn free_box(s: Silk, a: Keep) -> bool {
+    for i in 0..4u64 {
+        let x = if i % 2 == 0 { a.x0 } else { a.x1 }
+        let y = if i < 2 { a.y0 } else { a.y1 }
+        if !board.inside_outline(s.width, s.height, s.radii, s.edges.view_of(), x, y, EDGE_PRINT) {
+            return false
+        }
+    }
+    for k in s.keep {
+        if meets(a, k) {
+            return false
+        }
+    }
+    for k in s.texts {
+        if meets(a, k) {
+            return false
+        }
+    }
+    true
+}
+
+/// The strokes of a text with its centre at (cx, cy).
+fn write_text(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, upright: bool) {
+    let step = h * 0.75
+    let long = text.len().to_f64() * step - h * 0.25
+    for i in 0..text.len() {
+        let small = i > 0 && text.byte(i - 1) >= '0' && text.byte(i - 1) <= '9'
+        for poly in glyph(text.byte(i), small).split(",") {
+            let points = poly.split(" ")
+            for k in 1..points.len() {
+                let u0 = i.to_f64() * step + (points[k - 1].byte(0) - '0').to_f64() * h / 8.0
+                let v0 = (points[k - 1].byte(1) - '0').to_f64() * h / 6.0
+                let u1 = i.to_f64() * step + (points[k].byte(0) - '0').to_f64() * h / 8.0
+                let v1 = (points[k].byte(1) - '0').to_f64() * h / 6.0
+                if upright {
+                    stroke(mut s, cx - h / 2.0 + v0, cy + long / 2.0 - u0, cx - h / 2.0 + v1, cy + long / 2.0 - u1)
+                } else {
+                    stroke(mut s, cx - long / 2.0 + u0, cy - h / 2.0 + v0, cx - long / 2.0 + u1, cy - h / 2.0 + v1)
+                }
+            }
+        }
+    }
+}
+
+/// A text of the part `own` may stand here: free, and in no other outline.
+fn name_free(s: Silk, a: Keep, own: str) -> bool {
+    if !free_box(s, a) {
+        return false
+    }
+    for b in s.bodies {
+        if b.0 != own && meets(a, b.1) {
+            return false
+        }
+    }
+    true
+}
+
+/// Write the text of the part `own` in the first free place: `inside` its
+/// outline, else beside it. An upright text reads from the bottom to the top.
+/// False: no place.
+fn label(mut s: Silk, text: str, own: str, body: Keep, h: f64, inside: bool) -> bool {
+    let step = h * 0.75
+    let long = text.len().to_f64() * step - h * 0.25
+    let mx = (body.x0 + body.x1) / 2.0
+    let my = (body.y0 + body.y1) / 2.0
+    let dx = (body.x1 - body.x0) / 4.0
+    let dy = (body.y1 - body.y0) / 4.0
+    let pad = s.line + 0.15
+    for off in [0.0f64, 0.8, 1.6, 2.4] {
+        if inside && off > 0.0 {
+            break
+        }
+        for upright in [false, true] {
+            let bw = if upright { h } else { long }
+            let bh = if upright { long } else { h }
+            let places: [(f64, f64); 5] = if inside {
+                [(mx, my), (mx, my - dy), (mx, my + dy), (mx - dx, my), (mx + dx, my)]
+            } else {
+                [(mx, body.y0 - bh / 2.0 - pad - off), (mx, body.y1 + bh / 2.0 + pad + off), (body.x0 - bw / 2.0 - pad - off, my), (body.x1 + bw / 2.0 + pad + off, my), (mx, body.y0 - bh / 2.0 - pad - off)]
+            }
+            let tries = places.to_vec()
+            // Inside: then anywhere in the outline, for example beside the
+            // row of pins of a connector.
+            if inside {
+                let rx = (body.x1 - body.x0 - bw) / 2.0 - s.line
+                let ry = (body.y1 - body.y0 - bh) / 2.0 - s.line
+                if rx >= 0.0 && ry >= 0.0 {
+                    for fx in [-1.0f64, 1.0, -0.75, 0.75, -0.5, 0.5, 0.0] {
+                        for fy in [0.0f64, -0.5, 0.5, -0.75, 0.75, -1.0, 1.0] {
+                            tries.push((mx + fx * (rx - 0.001), my + fy * (ry - 0.001)))
+                        }
+                    }
+                }
+            }
+            for c in tries {
+                let a = Keep { x0: c.0 - bw / 2.0 - s.line, y0: c.1 - bh / 2.0 - s.line, x1: c.0 + bw / 2.0 + s.line, y1: c.1 + bh / 2.0 + s.line }
+                if inside && (a.x0 < body.x0 || a.y0 < body.y0 || a.x1 > body.x1 || a.y1 > body.y1) || !name_free(s, a, own) {
+                    continue
+                }
+                s.texts.push(a)
+                s.names.push((own.clone(), a))
+                write_text(mut s, text, c.0, c.1, h, upright)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The last places for a name: along a side of the outline, not in its middle.
+fn beside_label(mut s: Silk, text: str, body: Keep, h: f64) -> bool {
+    let long = text.len().to_f64() * h * 0.75 - h * 0.25
+    let mx = (body.x0 + body.x1) / 2.0
+    let my = (body.y0 + body.y1) / 2.0
+    let pad = s.line + 0.15
+    for off in [0.0f64, 0.6] {
+        for shift in [-1.0f64, 1.0, -2.0, 2.0, -3.0, 3.0] {
+            for upright in [false, true] {
+                let bw = if upright { h } else { long }
+                let bh = if upright { long } else { h }
+                let places: [(f64, f64); 4] = [(mx + shift, body.y0 - bh / 2.0 - pad - off), (mx + shift, body.y1 + bh / 2.0 + pad + off), (body.x0 - bw / 2.0 - pad - off, my + shift), (body.x1 + bw / 2.0 + pad + off, my + shift)]
+                for c in places {
+                    let a = Keep { x0: c.0 - bw / 2.0 - s.line, y0: c.1 - bh / 2.0 - s.line, x1: c.0 + bw / 2.0 + s.line, y1: c.1 + bh / 2.0 + s.line }
+                    if name_free(s, a, text) {
+                        s.texts.push(a)
+                        s.names.push((text.clone(), a))
+                        write_text(mut s, text, c.0, c.1, h, upright)
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The body of a part on the board.
+fn body_of(p: Part, t: PartType) -> Keep {
+    let a = place(p, t.x0, t.y0)
+    let b = place(p, t.x1, t.y1)
+    Keep { x0: std.f64.min(a.x, b.x), y0: std.f64.min(a.y, b.y), x1: std.f64.max(a.x, b.x), y1: std.f64.max(a.y, b.y) }
+}
+
+fn connector_kind(kind: str) -> bool {
+    kind.starts_with("Terminal") || kind.starts_with("PinHeader") || kind.starts_with("PinSocket")
+}
+
+/// "+" or "-" for a plug of two pins with a supply and the ground, else "".
+fn supply_sign(f: BoardFile, p: Part, t: PartType, pin: str) -> str {
+    if t.pads.len() != 2 {
+        return ""
+    }
+    let one = net_of(f, "${p.ref}.${t.pads[0].pin}")
+    let two = net_of(f, "${p.ref}.${t.pads[1].pin}")
+    if !(is_ground(one) && is_supply(two) || is_ground(two) && is_supply(one)) {
+        return ""
+    }
+    if is_ground(net_of(f, "${p.ref}.${pin}")) { "-" } else { "+" }
+}
+
+/// The word that the file gives for this pin of this plug, or "".
+fn plug_word(f: BoardFile, t: PartType, ref: str, pin: str) -> str {
+    let seen = Vec.new<str>()
+    for pad in t.pads {
+        if !pad.pin.is_empty() && !seen.contains(pad.pin) {
+            seen.push(pad.pin.clone())
+        }
+    }
+    for w in f.pin_words {
+        if w.ref != ref {
+            continue
+        }
+        for i in 0..std.num.min(seen.len(), w.words.len()) {
+            if seen[i] == pin {
+                return w.words[i].replace("_", " ")
+            }
+        }
+    }
+    ""
+}
+
+/// True for a net name that says nothing to a person: N1, S2, A.
+fn short_code(name: str) -> bool {
+    if name.is_empty() || is_ground(name) || is_supply(name) || name.len() > 4 {
+        return false
+    }
+    let letters: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 48 || c > 57 {
+            letters += 1
+        }
+    }
+    letters <= 1
+}
+
+/// One line when a plug that a person wires shows only short net names.
+pub fn pin_names_hint(f: BoardFile) -> str {
+    for p in f.parts {
+        if !connector_kind(p.kind) {
+            continue
+        }
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        let poor = Vec.new<str>()
+        for pad in t.pads {
+            let name = net_of(f, "${p.ref}.${pad.pin}")
+            if short_code(name) && plug_word(f, t, p.ref, pad.pin).is_empty() {
+                poor.push(name.clone())
+            }
+        }
+        if !poor.is_empty() {
+            return "${p.ref}: the print shows ${std.text.join(poor, ", ")}: give the pins names a person understands, for example \"pin_labels\": {\"${p.ref}\": [\"common\", \"low\", \"full\"]} (one word for each pin, in order; Lua pin_labels(\"${p.ref}\", {..}))"
+        }
+    }
+    ""
+}
+
+/// What is printed beside a pin of a plug: the given word, else the net name,
+/// else the pin name.
+fn pin_text(f: BoardFile, t: PartType, p: Part, pin: str) -> str {
+    let text = plug_word(f, t, p.ref, pin)
+    if text.is_empty() {
+        text = net_of(f, "${p.ref}.${pin}")
+    }
+    if text.is_empty() {
+        for info in pins_of(p) {
+            if info.number == pin {
+                text = info.name.clone()
+            }
+        }
+    }
+    text
+}
+
+/// True for a printed word of a plug that already says "this is the ground".
+fn says_ground(text: str) -> bool {
+    let t = text.upper()
+    t.contains("GND") || t == "0V" || t == "-" || t.starts_with("- ")
+}
+
+/// A word that says the ground is marked in the drawing: the screens show it
+/// as they show the ground symbol, without the other names.
+fn write_word(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, upright: bool, ground: bool) {
+    if ground {
+        s.body.push("G04 ground word*\n")
+    }
+    write_text(mut s, text, cx, cy, h, upright)
+    if ground {
+        s.body.push("G04 end of ground word*\n")
+    }
+}
+
+/// The ground symbol: its long line at (mx, my), the shorter ones further in
+/// the direction d.
+fn ground_symbol(mut s: Silk, mx: f64, my: f64, d: (f64, f64)) {
+    let pitch = s.line + 0.2
+    let bars: [f64; 3] = [0.5, 0.32, 0.14]
+    for k in 0..3u64 {
+        let bx = mx + d.0 * k.to_f64() * pitch
+        let by = my + d.1 * k.to_f64() * pitch
+        let w = bars[k]
+        stroke(mut s, bx - std.f64.abs(d.1) * w, by - std.f64.abs(d.0) * w, bx + std.f64.abs(d.1) * w, by + std.f64.abs(d.0) * w)
+    }
+}
+
+/// The words of a plug, all outside the body on one side, turned across
+/// the row and each centred on its pad, all of one height. The side of the
+/// word strip comes first. False when neither side has the room.
+fn words_in_a_row(mut s: Silk, f: BoardFile, p: Part, t: PartType, body: Keep, sizes: Vec<f64>, signs: bool) -> bool {
+    let first = place(p, t.pads[0].x, t.pads[0].y)
+    let second = place(p, t.pads[1].x, t.pads[1].y)
+    let flat = std.f64.abs(second.x - first.x) > std.f64.abs(second.y - first.y)
+    let near: u64 = strip_direction(p, t)
+    for side in [near, 1 - near] {
+        for h in sizes {
+            for off in [0.0f64, 0.6, 1.2, 2.0] {
+              // The single letter G says nothing to a beginner: "GND" is
+              // printed, or the ground symbol where that has no room.
+              for ground_word in ["GND", ""] {
+                let spots = Vec.new<(str, f64, f64)>()
+                let boxes = Vec.new<Keep>()
+                let grounds = Vec.new<str>()
+                let marked = Vec.new<bool>()
+                let wanted: u64 = 0
+                for pad in t.pads {
+                    let text = pin_text(f, t, p, pad.pin)
+                    if text.is_empty() {
+                        continue
+                    }
+                    let letter = text.upper() == "G" && is_ground(net_of(f, "${p.ref}.${pad.pin}"))
+                    if letter {
+                        text = ground_word.clone()
+                    }
+                    let symbol = text.is_empty()
+                    let sign = if signs && !letter { supply_sign(f, p, t, pad.pin) } else { "" }
+                    if !sign.is_empty() {
+                        text = "${sign} ${text}"
+                    }
+                    wanted += 1
+                    let at = place(p, pad.x, pad.y)
+                    let long = text.len().to_f64() * h * 0.75 - h * 0.25
+                    let deep = 2.0 * (s.line + 0.2)
+                    let bw = if symbol { if flat { 1.0 } else { deep } } else if flat { h } else { long }
+                    let bh = if symbol { if flat { deep } else { 1.0 } } else if flat { long } else { h }
+                    let gap = s.line + 0.15 + off
+                    let x = if flat { at.x } else if side == 0 { body.x0 - bw / 2.0 - gap } else { body.x1 + bw / 2.0 + gap }
+                    let y = if !flat { at.y } else if side == 0 { body.y0 - bh / 2.0 - gap } else { body.y1 + bh / 2.0 + gap }
+                    let a = Keep { x0: x - bw / 2.0 - s.line, y0: y - bh / 2.0 - s.line, x1: x + bw / 2.0 + s.line, y1: y + bh / 2.0 + s.line }
+                    let free = name_free(s, a, p.ref)
+                    for o in boxes {
+                        free = free && !(a.x0 < o.x1 && o.x0 < a.x1 && a.y0 < o.y1 && o.y0 < a.y1)
+                    }
+                    if !free {
+                        break
+                    }
+                    let ground = symbol || says_ground(text) && is_ground(net_of(f, "${p.ref}.${pad.pin}"))
+                    marked.push(ground)
+                    if ground {
+                        grounds.push("${p.ref}.${pad.pin}")
+                    }
+                    spots.push((text.clone(), x, y))
+                    boxes.push(a)
+                }
+                if spots.len() == wanted && wanted > 0 && wanted >= count_texts(f, t, p) {
+                    for a in boxes {
+                        s.texts.push(a)
+                        s.names.push((p.ref.clone(), a))
+                    }
+                    for g in grounds {
+                        s.worded.push(g.clone())
+                    }
+                    for i in 0..spots.len() {
+                        let w = spots[i].clone()
+                        if w.0.is_empty() {
+                            let out: f64 = if side == 0 { -1.0 } else { 1.0 }
+                            let d: (f64, f64) = if flat { (0.0, out) } else { (out, 0.0) }
+                            let half = s.line + 0.2
+                            s.body.push("G04 ground marks*\n")
+                            ground_symbol(mut s, w.1 - d.0 * half, w.2 - d.1 * half, d)
+                            s.body.push("G04 end of ground marks*\n")
+                        } else {
+                            write_word(mut s, w.0.clone(), w.1, w.2, h, flat, marked[i])
+                        }
+                    }
+                    return true
+                }
+              }
+            }
+        }
+    }
+    false
+}
+
+/// The number of pads of the plug that need a text.
+fn count_texts(f: BoardFile, t: PartType, p: Part) -> u64 {
+    let n: u64 = 0
+    for pad in t.pads {
+        if !pin_text(f, t, p, pad.pin).is_empty() {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The net name, or the pin name, beside each pin of a connector.
+fn pin_labels(mut s: Silk, f: BoardFile, p: Part, body: Keep, sizes: Vec<f64>, mut none: Vec<str>) {
+    let .Some(t) = type_of(p) else {
+        return
+    }
+    if t.pads.len() < 2 {
+        return
+    }
+    let first = place(p, t.pads[0].x, t.pads[0].y)
+    let second = place(p, t.pads[1].x, t.pads[1].y)
+    // The text runs across the row of pins.
+    let upright = std.f64.abs(second.x - first.x) > std.f64.abs(second.y - first.y)
+    // The words stand outside the body, where they can be read when the plug
+    // is soldered: all on one side, else each by itself.
+    for signs in [true, false] {
+        if words_in_a_row(mut s, f, p, t, body, sizes, signs) {
+            return
+        }
+    }
+    // Words that a person gave: a shorter one is asked for.
+    if has_pin_words(f, p.ref) {
+        none.push("plug ${p.ref}: no room beside it for its words; give shorter words in pin_labels")
+        return
+    }
+    for pad in t.pads {
+        let pin = "${p.ref}.${pad.pin}"
+        let text = plug_word(f, t, p.ref, pad.pin)
+        if text.is_empty() {
+            text = net_of(f, pin)
+        }
+        if text.is_empty() {
+            for info in pins_of(p) {
+                if info.number == pad.pin {
+                    text = info.name.clone()
+                }
+            }
+        }
+        if text.is_empty() {
+            continue
+        }
+        let at = place(p, pad.x, pad.y)
+        let done = false
+        // A supply pair gets + or - before the name, when there is room.
+        let sign = supply_sign(f, p, t, pad.pin)
+        let words = if sign.is_empty() { [text.clone()].to_vec() } else { ["${sign} ${text}", text.clone()].to_vec() }
+        for text in words {
+        // Across the row first; along it when that does not fit.
+        for turn in [upright, !upright] {
+        for h in sizes {
+            if done {
+                break
+            }
+            let long = text.len().to_f64() * h * 0.75 - h * 0.25
+            let bw = if turn { h } else { long }
+            let bh = if turn { long } else { h }
+            let gap = s.line + 0.15
+            // Outside the body on both sides, then inside it, beside the pad.
+            let places: [(f64, f64); 4] = if upright {
+                [(at.x, body.y0 - bh / 2.0 - gap), (at.x, body.y1 + bh / 2.0 + gap), (at.x, body.y0 - bh / 2.0 - gap - 0.8), (at.x, body.y1 + bh / 2.0 + gap + 0.8)]
+            } else {
+                [(body.x0 - bw / 2.0 - gap, at.y), (body.x1 + bw / 2.0 + gap, at.y), (body.x0 - bw / 2.0 - gap - 0.8, at.y), (body.x1 + bw / 2.0 + gap + 0.8, at.y)]
+            }
+            for c in places {
+                if done {
+                    continue
+                }
+                let a = Keep { x0: c.0 - bw / 2.0 - s.line, y0: c.1 - bh / 2.0 - s.line, x1: c.0 + bw / 2.0 + s.line, y1: c.1 + bh / 2.0 + s.line }
+                if name_free(s, a, p.ref) {
+                    s.texts.push(a)
+                    s.names.push((p.ref.clone(), a))
+                    let ground = says_ground(text) && is_ground(net_of(f, pin))
+                    if ground {
+                        s.worded.push(pin.clone())
+                    }
+                    write_word(mut s, text, c.0, c.1, h, turn, ground)
+                    done = true
+                }
+            }
+            if done {
+                break
+            }
+        }
+        }
+        }
+        if !done {
+            none.push("${p.ref}: no place for the name '${text}' of pin ${pad.pin}")
+        }
+    }
+}
+
+/// The words of a printed text with their places; an empty word is a dot.
+/// "A..B" and "A..B step S": the number v stands at v/B of the circle,
+/// clockwise from the top. "dots N": N dots.
+fn marks_of(t: SilkText) -> Vec<(str, f64, f64)> {
+    let out = Vec.new<(str, f64, f64)>()
+    if !(t.r > 0.0) {
+        out.push((t.text.clone(), t.x, t.y))
+        return out
+    }
+    let words = t.text.split(" ")
+    let turns = Vec.new<(str, f64)>()
+    let range = words[0].split("..")
+    if words.len() == 2 && words[0] == "dots" {
+        let n = std.num.parse_u64(words[1]) ?? 0
+        for k in 0..n {
+            turns.push(("", k.to_f64() / n.to_f64()))
+        }
+    } else if range.len() == 2 {
+        let v = std.num.parse_u64(range[0]) ?? 1
+        let last = std.num.parse_u64(range[1]) ?? 0
+        let step = if words.len() == 3 { std.num.parse_u64(words[2]) ?? 1 } else { 1 }
+        while v <= last && step > 0 {
+            turns.push(("${v}", v.to_f64() / last.to_f64()))
+            v += step
+        }
+    } else {
+        for k in 0..words.len() {
+            turns.push((words[k].clone(), k.to_f64() / words.len().to_f64()))
+        }
+    }
+    for m in turns {
+        let a = 2.0 * std.f64.PI * m.1
+        out.push((m.0.clone(), t.x + t.r * std.f64.sin(a), t.y - t.r * std.f64.cos(a)))
+    }
+    out
+}
+
+/// The box of a word (empty: a dot) when it is free of pads, holes, parts and
+/// other texts.
+fn mark_box(s: Silk, printed: Vec<(Part, Keep)>, word: str, x: f64, y: f64, h: f64) -> Option<Keep> {
+    let long = if word.is_empty() { 0.4 } else { word.len().to_f64() * h * 0.75 - h * 0.25 }
+    let tall = if word.is_empty() { 0.4 } else { h }
+    let a = Keep { x0: x - long / 2.0 - s.line, y0: y - tall / 2.0 - s.line, x1: x + long / 2.0 + s.line, y1: y + tall / 2.0 + s.line }
+    let free = free_box(s, a)
+    for p in printed {
+        free = free && !meets(a, p.1)
+    }
+    if free { .Some(a) } else { .None }
+}
+
+/// The place of a mark moved by `across` (away from the centre) and `along`
+/// the circle, mm. A text without a circle moves down and to the right.
+fn nudged(t: SilkText, x: f64, y: f64, along: f64, across: f64) -> (f64, f64) {
+    let len = std.f64.hypot(x - t.x, y - t.y)
+    if !(t.r > 0.0 && len > 0.0) {
+        return (x + along, y + across)
+    }
+    let ux = (x - t.x) / len
+    let uy = (y - t.y) / len
+    let turn = along / (len + across)
+    let c = std.f64.cos(turn)
+    let n = std.f64.sin(turn)
+    (t.x + (ux * c - uy * n) * (len + across), t.y + (uy * c + ux * n) * (len + across))
+}
+
+/// The words of one text keep one size and one circle. First the radius of
+/// all moves, then all get smaller; a word alone moves a little along the
+/// circle. Only a word that fits nowhere so is made smaller alone, or left out.
+fn group_text(mut s: Silk, t: SilkText, size: f64, least: f64, printed: Vec<(Part, Keep)>, mut none: Vec<str>) {
+    if !(t.r > 0.0) {
+        own_text(mut s, t, size, least, printed, mut none)
+        return
+    }
+    let marks = marks_of(t)
+    let sizes = [size, std.f64.max(size * 0.8, least), std.f64.max(size * 0.65, least)]
+    let shifts: [f64; 17] = [0.0, 0.8, -0.8, 1.6, -1.6, 2.4, -2.4, 3.2, -3.2, 4.0, -4.0, 4.8, -4.8, 5.6, -5.6, 6.4, -6.4]
+    let slides: [f64; 5] = [0.0, 0.8, -0.8, 1.6, -1.6]
+    // (words that fit, size, move of the radius, how far the words moved)
+    let best = (0u64, size, 0.0f64, 0.0f64)
+    for h in sizes {
+        // A size that fits all words ends the search.
+        if best.0 == marks.len() { continue }
+        for across in shifts {
+            let fit: u64 = 0
+            let moved = std.f64.abs(across)
+            for m in marks {
+                for along in slides {
+                    let at = nudged(t, m.1, m.2, along, across)
+                    if mark_box(s, printed, m.0, at.0, at.1, h) is .Some(_) {
+                        fit += 1
+                        moved += std.f64.abs(along)
+                        break
+                    }
+                }
+            }
+            if fit > best.0 || fit == best.0 && h == best.1 && moved < best.3 { best = (fit, h, across, moved) }
+        }
+    }
+    for m in marks {
+        let done = false
+        for h in [best.1, std.f64.max(best.1 * 0.75, least), least] {
+            for along in slides {
+                if done { continue }
+                let at = nudged(t, m.1, m.2, along, best.2)
+                if mark_box(s, printed, m.0, at.0, at.1, h) is .Some(a) {
+                    if m.0.is_empty() {
+                        for dy in [-0.1f64, 0.0, 0.1] {
+                            stroke(mut s, at.0 - 0.12, at.1 + dy, at.0 + 0.12, at.1 + dy)
+                        }
+                    } else {
+                        write_text(mut s, m.0, at.0, at.1, h, false)
+                    }
+                    s.texts.push(a)
+                    done = true
+                }
+            }
+        }
+        if !done {
+            let what = if m.0.is_empty() { "a dot" } else { "'${m.0}'" }
+            none.push("text ${what} at x ${num(m.1)}, y ${num(m.2)}: left out, no free place near it (pads, holes, parts)")
+        }
+    }
+}
+
+/// A text of the person keeps its size. Where pads, holes or parts would cut
+/// it, it goes to the nearest free place; it gets smaller only where no
+/// place holds it, and then stays where it was asked. Both are said.
+fn own_text(mut s: Silk, t: SilkText, h: f64, least: f64, printed: Vec<(Part, Keep)>, mut none: Vec<str>) {
+    // The back is drawn turned over; the words name the places of the file.
+    let shown = if s.turn { s.width - t.x } else { t.x }
+    let asked = "x ${num(shown)}, y ${num(t.y)}"
+    if mark_box(s, printed, t.text, t.x, t.y, h) is .Some(a) {
+        write_text(mut s, t.text, t.x, t.y, h, false)
+        s.texts.push(a)
+        return
+    }
+    let best: Option<(f64, f64, f64)> = .None
+    let nx = std.f64.floor(s.width / 0.5).to_u64()
+    let ny = std.f64.floor(s.board_h / 0.5).to_u64()
+    for i in 0..nx + 1 {
+        let x = i.to_f64() * 0.5
+        for j in 0..ny + 1 {
+            let y = j.to_f64() * 0.5
+            let far = std.f64.hypot(x - t.x, y - t.y)
+            let near = match best {
+                .Some(b) => far < b.0,
+                .None => true,
+            }
+            if near && mark_box(s, printed, t.text, x, y, h) is .Some(_) {
+                best = .Some((far, x, y))
+            }
+        }
+    }
+    if best is .Some(b) {
+        if mark_box(s, printed, t.text, b.1, b.2, h) is .Some(a) {
+            write_text(mut s, t.text, b.1, b.2, h, false)
+            s.texts.push(a)
+            let at = if s.turn { s.width - b.1 } else { b.1 }
+            none.push("text ${t.text}: no room for ${num(h)} mm at ${asked}; printed at full size at x ${num(at)}, y ${num(b.2)}")
+            return
+        }
+    }
+    let size = h - 0.2
+    for _ in 0..200 {
+        if size < least {
+            break
+        }
+        if mark_box(s, printed, t.text, t.x, t.y, size) is .Some(a) {
+            write_text(mut s, t.text, t.x, t.y, size, false)
+            s.texts.push(a)
+            none.push("text ${t.text}: asked ${num(h)} mm, only ${num(std.f64.floor(size * 10.0) / 10.0)} mm fits at ${asked}; no free place for ${num(h)} mm on this side")
+            return
+        }
+        size -= 0.2
+    }
+    none.push("text ${t.text}: asked ${num(h)} mm, not printed: nothing fits at ${asked} and no free place for ${num(h)} mm on this side")
+}
+
+/// How far two upright rectangles are from each other.
+fn gap_of(a: Keep, b: Keep) -> f64 {
+    let dx = std.f64.max(0.0, std.f64.max(a.x0 - b.x1, b.x0 - a.x1))
+    let dy = std.f64.max(0.0, std.f64.max(a.y0 - b.y1, b.y0 - a.y1))
+    std.f64.hypot(dx, dy)
+}
+
+/// The ground symbol, three short lines, beside each ground pad of the parts
+/// of this side. The long line is next to the pad. A place outside all parts
+/// comes first, then one in the own outline (hidden when the part is mounted).
+/// The mark is always nearer to its pad than to a pad that is not ground.
+fn ground_marks(mut s: Silk, f: BoardFile, pads: Vec<board.Pad>, printed: Vec<(Part, Keep)>, mut none: Vec<str>) {
+    let ground = Vec.new<(Part, Keep, str, Keep)>()
+    let spots = Vec.new<(f64, f64)>()
+    let hidden = Vec.new<Keep>()
+    for x in printed {
+        let .Some(t) = type_of(x.0) else {
+            continue
+        }
+        if module_box(x.0, t) is .Some(c) {
+            hidden.push(Keep { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 })
+        }
+        for pad in t.pads {
+            let pin = "${x.0.ref}.${pad.pin}"
+            if !is_ground(net_of(f, pin)) {
+                continue
+            }
+            let at = place(x.0, pad.x, pad.y)
+            let half = std.f64.max(pad.w, pad.h) / 2.0
+            let own = Keep { x0: at.x - half, y0: at.y - half, x1: at.x + half, y1: at.y + half }
+            for p in pads {
+                if std.f64.abs(p.x - at.x) < 0.01 && std.f64.abs(p.y - at.y) < 0.01 {
+                    own = Keep { x0: p.x - p.w / 2.0, y0: p.y - p.h / 2.0, x1: p.x + p.w / 2.0, y1: p.y + p.h / 2.0 }
+                }
+            }
+            ground.push((x.0.clone(), x.1, pin, own))
+            spots.push((at.x, at.y))
+        }
+    }
+    let others = Vec.new<Keep>()
+    for p in pads {
+        let is = false
+        for c in spots {
+            is = is || std.f64.abs(p.x - c.0) < 0.01 && std.f64.abs(p.y - c.1) < 0.01
+        }
+        if !is {
+            others.push(Keep { x0: p.x - p.w / 2.0, y0: p.y - p.h / 2.0, x1: p.x + p.w / 2.0, y1: p.y + p.h / 2.0 })
+        }
+    }
+    let line = s.line
+    let pitch = line + 0.2
+    let missing = Vec.new<str>()
+    // The mark stands away from the middle of the part when it can.
+    s.body.push("G04 ground marks*\n")
+    for g in ground {
+        if s.worded.contains(g.2) {
+            continue
+        }
+        let own = g.3
+        let cx = (own.x0 + own.x1) / 2.0
+        let cy = (own.y0 + own.y1) / 2.0
+        let ax = cx - (g.1.x0 + g.1.x1) / 2.0
+        let ay = cy - (g.1.y0 + g.1.y1) / 2.0
+        let sx: f64 = if ax < 0.0 { -1.0 } else { 1.0 }
+        let sy: f64 = if ay < 0.0 { -1.0 } else { 1.0 }
+        let ways: [(f64, f64); 4] = if std.f64.abs(ax) > std.f64.abs(ay) { [(sx, 0.0), (0.0, sy), (0.0, -sy), (-sx, 0.0)] } else { [(0.0, sy), (sx, 0.0), (-sx, 0.0), (0.0, -sy)] }
+        let done = false
+        for inside in [false, true] {
+            // Outside all parts it may stand further off than inside one.
+            let offs: [f64; 9] = [0.0, 0.3, 0.6, 1.0, 1.4, 1.8, 2.2, 2.6, 3.0]
+            for i in 0..(if inside { 4u64 } else { 9 }) {
+                let off = offs[i]
+                for d in ways {
+                    for shift in [0.0f64, -0.6, 0.6] {
+                        if done {
+                            continue
+                        }
+                        let reach = if d.0 != 0.0 { (own.x1 - own.x0) / 2.0 } else { (own.y1 - own.y0) / 2.0 }
+                        let e = reach + SILK_GAP + line / 2.0 + 0.02 + off
+                        // (u, v) along the mark's direction and across it.
+                        let mx = cx + d.0 * e - d.1 * shift
+                        let my = cy + d.1 * e + d.0 * shift
+                        let far = 2.0 * pitch
+                        let h = line / 2.0
+                        let px = std.f64.abs(d.1) * (0.5 + h) + std.f64.abs(d.0) * h
+                        let py = std.f64.abs(d.0) * (0.5 + h) + std.f64.abs(d.1) * h
+                        let ex = mx + d.0 * far
+                        let ey = my + d.1 * far
+                        let a = Keep { x0: std.f64.min(mx, ex) - px, y0: std.f64.min(my, ey) - py, x1: std.f64.max(mx, ex) + px, y1: std.f64.max(my, ey) + py }
+                        let free = if inside { name_free(s, a, g.0.ref) } else { free_box(s, a) }
+                        // The corners alone miss a narrow notch.
+                        free = free && !blocked(s, (a.x0 + a.x1) / 2.0, (a.y0 + a.y1) / 2.0)
+                        if !inside {
+                            for b in s.bodies {
+                                free = free && !meets(a, b.1)
+                            }
+                            for b in hidden {
+                                free = free && !meets(a, b)
+                            }
+                        }
+                        let near = gap_of(a, own)
+                        for o in others {
+                            free = free && near < gap_of(a, o)
+                        }
+                        if !free {
+                            continue
+                        }
+                        ground_symbol(mut s, mx, my, d)
+                        s.texts.push(a)
+                        done = true
+                    }
+                }
+            }
+        }
+        if !done {
+            missing.push(g.2.clone())
+        }
+    }
+    s.body.push("G04 end of ground marks*\n")
+    if !missing.is_empty() {
+        let side = if s.turn { " on the back" } else { "" }
+        none.push("GND mark: ${ground.len() - missing.len()} of ${ground.len()} pads${side}, no room at ${std.text.join(missing, ", ")}")
+    }
+}
+
+/// The silkscreen of the front: outline, pin 1, polarity, ref and value.
+/// Returns the Gerber text and the refs that found no place for their text.
+pub fn silkscreen(source: BoardFile, b: board.Board, min_line: f64, min_height: f64) -> (str, Vec<str>) {
+    draw_silk(resolved(source), b, min_line, min_height, false)
+}
+
+/// The silkscreen of the back, by the same rules, or None without a part
+/// there. The board is turned over (left to right) and drawn like a front.
+pub fn back_silkscreen(source: BoardFile, b: board.Board, min_line: f64, min_height: f64) -> Option<(str, Vec<str>)> {
+    let f = resolved(source)
+    let parts = Vec.new<Part>()
+    for p in f.parts {
+        if p.placed && p.side == "back" && type_of(p) is .Some(t) && !t.pads.is_empty() {
+            parts.push(turned_over(p, b.width))
+        }
+    }
+    let own = false
+    for i in 0..f.silk_texts.len() {
+        if f.silk_texts[i].side == "back" {
+            own = true
+            f.silk_texts[i].x = b.width - f.silk_texts[i].x
+        }
+    }
+    if parts.is_empty() && !own {
+        return .None
+    }
+    f.parts = parts
+    let under = b.clone()
+    under.pads = Vec.new<board.Pad>()
+    under.nonet_pads = Vec.new<board.Pad>()
+    for p in b.pads.clone() {
+        if p.side != "top" {
+            let q = p.clone()
+            q.x = b.width - p.x
+            under.pads.push(q)
+        }
+    }
+    for p in b.nonet_pads.clone() {
+        if p.side != "top" {
+            let q = p.clone()
+            q.x = b.width - p.x
+            under.nonet_pads.push(q)
+        }
+    }
+    for i in 0..under.holes.len() {
+        under.holes[i].x = b.width - under.holes[i].x
+    }
+    for i in 0..under.vias.len() {
+        under.vias[i].x = b.width - under.vias[i].x
+    }
+    .Some(draw_silk(f, under, min_line, min_height, true))
+}
+
+fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn: bool) -> (str, Vec<str>) {
+    let keep = Vec.new<Keep>()
+    let pads = b.pads.clone()
+    for p in b.nonet_pads {
+        pads.push(p.clone())
+    }
+    for p in pads {
+        keep.push(Keep { x0: p.x - p.w / 2.0 - SILK_GAP, y0: p.y - p.h / 2.0 - SILK_GAP, x1: p.x + p.w / 2.0 + SILK_GAP, y1: p.y + p.h / 2.0 + SILK_GAP })
+    }
+    for h in b.holes {
+        let r = h.drill / 2.0 + SILK_GAP
+        keep.push(Keep { x0: h.x - r, y0: h.y - r, x1: h.x + r, y1: h.y + r })
+    }
+    for v in b.vias {
+        let r = v.drill / 2.0 + SILK_GAP
+        keep.push(Keep { x0: v.x - r, y0: v.y - r, x1: v.x + r, y1: v.y + r })
+    }
+    let line = std.f64.max(0.15, min_line)
+    let h = std.f64.max(1.0, min_height)
+    let s = Silk { radii: board.corner_radii(b.shape, b.width, b.height, b.corner_radius), keep: keep, texts: Vec.new<Keep>(), width: b.width, height: b.height, edges: b.edges.clone(), line: line, board_h: b.height, turn: turn }
+    let printed = Vec.new<(Part, Keep)>()
+    for p in f.parts {
+        if !p.placed || p.side == "back" {
+            continue
+        }
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        if t.pads.is_empty() {
+            continue
+        }
+        let body = body_of(p, t)
+        frame_strokes(mut s, body)
+        let mx = (body.x0 + body.x1) / 2.0
+        let my = (body.y0 + body.y1) / 2.0
+        let infos = pins_of(p)
+        for i in 0..t.pads.len() {
+            let pad = t.pads[i].clone()
+            let at = place(p, pad.x, pad.y)
+            let name = ""
+            for info in infos {
+                if info.number == pad.pin {
+                    name = info.name.clone()
+                }
+            }
+            // Pin 1: a mark outside the body, on the side of its pad.
+            if i == 0 {
+                let dx: f64 = if std.f64.abs(at.x - mx) >= std.f64.abs(at.y - my) { if at.x < mx { -1.0 } else { 1.0 } } else { 0.0 }
+                let dy: f64 = if dx != 0.0 { 0.0 } else if at.y < my { -1.0 } else { 1.0 }
+                let cx = if dx < 0.0 { body.x0 - 0.5 } else if dx > 0.0 { body.x1 + 0.5 } else { at.x }
+                let cy = if dy < 0.0 { body.y0 - 0.5 } else if dy > 0.0 { body.y1 + 0.5 } else { at.y }
+                frame_strokes(mut s, Keep { x0: cx - 0.12, y0: cy - 0.12, x1: cx + 0.12, y1: cy + 0.12 })
+                s.texts.push(Keep { x0: cx - 0.35, y0: cy - 0.35, x1: cx + 0.35, y1: cy + 0.35 })
+            }
+            let diode_bar = name == "K"
+            if !diode_bar && name != "+" {
+                continue
+            }
+            // The mark stands from the pad towards the middle, beside the pad.
+            let ux = mx - at.x
+            let uy = my - at.y
+            let len = std.f64.max(0.001, geom.dist(at, geom.Pt { x: mx, y: my }))
+            let d = std.f64.max(pad.w, pad.h) / 2.0 + 0.6
+            let c = geom.Pt { x: at.x + ux / len * d, y: at.y + uy / len * d }
+            if diode_bar {
+                let half = std.f64.min(body.x1 - body.x0, body.y1 - body.y0) / 2.0
+                let rx = std.f64.abs(uy / len * half) + 0.3
+                let ry = std.f64.abs(ux / len * half) + 0.3
+                s.texts.push(Keep { x0: c.x - rx, y0: c.y - ry, x1: c.x + rx, y1: c.y + ry })
+                for shift in [0.0f64, line] {
+                    let ox = ux / len * shift
+                    let oy = uy / len * shift
+                    stroke(mut s, c.x + ox - uy / len * half, c.y + oy + ux / len * half, c.x + ox + uy / len * half, c.y + oy - ux / len * half)
+                }
+            } else {
+                // A plus outside the body, past the pad, so that it stays
+                // visible beside the part.
+                let q = geom.Pt { x: at.x - ux / len * (d + 0.4), y: at.y - uy / len * (d + 0.4) }
+                let out = Keep { x0: q.x - 0.5, y0: q.y - 0.5, x1: q.x + 0.5, y1: q.y + 0.5 }
+                let w = if free_box(s, out) { q } else { c }
+                stroke(mut s, w.x - 0.45, w.y, w.x + 0.45, w.y)
+                stroke(mut s, w.x, w.y - 0.45, w.x, w.y + 0.45)
+                s.texts.push(Keep { x0: w.x - 0.5, y0: w.y - 0.5, x1: w.x + 0.5, y1: w.y + 0.5 })
+            }
+        }
+        printed.push((p.clone(), body))
+        s.bodies.push((p.ref.clone(), body))
+    }
+    // Own texts stand where the file says; the part names go around them.
+    let none = Vec.new<str>()
+    // The marks let the picture show these strokes alone.
+    s.body.push("G04 own texts*\n")
+    for t in f.silk_texts {
+        if (t.side == "back") != turn { continue }
+        group_text(mut s, t, std.f64.max(t.size, std.f64.max(0.8, min_height)), std.f64.max(0.8, min_height), printed, mut none)
+    }
+    s.body.push("G04 end of own texts*\n")
+    // All outlines first: then each text goes where nothing is.
+    for x in printed {
+        let k = x.1
+        let e = line
+        for edge in [Keep { x0: k.x0 - e, y0: k.y0 - e, x1: k.x1 + e, y1: k.y0 + e }, Keep { x0: k.x0 - e, y0: k.y1 - e, x1: k.x1 + e, y1: k.y1 + e }, Keep { x0: k.x0 - e, y0: k.y0 - e, x1: k.x0 + e, y1: k.y1 + e }, Keep { x0: k.x1 - e, y0: k.y0 - e, x1: k.x1 + e, y1: k.y1 + e }] {
+            s.texts.push(edge)
+        }
+    }
+    // The labels of the panel groups, above each group when there is room.
+    for g in f.panel {
+        if turn || g.label.is_empty() {
+            continue
+        }
+        let box: Option<Keep> = .None
+        for x in printed {
+            if !g.parts.contains(x.0.ref) {
+                continue
+            }
+            box = .Some(match box {
+                .Some(b) => Keep { x0: std.f64.min(b.x0, x.1.x0), y0: std.f64.min(b.y0, x.1.y0), x1: std.f64.max(b.x1, x.1.x1), y1: std.f64.max(b.y1, x.1.y1) },
+                .None => x.1,
+            })
+        }
+        if box is .Some(b) {
+            let done = false
+            // Jumpers stand below plugs that hide a print above them: the
+            // label of such a group goes below first.
+            let loose = false
+            for x in printed {
+                loose = loose || g.parts.contains(x.0.ref) && jumper(f, x.0)
+            }
+            let at = if loose { Keep { x0: b.x0, y0: b.y1, x1: b.x1, y1: b.y1 } } else { b }
+            for size in [1.5f64, h, std.f64.max(0.8, min_height)] {
+                if !done {
+                    done = label(mut s, g.label.clone(), "", at, size, false)
+                }
+            }
+            if !done {
+                none.push("panel: no place for the label '${g.label}'")
+            }
+        }
+    }
+    // Pin names first, then the connectors, then all other parts. A text is
+    // made smaller, down to the factory limit, before it is cut.
+    let sizes = [h, std.f64.max(0.8, min_height)].to_vec()
+    for x in printed {
+        if connector_kind(x.0.kind) {
+            pin_labels(mut s, f, x.0, x.1, sizes, mut none)
+        }
+    }
+    for first in [true, false] {
+        for x in printed {
+            if connector_kind(x.0.kind) != first || !turn && front_names_off(f) {
+                continue
+            }
+            let value = shown_words(f, x.0)
+            let full = if value.is_empty() || value == x.0.ref { x.0.ref.clone() } else { "${x.0.ref} ${value.replace("µ", "u")}" }
+            // In the own outline, then beside it; then the same without the
+            // value, which the manual tells.
+            let done = false
+            // The type before the value, when both do not fit.
+            let short: str = if value.contains(" (") { "${x.0.ref} ${value.split(" (")[0]}" } else { full.clone() }
+            let word: str = if x.0.label.is_empty() { x.0.ref.clone() } else { x.0.label.clone() }
+            for text in [full.clone(), short, word, x.0.ref.clone()] {
+                // Beside a plug with words, its own name goes outside too.
+                let order = if connector_kind(x.0.kind) && has_pin_words(f, x.0.ref) { [false, true] } else { [true, false] }
+                for inside in order {
+                    for size in sizes {
+                        if !done {
+                            done = label(mut s, text, x.0.ref, x.1, size, inside)
+                        }
+                    }
+                }
+                if done {
+                    break
+                }
+            }
+            if !done {
+                done = beside_label(mut s, x.0.ref, x.1, sizes[sizes.len() - 1])
+            }
+            if !done {
+                none.push("${x.0.ref}: no place for its name on the board; the manual shows where it goes")
+            }
+        }
+    }
+    if !f.no_gnd_marks {
+        let flat = b.pads.clone()
+        for p in b.nonet_pads.clone() {
+            flat.push(p.clone())
+        }
+        ground_marks(mut s, f, flat, printed, mut none)
+    }
+    // The last look: a name in the outline of another part is a wrong print.
+    for n in s.names {
+        for b in s.bodies {
+            if !n.0.is_empty() && b.0 != n.0 && meets(n.1, b.1) {
+                none.push("${n.0}: its printed name lies in the outline of ${b.0}")
+            }
+        }
+    }
+    let width = (nm(line).to_f64() / 1000000.0)
+    let text = "G04 Veins silkscreen*\n%TF.GenerationSoftware,Veins,gerber,0.1*%\n%TF.FileFunction,Legend,${if turn { "Bot" } else { "Top" }}*%\n%TF.FilePolarity,Positive*%\n%FSLAX46Y46*%\n%MOMM*%\nG01*\n%ADD10C,${num(width)}*%\nD10*\n${s.body}M02*\n"
+    (text, none)
+}
+
+/// The smallest silkscreen line and text height of the rules; 0: not given.
+pub fn silk_limits(rules: str) -> (f64, f64) {
+    let root = try {
+        std.json.Value.parse(rules)?
+    } catch {
+        _ => return (0.0, 0.0),
+    }
+    let line = match root.get_view("silk_line_width") {
+        .Some(v) => num_or(v.to_owned(), "min", 0.0),
+        .None => 0.0,
+    }
+    let height = match root.get_view("silk_text_height") {
+        .Some(v) => num_or(v.to_owned(), "min", 0.0),
+        .None => 0.0,
+    }
+    (line, height)
+}
+
+fn csv_cell(s: str) -> str {
+    if s.contains(",") || s.contains("\"") {
+        "\"${s.replace("\"", "\"\"")}\""
+    } else {
+        s.clone()
+    }
+}
+
+/// The parts of the lists: those with pads (mounting holes are not parts).
+fn listed(source: BoardFile) -> Vec<Part> {
+    let out = Vec.new<Part>()
+    for p in resolved(source).parts {
+        if type_of(p) is .Some(t) && !t.pads.is_empty() {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// The parts list to buy: the rows of the shopping list.
+pub fn parts_csv(source: BoardFile) -> str {
+    // With factory parts the two files are what the factory reads, and hold
+    // only those; what a person buys is in the manual.
+    if !factory_refs(resolved(source)).is_empty() {
+        return factory_bom(source)
+    }
+    buy_csv(buy_list(source, "en"))
+}
+
+/// The positions for a factory: one row for each placed part. The first line
+/// says what the numbers mean.
+pub fn positions_csv(source: BoardFile) -> str {
+    let f = resolved(source)
+    if !factory_refs(f).is_empty() {
+        return factory_cpl(source)
+    }
+    let out = "# x y: origin of the footprint in mm from the top left corner seen from the front, y down; rotation: degrees counterclockwise seen from the front; side back: mirrored left to right before the turn (KiCad angle = rotation + 180)\n"
+    out.push("ref,value,footprint,x,y,side,rotation\n")
+    for p in listed(source) {
+        if p.placed {
+            out.push("${csv_cell(p.ref)},${csv_cell(real_value(p))},${csv_cell(p.kind)},${num(p.x)},${num(p.y)},${if p.side == "back" { "back" } else { "front" }},${num(p.rotation)}\n")
+        }
+    }
+    out
+}
+
+/// The parts list in the columns of JLCPCB assembly.
+fn factory_bom(source: BoardFile) -> str {
+    let keys = Vec.new<str>()
+    let refs = Vec.new<Vec<str>>()
+    for p in listed(source) {
+        if !by_factory(p) {
+            continue
+        }
+        let name: str = if p.value.is_empty() { p.kind.clone() } else { p.value.clone() }
+        let key = "${csv_cell(name)}\t${csv_cell(p.kind)}\t${csv_cell(p.lcsc)}"
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                refs[i].push(p.ref.clone())
+                found = true
+            }
+        }
+        if !found {
+            keys.push(key)
+            refs.push([p.ref.clone()].to_vec())
+        }
+    }
+    let out = "Comment,Designator,Footprint,JLCPCB Part #\n"
+    for i in 0..keys.len() {
+        let cells = keys[i].split("\t")
+        out.push("${cells[0]},${csv_cell(std.text.join(refs[i], ","))},${cells[1]},${cells[2]}\n")
+    }
+    out
+}
+
+/// The positions in the columns of JLCPCB: the centre of each part, y up from
+/// the bottom left corner as in the Gerber files.
+fn factory_cpl(source: BoardFile) -> str {
+    let f = resolved(source)
+    let out = "Designator,Mid X,Mid Y,Layer,Rotation\n"
+    for p in listed(source) {
+        if !p.placed || !by_factory(p) {
+            continue
+        }
+        let off = centre_offset(p, p.rotation)
+        out.push("${csv_cell(p.ref)},${num(p.x + off.x)},${num(f.height - p.y - off.y)},${if p.side == "back" { "Bottom" } else { "Top" }},${num(p.rotation)}\n")
+    }
+    out
+}

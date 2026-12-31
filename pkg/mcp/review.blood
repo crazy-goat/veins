@@ -1,0 +1,1692 @@
+namespace mcp
+
+// `veins review`: the circuit in words, from the data of the board file, and
+// questions for the model that wrote it. No judgement and no rule: the model
+// decides whether the circuit does what the person wants.
+
+/// A line and its shape: equal shapes are told once when there are many.
+struct Told {
+    block: str
+    ref: str
+    text: str
+    shape: str
+}
+
+fn rv_value_of(p: Part) -> str {
+    if p.value.is_empty() { p.kind.clone() } else { p.value.clone() }
+}
+
+fn rv_part_of(f: BoardFile, ref: str) -> Option<Part> {
+    for p in f.parts {
+        if p.ref == ref {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+fn rv_pin_info(p: Part, number: str) -> (str, str) {
+    for i in pins_of(p) {
+        if i.number == number {
+            return (i.name.clone(), i.kind.clone())
+        }
+    }
+    ("", "passive")
+}
+
+fn rv_is_resistor(p: Part) -> bool {
+    p.kind.starts_with("R-") || p.kind.starts_with("R_") && !p.kind.starts_with("R_Potentiometer")
+}
+
+fn rv_is_capacitor(p: Part) -> bool {
+    p.kind.starts_with("C-") || p.kind.starts_with("CP-") || p.kind.starts_with("C_")
+}
+
+fn rv_is_led(p: Part) -> bool {
+    p.kind.starts_with("LED")
+}
+
+fn rv_is_sounder(p: Part) -> bool {
+    p.kind.contains("Buzzer") || p.kind.contains("Speaker")
+}
+
+fn rv_is_transistor(p: Part) -> bool {
+    let pins = pins_of(p)
+    let names = Vec.new<str>()
+    for i in pins {
+        names.push(i.name.clone())
+    }
+    pins.len() == 3 && (names.contains("B") && names.contains("C") && names.contains("E") || names.contains("G") && names.contains("D") && names.contains("S"))
+}
+
+/// "1OUT (open collector)", or the number when the part has no pin names.
+fn rv_pin_words(p: Part, number: str) -> str {
+    let i = rv_pin_info(p, number)
+    if i.0.is_empty() || i.0 == number {
+        return "${p.ref}.${number}"
+    }
+    let kind: str = if i.1 == "output" || i.1 == "open_collector" || i.1 == "open_emitter" || i.1 == "tri_state" || i.1 == "power_out" { " (${std.text.replace(i.1, "_", " ")}${if i.1 == "output" { "" } else if i.1 == "power_out" { "" } else { " output" }})" } else { "" }
+    "${p.ref}.${number} ${i.0}${kind}"
+}
+
+/// The pins of a net without those of `own`: (resistors, other pins). A
+/// capacitor is told with the resistors: it carries no steady current.
+fn rv_neighbours(f: BoardFile, net: str, own: str) -> (Vec<(str, str)>, Vec<str>) {
+    let res = Vec.new<(str, str)>()
+    let others = Vec.new<str>()
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() != 2 || w[0] == own {
+                continue
+            }
+            let .Some(p) = rv_part_of(f, w[0]) else { continue }
+            if rv_is_resistor(p) || rv_is_capacitor(p) {
+                res.push((p.ref.clone(), w[1].clone()))
+            } else {
+                others.push(rv_pin_words(p, w[1]))
+            }
+        }
+    }
+    (res, others)
+}
+
+fn rv_far_net(f: BoardFile, ref: str, number: str) -> str {
+    net_of(f, "${ref}.${if number == "1" { "2" } else { "1" }}")
+}
+
+/// "RD1 10k to +5V".
+fn rv_resistor_words(f: BoardFile, r: (str, str)) -> str {
+    let .Some(p) = rv_part_of(f, r.0) else { return r.0.clone() }
+    let far = rv_far_net(f, r.0, r.1)
+    "${p.ref} ${rv_value_of(p)} to ${if far.is_empty() { "nothing" } else { far }}"
+}
+
+fn rv_listed(f: BoardFile, res: Vec<(str, str)>, others: Vec<str>) -> str {
+    let all = Vec.new<str>()
+    for o in others {
+        all.push(o.clone())
+    }
+    for r in res {
+        all.push(rv_resistor_words(f, r))
+    }
+    if all.len() > 8 {
+        let few = Vec.new<str>()
+        for i in 0..6u64 {
+            few.push(all[i].clone())
+        }
+        return "${std.text.join(few, ", ")} and ${all.len() - 6} more"
+    }
+    std.text.join(all, ", ")
+}
+
+/// What hangs on the pin of `own` that is on `net`.
+fn rv_hangs(f: BoardFile, net: str, own: str) -> str {
+    if net.is_empty() {
+        return "not connected"
+    }
+    if is_ground(net) || is_supply(net) {
+        return "on ${net}"
+    }
+    let n = rv_neighbours(f, net, own)
+    if n.1.is_empty() && n.0.len() == 1 {
+        let r = n.0[0].clone()
+        let .Some(p) = rv_part_of(f, r.0) else { return "on ${net}" }
+        if rv_is_capacitor(p) {
+            return "DIRECTLY on ${net} = ${rv_listed(f, n.0, n.1)}"
+        }
+        let far = rv_far_net(f, r.0, r.1)
+        let end = rv_neighbours(f, far, r.0)
+        let more: str = if is_supply(far) || is_ground(far) || far.is_empty() { "" } else { " = ${rv_listed(f, end.0, end.1)}" }
+        return "through ${p.ref} ${rv_value_of(p)} to ${if far.is_empty() { "nothing" } else { far }}${more}"
+    }
+    if n.0.is_empty() && n.1.is_empty() {
+        return "on ${net}, alone"
+    }
+    "DIRECTLY on ${net} = ${rv_listed(f, n.0, n.1)}"
+}
+
+/// The way from a pin to supply or ground through series resistors and the
+/// collector-emitter way of transistors, nearest first.
+fn rv_way(f: BoardFile, net: str, own: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at = net.clone()
+    let from = own.clone()
+    for _ in 0..6 {
+        if at.is_empty() {
+            out.push("nothing")
+            return out
+        }
+        if is_supply(at) || is_ground(at) {
+            out.push(at.clone())
+            return out
+        }
+        let n = rv_neighbours(f, at, from)
+        if n.1.is_empty() && n.0.len() == 1 {
+            let r = n.0[0].clone()
+            let .Some(p) = rv_part_of(f, r.0) else { break }
+            if rv_is_resistor(p) {
+                out.push("${p.ref} ${rv_value_of(p)}")
+                at = rv_far_net(f, r.0, r.1)
+                from = p.ref.clone()
+                continue
+            }
+        }
+        if n.1.len() == 1 && n.0.is_empty() {
+            let ref = n.1[0].split(".")[0].clone()
+            if rv_part_of(f, ref) is .Some(q) && rv_is_transistor(q) {
+                let here = n.1[0].split(" ")
+                let name: str = if here.len() > 1 { here[1].clone() } else { "" }
+                let other: str = if name == "C" { "E" } else if name == "E" { "C" } else if name == "D" { "S" } else if name == "S" { "D" } else { "" }
+                if !other.is_empty() {
+                    let next = ""
+                    for i in pins_of(q) {
+                        if i.name == other {
+                            next = net_of(f, "${q.ref}.${i.number}")
+                        }
+                    }
+                    out.push("${q.ref} ${name}-${other}")
+                    at = next
+                    from = q.ref.clone()
+                    continue
+                }
+            }
+        }
+        out.push("[${at} = ${rv_listed(f, n.0, n.1)}]")
+        return out
+    }
+    out.push(at.clone())
+    out
+}
+
+/// LED or buzzer: the whole chain, from the plus side to the minus side.
+fn rv_chain_line(f: BoardFile, p: Part) -> str {
+    let plus = ""
+    let minus = ""
+    for i in pins_of(p) {
+        if i.name == "A" || i.name == "+" {
+            plus = i.number.clone()
+        } else if i.name == "K" || i.name == "-" {
+            minus = i.number.clone()
+        }
+    }
+    let a: str = if plus.is_empty() { "1" } else { plus.clone() }
+    let b: str = if minus.is_empty() { "2" } else { minus.clone() }
+    let up = rv_way(f, net_of(f, "${p.ref}.${a}"), p.ref)
+    let all = Vec.new<str>()
+    for i in 0..up.len() {
+        all.push(up[up.len() - 1 - i].clone())
+    }
+    all.push("(${if plus.is_empty() { "1" } else if rv_is_led(p) { "A" } else { "+" }} ${p.ref} ${if minus.is_empty() { "2" } else if rv_is_led(p) { "K" } else { "-" }})")
+    for s in rv_way(f, net_of(f, "${p.ref}.${b}"), p.ref) {
+        all.push(s.clone())
+    }
+    "${p.ref} (${rv_value_of(p)}): ${std.text.join(all, " - ")}"
+}
+
+fn rv_is_switch(p: Part) -> bool {
+    p.kind.starts_with("SW_") || p.kind.starts_with("Button")
+}
+
+/// What a net holds besides resistors and capacitors, without the pins of
+/// `own`: (pin words, (switch, pin number)).
+fn rv_active(f: BoardFile, net: str, own: str) -> (Vec<str>, Vec<(str, str)>) {
+    let words = Vec.new<str>()
+    let switches = Vec.new<(str, str)>()
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() != 2 || w[0] == own {
+                continue
+            }
+            let .Some(p) = rv_part_of(f, w[0]) else { continue }
+            if rv_is_switch(p) {
+                switches.push((p.ref.clone(), w[1].clone()))
+            } else if !rv_is_resistor(p) && !rv_is_capacitor(p) && !rv_is_pot(p) && !rv_is_sensor(p) {
+                words.push(rv_pin_words(p, w[1]))
+            }
+        }
+    }
+    (words, switches)
+}
+
+/// The other connected net of a part, seen from `net`; "" when none.
+fn rv_other_net(f: BoardFile, ref: str, number: str, net: str) -> str {
+    let out = ""
+    if rv_part_of(f, ref) is .Some(p) {
+        for i in pins_of(p) {
+            let other = net_of(f, "${ref}.${i.number}")
+            if i.number != number && out.is_empty() && !other.is_empty() && other != net {
+                out = other
+            }
+        }
+    }
+    out
+}
+
+/// Each way from the base net back through resistors (and switches) to where
+/// the current comes from: (resistors, the source). A resistor to the emitter
+/// net holds the base off and is no way.
+fn rv_ways(f: BoardFile, net: str, own: str, emitter: str, seen: Vec<str>, words: Vec<str>) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let here = rv_active(f, net, own)
+    if is_supply(net) || is_ground(net) {
+        out.push((std.text.join(words, " + "), net.clone()))
+        return out
+    }
+    if !here.0.is_empty() {
+        out.push((std.text.join(words, " + "), "${net} (${std.text.join(here.0, ", ")})"))
+        return out
+    }
+    if seen.len() < 6 {
+        for first in rv_on_net(f, net, own).0 {
+            let .Some(p) = rv_part_of(f, first.0) else { continue }
+            if seen.contains(p.ref) || !rv_is_resistor(p) && !rv_is_pot(p) && !rv_is_sensor(p) {
+                continue
+            }
+            let far = rv_other_net(f, first.0, first.1, net)
+            if far.is_empty() || far == emitter {
+                continue
+            }
+            let used = Vec.new<str>()
+            for x in seen {
+                used.push(x.clone())
+            }
+            used.push(p.ref.clone())
+            let more = Vec.new<str>()
+            for x in words {
+                more.push(x.clone())
+            }
+            more.push("${p.ref} ${rv_value_of(p)}${if rv_is_pot(p) { " (knob)" } else { "" }}")
+            for w in rv_ways(f, far, p.ref, emitter, used, more) {
+                out.push((w.0.clone(), w.1.clone()))
+            }
+        }
+        if out.is_empty() {
+            for sw in here.1 {
+                let far = rv_other_net(f, sw.0, sw.1, net)
+                if far.is_empty() || seen.contains(sw.0) {
+                    continue
+                }
+                let used = Vec.new<str>()
+                for x in seen {
+                    used.push(x.clone())
+                }
+                used.push(sw.0.clone())
+                let more = Vec.new<str>()
+                for x in words {
+                    more.push(x.clone())
+                }
+                for w in rv_ways(f, far, sw.0, emitter, used, more) {
+                    out.push((w.0.clone(), w.1.clone()))
+                }
+            }
+        }
+    }
+    if out.is_empty() && !words.is_empty() {
+        out.push((std.text.join(words, " + "), "${net}"))
+    }
+    out
+}
+
+/// The parts that the collector or drain net feeds, with their series
+/// resistor; equal ones in one entry.
+fn rv_load(f: BoardFile, net: str, own: str, emitter: str) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let refs = Vec.new<str>()
+    let out = Vec.new<str>()
+    let nets = [net.clone()].to_vec()
+    for sw in rv_active(f, net, own).1 {
+        let far = rv_other_net(f, sw.0, sw.1, net)
+        if !far.is_empty() {
+            nets.push(far)
+        }
+    }
+    for at in nets {
+        if is_supply(at) || is_ground(at) {
+            continue
+        }
+        for n in f.nets {
+            if n.name != at {
+                continue
+            }
+            for pin in n.pins {
+                let w = pin.split(".")
+                if w.len() != 2 || w[0] == own {
+                    continue
+                }
+                let .Some(p) = rv_part_of(f, w[0]) else { continue }
+                if rv_is_transistor(p) || rv_is_switch(p) || rv_is_capacitor(p) {
+                    continue
+                }
+                let far = rv_other_net(f, p.ref, w[1], at)
+                if rv_is_resistor(p) {
+                    if far != emitter {
+                        let next = rv_active(f, if is_supply(far) || is_ground(far) { "" } else { far.clone() }, p.ref)
+                        out.push("${p.ref} ${rv_value_of(p)} to ${far}${if next.0.is_empty() { "" } else { " (${std.text.join(next.0, ", ")})" }}")
+                    } else {
+                        out.push("${p.ref} ${rv_value_of(p)} to ${far}")
+                    }
+                    continue
+                }
+                let series = ""
+                if !far.is_empty() && !is_supply(far) && !is_ground(far) {
+                    for r in rv_on_net(f, far, p.ref).0 {
+                        if series.is_empty() && rv_part_of(f, r.0) is .Some(q) && rv_is_resistor(q) {
+                            series = rv_value_of(q)
+                        }
+                    }
+                }
+                let what = "${if rv_is_led(p) { "LED " } else { "" }}${rv_value_of(p)}"
+                keys.push(if series.is_empty() { what } else { "${what} through ${series}" })
+                refs.push(p.ref.clone())
+            }
+        }
+    }
+    let done = Vec.new<str>()
+    for i in 0..keys.len() {
+        if done.contains(keys[i]) {
+            continue
+        }
+        done.push(keys[i].clone())
+        let same = Vec.new<str>()
+        for j in 0..keys.len() {
+            if keys[j] == keys[i] {
+                same.push(refs[j].clone())
+            }
+        }
+        out.push(if same.len() == 1 { "${same[0]} (${keys[i]})" } else { "${std.text.join(same, ", ")} (${same.len()} x ${keys[i]} each)" })
+    }
+    out
+}
+
+/// The transistor on `net` with its pin `name`, when the net holds no other
+/// active part: (ref, the net of its pin `other`).
+fn rv_next_in_series(f: BoardFile, net: str, own: str, name: str, other: str) -> Option<(str, str)> {
+    if net.is_empty() || is_supply(net) || is_ground(net) {
+        return .None
+    }
+    let here = rv_active(f, net, own).0
+    if here.len() != 1 {
+        return .None
+    }
+    let ref = here[0].split(".")[0].clone()
+    let words = here[0].split(" ")
+    if words.len() < 2 || words[1] != name {
+        return .None
+    }
+    let .Some(q) = rv_part_of(f, ref) else { return .None }
+    if !rv_is_transistor(q) {
+        return .None
+    }
+    for i in pins_of(q) {
+        if i.name == other {
+            return .Some((q.ref.clone(), net_of(f, "${q.ref}.${i.number}")))
+        }
+    }
+    .None
+}
+
+/// Transistors in series with this one: (the chain in words or "", the net at
+/// the top, the transistor next to the top).
+fn rv_series(f: BoardFile, ref: str, load: str, emitter: str) -> (str, str, str) {
+    let above = Vec.new<str>()
+    let below = Vec.new<str>()
+    let top = load.clone()
+    let top_ref = ref.clone()
+    for _ in 0..6 {
+        if rv_next_in_series(f, top, top_ref, "E", "C") is .Some(x) {
+            above.push(x.0.clone())
+            top_ref = x.0.clone()
+            top = x.1.clone()
+        }
+    }
+    let bottom = emitter.clone()
+    let bottom_ref = ref.clone()
+    for _ in 0..6 {
+        if rv_next_in_series(f, bottom, bottom_ref, "C", "E") is .Some(x) {
+            below.push(x.0.clone())
+            bottom_ref = x.0.clone()
+            bottom = x.1.clone()
+        }
+    }
+    if above.is_empty() && below.is_empty() {
+        return ("", top, top_ref)
+    }
+    let words = Vec.new<str>()
+    let n = rv_neighbours(f, top, top_ref)
+    words.push(if is_supply(top) || is_ground(top) { top.clone() } else { "${top} (${rv_listed(f, n.0, n.1)})" })
+    for i in 0..above.len() {
+        words.push("${above[above.len() - 1 - i]} C-E")
+    }
+    words.push("${ref} C-E")
+    for x in below {
+        words.push("${x} C-E")
+    }
+    words.push(if bottom.is_empty() { "nothing" } else { bottom.clone() })
+    (std.text.join(words, " - "), top, top_ref)
+}
+
+/// Where current from a net can still sink: a resistor chain to ground or to
+/// the base of an NPN transistor.
+fn rv_sinks(f: BoardFile, node: str, own: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for first in rv_on_net(f, node, own).0 {
+        let next = (first.0.clone(), first.1.clone())
+        let at = node.clone()
+        let words = Vec.new<str>()
+        for _ in 0..4 {
+            let .Some(p) = rv_part_of(f, next.0) else { break }
+            if !rv_is_resistor(p) {
+                break
+            }
+            words.push("${p.ref} ${rv_value_of(p)}")
+            at = rv_other_net(f, p.ref, next.1, at)
+            if at.is_empty() || is_supply(at) {
+                break
+            }
+            if is_ground(at) {
+                out.push("${std.text.join(words, " + ")} to ${at}")
+                break
+            }
+            let base = rv_base_on(f, at)
+            if !base.is_empty() {
+                out.push("${std.text.join(words, " + ")} to the base of ${base}")
+                break
+            }
+            let on = rv_on_net(f, at, p.ref)
+            if on.0.len() != 1 || on.1 != 1 {
+                break
+            }
+            next = (on.0[0].0.clone(), on.0[0].1.clone())
+        }
+    }
+    let direct = rv_base_on(f, node)
+    if !direct.is_empty() {
+        out.push("the base of ${direct}, with no resistor")
+    }
+    out
+}
+
+/// The NPN transistor whose base is on the net, or "".
+fn rv_base_on(f: BoardFile, net: str) -> str {
+    for p in f.parts {
+        if !rv_is_transistor(p) || type_of(p) is .Some(t) && t.description.contains("PNP") {
+            continue
+        }
+        for i in pins_of(p) {
+            if i.name == "B" && net_of(f, "${p.ref}.${i.number}") == net {
+                return p.ref.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// A light whose switch only pulls down: the paths that stay when it is open.
+/// "" when there is none.
+fn rv_off_line(f: BoardFile, p: Part) -> str {
+    let plus = "1"
+    let minus = "2"
+    for i in pins_of(p) {
+        if i.name == "A" {
+            plus = if i.number == "1" { "1" } else { "2" }
+        } else if i.name == "K" {
+            minus = if i.number == "1" { "1" } else { "2" }
+        }
+    }
+    let node = net_of(f, "${p.ref}.${minus}")
+    if node.is_empty() || is_supply(node) || is_ground(node) {
+        return ""
+    }
+    let opened = ""
+    for n in f.nets {
+        if n.name != node {
+            continue
+        }
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() != 2 || w[0] == p.ref {
+                continue
+            }
+            let .Some(q) = rv_part_of(f, w[0]) else { continue }
+            let info = rv_pin_info(q, w[1])
+            if info.1 == "open_collector" {
+                opened = "${pin} ${info.0} is open"
+            } else if opened.is_empty() && info.0 == "C" && rv_is_transistor(q) {
+                opened = "${q.ref} is off"
+            }
+        }
+    }
+    let sinks = rv_sinks(f, node, p.ref)
+    if opened.is_empty() || sinks.is_empty() {
+        return ""
+    }
+    let up = rv_way(f, net_of(f, "${p.ref}.${plus}"), p.ref)
+    let before = Vec.new<str>()
+    for i in 0..up.len() {
+        before.push(up[up.len() - 1 - i].clone())
+    }
+    "${p.ref} off? When ${opened}, current can still flow: ${std.text.join(before, " - ")} - ${p.ref} - ${std.text.join(sinks, " and ")}. How many mA? A light shows already at about 0.2 mA."
+}
+
+/// A buzzer behind a resistor: what is left for it. "" without a resistor.
+fn rv_drop_line(f: BoardFile, p: Part) -> str {
+    let series = Vec.new<str>()
+    let sum = Vec.new<str>()
+    for i in pins_of(p) {
+        for step in rv_way(f, net_of(f, "${p.ref}.${i.number}"), p.ref) {
+            let ref = step.split(" ")[0].clone()
+            if rv_part_of(f, ref) is .Some(q) && rv_is_resistor(q) {
+                series.push(step.clone())
+                sum.push(rv_value_of(q))
+            }
+        }
+    }
+    if series.is_empty() {
+        return ""
+    }
+    let volts = "the supply volts"
+    for n in f.nets {
+        if n.name.starts_with("+") && n.name.ends_with("V") {
+            volts = n.name[1..n.name.len() - 1].clone()
+        }
+    }
+    "${p.ref} ${rv_value_of(p)} with ${std.text.join(series, " and ")} in series: volts at the buzzer = ${volts} - ${std.text.join(sum, " - ")} x its current (data sheet, often 20-30 mA)."
+}
+
+fn milliamps(volts: f64, ohms: f64) -> str {
+    let t = std.f64.round(volts / ohms * 10000.0).to_u64()
+    "${t / 10}.${t % 10} mA"
+}
+
+/// The current into the base and through the load, from the supply volts and
+/// the resistors: numbers only. "" when the file names no volts.
+fn rv_numbers(f: BoardFile, own: str, base: str, load: str, emitter: str) -> str {
+    let volts: Option<f64> = .None
+    for n in f.nets {
+        if volts.is_none() && is_source(f, n.name) {
+            volts = said_volts(f, n.name)
+        }
+    }
+    let .Some(v) = volts else {
+        return ""
+    }
+    let drive = ""
+    for first in rv_on_net(f, base, own).0 {
+        if rv_part_of(f, first.0) is .Some(r) && rv_is_resistor(r) && value_of(r.value) is .Some(ohms) {
+            let far = rv_other_net(f, first.0, first.1, base)
+            // A resistor to the emitter takes current away, it drives nothing.
+            if drive.is_empty() && far != emitter && ohms > 0.0 {
+                drive = "base current through ${r.ref} about ${milliamps(v - 0.7, ohms)}"
+            }
+        }
+    }
+    let loads = Vec.new<str>()
+    for one in rv_on_net(f, load, own).0 {
+        let .Some(p) = rv_part_of(f, one.0) else { continue }
+        let far = rv_other_net(f, one.0, one.1, load)
+        if rv_is_resistor(p) && (is_supply(far) || is_ground(far)) && value_of(p.value) is .Some(ohms) && ohms > 0.0 {
+            loads.push("${p.ref} ${milliamps(v, ohms)}")
+        } else if rv_is_led(p) && !far.is_empty() {
+            for more in rv_on_net(f, far, p.ref).0 {
+                if rv_part_of(f, more.0) is .Some(r) && rv_is_resistor(r) && value_of(r.value) is .Some(ohms) && ohms > 0.0 {
+                    loads.push("${p.ref} ${milliamps(v - 1.9, ohms)}")
+                    break
+                }
+            }
+        }
+    }
+    if drive.is_empty() {
+        return ""
+    }
+    let need: str = if loads.is_empty() { "load current: not in the file (data sheet of the load)" } else { "load current ${std.text.join(loads, " + ")}" }
+    " Numbers at ${volts_text(v)} V: ${drive}; ${need}."
+}
+
+/// The numbers to put together for a transistor: what drives the base or
+/// gate, and what hangs on the collector or drain.
+fn rv_drive_line(f: BoardFile, p: Part) -> str {
+    let base = ""
+    let load = ""
+    let emitter = ""
+    let mos = false
+    for i in pins_of(p) {
+        let net = net_of(f, "${p.ref}.${i.number}")
+        if i.name == "B" || i.name == "G" {
+            base = net
+            mos = i.name == "G"
+        } else if i.name == "C" || i.name == "D" {
+            load = net
+        } else if i.name == "E" || i.name == "S" {
+            emitter = net
+        }
+    }
+    if base.is_empty() || load.is_empty() {
+        return ""
+    }
+    let about = if type_of(p) is .Some(t) { t.description.clone() } else { "" }
+    let low = about.contains("PNP") || about.contains("P-Channel") || about.contains("P-channel")
+    // The collector on the supply (also through a switch): the emitter follows.
+    let top = if low { is_ground(load) } else { is_supply(load) }
+    for sw in rv_active(f, load, p.ref).1 {
+        let far = rv_other_net(f, sw.0, sw.1, load)
+        top = top || (if low { is_ground(far) } else { is_supply(far) })
+    }
+    let follows = !mos && top && !emitter.is_empty() && !is_supply(emitter) && !is_ground(emitter)
+    let from = ""
+    let count: u64 = 0
+    let drives = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let words = Vec.new<str>()
+    for way in rv_ways(f, base, p.ref, emitter, seen, words) {
+        // Told from the source to the base.
+        let bits = way.0.split(" + ")
+        let turned = Vec.new<str>()
+        for i in 0..bits.len() {
+            turned.push(bits[bits.len() - 1 - i].clone())
+        }
+        let w = (std.text.join(turned, " + "), way.1.clone())
+        let source = w.1.split(" (")[0].clone()
+        if !mos && (if low { is_supply(source) } else { is_ground(source) }) {
+            continue
+        }
+        count += 1
+        if !is_supply(source) && !is_ground(source) {
+            from = source
+        }
+        if mos {
+            drives.push("volts at ${w.1} - volts at ${emitter}${if w.0.is_empty() { "" } else { " (through ${w.0})" }}")
+        } else if w.0.is_empty() {
+            if is_supply(emitter) || is_ground(emitter) {
+                drives.push("no resistor between the base and ${w.1}, so what limits the current there")
+            } else {
+                drives.push("no resistor between the base and ${w.1}: what is on the emitter (${emitter}) sets the current")
+            }
+        } else if low {
+            drives.push("(volts at ${emitter} - 0.7 - volts at ${w.1}) / (${w.0})")
+        } else if follows {
+            drives.push("(volts at ${w.1} - 0.7 - volts at ${emitter}) / (${w.0})")
+        } else {
+            drives.push("(volts at ${w.1} - 0.7) / (${w.0})")
+        }
+    }
+    let head: str = if mos { "gate voltage" } else { "base current" }
+    let first: str = if drives.is_empty() { "nothing drives it" } else { std.text.join(drives, "; or ") }
+    let rule: str = if !drives.is_empty() && first.starts_with("no resistor") { "" } else if mos { " Compare with the data sheet: which gate voltage does it need for this current?" } else { " Times the gain of the data sheet (often about 100) = the current that it can switch." }
+    let chain = if mos { ("", load.clone(), p.ref.clone()) } else { rv_series(f, p.ref, load, emitter) }
+    let parts = rv_load(f, chain.1, chain.2, emitter)
+    let need: str = if parts.is_empty() { "nothing found" } else { std.text.join(parts, ", ") }
+    let pin_net = ""
+    for i in pins_of(p) {
+        if i.name == "B" || i.name == "G" {
+            pin_net = net_of(f, "${p.ref}.${i.number}")
+        }
+    }
+    let divider = ""
+    for d in rv_dividers(f) {
+        let near = d.0 == pin_net
+        for r in rv_neighbours(f, pin_net, p.ref).0 {
+            near = near || rv_part_of(f, r.0) is .Some(q) && rv_is_resistor(q) && rv_far_net(f, r.0, r.1) == d.0
+        }
+        if near {
+            divider = d.0.clone()
+        }
+    }
+    if !divider.is_empty() {
+        from = divider.clone()
+        count = 1
+    }
+    let base_net: str = if count == 1 && !from.is_empty() { from.clone() } else { pin_net.clone() }
+    let side: str = if low { "below" } else { "above" }
+    let on = ""
+    if about.contains("PNP") || about.contains("NPN") {
+        on = "\n    ${p.ref} on when ${base_net} is about 0.7 V ${side} its emitter (${emitter})."
+    } else if mos && (low || about.contains("N-Channel") || about.contains("N-channel")) {
+        on = "\n    ${p.ref} on when ${base_net} is ${side} its source (${emitter}) by its gate voltage (data sheet)."
+    }
+    for r in rv_neighbours(f, pin_net, p.ref).0 {
+        if rv_part_of(f, r.0) is .Some(c) && rv_is_capacitor(c) {
+            on.push(" ${c.ref} ${rv_value_of(c)} on ${pin_net} holds that voltage: it changes slowly, so the formula is only for one moment.")
+        }
+    }
+    if !divider.is_empty() {
+        on.push(" ${divider} is a divider (see its line): a part of this current goes away there, and ${divider} moves.")
+    }
+    if follows {
+        let n = rv_neighbours(f, emitter, p.ref)
+        let feeds: str = if n.0.is_empty() && n.1.is_empty() { "nothing" } else { rv_listed(f, n.0, n.1) }
+        return "${p.ref} ${head}: ${first}.${rule} Its collector is on the supply, so ${emitter} follows the base, 0.7 V away (emitter follower). It feeds: ${feeds}. Is it enough?${on}"
+    }
+    "${p.ref} ${head}: ${first}.${rule} The parts on its ${if mos { "drain" } else { "collector" }} need together: ${need}. Is it enough?${if mos { "" } else { rv_numbers(f, p.ref, pin_net, load, emitter) }}${if chain.0.is_empty() { "" } else { " In series: ${chain.0}." }}${on}"
+}
+
+fn rv_transistor_line(f: BoardFile, p: Part) -> str {
+    let about = if type_of(p) is .Some(t) { t.description.clone() } else { "" }
+    let kind: str = if about.contains("PNP") { "PNP " } else if about.contains("NPN") { "NPN " } else if about.contains("P-Channel") || about.contains("P-channel") { "P-MOSFET " } else if about.contains("N-Channel") || about.contains("N-channel") { "N-MOSFET " } else { "" }
+    let says = Vec.new<str>()
+    for name in ["E", "B", "C", "S", "G", "D"] {
+        for i in pins_of(p) {
+            if i.name == name {
+                says.push("${name} ${rv_hangs(f, net_of(f, "${p.ref}.${i.number}"), p.ref)}")
+            }
+        }
+    }
+    let drive = rv_drive_line(f, p)
+    "${p.ref} (${kind}${rv_value_of(p)}): ${std.text.join(says, "; ")}${if drive.is_empty() { "" } else { "\n    ${drive}" }}"
+}
+
+/// The same text without the digits, and the values: the shape of a line.
+fn rv_shape_of(f: BoardFile, text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 {
+            out = "${out}|${c}"
+        }
+    }
+    for p in f.parts {
+        if text.contains("${p.ref} ${p.value}") {
+            out = "${out};${p.value}"
+        }
+    }
+    out
+}
+
+fn rv_block_of(f: BoardFile, ref: str) -> str {
+    for b in f.blocks {
+        if b.parts.contains(ref) {
+            return b.name.clone()
+        }
+    }
+    ""
+}
+
+fn rv_tell(f: BoardFile, mut out: Vec<Told>, ref: str, text: str) {
+    let shape = rv_shape_of(f, text)
+    out.push(Told { block: rv_block_of(f, ref), ref: ref.clone(), text: text.clone(), shape: shape })
+}
+
+fn rv_is_pot(p: Part) -> bool {
+    p.kind.contains("Potentiometer")
+}
+
+/// A chip: a part with three or more pins that is told pin by pin.
+fn rv_is_chip(p: Part) -> bool {
+    !rv_is_transistor(p) && !is_connector(p.kind) && !rv_is_pot(p) && !rv_is_led(p) && !rv_is_sounder(p) && !p.kind.starts_with("SW_") && !p.kind.starts_with("Button") && pins_of(p).len() > 2
+}
+
+/// The pins of a chip: the supply in one line, the pins of one net in one line,
+/// the free pins in one line. Above 40 pins only the connected ones count.
+fn rv_chip_lines(f: BoardFile, p: Part) -> str {
+    let pins = pins_of(p)
+    let supply = Vec.new<str>()
+    let free = Vec.new<str>()
+    let nets = Vec.new<str>()
+    for i in pins {
+        let net = net_of(f, "${p.ref}.${i.number}")
+        if net.is_empty() {
+            free.push(rv_pin_words(p, i.number))
+        } else if i.kind == "power_in" {
+            supply.push("${rv_pin_words(p, i.number)} on ${net}")
+        } else if !nets.contains(net) {
+            nets.push(net.clone())
+        }
+    }
+    let out = Vec.new<str>()
+    out.push("${p.ref} (${rv_value_of(p)}):")
+    if !supply.is_empty() {
+        out.push("    supply: ${std.text.join(supply, ", ")}")
+    }
+    for net in nets {
+        let here = Vec.new<str>()
+        for i in pins {
+            if i.kind != "power_in" && net_of(f, "${p.ref}.${i.number}") == net {
+                here.push(rv_pin_words(p, i.number))
+            }
+        }
+        out.push("    ${std.text.join(here, ", ")}: ${rv_hangs(f, net, p.ref)}")
+    }
+    if !free.is_empty() {
+        out.push(if pins.len() > 40 { "    not connected: ${free.len()} pins" } else { "    not connected: ${std.text.join(free, ", ")}" })
+    }
+    for line in rv_compare_lines(f, p) {
+        out.push("    ${line}")
+    }
+    std.text.join(out, "\n")
+}
+
+fn rv_discharge(f: BoardFile, net: str) -> bool {
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() == 2 && rv_part_of(f, w[0]) is .Some(p) && rv_pin_info(p, w[1]).0.starts_with("DIS") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The way from a capacitor's net through one resistor, knob or diode and
+/// what follows in series, to the supply, ground or the next net.
+fn rv_charge_way(f: BoardFile, net: str, first: (str, str)) -> str {
+    let words = Vec.new<str>()
+    let next = (first.0.clone(), first.1.clone())
+    let at = net.clone()
+    for _ in 0..5 {
+        let .Some(p) = rv_part_of(f, next.0) else { break }
+        words.push(if rv_is_resistor(p) { "${p.ref} ${rv_value_of(p)}" } else if rv_is_pot(p) { "${p.ref} ${rv_value_of(p)} (knob)" } else { "${p.ref} (diode)" })
+        let far = ""
+        for i in pins_of(p) {
+            let other = net_of(f, "${p.ref}.${i.number}")
+            if i.number != next.1 && !other.is_empty() && other != at {
+                far = other
+            }
+        }
+        if far.is_empty() {
+            return "${std.text.join(words, " + ")} to nothing"
+        }
+        at = far.clone()
+        if is_supply(at) || is_ground(at) {
+            break
+        }
+        let on = rv_on_net(f, at, p.ref)
+        let series = Vec.new<(str, str)>()
+        for r in on.0 {
+            if rv_part_of(f, r.0) is .Some(q) && (rv_is_resistor(q) || rv_is_pot(q)) {
+                series.push((r.0.clone(), r.1.clone()))
+            }
+        }
+        // In series: only one resistor goes on; other pins end the way, but
+        // a discharge pin and a diode do not.
+        if series.len() != 1 || on.1 != 1 && !rv_discharge(f, at) {
+            break
+        }
+        next = (series[0].0.clone(), series[0].1.clone())
+    }
+    "${std.text.join(words, " + ")} to ${at}"
+}
+
+/// The resistors, knobs and diodes on a net, and the count of all other pins
+/// of other parts, capacitors too, plus those.
+fn rv_on_net(f: BoardFile, net: str, own: str) -> (Vec<(str, str)>, u64) {
+    let paths = Vec.new<(str, str)>()
+    let seen = Vec.new<str>()
+    let all: u64 = 0
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() != 2 || w[0] == own || seen.contains(w[0]) {
+                continue
+            }
+            let .Some(p) = rv_part_of(f, w[0]) else { continue }
+            all += 1
+            let diode = p.kind.starts_with("D-") || p.kind.starts_with("1N")
+            if rv_is_resistor(p) || rv_is_pot(p) || rv_is_sensor(p) || diode {
+                seen.push(p.ref.clone())
+                paths.push((p.ref.clone(), w[1].clone()))
+            }
+        }
+    }
+    (paths, all)
+}
+
+/// Each capacitor that has a resistor on one of its nets (not the supply or
+/// ground): what charges and discharges it.
+fn rv_timing(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in f.parts {
+        if !rv_is_capacitor(p) {
+            continue
+        }
+        for side in ["1", "2"] {
+            let net = net_of(f, "${p.ref}.${side}")
+            if net.is_empty() || is_supply(net) || is_ground(net) {
+                continue
+            }
+            let ways = Vec.new<str>()
+            let resistive = false
+            for first in rv_on_net(f, net, p.ref).0 {
+                if rv_part_of(f, first.0) is .Some(q) {
+                    resistive = resistive || rv_is_resistor(q) || rv_is_pot(q)
+                }
+                ways.push(rv_charge_way(f, net, first))
+            }
+            if resistive {
+                let far = rv_far_net(f, p.ref, side)
+                out.push("${p.ref} ${rv_value_of(p)} from ${net} to ${if far.is_empty() { "nothing" } else { far }}; on ${net}: ${std.text.join(ways, "; ")}")
+            }
+        }
+    }
+    out
+}
+
+/// "1" for "1IN+" with the ending "IN+", "" for "IN+"; None for other names.
+fn rv_unit(name: str, end: str) -> Option<str> {
+    if !name.ends_with(end) {
+        return .None
+    }
+    let head = name[0..name.len() - end.len()].clone()
+    for i in 0..head.len() {
+        if head.byte(i) < 48 || head.byte(i) > 57 {
+            return .None
+        }
+    }
+    .Some(head)
+}
+
+fn rv_has_pot(f: BoardFile, net: str) -> bool {
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            if rv_part_of(f, pin.split(".")[0].clone()) is .Some(p) && rv_is_pot(p) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A resistor or capacitor from one net to the other (feedback).
+fn rv_joined(f: BoardFile, a: str, b: str) -> bool {
+    for r in rv_neighbours(f, a, "").0 {
+        if rv_far_net(f, r.0, r.1) == b {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the net of a LED leg is `net`, directly or through one resistor.
+fn rv_reaches(f: BoardFile, from: str, led: str, net: str) -> bool {
+    if from == net {
+        return true
+    }
+    for r in rv_neighbours(f, from, led).0 {
+        if rv_part_of(f, r.0) is .Some(q) && rv_is_resistor(q) && rv_far_net(f, r.0, r.1) == net {
+            return true
+        }
+    }
+    false
+}
+
+fn rv_at_supply(f: BoardFile, from: str, led: str, ground: bool) -> bool {
+    if ground && is_ground(from) || !ground && is_supply(from) {
+        return true
+    }
+    for r in rv_neighbours(f, from, led).0 {
+        if rv_part_of(f, r.0) is .Some(q) && rv_is_resistor(q) {
+            let far = rv_far_net(f, r.0, r.1)
+            if ground && is_ground(far) || !ground && is_supply(far) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// For each comparator of the chip, from its pin names IN+, IN- and OUT: when
+/// the output is low, and which lights that switches on.
+fn rv_compare_lines(f: BoardFile, p: Part) -> Vec<str> {
+    let out = Vec.new<str>()
+    let pins = pins_of(p)
+    for o in pins {
+        let .Some(unit) = rv_unit(o.name, "OUT") else { continue }
+        let plus = ""
+        let minus = ""
+        for i in pins {
+            if i.name == "${unit}IN+" {
+                plus = net_of(f, "${p.ref}.${i.number}")
+            } else if i.name == "${unit}IN-" {
+                minus = net_of(f, "${p.ref}.${i.number}")
+            }
+        }
+        let net = net_of(f, "${p.ref}.${o.number}")
+        if net.is_empty() || plus.is_empty() || minus.is_empty() || net == plus || net == minus || rv_joined(f, net, minus) {
+            continue
+        }
+        let open = o.kind == "open_collector"
+        let line = "${p.ref}.${o.number} ${o.name} ${if open { "pulls low" } else { "is LOW" }} when ${unit}IN+ (${plus}) is LOWER than ${unit}IN- (${minus}); ${if open { "open" } else { "HIGH" }} when higher."
+        let turned = rv_has_pot(f, plus) && !rv_has_pot(f, minus)
+        let first: str = if turned { minus.clone() } else { plus.clone() }
+        let second: str = if turned { plus.clone() } else { minus.clone() }
+        for d in f.parts {
+            if !rv_is_led(d) {
+                continue
+            }
+            let a = ""
+            let k = ""
+            for i in pins_of(d) {
+                if i.name == "A" {
+                    a = net_of(f, "${d.ref}.${i.number}")
+                } else if i.name == "K" {
+                    k = net_of(f, "${d.ref}.${i.number}")
+                }
+            }
+            if a.is_empty() || k.is_empty() {
+                continue
+            }
+            let when = ""
+            if rv_reaches(f, k, d.ref, net) && rv_at_supply(f, a, d.ref, false) {
+                when = if turned { "HIGHER" } else { "LOWER" }
+            } else if !open && rv_reaches(f, a, d.ref, net) && rv_at_supply(f, k, d.ref, true) {
+                when = if turned { "LOWER" } else { "HIGHER" }
+            }
+            if !when.is_empty() {
+                line.push(" ${d.ref} ${rv_value_of(d)} lights when ${first} is ${when} than ${second}.")
+            }
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// The anode and cathode nets of a diode that is not a light.
+fn rv_diode(f: BoardFile, p: Part) -> Option<(str, str)> {
+    if rv_is_led(p) || pins_of(p).len() != 2 || p.value.lower().contains("zener") || p.value.starts_with("BZX") {
+        return .None
+    }
+    let a = ""
+    let k = ""
+    for i in pins_of(p) {
+        if i.name == "A" {
+            a = net_of(f, "${p.ref}.${i.number}")
+        } else if i.name == "K" {
+            k = net_of(f, "${p.ref}.${i.number}")
+        }
+    }
+    if a.is_empty() || k.is_empty() { .None } else { .Some((a, k)) }
+}
+
+fn rv_side(f: BoardFile, net: str, own: str) -> str {
+    if is_supply(net) || is_ground(net) {
+        return net.clone()
+    }
+    let n = rv_neighbours(f, net, own)
+    "${net}: ${if n.0.is_empty() && n.1.is_empty() { "nothing else" } else { rv_listed(f, n.0, n.1) }}"
+}
+
+/// Nets with a pull resistor where all other active pins are diodes: which
+/// diodes can move the net away from the resistor.
+fn rv_held_lines(f: BoardFile) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for n in f.nets {
+        if is_supply(n.name) || is_ground(n.name) {
+            continue
+        }
+        let ways = Vec.new<str>()
+        let first = ""
+        let only = true
+        let pull = ""
+        let up = false
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() != 2 {
+                continue
+            }
+            let .Some(p) = rv_part_of(f, w[0]) else { continue }
+            if rv_is_resistor(p) {
+                let far = rv_far_net(f, w[0], w[1])
+                if pull.is_empty() && (is_supply(far) || is_ground(far)) {
+                    pull = "${p.ref} ${rv_value_of(p)} to ${far}"
+                    up = is_supply(far)
+                }
+            } else if rv_diode(f, p) is .Some(_) {
+                if first.is_empty() {
+                    first = p.ref.clone()
+                }
+            } else if !rv_is_capacitor(p) {
+                only = false
+            }
+        }
+        if !only || first.is_empty() || pull.is_empty() {
+            continue
+        }
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() != 2 {
+                continue
+            }
+            let .Some(p) = rv_part_of(f, w[0]) else { continue }
+            if rv_diode(f, p) is .Some(d) {
+                let here: str = if up { d.0.clone() } else { d.1.clone() }
+                if here == n.name {
+                    ways.push("${p.ref} into ${if up { d.1.clone() } else { d.0.clone() }}")
+                }
+            }
+        }
+        let can: str = if ways.is_empty() { "by nothing: no diode there has its ${if up { "A" } else { "K" }} on ${n.name}" } else { "only through ${std.text.join(ways, ", ")}" }
+        out.push((first, "${n.name}: ${pull}; can be pulled ${if up { "low" } else { "high" }} ${can}."))
+    }
+    out
+}
+
+/// A light sensor or a thermistor: a resistor that the world changes.
+fn rv_is_light(p: Part) -> bool {
+    p.kind.contains("LDR") || p.kind.contains("Photores") || p.value.upper().contains("LDR")
+}
+
+fn rv_is_sensor(p: Part) -> bool {
+    pins_of(p).len() == 2 && !rv_is_led(p) && (rv_is_light(p) || p.kind.contains("NTC") || p.kind.contains("Thermistor") || p.value.upper().contains("NTC"))
+}
+
+/// What hangs on a net: pins, and pins behind one resistor.
+fn rv_users(f: BoardFile, net: str) -> str {
+    let out = Vec.new<str>()
+    for w in rv_active(f, net, "").0 {
+        out.push(w.clone())
+    }
+    for r in rv_neighbours(f, net, "").0 {
+        if rv_part_of(f, r.0) is .Some(q) && rv_is_resistor(q) {
+            let far = rv_far_net(f, r.0, r.1)
+            if !is_supply(far) && !is_ground(far) && !far.is_empty() {
+                for w in rv_active(f, far, q.ref).0 {
+                    out.push("${w} (through ${q.ref} ${rv_value_of(q)})")
+                }
+            }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// The series of resistors and knobs from a net to the supply (or ground):
+/// "R7 22k + RV7 100k to +V", or "".
+fn rv_to_rail(f: BoardFile, net: str, own: str, supply: bool) -> str {
+    for first in rv_on_net(f, net, own).0 {
+        let next = (first.0.clone(), first.1.clone())
+        let at = net.clone()
+        let words = Vec.new<str>()
+        for _ in 0..3 {
+            let .Some(p) = rv_part_of(f, next.0) else { break }
+            if !rv_is_resistor(p) && !rv_is_pot(p) {
+                break
+            }
+            words.push("${p.ref} ${rv_value_of(p)}")
+            at = rv_other_net(f, p.ref, next.1, at)
+            if supply && is_supply(at) || !supply && is_ground(at) {
+                return "${std.text.join(words, " + ")} to ${at}"
+            }
+            let on = rv_on_net(f, at, p.ref)
+            if on.0.len() != 1 || on.1 != 1 {
+                break
+            }
+            next = (on.0[0].0.clone(), on.0[0].1.clone())
+        }
+    }
+    ""
+}
+
+/// The dividers with a light sensor, thermistor or knob: (net, part, line).
+fn rv_dividers(f: BoardFile) -> Vec<(str, str, str)> {
+    let out = Vec.new<(str, str, str)>()
+    for p in f.parts {
+        if rv_is_pot(p) {
+            let a = net_of(f, "${p.ref}.1")
+            let n = net_of(f, "${p.ref}.2")
+            let b = net_of(f, "${p.ref}.3")
+            if n.is_empty() || is_supply(n) || is_ground(n) || !(is_supply(a) && is_ground(b) || is_ground(a) && is_supply(b)) {
+                continue
+            }
+            let users = rv_users(f, n)
+            out.push((n.clone(), p.ref.clone(), "${n} = wiper of ${p.ref}, between ${a} and ${b}: turning it moves ${n} from one to the other. On it: ${if users.is_empty() { "nothing" } else { users }}."))
+        } else if rv_is_sensor(p) {
+            for side in ["1", "2"] {
+                let n = net_of(f, "${p.ref}.${side}")
+                let end = rv_far_net(f, p.ref, side)
+                if n.is_empty() || is_supply(n) || is_ground(n) || !is_supply(end) && !is_ground(end) {
+                    continue
+                }
+                let other = rv_to_rail(f, n, p.ref, is_ground(end))
+                if other.is_empty() {
+                    continue
+                }
+                let high: str = if rv_is_light(p) { "dark" } else { "cold" }
+                let low: str = if rv_is_light(p) { "bright" } else { "warm" }
+                let up: str = if is_ground(end) { "UP" } else { "DOWN" }
+                let down: str = if is_ground(end) { "DOWN" } else { "UP" }
+                let users = rv_users(f, n)
+                out.push((n.clone(), p.ref.clone(), "${n} = between ${other} and ${p.ref} to ${end}: with a high ${p.ref} value (${high}) the voltage goes ${up}, with a low value (${low}) ${down}. On it: ${if users.is_empty() { "nothing" } else { users }}."))
+            }
+        }
+    }
+    out
+}
+
+/// Each way from `net` to ground through parts that nothing switches off.
+fn rv_down(f: BoardFile, net: str, seen: Vec<str>, words: Vec<str>, top: str, mut out: Vec<str>) {
+    if seen.len() >= 4 {
+        return
+    }
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() != 2 || seen.contains(w[0]) {
+                continue
+            }
+            let .Some(p) = rv_part_of(f, w[0]) else { continue }
+            let far = ""
+            if rv_is_resistor(p) || rv_is_sensor(p) {
+                far = rv_far_net(f, w[0], w[1])
+            } else if rv_is_pot(p) && (w[1] == "1" || w[1] == "3") {
+                far = net_of(f, "${p.ref}.${if w[1] == "1" { "3" } else { "1" }}")
+            } else if (rv_is_led(p) || rv_diode(f, p) is .Some(_)) && rv_pin_info(p, w[1]).0 == "A" {
+                far = rv_far_net(f, w[0], w[1])
+            }
+            if far.is_empty() || is_supply(far) {
+                continue
+            }
+            let used = Vec.new<str>()
+            for x in seen {
+                used.push(x.clone())
+            }
+            used.push(p.ref.clone())
+            let more = Vec.new<str>()
+            for x in words {
+                more.push(x.clone())
+            }
+            more.push(if rv_is_resistor(p) || rv_is_pot(p) { "${p.ref} ${rv_value_of(p)}" } else { p.ref.clone() })
+            if is_ground(far) {
+                out.push("${std.text.join(more, " + ")} from ${top} to ${far}")
+            } else {
+                rv_down(f, far, used, more, top, mut out)
+            }
+        }
+    }
+}
+
+fn rv_battery(f: BoardFile) -> bool {
+    for p in f.parts {
+        let v = p.value.lower()
+        if p.kind.contains("Battery") || is_connector(p.kind) && (v.contains("batt") || v.contains("xaa") || v.contains("9v") || v.contains("lipo") || v.contains("cr20")) {
+            return true
+        }
+    }
+    for n in f.nets {
+        if n.name.contains("BAT") {
+            return true
+        }
+    }
+    false
+}
+
+/// What takes current from a battery also when nothing happens.
+fn rv_always(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !rv_battery(f) {
+        return out
+    }
+    let seen = Vec.new<str>()
+    let words = Vec.new<str>()
+    for n in f.nets {
+        if is_supply(n.name) || n.name.contains("BAT") && !is_ground(n.name) {
+            rv_down(f, n.name, seen, words, n.name, mut out)
+        }
+    }
+    for p in f.parts {
+        let supply = false
+        let ground = false
+        let battery = p.kind.contains("Battery")
+        let v = p.value.lower()
+        for word in ["batt", "xaa", "9v", "cr2", "lipo", "li-ion"] {
+            battery = battery || v.contains(word)
+        }
+        for i in pins_of(p) {
+            let net = net_of(f, "${p.ref}.${i.number}")
+            battery = battery || net.contains("BAT")
+            supply = supply || is_supply(net)
+            ground = ground || is_ground(net)
+        }
+        if supply && ground && !battery && (is_connector(p.kind) || rv_is_chip(p)) {
+            out.push("${p.ref} ${rv_value_of(p)} (its own current: data sheet)")
+        }
+    }
+    out
+}
+
+/// True when a pin on the net, or behind one resistor, reads it.
+fn rv_read(f: BoardFile, net: str, own: str, deep: bool) -> bool {
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let w = pin.split(".")
+            if w.len() != 2 || w[0] == own {
+                continue
+            }
+            let .Some(q) = rv_part_of(f, w[0]) else { continue }
+            let info = rv_pin_info(q, w[1])
+            if info.1 == "input" || info.1 == "bidirectional" || rv_is_transistor(q) && (info.0 == "B" || info.0 == "G") {
+                return true
+            }
+            if deep && rv_is_resistor(q) {
+                let far = rv_far_net(f, w[0], w[1])
+                if !is_supply(far) && !is_ground(far) && rv_read(f, far, q.ref, false) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The inputs of the board that a person changes: (words, two states).
+fn rv_inputs(f: BoardFile) -> Vec<(str, str, str)> {
+    let out = Vec.new<(str, str, str)>()
+    for p in f.parts {
+        if rv_is_switch(p) {
+            let button = p.kind.starts_with("Button")
+            out.push(("${p.ref} (${rv_value_of(p)})", if button { "not pressed" } else { "off" }, if button { "pressed" } else { "on" }))
+        } else if rv_is_sensor(p) {
+            out.push(("${p.ref} (${rv_value_of(p)})", if rv_is_light(p) { "dark" } else { "cold" }, if rv_is_light(p) { "bright" } else { "warm" }))
+        } else if rv_is_pot(p) {
+            out.push(("${p.ref} (${rv_value_of(p)} knob)", "at one end", "at the other end"))
+        } else if is_connector(p.kind) && !p.kind.contains("USB") {
+            for i in pins_of(p) {
+                let net = net_of(f, "${p.ref}.${i.number}")
+                if net.is_empty() || is_supply(net) || is_ground(net) {
+                    continue
+                }
+                if rv_read(f, net, p.ref, true) {
+                    out.push(("${p.ref} ${rv_value_of(p)} (${net})", "low", "high"))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The first question: a table to fill, or words when there are no inputs.
+fn rv_states(f: BoardFile) -> str {
+    let inputs = rv_inputs(f)
+    if inputs.is_empty() {
+        return "Go through each state in words (each input case): what does each output, light and sound do? Is that what the person asked for?"
+    }
+    let columns = Vec.new<str>()
+    let lights: u64 = 0
+    for p in f.parts {
+        if rv_is_led(p) {
+            lights += 1
+        }
+    }
+    for p in f.parts {
+        if rv_is_led(p) && lights <= 8 {
+            columns.push("${p.ref} ${rv_value_of(p)}")
+        } else if rv_is_sounder(p) {
+            columns.push("${p.ref} sound")
+        } else if p.kind.starts_with("Relay") || p.kind.contains("Motor") {
+            columns.push(p.ref.clone())
+        }
+    }
+    if lights > 8 {
+        columns.push("the lights")
+    }
+    if columns.is_empty() {
+        columns.push("each output")
+    }
+    let rows = Vec.new<str>()
+    let many = inputs.len() > 3
+    if many {
+        for i in inputs {
+            rows.push("   ${i.0} ${i.1}: ?")
+            rows.push("   ${i.0} ${i.2}: ?")
+        }
+    } else {
+        let count: u64 = 1
+        for _ in 0..inputs.len() {
+            count = count * 2
+        }
+        for r in 0..count {
+            let bits = Vec.new<str>()
+            let left = r
+            for i in inputs {
+                bits.push("${i.0} ${if left % 2 == 0 { i.1.clone() } else { i.2.clone() }}")
+                left = left / 2
+            }
+            rows.push("   ${std.text.join(bits, ", ")}: ?")
+        }
+    }
+    let note: str = if many { " In each row, look at what changes with the other inputs too." } else { "" }
+    "Fill this table: for each row write ${std.text.join(columns, ", ")}.${note}\n${std.text.join(rows, "\n")}\n   Compare with what the person asked for. What voltage does your sensor or input really give (for example when dry)?"
+}
+
+fn rv_lines_of(f: BoardFile) -> Vec<Told> {
+    let out = Vec.new<Told>()
+    for p in f.parts {
+        if rv_is_resistor(p) || rv_is_capacitor(p) {
+            continue
+        }
+        let pins = pins_of(p)
+        if rv_is_led(p) || rv_is_sounder(p) {
+            let more = if rv_is_led(p) { rv_off_line(f, p) } else { rv_drop_line(f, p) }
+            rv_tell(f, mut out, p.ref, "${rv_chain_line(f, p)}${if more.is_empty() { "" } else { "\n    ${more}" }}")
+        } else if rv_is_transistor(p) {
+            rv_tell(f, mut out, p.ref, rv_transistor_line(f, p))
+        } else if is_connector(p.kind) {
+            let says = Vec.new<str>()
+            for i in pins {
+                let net = net_of(f, "${p.ref}.${i.number}")
+                if !net.is_empty() {
+                    says.push("${i.number} = ${net}")
+                }
+            }
+            rv_tell(f, mut out, p.ref, "${p.ref} (plug, ${rv_value_of(p)}): ${std.text.join(says, ", ")}")
+        } else if rv_is_chip(p) {
+            rv_tell(f, mut out, p.ref, rv_chip_lines(f, p))
+        } else if rv_diode(f, p) is .Some(d) {
+            rv_tell(f, mut out, p.ref, "${p.ref}: current only from A (${rv_side(f, d.0, p.ref)}) to K (${rv_side(f, d.1, p.ref)})")
+        }
+    }
+    for d in rv_dividers(f) {
+        rv_tell(f, mut out, d.1, d.2)
+    }
+    for held in rv_held_lines(f) {
+        rv_tell(f, mut out, held.0, held.1)
+    }
+    out
+}
+
+fn rv_questions(f: BoardFile) -> Vec<str> {
+    let led = false
+    let transistor = false
+    let sounder = false
+    let chip = false
+    let plug = false
+    let polar = false
+    for p in f.parts {
+        led = led || rv_is_led(p)
+        sounder = sounder || rv_is_sounder(p) || p.kind.starts_with("Relay") || p.kind.contains("Motor")
+        transistor = transistor || rv_is_transistor(p)
+        chip = chip || !rv_is_transistor(p) && !is_connector(p.kind) && pins_of(p).len() > 3
+        plug = plug || is_connector(p.kind) && !p.kind.contains("USB")
+        polar = polar || p.kind.starts_with("CP-") || p.kind.contains("Battery") || p.kind.starts_with("1N") || p.kind.starts_with("D-")
+    }
+    let q: Vec<str> = [rv_states(f)].to_vec()
+    if led {
+        q.push("For each light: which way does the current flow, and how many volts are on each part of its chain above?")
+    }
+    if transistor {
+        q.push("For each transistor: put numbers into its line above. Which voltage on the base or gate turns it on, which off?")
+    }
+    if chip {
+        q.push("For each chip output: can it give current, take current or both? How much must it carry here, what does the data sheet allow?")
+        q.push("What does each input do when it is open (plug out, switch off)?")
+    }
+    if sounder {
+        let open = ""
+        for p in f.parts {
+            let v = p.value.lower()
+            if p.kind.contains("Buzzer") && !v.contains("active") && !v.contains("passive") {
+                open = " ${p.ref}: its value '${p.value}' does not say: choose active (sounds with power only) or passive (needs a signal), and write it in value."
+            }
+        }
+        q.push("For the buzzer, relay or motor: how many volts and how much current does it get? What does its data sheet need (power only, or a signal)?${open}")
+    }
+    if led {
+        q.push("Which light, button or plug belongs to what, and does the person see that from its place or a printed text?")
+    }
+    if plug {
+        q.push("In which pin order is the thing that the person plugs in (its data sheet or print)? Does it match the plug above?")
+    } else if polar {
+        q.push("Which way round must each part with a plus and a minus sit?")
+    }
+    if !rv_timing(f).is_empty() {
+        q.push("For each capacitor with a resistor: how long does it take to charge and to discharge, at both ends of a knob?")
+    }
+    let battery = false
+    for p in f.parts {
+        battery = battery || p.kind.contains("Battery") || is_connector(p.kind) && p.value.lower().contains("batt")
+    }
+    for n in f.nets {
+        battery = battery || n.name.contains("BAT")
+    }
+    if battery {
+        q.push("For the batteries: how much current flows in each state, and how long do they last?")
+    }
+    q
+}
+
+/// A hash of the netlist: parts, values, nets and free pins.
+@overflow(wrap)
+fn rv_netlist_hash(f: BoardFile) -> str {
+    let text = ""
+    for p in f.parts {
+        text.push("${p.ref}=${p.kind}=${p.value};")
+    }
+    for n in f.nets {
+        text.push("${n.name}:${std.text.join(n.pins, ",")};")
+    }
+    text.push(std.text.join(f.nc, ","))
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211
+    }
+    "h${h}"
+}
+
+/// True when the netlist is complete enough to read and changed since the last
+/// `review`.
+pub fn review_due(path: str) -> bool needs { std.sys.Fs } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return false,
+    }
+    !f.nets.is_empty() && (read_maybe("${run_base(path)}.reviewed.stamp") ?? "") != rv_netlist_hash(f)
+}
+
+pub fn review_text(f: BoardFile) -> str {
+    let out = Vec.new<str>()
+    out.push("Circuit of ${f.name}, read from the file. This is no judgement: compare it with what the board must do.")
+    let lines = rv_lines_of(f)
+    let names = Vec.new<str>()
+    for b in f.blocks {
+        names.push(b.name.clone())
+    }
+    names.push("")
+    let done = Vec.new<u64>()
+    for name in names {
+        let head = false
+        for i in 0..lines.len() {
+            if lines[i].block != name || done.contains(i) {
+                continue
+            }
+            if !head {
+                head = true
+                let about = ""
+                for b in f.blocks {
+                    if b.name == name && !b.about.is_empty() {
+                        about = " - meant to: ${b.about}"
+                    }
+                }
+                out.push(if name.is_empty() { if f.blocks.is_empty() { "Parts:" } else { "Other parts:" } } else { "${name}${about}" })
+            }
+            let same = Vec.new<u64>()
+            for j in i + 1..lines.len() {
+                if lines[j].shape == lines[i].shape {
+                    same.push(j)
+                }
+            }
+            out.push("  ${lines[i].text}")
+            if same.len() >= 4 {
+                let refs = Vec.new<str>()
+                for j in same {
+                    done.push(j)
+                    if refs.len() < 3 {
+                        refs.push(lines[j].ref.clone())
+                    }
+                }
+                out.push("  (${same.len()} more like this one: ${std.text.join(refs, ", ")}, ...)")
+            }
+        }
+    }
+    let timing = rv_timing(f)
+    if !timing.is_empty() {
+        out.push("Capacitors with resistors:")
+        for i in 0..timing.len() {
+            if i < 12 {
+                out.push("  ${timing[i]}")
+            }
+        }
+        if timing.len() > 12 {
+            out.push("  (${timing.len() - 12} more)")
+        }
+    }
+    let always = rv_always(f)
+    if !always.is_empty() {
+        let switched = false
+        for p in f.parts {
+            switched = switched || rv_is_switch(p)
+        }
+        out.push("Takes current always, also when nothing happens${if switched { " (while the switch is on)" } else { "" }} (current = volts / ohms):")
+        for a in always {
+            out.push("  ${a}")
+        }
+    }
+    out.push("Answer each question for yourself, with numbers. Do not skip one:")
+    let n: u64 = 0
+    for q in rv_questions(f) {
+        n += 1
+        if n <= 10 {
+            out.push("${n}. ${q}")
+        }
+    }
+    out.push("If an answer shows a fault, change the file, then check and review again.")
+    std.text.join(out, "\n")
+}
+
+/// The MCP tool review.
+pub fn review(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if f.nets.is_empty() {
+        return tool_error("the board has no nets yet: connect the pins first, then review")
+    }
+    let _ = write_whole("${run_base(path)}.reviewed.stamp", rv_netlist_hash(f))
+    ToolOut { text: review_text(f), is_error: false, image: "" }
+}

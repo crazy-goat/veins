@@ -1,0 +1,76 @@
+namespace mcp
+
+test "a part without room does not block the others" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/room-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let file = "\"file\":${std.json.encode(path)}"
+        let _ = robot_call(path, "board_new", "{${file},\"name\":\"a\",\"width\":50,\"height\":24}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":4,\"y\":4}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R2\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x20\"}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}")
+        let _ = robot_call(path, "pin_nc", "{${file},\"rest\":true}")
+        let said = robot_call(path, "board_place", "{${file}}")
+        assert said.contains("no_room") && said.contains("J1") && said.contains("look at the board") && !said.contains("all true")
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        let now = resolved(f)
+        assert now.parts[1].placed && !now.parts[2].placed && f.parts[0].fixed
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
+
+test "the minus of a battery holder is ground and the holder is a source" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/holder-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all("${dir}/parts")
+        try std.sys.Fs.write("${dir}/parts/H_BATT.part.json", bytes_of("{\"name\": \"H_BATT\", \"pads\": [{\"number\": \"1\", \"x\": 0, \"y\": 0, \"w\": 2, \"h\": 2, \"drill\": 1.5}, {\"number\": \"2\", \"x\": 20, \"y\": 0, \"w\": 2, \"h\": 2, \"drill\": 1.5}], \"pins\": [{\"number\": \"1\", \"name\": \"1\", \"type\": \"power_out\"}, {\"number\": \"2\", \"name\": \"2\", \"type\": \"power_in\"}], \"body\": [-2, -10, 22, 10], \"source\": \"test\", \"confidence\": \"estimated\"}"))
+        try std.sys.Fs.write("${dir}/a.board.json", bytes_of("{\"name\": \"a\", \"width\": 40, \"height\": 30, \"parts\": [{\"ref\": \"B1\", \"type\": \"H_BATT\", \"from\": \"file:parts/H_BATT.part.json\"}], \"nets\": [{\"name\": \"VBAT\", \"pins\": [\"B1.1\"]}, {\"name\": \"GND\", \"pins\": [\"B1.2\"]}]}"))
+        let f = load("${dir}/a.board.json") catch { _ => new_file("x", 1.0, 1.0) }
+        assert pins_of(f.parts[0]).len() == 2
+        let out = Vec.new<Finding>()
+        check_supply_pins(f, mut out)
+        assert out.is_empty() && holder_feeds(f, "VBAT")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "a footprint without symbol gives one call; tact finds the button" {
+    provide { std.sys.Host } {
+        let c = component_of_type(part_type("PinHeader-1x6") ?? PartType { name: "x", side: "front", pads: Vec.new<TypePad>(), x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 })
+        c.symbol.units.clear()
+        let call = symbol_call("a.board.json", "kicad:Connector_PinHeader_2.54mm:PinHeader_1x06_P2.54mm_Vertical", c)
+        assert call.contains("component_create") && call.contains("lib:Conn_01x06_Pin")
+        assert common_type(["tact", "switch"].to_vec()) == "Button-12mm"
+    }
+}
+
+test "edge left keeps the part at the left edge; terminal 2 and an open net" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/edge-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let file = "\"file\":${std.json.encode(path)}"
+        let _ = robot_call(path, "board_new", "{${file},\"name\":\"a\",\"width\":60,\"height\":40}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\",\"edge\":\"left\"}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R1\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"A\",\"pins\":[\"J1.1\",\"R1.1\"]}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"B\",\"pins\":[\"J1.2\",\"R1.2\"]}")
+        let _ = robot_call(path, "board_place", "{${file}}")
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        let now = resolved(f)
+        assert now.parts[0].x < 12.0 && f.parts[0].edge_side == "left"
+        assert robot_call(path, "part_search", "{\"words\":\"terminal 2\"}").contains("Terminal-3.5-1x2")
+        assert in_the_way(path, "A").contains("net A") || in_the_way(path, "A").contains("Give them room")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

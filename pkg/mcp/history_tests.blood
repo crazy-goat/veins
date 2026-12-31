@@ -1,0 +1,30 @@
+namespace mcp
+
+fn history_call(path: str, name: str, more: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":{\"file\":\"${path}\"${more}}}}")
+}
+
+test "history: each change is kept, going back is a new change" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/history-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let _ = history_call(path, "board_new", ",\"name\":\"a\",\"width\":20,\"height\":20")
+        let _ = history_call(path, "part_add", ",\"ref\":\"R1\",\"type\":\"R-7.62\"")
+        let _ = history_call(path, "board_check", "")
+        let all = history(path)
+        assert all.len() == 2 && all[1].who == "agent" && all[1].text == "Added R1"
+        let _ = history_call(path, "board_back", ",\"id\":1")
+        let after = history(path)
+        assert after.len() == 3 && after[2].parts.len() == 1
+        assert history_call(path, "board_history", "").contains("Went back to change 1")
+        for i in 0..55 {
+            let _ = history_call(path, "board_set", ",\"width\":${30 + i}")
+        }
+        assert history(path).len() == 50
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

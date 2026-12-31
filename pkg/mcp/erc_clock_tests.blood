@@ -1,0 +1,75 @@
+namespace mcp
+
+test "a timer into an output of a counter and a clock on the supply are told; an unused flip-flop is not" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-libs/tests/${std.sys.Process.pid()}/clock"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/t.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\": \"t\", \"width\": 60, \"height\": 40, \"parts\": [{\"ref\": \"U2\", \"type\": \"XCOUNT\"}, {\"ref\": \"U5\", \"type\": \"XCOUNT\"}, {\"ref\": \"R1\", \"type\": \"R-7.62\"}]}"))
+        let pins = Vec.new<str>()
+        for i in 1..=8 {
+            let role: (str, str) = if i == 1 { ("CLK", "input") } else if i == 2 { ("Q", "output") } else { ("${i}", "passive") }
+            pins.push("{\"number\":\"${i}\",\"name\":\"${role.0}\",\"type\":\"${role.1}\"}")
+        }
+        call_text("component_create", "{\"file\":\"${path}\",\"name\":\"XCOUNT\",\"template\":\"dip\",\"params\":{\"pins\":8},\"pins\":[${std.text.join(pins, ",")}],\"source\":\"test\",\"datasheet\":\"https://example.com/x.pdf\",\"confidence\":\"datasheet\",\"refs\":[\"U2\",\"U5\"]}")
+        let f = resolved(load(path) catch { _ => new_file("x", 1.0, 1.0) })
+        f.nets.push(Net { name: "TICK", pins: ["U5.2", "R1.1"].to_vec() })
+        f.nets.push(Net { name: "CLK", pins: ["R1.2", "U2.2"].to_vec() })
+        f.nets.push(Net { name: "VCC", pins: ["U2.1"].to_vec() })
+        let out = Vec.new<Finding>()
+        check_into_output(f, mut out)
+        check_clock(f, mut out)
+        assert out.len() == 2
+        f.nets[2].name = "GND"
+        f.nets[1].pins = ["R1.2", "U2.1"].to_vec()
+        let none = Vec.new<Finding>()
+        check_into_output(f, mut none)
+        check_clock(f, mut none)
+        assert none.is_empty()
+    }
+    }
+}
+
+/// An own component on a DIP outline: (number, name, type), the rest passive.
+fn own_dip(path: str, name: str, ref: str, count: u64, named: Vec<(u64, str, str)>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let pins = Vec.new<str>()
+    for i in 1..=count {
+        let role: (str, str) = ("P${i}", "passive")
+        for n in named {
+            if n.0 == i {
+                role = (n.1.clone(), n.2.clone())
+            }
+        }
+        pins.push("{\"number\":\"${i}\",\"name\":\"${role.0}\",\"type\":\"${role.1}\"}")
+    }
+    let _ = call_text("component_create", "{\"file\":\"${path}\",\"name\":\"${name}\",\"template\":\"dip\",\"params\":{\"pins\":${count}},\"pins\":[${std.text.join(pins, ",")}],\"source\":\"test\",\"datasheet\":\"https://example.com/x.pdf\",\"confidence\":\"datasheet\",\"refs\":[\"${ref}\"]}")
+}
+
+test "the lantern: a timer through a resistor into pin 10 of a 4060, a collector there too, and pin 11 on the supply" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-libs/tests/${std.sys.Process.pid()}/lantern"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/t.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\": \"t\", \"width\": 60, \"height\": 40, \"parts\": [{\"ref\": \"U2\", \"type\": \"X4060\"}, {\"ref\": \"U5\", \"type\": \"X555\"}, {\"ref\": \"Q5\", \"type\": \"XNPN\"}, {\"ref\": \"RCK\", \"type\": \"R-7.62\"}]}"))
+        own_dip(path, "X4060", "U2", 16, [(3u64, "Q14", "output"), (9u64, "~{Φ0}", "input"), (10u64, "Φ0", "input"), (11u64, "~{Φ1}", "input")].to_vec())
+        own_dip(path, "X555", "U5", 8, [(3u64, "Q", "output")].to_vec())
+        own_dip(path, "XNPN", "Q5", 4, [(1u64, "C", "passive"), (2u64, "B", "input"), (3u64, "E", "passive")].to_vec())
+        let f = resolved(load(path) catch { _ => new_file("x", 1.0, 1.0) })
+        f.nets.push(Net { name: "TICK", pins: ["U5.3", "RCK.1"].to_vec() })
+        f.nets.push(Net { name: "CLK", pins: ["RCK.2", "U2.10", "Q5.1"].to_vec() })
+        f.nets.push(Net { name: "+V", pins: ["U2.9", "U2.11"].to_vec() })
+        f.nets.push(Net { name: "TIMEOUT", pins: ["U2.3", "Q5.2"].to_vec() })
+        f.nets.push(Net { name: "GND", pins: ["Q5.3"].to_vec() })
+        let out = Vec.new<Finding>()
+        check_into_output(f, mut out)
+        check_clock(f, mut out)
+        assert out.len() == 2
+        assert out[0].rule == "output-into-output" && out[0].at == "net CLK"
+        assert out[1].rule == "clock-fixed" && out[1].at == "part U2"
+    }
+    }
+}

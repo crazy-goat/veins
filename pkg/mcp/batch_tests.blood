@@ -1,0 +1,24 @@
+namespace mcp
+
+test "one call takes parts, nets by name, a chain and keeps the good entries" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/batch-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let file = "\"file\":${std.json.encode(path)}"
+        let said = robot_call(path, "board_design", "{${file},\"name\":\"a\",\"width\":40,\"height\":30,\"parts\":[{\"refs\":\"D1-D3\",\"type\":\"LED-5mm\"},{\"ref\":\"X1\",\"type\":\"Nothing\"}],\"chains\":[{\"parts\":\"D1-D3\",\"from\":\"A\",\"to\":\"K\",\"name\":\"C\"}],\"nets\":[{\"name\":\"GND\",\"pins\":[\"D1.K\",\"D9.K\"]}]}")
+        assert said.contains("X1: not done") && said.contains("there is no part D9")
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert f.parts.len() == 3 && f.nets.len() == 3
+        assert f.nets[0].pins == ["D1.2", "D2.1"].to_vec()
+        assert robot_call(path, "track_types", "{}").contains("power")
+        assert robot_call(path, "connections", "{${file},\"pin\":\"D1.K\"}").contains("GND")
+        try std.sys.Fs.write(path, bytes_of("{\"name\":\"a\",\"parts\":[{\"ref\":\"D1\",\"type\":\"LED-5mm\"}],\"nets\":[{\"name\":\"N\",\"pins\":[\"D1.A\"]}]}"))
+        let again = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert again.nets[0].pins == ["D1.2"].to_vec()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

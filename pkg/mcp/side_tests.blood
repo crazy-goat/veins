@@ -1,0 +1,43 @@
+namespace mcp
+
+// The default side of a board and the printed texts around a circle.
+
+test "parts_side fills only the parts without a side" {
+    let text = "{\"name\": \"t\", \"parts_side\": \"back\", \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\"}, {\"ref\": \"D1\", \"type\": \"LED-5mm\", \"side\": \"front\"}], \"nets\": []}"
+    let got = try {
+        parse(text)?
+    } catch {
+        FileError { .. } => new_file("bad", 1.0, 1.0),
+    }
+    assert got.parts.len() == 2 && got.parts[0].side == "back" && got.parts[1].side == "front"
+    assert listed_in("H*, M1", "H12") && listed_in("H*, M1", "M1") && !listed_in("H*", "HX1")
+}
+
+test "a part turns over at its place" {
+    let text = "{\"name\": \"t\", \"width\": 40, \"height\": 30, \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\", \"side\": \"front\", \"x\": 10, \"y\": 10}], \"nets\": []}"
+    let got = try {
+        parse(text)?
+    } catch {
+        FileError { .. } => new_file("bad", 1.0, 1.0),
+    }
+    let turned = flipped_part(got, "R1").0
+    assert turned.parts[0].side == "back" && turned.parts[0].x == 10.0
+    assert flipped_part(turned, "R1").0.parts[0].side == "front"
+}
+
+test "a clock face has no front names unless it asks" {
+    let f = new_file("t", 40.0, 30.0)
+    assert !front_names_off(f)
+    f.parts_side = "back"
+    assert front_names_off(f)
+    f.front_names = "yes"
+    assert !front_names_off(f)
+}
+
+test "numbers around a circle start with 12 at the top" {
+    let marks = marks_of(SilkText { text: "1..12", x: 50.0, y: 50.0, r: 10.0 })
+    assert marks.len() == 12 && marks[11].0 == "12"
+    assert std.f64.abs(marks[11].1 - 50.0) < 1e-9 && std.f64.abs(marks[11].2 - 40.0) < 1e-9
+    assert std.f64.abs(marks[2].1 - 60.0) < 1e-9 && marks[2].0 == "3"
+    assert marks_of(SilkText { text: "dots 60", x: 50.0, y: 50.0, r: 10.0 }).len() == 60
+}

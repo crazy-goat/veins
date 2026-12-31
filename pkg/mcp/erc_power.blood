@@ -1,0 +1,256 @@
+namespace mcp
+
+// Rules about voltages and about the pin names of library parts.
+
+/// The pin name without case and marks: V_{DD} is vdd.
+fn plain_name(name: str) -> str {
+    let s = fold_case(name)
+    for mark in ["_", "{", "}", "~"] {
+        s = std.text.replace(s, mark, "")
+    }
+    s
+}
+
+/// The net of the pin of a part with one of these names, or "".
+fn named_net(f: BoardFile, p: Part, name: str) -> str {
+    for info in pins_of(p) {
+        if plain_name(info.name) == name {
+            return net_of(f, "${p.ref}.${info.number}")
+        }
+    }
+    ""
+}
+
+/// True when the part has pins with all these names.
+fn has_names(p: Part, names: Vec<str>) -> bool {
+    let found: u64 = 0
+    for want in names {
+        for info in pins_of(p) {
+            if plain_name(info.name) == want {
+                found += 1
+                break
+            }
+        }
+    }
+    found == names.len()
+}
+
+/// A part that a supply passes through: the net on the other side, or "".
+/// A diode passes it from the anode to the cathode only.
+fn passes(f: BoardFile, p: Part, net: str) -> str {
+    if has_names(p, ["g", "d", "s"].to_vec()) {
+        let d = named_net(f, p, "d")
+        let s = named_net(f, p, "s")
+        return if d == net { s } else if s == net { d } else { "" }
+    }
+    let n = two_nets(f, p.ref)
+    let other = if n.0 == net { n.1.clone() } else if n.1 == net { n.0.clone() } else { "" }
+    if other.is_empty() || is_ground(other) {
+        return ""
+    }
+    if p.kind.starts_with("D-") {
+        // Pin 1 is the cathode.
+        return if n.0 == net { other } else { "" }
+    }
+    let text = fold_case("${p.kind} ${p.value}")
+    let series = p.kind.starts_with("Button") || p.kind.starts_with("L-") || p.kind.starts_with("L_") || text.contains("fuse") || text.contains("switch") || text.contains("ferrite") || p.ref.starts_with("F") || p.kind.starts_with("R-") && is_zero_ohm(p.value)
+    if series { other } else { "" }
+}
+
+/// The net and each net that brings a supply to it through series parts.
+fn sources_of(f: BoardFile, net: str) -> Vec<str> {
+    let seen = [net.clone()].to_vec()
+    for _ in 0..4 {
+        for at in seen.clone() {
+            for p in f.parts {
+                let other = passes(f, p, at)
+                if !other.is_empty() && !has_ref(seen, other) {
+                    seen.push(other.clone())
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// The nets that current from `from` reaches through this part: a switch, fuse,
+/// diode, ferrite, small resistor, transistor, regulator or connector pair.
+/// This says only that a supply can get there, not how many volts.
+fn lets_through(f: BoardFile, p: Part, from: str) -> Vec<str> {
+    let none = Vec.new<str>()
+    let text = fold_case("${p.kind} ${p.value}")
+    if p.kind.starts_with("D-") {
+        let n = two_nets(f, p.ref)
+        return if n.1 == from && !n.0.is_empty() && !is_ground(n.0) { [n.0.clone()].to_vec() } else { none }
+    }
+    let pair = is_connector(p.kind) && pins_of(p).len() == 2
+    let switching = p.kind.starts_with("SW") || p.kind.starts_with("Button") || p.kind.starts_with("Relay") || p.kind.starts_with("Jumper") || p.kind.starts_with("L-") || p.kind.starts_with("L_") || p.ref.starts_with("F") || p.ref.starts_with("Q") || p.ref.starts_with("JP") || text.contains("switch") || text.contains("fuse") || text.contains("ferrite") || text.contains("jumper") || text.contains("relay") || text.contains("regulator") || has_names(p, ["g", "d", "s"].to_vec()) || has_names(p, ["vi", "vo"].to_vec()) || has_names(p, ["vin", "vout"].to_vec())
+    let small = p.kind.starts_with("R-") && (is_zero_ohm(p.value) || match value_of(p.value) {
+        .Some(v) => v <= 100.0,
+        .None => false,
+    })
+    if !(pair || switching || small) {
+        return none
+    }
+    let here = false
+    let ground = false
+    let others = Vec.new<str>()
+    for n in f.nets {
+        for pin in n.pins {
+            if pin.split(".")[0] == p.ref {
+                here = here || n.name == from
+                ground = ground || is_ground(n.name)
+                if n.name != from && !is_ground(n.name) {
+                    others.push(n.name.clone())
+                }
+            }
+        }
+    }
+    // A connector with a ground pin brings its own supply; it passes nothing.
+    if here && !(pair && ground) { others } else { none }
+}
+
+/// The net and each net from which current can reach it.
+fn fed_from(f: BoardFile, net: str) -> Vec<str> {
+    let seen = sources_of(f, net)
+    for _ in 0..6 {
+        for at in seen.clone() {
+            for p in f.parts {
+                for other in lets_through(f, p, at) {
+                    if !has_ref(seen, other) {
+                        seen.push(other.clone())
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Volts of a net: from its name, or from a supply behind series parts.
+fn net_volts(f: BoardFile, net: str) -> Option<f64> {
+    if net.is_empty() || is_ground(net) {
+        return .None
+    }
+    for n in sources_of(f, net) {
+        if volts_of(n) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// The largest voltage of a pin, from the part (vmax) or from a small table.
+fn pin_max(p: Part, name: str) -> Option<f64> {
+    if name == "gnd" || name == "vss" {
+        return .None
+    }
+    if p.vmax > 0.0 {
+        return .Some(p.vmax)
+    }
+    let text = "${p.kind} ${p.value}"
+    if text.contains("DS18B20") && !name.is_empty() {
+        return .Some(5.5)
+    }
+    if !is_module(p) || name.is_empty() {
+        return .None
+    }
+    if name == "5v" {
+        return .Some(5.5)
+    }
+    if name == "3v3" || name.starts_with("io") || name.starts_with("gpio") || name == "rx" || name == "tx" || name == "rst" || name == "en" {
+        return .Some(3.6)
+    }
+    .None
+}
+
+/// The rating of a capacitor from its value: 100u 6.3V is 6.3.
+fn rating(value: str) -> Option<f64> {
+    for w in std.text.replace(std.text.replace(value, "/", " "), ",", ".").split(" ") {
+        if w.len() > 1 && (w.ends_with("V") || w.ends_with("v")) {
+            if value_of(w[0..w.len() - 1].clone()) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+fn check_power(f: BoardFile, mut out: Vec<Finding>) {
+    for p in f.parts {
+        let at = "part ${p.ref}"
+        for info in pins_of(p) {
+            let name = plain_name(info.name)
+            let pin = "${p.ref}.${info.number}"
+            let net = net_of(f, pin)
+            let .Some(max) = pin_max(p, name) else {
+                continue
+            }
+            if net.is_empty() || is_ground(net) {
+                continue
+            }
+            match net_volts(f, net) {
+                .Some(v) => if v > max {
+                    found(mut out, "pin-overvoltage", "error", "pin ${pin}", "${info.name} of ${p.ref} is in net ${net} with ${num(v)} V; it takes ${num(max)} V at most", "the part is destroyed", "Connect it to a lower supply, for example through a regulator.")
+                },
+                .None => if is_supply(net) && (name == "5v" || name == "vdd" || name == "3v3") {
+                    found(mut out, "voltage-unknown", "warning", "pin ${pin}", "the voltage of net ${net} is not known; ${info.name} takes ${num(max)} V at most", "a wrong voltage destroys the part", "Name the net with its voltage, for example +5V.")
+                },
+            }
+        }
+        let n = two_nets(f, p.ref)
+        if (p.kind.starts_with("C-") || p.kind.starts_with("CP-")) && rating(p.value) is .Some(r) {
+            for side in [(n.0.clone(), n.1.clone()), (n.1.clone(), n.0.clone())] {
+                if is_ground(side.1) && net_volts(f, side.0) is .Some(v) && v > r {
+                    found(mut out, "capacitor-voltage", "error", at, "it is rated ${num(r)} V and net ${side.0} has ${num(v)} V", "the capacitor fails", "Use a capacitor with a rating above the supply, for example twice as high.")
+                }
+            }
+        }
+        // A diode from the supply into a switched node is a reversed flyback diode.
+        if p.kind.starts_with("D-") && !n.0.is_empty() && !is_supply(n.0) && !is_ground(n.0) && net_volts(f, n.1) is .Some(_) {
+            for q in f.parts {
+                if has_names(q, ["g", "d", "s"].to_vec()) && named_net(f, q, "d") == n.0 || has_names(q, ["b", "c", "e"].to_vec()) && named_net(f, q, "c") == n.0 {
+                    found(mut out, "diode-reversed", "error", at, "the anode is on the supply ${n.1} and the cathode on ${n.0}, which ${q.ref} switches", "the diode short-circuits the supply when ${q.ref} is on", "Swap its two pins: cathode on the supply side.")
+                    break
+                }
+            }
+        }
+        if has_names(p, ["g", "d", "s"].to_vec()) {
+            let gate = named_net(f, p, "g")
+            let drain = named_net(f, p, "d")
+            let source = named_net(f, p, "s")
+            if is_ground(drain) && !source.is_empty() && !is_ground(source) && !is_supply(source) {
+                found(mut out, "transistor-reversed", "error", at, "the drain is on ${drain} and the source on ${source}", "a low-side switch has its source on ground; swapped, the body diode always conducts", "Swap the drain and source pins.")
+            }
+            if is_ground(source) && !gate.is_empty() && !is_supply(gate) {
+                check_gate(f, p, gate, mut out)
+            }
+        }
+    }
+}
+
+/// A resistor from the gate of a low-side switch to a supply.
+fn check_gate(f: BoardFile, p: Part, gate: str, mut out: Vec<Finding>) {
+    let driven = module_signal(f, gate)
+    let pull = ""
+    let volts = 0.0
+    for r in f.parts {
+        if !r.kind.starts_with("R-") {
+            continue
+        }
+        let n = two_nets(f, r.ref)
+        let other = if n.0 == gate { n.1.clone() } else if n.1 == gate { n.0.clone() } else { "" }
+        if other.is_empty() {
+            continue
+        }
+        driven = driven || module_signal(f, other)
+        if net_volts(f, other) is .Some(v) {
+            pull = r.ref.clone()
+            volts = v
+        }
+    }
+    if !pull.is_empty() {
+        let severity = if driven && volts > 5.5 { "error" } else { "warning" }
+        found(mut out, "gate-pull-to-supply", severity, "part ${pull}", "it pulls the gate of ${p.ref} to ${num(volts)} V", "the switch is on without a signal, and the signal pin can see this voltage", "Connect the resistor from the gate to GND.")
+    }
+}

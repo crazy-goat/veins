@@ -1,0 +1,671 @@
+namespace mcp
+
+// One search for all the parts: for each need the best match first, at most
+// three, with the pins.
+
+/// One part that answers a need.
+pub struct FindHit {
+    /// "from" of the part, or "type" for a built-in one.
+    pub from: str
+    pub builtin: bool = false
+    pub value: str = ""
+    pub why: str = ""
+    pub pins: str = ""
+    pub count: u64 = 0
+    pub by_hand: bool = false
+    /// Body, "a x b mm"; "": not known.
+    pub size: str = ""
+}
+
+/// Most hits of one need.
+const FIND_HITS: u64 = 3
+
+fn plain_words(text: str) -> str {
+    " ${std.text.join(std.text.join(lower(text).split("-"), " ").split("_"), " ")} "
+}
+
+fn hit_of(from: str, value: str, why: str) -> Option<FindHit> needs { std.sys.Fs, std.sys.Env } {
+    let builtin = !from.contains(":")
+    let c = if builtin {
+        match part_type(from) {
+            .Some(t) => component_of_type(t),
+            .None => return .None,
+        }
+    } else {
+        match element_of(from) {
+            .Some(found) => found,
+            .None => return .None,
+        }
+    }
+    let numbers = Vec.new<str>()
+    for p in c.footprint.pads {
+        if !p.number.is_empty() && p.number != "MP" && !numbers.contains(p.number) {
+            numbers.push(p.number.clone())
+        }
+    }
+    let names = Vec.new<str>()
+    for n in numbers {
+        let name = pin_name(c, n)
+        let shown = if name.is_empty() || name == "~" { n.clone() } else { name }
+        if !names.contains(shown) {
+            names.push(shown)
+        }
+    }
+    if (builtin || from.starts_with("kicad:LED_THT:")) && (from.starts_with("LED") || from.starts_with("D-") || from.starts_with("kicad:LED_THT:")) {
+        names = ["K (1)", "A (2)"].to_vec()
+    }
+    let holes = from == "M3"
+    // By hand: every pad has a hole; the shield of a socket does not count.
+    let by_hand = true
+    for p in c.footprint.pads {
+        if !(p.drill > 0.0) && pin_name(c, p.number) != "SHIELD" && !p.number.is_empty() {
+            by_hand = false
+        }
+    }
+    by_hand = holes || by_hand
+    if from.contains("BatteryHolder") {
+        names = ["+", "-"].to_vec()
+    }
+    let box = c.footprint.body.clone()
+    if !(box.x1 > box.x0 && box.y1 > box.y0) {
+        box = c.footprint.courtyard.clone()
+    }
+    let size = if box.x1 > box.x0 && box.y1 > box.y0 { "${num(tenth(box.x1 - box.x0))} x ${num(tenth(box.y1 - box.y0))} mm" } else { "" }
+    .Some(FindHit { size: size, from: from.clone(), builtin: builtin, value: value.clone(), why: why.clone(), pins: std.text.join(names, ", "), count: numbers.len(), by_hand: by_hand })
+}
+
+/// "with legs" or "SMD" in a need: (by hand wanted, SMD wanted, the need
+/// without these words).
+fn wish(need: str) -> (bool, bool, str) {
+    let text = plain_words(need)
+    let legs = text.contains(" with legs ") || text.contains(" through hole ") || text.contains(" tht ")
+    let smd = text.contains(" smd ") || text.contains(" smt ")
+    let rest = text
+    for w in [" with legs ", " through hole ", " tht ", " smd ", " smt "] {
+        rest = std.text.replace(rest, w, " ")
+    }
+    (legs, smd, if legs || smd { rest.trim().clone() } else { need.clone() })
+}
+
+fn fits(h: FindHit, legs: bool, smd: bool) -> bool {
+    (!legs || h.by_hand) && (!smd || !h.by_hand)
+}
+
+/// The rows of the word table that a need matches: the longest words win.
+fn table_hits(need: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
+    // "3 mm" is "3mm".
+    let text = std.text.replace(plain_words(need), " mm ", "mm ")
+    let best: u64 = 0
+    let answers = ""
+    let why = ""
+    // "LED with resistor" asks for the LED: what stands before "with" decides.
+    let head: str = text
+    for cut in [" with ", " and "] {
+        let parts_of = head.split(cut)
+        if parts_of.len() > 1 {
+            head = "${parts_of[0]} "
+        }
+    }
+    let named = false
+    for row in FIND_WORDS {
+        for word in row.split("|")[0].split(",") {
+            let all = true
+            for one in plain_words(word.trim()).trim().split(" ") {
+                all = all && head.contains(" ${one} ")
+            }
+            named = named || all
+        }
+    }
+    let asked_text: str = if named { head } else { text }
+    for row in FIND_WORDS {
+        let cells = row.split("|")
+        if cells.len() != 3 {
+            continue
+        }
+        for word in cells[0].split(",") {
+            let w = plain_words(word.trim())
+            // All words of the row are in the need, in any order.
+            let all = true
+            for one in w.trim().split(" ") {
+                all = all && asked_text.contains(" ${one} ")
+            }
+            if all && w.len() > best {
+                best = w.len()
+                answers = cells[1].trim().clone()
+                why = cells[2].trim().clone()
+            }
+        }
+    }
+    let out = Vec.new<FindHit>()
+    if answers.is_empty() {
+        return out
+    }
+    for a in answers.split(";") {
+        let pair = a.trim().split("=")
+        let value: str = if pair.len() > 1 { pair[1].clone() } else { "" }
+        let from: str = pair[0].clone()
+        // A row of pins: "terminal 3" is Terminal-3.5-1x3.
+        for (kind, usual) in [("Terminal-3.5-1x", "2"), ("PinHeader-1x", "4"), ("PinSocket-1x", "4")] {
+            if from == "${kind}${usual}" {
+                for w in text.trim().split(" ") {
+                    // "3" and "1x3" mean the same.
+                    let digits: str = if w.starts_with("1x") { w[2..w.len()].clone() } else { w.clone() }
+                    let n = std.num.parse_u64(digits) ?? 0
+                    if n > 0 && n <= 40 {
+                        from = "${kind}${n}"
+                    }
+                }
+            }
+        }
+        let asked = value_in(need, from)
+        if !asked.is_empty() {
+            value = asked
+        }
+        // Big electrolytic capacitors are wider than the small built-in one.
+        let note: str = why.clone()
+        if from == "CP-6.3" && value.ends_with("u") && (std.num.parse_u64(value[0..value.len() - 1].clone()) ?? 0) >= 470 {
+            note = "${why}; a part of this value is often about 10 mm wide: compare with the part that you buy"
+        }
+        if out.len() < FIND_HITS {
+            if hit_of(from, value, note) is .Some(h) {
+                out.push(h)
+            } else if from.starts_with("kicad:") {
+                // The library is not on this computer yet.
+                out.push(FindHit { from: from.clone(), value: value.clone(), by_hand: true, why: "${note}; NOT on this computer: veins parts fetch all-footprints all-symbols" })
+            }
+        }
+    }
+    out
+}
+
+/// Parts of the collection with all words: with legs first, then the plain
+/// names before the variants.
+fn ranked_hits(need: str, legs: bool, smd_wanted: bool) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
+    let words = Vec.new<str>()
+    for w in lower(need).split(" ") {
+        if !w.is_empty() {
+            words.push(padded(w))
+        }
+    }
+    let found = parts.search_index(parts.default_dir(), words, 200)
+    let scored = Vec.new<(u64, str, str)>()
+    for e in found {
+        let variant: u64 = if e.name.ends_with("_Small") || e.name.ends_with("_US") { 1000 } else { 0 }
+        let exact: u64 = if lower(e.name) == std.text.join(words, " ") { 0 } else if words.len() > 0 && lower(e.name).starts_with(words[0]) { 100 } else { 300 }
+        scored.push((variant + exact + e.name.len(), e.name.clone(), e.description.clone()))
+    }
+    let taken = Vec.new<str>()
+    let near = Vec.new<FindHit>()
+    let smd = Vec.new<FindHit>()
+    // The best names, at most 12 of them are read.
+    for _ in 0..12 {
+        let best: Option<u64> = .None
+        for i in 0..scored.len() {
+            if !taken.contains(scored[i].1) && (best is .None || scored[i].0 < scored[best ?? 0].0) {
+                best = .Some(i)
+            }
+        }
+        let .Some(b) = best else {
+            break
+        }
+        taken.push(scored[b].1.clone())
+        let about: str = scored[b].2.clone()
+        let short = shortened(about, 60)
+        if hit_of("lib:${scored[b].1}", "", short) is .Some(h) {
+            if !fits(h, legs, smd_wanted) {
+                continue
+            }
+            if h.by_hand { near.push(h) } else { smd.push(h) }
+        }
+    }
+    for h in smd {
+        near.push(h.clone())
+    }
+    if near.is_empty() {
+        for f in search_footprints(parts.default_dir(), words) {
+            let cut = f.split("\"from\": \"")
+            if near.len() < FIND_HITS && cut.len() == 2 {
+                if hit_of(cut[1].split("\"")[0].clone(), "", "footprint only") is .Some(h) {
+                    if fits(h, legs, smd_wanted) {
+                        near.push(h)
+                    }
+                }
+            }
+        }
+    }
+    near.slice(0, std.num.min(near.len(), FIND_HITS))
+}
+
+/// "5V", "12 v" written together, "500mA", "2A", "3W".
+fn is_rating(word: str) -> bool {
+    let w = lower(word)
+    for unit in ["ma", "mw", "v", "a", "w"] {
+        if w.ends_with(unit) && w.len() > unit.len() {
+            return (std.num.parse_f64(w[0..w.len() - unit.len()].clone()) ?? -1.0) >= 0.0
+        }
+    }
+    false
+}
+
+fn without_ratings(need: str) -> str {
+    let kept = Vec.new<str>()
+    for w in need.split(" ") {
+        if !w.is_empty() && !is_rating(w) { kept.push(w.clone()) }
+    }
+    std.text.join(kept, " ")
+}
+
+/// The best parts for one need, at most three. Scripts and check use it too.
+pub fn find_parts(need: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
+    let (legs, smd, rest) = wish(need)
+    let out = table_hits(need)
+    if out.is_empty() {
+        out = ranked_hits(rest, legs, smd)
+        if out.is_empty() && (legs || smd) {
+            out = ranked_hits(rest, false, false)
+        }
+    }
+    // A part number with words that describe it: the number is enough.
+    if out.is_empty() && rest.trim().contains(" ") {
+        for word in rest.trim().split(" ") {
+            if out.is_empty() && has_type_code(word) {
+                out = ranked_hits(word.clone(), legs, smd)
+            }
+        }
+    }
+    // A voltage or a current says nothing about which part it is: never let
+    // such a word leave the need without an answer.
+    if out.is_empty() {
+        let plain = without_ratings(rest)
+        if plain != rest && !plain.is_empty() {
+            out = ranked_hits(plain, legs, smd)
+        }
+    }
+    // "CD4017" is the 4017 of the library.
+    if out.is_empty() {
+        for word in rest.trim().split(" ") {
+            let low: str = lower(word)
+            if out.is_empty() && (low.starts_with("cd4") || low.starts_with("hef4")) {
+                out = ranked_hits(low[low.len() - std.num.min(low.len(), if low.starts_with("cd4") { low.len() - 2 } else { low.len() - 3 })..low.len()].clone(), legs, smd)
+            }
+        }
+    }
+    if (legs || smd) && !out.is_empty() {
+        let right = Vec.new<FindHit>()
+        for h in out {
+            if fits(h, legs, smd) {
+                right.push(h.clone())
+            }
+        }
+        // Another part of the same name in the asked kind, for example NE555D.
+        if right.is_empty() {
+            let name = lower(rest).split(" ")[0].clone()
+            let number = false
+            for i in 0..name.len() {
+                number = number || name.byte(i) >= 48 && name.byte(i) <= 57
+            }
+            for h in ranked_hits(rest, legs, smd) {
+                if number && lower(h.from).contains(name) {
+                    right.push(h.clone())
+                }
+            }
+        }
+        if right.is_empty() {
+            for h in out {
+                let o = h.clone()
+                o.why = "NONE ${if legs { "with legs" } else { "SMD" }} found; ${h.why}"
+                right.push(o)
+            }
+        }
+        out = right
+    }
+    if wanted_size(need) is .Some(mm) {
+        // A part of the asked size comes first; another size says so.
+        let right = Vec.new<FindHit>()
+        let other = Vec.new<FindHit>()
+        for h in out {
+            let sizes = sizes_in(h.from)
+            if sizes.is_empty() || sizes.contains(mm) {
+                right.push(h.clone())
+            } else {
+                let o = h.clone()
+                o.why = "NO ${num(mm)} mm found, nearest: ${num(sizes[0])} mm; ${h.why}"
+                other.push(o)
+            }
+        }
+        for h in other {
+            right.push(h.clone())
+        }
+        return right
+    }
+    out
+}
+
+/// The sizes "5mm" or "3.0mm" in a text.
+fn sizes_in(text: str) -> Vec<f64> {
+    let t = lower(text)
+    let out = Vec.new<f64>()
+    let pieces = t.split("mm")
+    for i in 0..pieces.len() {
+        if i + 1 == pieces.len() {
+            break
+        }
+        let piece = pieces[i].clone()
+        let at = piece.len()
+        while at > 0 && (piece.byte(at - 1) == 46 || piece.byte(at - 1) >= 48 && piece.byte(at - 1) <= 57) {
+            at -= 1
+        }
+        let v = std.num.parse_f64(piece[at..piece.len()].clone()) ?? 0.0
+        if v > 0.0 {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// The size of a need: "3mm" or "3 mm". A pitch of pins is not a size.
+fn wanted_size(need: str) -> Option<f64> {
+    let joined = std.text.replace(lower(need), " mm", "mm")
+    for v in sizes_in(joined) {
+        if v != 2.54 && v != 2.0 && v != 1.27 {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// The line to paste into a part of the board file.
+pub fn paste_of(h: FindHit) -> str {
+    let key = if h.builtin { "type" } else { "from" }
+    let value = if h.value.is_empty() { "" } else { ", \"value\": ${std.json.encode(h.value)}" }
+    "\"${key}\": ${std.json.encode(h.from)}${value}"
+}
+
+const NOTE: str = "No other search is needed: write the pin NAMES in nets (\"U1.PB1\"); numbers are not needed."
+
+/// The ready circuit blocks that a need is about, or "".
+fn ready_blocks(need: str) -> str {
+    let words = lower(need)
+    for (word, blocks) in [("ldr", "motion-light"), ("light sensor", "motion-light"), ("photoresistor", "motion-light"), ("dusk", "dusk-light (also motion-light)"), ("temperature", "temperature (also greenhouse)"), ("thermistor", "temperature"), ("ntc", "temperature"), ("greenhouse", "greenhouse"), ("soil", "plant-watch"), ("moisture", "plant-watch"), ("pump", "pump"), ("railway", "crossing-lights"), ("train", "crossing-lights"), ("crossing", "crossing-lights"), ("alternat", "crossing-lights"), ("wigwag", "crossing-lights"), ("wig-wag", "crossing-lights"), ("blink in turn", "crossing-lights"), ("watering", "pump"), ("irrigation", "pump"), ("tomato", "pump"), ("fridge door", "timer-alarm"), ("fridge", "temperature (door left open: timer-alarm)"), ("doorbell", "ring"), ("door", "timer-alarm"), ("window", "timer-alarm"), ("gate", "timer-alarm"), ("magnet", "timer-alarm"), ("reed", "timer-alarm"), ("left open", "timer-alarm"), ("quiz", "quiz"), ("first press", "first-press"), ("one beep", "one-beep"), ("button", "ring"), ("water", "level (also level-beep)"), ("level", "level (also level-beep)"), ("probe", "level (also level-beep)"), ("battery", "power-9v (also level)"), ("usb", "power-usb"), ("555", "beep (also breathe, timer-alarm)"), ("buzzer", "buzzer (also beep, mute)"), ("comparator", "sensor-light (also any-dry, plant-watch)"), ("lm339", "sensor-light (also any-dry)"), ("pir", "motion-light"), ("transistor", "buzzer (also motion-light, breathe)"), ("lantern", "evening-lantern"), ("candle", "evening-lantern"), ("flicker", "evening-lantern"), ("evening", "evening-lantern"), ("hours", "evening-lantern"), ("secret", "secret-code"), ("combination", "secret-code"), ("treasure", "secret-code"), ("escape", "secret-code"), ("puzzle", "secret-code"), ("code lock", "secret-code"), ("lock box", "secret-code"), ("code", "secret-code"), ("timer", "steps-timer (also timer-alarm)"), ("minutes", "steps-timer (also timer-alarm)"), ("count", "steps-timer"), ("toothbrush", "steps-timer"), ("dark", "dusk-light (also sensor-light)"), ("garden", "dusk-light"), ("lamp", "dusk-light")] {
+        if words.contains(word) {
+            return blocks.clone()
+        }
+    }
+    ""
+}
+
+/// The words of the table that a need of eight words or more holds: the
+/// longest of each row, at most eight.
+fn named_parts(need: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if need.trim().split(" ").len() < 8 {
+        return out
+    }
+    let text = std.text.replace(plain_words(need), " mm ", "mm ")
+    for row in FIND_WORDS {
+        let longest = ""
+        for word in row.split("|")[0].split(",") {
+            let w = plain_words(word.trim())
+            if text.contains(w) && word.trim().len() > longest.len() {
+                longest = word.trim().clone()
+            }
+        }
+        if !longest.is_empty() && out.len() < 8 {
+            out.push(longest)
+        }
+    }
+    // Parts that the library search knows by one word.
+    for word in ["ldr", "photoresistor", "thermistor", "comparator", "op amp", "mosfet"] {
+        if text.contains(" ${word} ") && !out.contains(word) && out.len() < 10 {
+            out.push(word.clone())
+        }
+    }
+    // A shorter word inside a longer one says nothing more.
+    let kept = Vec.new<str>()
+    for a in out {
+        let inside = false
+        for b in out {
+            inside = inside || b != a && plain_words(b).contains(plain_words(a))
+        }
+        if !inside {
+            kept.push(a.clone())
+        }
+    }
+    kept
+}
+
+/// The answer to all needs, as plain lines.
+pub fn find_text(needs_list: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let missing = parts.library_missing(parts.default_dir())
+    let out = if missing { "${parts.LIBRARY_GET}\n" } else { "" }
+    for need in needs_list {
+        out.push("${need}\n")
+        // A long sentence: each part that it names gets its own short answer.
+        let named = named_parts(need)
+        if named.len() > 1 {
+            for word in named {
+                let few = find_parts(word)
+                if few.is_empty() {
+                    continue
+                }
+                out.push("  ${word}:\n")
+                for i in 0..std.num.min(few.len(), 3) {
+                    let h = few[i].clone()
+                    out.push("    ${paste_of(h)}  ${h.count} pins, ${if h.by_hand { "by hand" } else { "SMD" }}; ${h.why}\n")
+                }
+            }
+            let blocks = ready_blocks(need)
+            if !blocks.is_empty() {
+                out.push("  ready block: veins help json circuits ${blocks}\n")
+            }
+            continue
+        }
+        let hits = find_parts(need)
+        if says_module(need) || has_type_code(need) && hits.is_empty() {
+            out.push("  perhaps a ready module: use a pin header or socket, \"type\": \"PinSocket-1xN\" (N = the number of pins on your module); the pin order is the print on your module. Give its size as \"module\": {\"width\": .., \"height\": ..}.\n")
+        }
+        if says_module(need) && hits.is_empty() || has_type_code(need) && hits.is_empty() {
+        } else if hits.is_empty() && lower(need).contains("socket") && (lower(need).contains("dip") || lower(need).contains("ic ")) {
+            out.push("  no socket part, and none is needed: a DIP socket fits the holes of the chip. Take the chip and give note \"with socket\".\n")
+        } else if hits.is_empty() && missing {
+            out.push("  not searched: the part library is not there\n")
+        } else if hits.is_empty() {
+            out.push("  nothing found: use other words, or --all with one word\n")
+        }
+        for i in 0..hits.len() {
+            let h = hits[i].clone()
+            let how = if h.by_hand { "by hand" } else { "SMD" }
+            let size = if h.size.is_empty() { "" } else { ", ${h.size}" }
+            out.push("  ${i + 1} ${paste_of(h)}  ${h.count} pins, ${how}${size}; ${h.why}\n     pins: ${h.pins}\n")
+        }
+        let blocks = ready_blocks(need)
+        if !blocks.is_empty() {
+            out.push("  ready block: veins help json circuits ${blocks}\n")
+        }
+    }
+    if !missing {
+        out.push("${NOTE} The long list of one need: --all (MCP: \"all\": true).\n")
+    }
+    out
+}
+
+/// The third single search in a row: say once that one call takes all needs.
+pub fn search_reminder(need: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = "${parts.default_dir()}/single-searches.txt"
+    let said = "${read_maybe(path) ?? ""}${need}\n"
+    let _ = write_whole(path, said)
+    let so_far = said.trim().split("\n")
+    if so_far.len() != 3 {
+        return ""
+    }
+    let quoted = Vec.new<str>()
+    for w in so_far {
+        quoted.push(std.json.encode(w))
+    }
+    "\nAsk for all parts in one call: veins parts find ${std.text.join(quoted, " ")} \"the next need\" (MCP: part_search {\"needs\":[${std.text.join(quoted, ",")}]})\n"
+}
+
+/// Another command ends the row of single searches.
+pub fn searches_end() needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = "${parts.default_dir()}/single-searches.txt"
+    if read_maybe(path) is .Some(text) && !text.is_empty() {
+        let _ = write_whole(path, "")
+    }
+}
+
+/// The same answer as JSON, for programs.
+pub fn find_json(needs_list: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let rows = Vec.new<str>()
+    for need in needs_list {
+        let hits = Vec.new<str>()
+        for h in find_parts(need) {
+            hits.push("{\"from\": ${std.json.encode(h.from)}, \"builtin\": ${h.builtin}, \"value\": ${std.json.encode(h.value)}, \"pins\": ${std.json.encode(h.pins)}, \"by_hand\": ${h.by_hand}, \"size\": ${std.json.encode(h.size)}}")
+        }
+        rows.push("{\"need\": ${std.json.encode(need)}, \"found\": [${std.text.join(hits, ", ")}]}")
+    }
+    let note = if parts.library_missing(parts.default_dir()) { parts.LIBRARY_GET } else { NOTE }
+    "{\"note\": ${std.json.encode(note)}, \"needs\": [${std.text.join(rows, ", ")}]}"
+}
+
+/// Parts that only say what they need get their choices, for the check.
+pub fn choose(mut f: BoardFile) needs { std.sys.Fs, std.sys.Env } {
+    for i in 0..f.parts.len() {
+        if !f.parts[i].find.is_empty() && f.parts[i].kind.is_empty() && is_builtin(f.parts[i].origin) {
+            let rows = Vec.new<str>()
+            for h in find_parts(f.parts[i].find) {
+                rows.push("{${paste_of(h)}} (pins ${h.pins}, ${if h.by_hand { "by hand" } else { "SMD" }})")
+            }
+            f.parts[i].choices = std.text.join(rows, " or ")
+        }
+    }
+}
+
+/// The pins of parts, many in one call: "BC547", "lib:BC547", a full
+/// "kicad:<Library>:<Name>" or the name alone of a footprint.
+pub fn pins_text(names: Vec<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    let missing = parts.library_missing(parts.default_dir())
+    let out = if missing { "${parts.LIBRARY_GET}\n" } else { "" }
+    let lost = false
+    for name in names {
+        let found = hit_of(if name.contains(":") { name.clone() } else { "lib:${name}" }, "", "")
+        if found is .None {
+            found = hit_of(name.clone(), "", "")
+        }
+        if found is .None && !name.contains(":") {
+            for f in search_footprints(parts.default_dir(), [lower(name)].to_vec()) {
+                let cut = f.split("\"from\": \"")
+                if found is .None && cut.len() == 2 {
+                    let from = cut[1].split("\"")[0].clone()
+                    if from.ends_with(":${name}") {
+                        found = hit_of(from, "", "")
+                    }
+                }
+            }
+        }
+        match found {
+            .Some(h) => {
+                out.push("${paste_of(h)}  pins: ${h.pins}${middle_pad(h.from)}\n")
+                if h.from.contains("4060") {
+                    out.push("  pin 11 ~{Φ1} = clock in; pins 10 Φ0 and 9 ~{Φ0} = oscillator outputs\n")
+                }
+            }
+            .None => {
+                lost = true
+                if missing {
+                    out.push("${name}: not looked up: the part library is not there\n")
+                    continue
+                }
+                out.push("${name}: not found. Give the \"from\" of the search answer, for example: veins parts pins lib:BC547 kicad:Battery:BatteryHolder_MYOUNG_BS-07-A1BJ001_CR2032\n")
+            }
+        }
+    }
+    out.push("A net takes these names (\"U1.PB1\"); numbers are not needed.\n")
+    (out, lost)
+}
+
+/// A fact of the drawing for three pads in one row: which one is between the
+/// other two, for example at a slide switch or a trimmer.
+fn middle_pad(from: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let c = if from.contains(":") {
+        match element_of(from) {
+            .Some(found) => found,
+            .None => return "",
+        }
+    } else {
+        match part_type(from) {
+            .Some(t) => component_of_type(t),
+            .None => return "",
+        }
+    }
+    let at = Vec.new<(str, f64, f64)>()
+    for n in ["1", "2", "3"] {
+        for p in c.footprint.pads {
+            if p.number == n {
+                at.push((n.clone(), p.x, p.y))
+                break
+            }
+        }
+    }
+    let count: u64 = 0
+    let seen = Vec.new<str>()
+    for p in c.footprint.pads {
+        if !p.number.is_empty() && p.number != "MP" && !seen.contains(p.number) {
+            seen.push(p.number.clone())
+            count += 1
+        }
+    }
+    if at.len() != 3 || count != 3 {
+        return ""
+    }
+    for mid in 0..3u64 {
+        let (a, b) = ((mid + 1) % 3, (mid + 2) % 3)
+        let cross = (at[a].1 - at[mid].1) * (at[b].2 - at[mid].2) - (at[a].2 - at[mid].2) * (at[b].1 - at[mid].1)
+        let dot = (at[a].1 - at[mid].1) * (at[b].1 - at[mid].1) + (at[a].2 - at[mid].2) * (at[b].2 - at[mid].2)
+        if std.f64.abs(cross) < 0.01 && dot < 0.0 {
+            return "  (in the drawing pad ${at[mid].0} lies between pads ${at[std.num.min(a, b)].0} and ${at[if a > b { a } else { b }].0})"
+        }
+    }
+    ""
+}
+
+/// The value or colour that the words name, for this kind of part; "": none.
+fn value_in(need: str, from: str) -> str {
+    let kind = from.lower()
+    let resistor = kind.starts_with("r-")
+    let cap = kind.starts_with("c-") || kind.starts_with("cp-") || kind.contains("capacitor")
+    let crystal = kind.contains("crystal")
+    let led = kind.starts_with("led") || kind.starts_with("kicad:led_")
+    for w in need.split(" ") {
+        let word = w.trim().clone()
+        if word.is_empty() {
+            continue
+        }
+        if led && ["red", "green", "blue", "yellow", "white", "orange"].to_vec().contains(word.lower()) {
+            return word.lower()
+        }
+        if word.byte(0) < 48 || word.byte(0) > 57 {
+            continue
+        }
+        let low = word.lower()
+        // "0603" and "0805" are sizes, "12mm" a length, "5mm" too.
+        if low == "0603" || low == "0805" || low == "1206" || low.ends_with("mm") {
+            continue
+        }
+        if crystal && low.ends_with("mhz") || resistor && !low.ends_with("hz") && !low.ends_with("f") && !low.ends_with("v") && !low.ends_with("w") {
+            return word
+        }
+        if kind.starts_with("d-") && low.len() > 3 && low.starts_with("1n") {
+            return word.clone()
+        }
+        if cap && (low.ends_with("f") || low.ends_with("p") || low.ends_with("n") || low.ends_with("u")) {
+            return if low.ends_with("f") { word[0..word.len() - 1].clone() } else { word }
+        }
+    }
+    ""
+}
+
+test "a long sentence is split into the parts that it names" {
+    let words = named_parts("light sensor for darkness with a lm339 comparator and a slide switch on off auto")
+    assert words.contains("lm339") || words.contains("quad comparator")
+    assert words.len() > 1
+}

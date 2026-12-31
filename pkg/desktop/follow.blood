@@ -1,0 +1,351 @@
+namespace desktop
+
+// The window follows the work of the agent: it shows the view where the work
+// happens, and one line in the top bar says that the agent works. What the
+// agent does comes from <name>.activity.json when it is there, else from the
+// history of the board and the state of the router.
+
+/// The last thing that the agent did.
+pub struct Act {
+    /// Seconds since 1970; 0: the agent did nothing yet.
+    time: i64 = 0
+    /// code, schematic, place, route, factory, check or "".
+    kind: str = ""
+    /// "adds J5": a verb and the thing.
+    text: str = ""
+    parts: Vec<str> = []
+    /// True when the agent said that it is done.
+    done: bool = false
+}
+
+pub struct Follow {
+    act: Act = Act {}
+    /// The action that the view already shows.
+    shown: str = ""
+    /// Seconds since 1970 of the last jump and of the last act of the person.
+    jumped_ms: i64 = 0
+    person_ms: i64 = 0
+    acted: bool = false
+    /// True from a button of this window that starts the program, to the end.
+    own_run: bool = false
+    /// Until when the first hint stays; 0: not shown yet.
+    hint_ms: i64 = 0
+    hint: bool = false
+    /// Until when the changed lines of the text are marked.
+    lines_ms: i64 = 0
+    mark_lines: bool = false
+    pulse: bool = false
+    /// False until the first look: an old board does not jump.
+    seen: bool = false
+    /// The state line: "", and true when the dot pulses.
+    line: str = ""
+    live: bool = false
+}
+
+/// The view does not jump more often.
+const JUMP_GAP_MS: i64 = 1500
+/// The agent is quiet after this.
+const QUIET_S: i64 = 20
+/// Following starts again at the next stage after the person did nothing so long.
+const IDLE_MS: i64 = 15000
+/// A run that ended this short ago still moves the view.
+const RUN_S: i64 = 20
+
+fn activity_path(path: str) -> str {
+    "${run_base(path)}.activity.json"
+}
+
+priv fn str_field(root: std.json.Value, key: str) -> str {
+    match root.get_view(key) {
+        .Some(v) => match v {
+            .Str(t) => t.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+/// The activity file as an Act. None: no file or not valid.
+priv fn read_activity(path: str) -> Option<Act> needs { std.sys.Fs } {
+    let .Some(text) = text_of_file(activity_path(path)) else { return .None }
+    try {
+        let root = std.json.Value.parse(text)?
+        let time = match root.get_view("time") {
+            .Some(v) => (v.as_f64() ?? 0.0).to_i64(),
+            .None => 0,
+        }
+        let parts = Vec.new<str>()
+        if root.get_view("parts") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(.Str(r)) {
+                    parts.push(r.clone())
+                }
+            }
+        }
+        let done = match root.get_view("session_done") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        // A check before the factory is not the end of the work.
+        let text = str_field(root, "text")
+        let kind: str = if text.starts_with("checks") { "check" } else { str_field(root, "kind") }
+        .Some(Act { time: time, kind: kind, text: text, parts: parts, done: done })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The kind of a change of the history, from its words.
+pub fn kind_of(text: str) -> str {
+    let t: str = text.lower()
+    // A note for the manual changes nothing that a view shows.
+    if t.contains("manual") {
+        "check"
+    } else if t.contains("track") || t.contains("rout") {
+        "route"
+    } else if t.starts_with("placed") || t.starts_with("moved") {
+        "place"
+    } else if t.contains("settings") || t.contains("text") {
+        "code"
+    } else {
+        "schematic"
+    }
+}
+
+/// "Added J5" as "adds J5".
+pub fn doing(text: str) -> str {
+    for (was, now) in [("Added ", "adds "), ("Changed ", "changes "), ("Removed ", "removes "), ("Moved ", "moves "), ("Placed ", "places "), ("Connected ", "connects ")] {
+        if text.starts_with(was) {
+            return "${now}${text[was.len()..]}"
+        }
+    }
+    text.lower()
+}
+
+/// Seconds since 1970 of the last write, 0 without the file.
+priv fn written(path: str) -> i64 needs { std.sys.Fs } {
+    if stamp_of(path) is .Some(st) { st.mtime_ns / 1000000000 } else { 0i64 }
+}
+
+/// The newest of what the agent says and what its files show. The mark of the
+/// agent is not asked: a client can start a new process for each call, and the
+/// router works without it.
+priv fn latest(s: Viewer, now_s: i64) -> Act needs { std.sys.Fs } {
+    let act = told(s)
+    if s.follow_state.own_run {
+        return act
+    }
+    let base = run_base(s.file)
+    let run = written("${base}.route-status.json")
+    if s.run.running || s.live.on {
+        return Act { time: now_s, kind: "route", text: "draws the tracks" }
+    }
+    let files = written("${base}-gerber")
+    let looks = act.kind == "check"
+    if files > run && (files >= act.time || looks) && now_s - files < RUN_S {
+        return Act { time: files, kind: "factory", text: "makes the factory files" }
+    }
+    if (run >= act.time || looks) && run != 0 && now_s - run < RUN_S {
+        return Act { time: run, kind: "route", text: "draws the tracks" }
+    }
+    act
+}
+
+/// The newest of the history and the activity file.
+priv fn told(s: Viewer) -> Act needs { std.sys.Fs } {
+    if read_activity(s.file) is .Some(a) {
+        return a
+    }
+    for r in s.changes {
+        if r.who == "agent" {
+            return Act { time: r.secs, kind: kind_of(r.text), text: doing(r.text), parts: r.parts.clone() }
+        }
+    }
+    Act {}
+}
+
+/// The person did something in the window: the view stays.
+pub fn stay(mut s: Viewer) {
+    s.follow = false
+    s.follow_state.acted = true
+}
+
+/// True while the person types: never change the view.
+priv fn typing(s: Viewer) -> bool {
+    s.remark || s.finding || s.show_code && dirty(s.editor)
+}
+
+/// "31 of 52" from the state of a router that runs now.
+priv fn route_count(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let v = run_view(mcp.route_state(file_args(path)).text)
+    if v.now.ends_with("connections") { v.now.clone() } else { "" }
+}
+
+/// True when the newest call on the board is that of a person, or there is none.
+priv fn person_run(path: str) -> bool needs { std.sys.Fs } {
+    match mcp.activity(path) {
+        .Some(a) => a.who == "person",
+        .None => true,
+    }
+}
+
+/// True when the process that wrote the last activity of this board still
+/// lives and wrote it for this file, not for one it was copied from.
+pub fn agent_lives(path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(a) = mcp.activity(path) else { return false }
+    a.pid != 0 && alive(a.pid) && a.board == mcp.full_path(path)
+}
+
+/// The words when nobody is known to work: "Agent finished" only when the
+/// agent said so, else the age of the last change. None: a living agent.
+pub fn still_words(done: bool, gone: bool, age: i64, clock: str) -> Option<str> {
+    if done {
+        return .Some("Agent finished, ${clock[..5]}")
+    }
+    if !gone {
+        return .None
+    }
+    let ago: str = if age < 60 { "${std.num.max(age, 0)} s" } else { "${age / 60} min" }
+    .Some("Last change ${ago} ago")
+}
+
+/// The words of the line in the top bar.
+priv fn say(s: Viewer, now_s: i64) -> (str, bool) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let a = s.follow_state.act
+    if a.time == 0 {
+        return ("", false)
+    }
+    let age = now_s - a.time
+    // A run of this window or of a person is the work of the program.
+    if s.run.running && (s.follow_state.own_run || person_run(s.file)) {
+        return ("The program works", true)
+    }
+    // The end of such a run says nothing about an agent.
+    if a.kind == "route" && !s.run.running && (s.follow_state.own_run || person_run(s.file)) {
+        return ("", false)
+    }
+    if s.run.running && !s.follow_state.own_run {
+        let count: str = if s.run.now.ends_with("connections") { ", ${s.run.now}" } else { "" }
+        // The same words as the bar, short.
+        if s.live.on {
+            return ("Agent works: ${STEPS[s.live.step].lower()}", true)
+        }
+        return ("Agent works: draws the tracks${count}", true)
+    }
+    // Without a run and a living writer only the fact is known: an agent that
+    // works by commands has no process between two of them.
+    if !s.run.running && still_words(a.done, a.kind == "route" || !agent_lives(s.file), age, local_clock(a.time * 1000000000)) is .Some(words) {
+        return (words, false)
+    }
+    if age <= QUIET_S && a.kind == "route" && s.run.running {
+        let count = route_count(s.file)
+        if !count.is_empty() {
+            return ("Agent works: draws the tracks, ${count}", true)
+        }
+    }
+    if age > QUIET_S {
+        let quiet: str = if age < 90 { "${age} s" } else { "${age / 60} min" }
+        return ("Agent quiet for ${quiet}", false)
+    }
+    let tail: str = if s.follow { " - the view follows" } else { "" }
+    ("Agent works: ${a.text}${tail}", true)
+}
+
+/// The tab where the work happens: "code", "schematic", "board", "3d" or "".
+pub fn work_tab(s: Viewer) -> str {
+    if !s.follow_state.live || s.follow {
+        return ""
+    }
+    let kind = s.follow_state.act.kind.clone()
+    if kind == "route" || kind == "place" {
+        "board"
+    } else if kind == "factory" {
+        "3d"
+    } else {
+        if kind == "check" { "" } else { kind.clone() }
+    }
+}
+
+/// Look at what the agent does, and show it while the person follows.
+pub fn follow_agent(mut s: Viewer) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1000000
+    let now_s = now_ms / 1000
+    let act = latest(s, now_s)
+    // The program that this window started is not the agent, until the agent
+    // does something after its end.
+    if !s.run.running && s.opt.start == 0 && told(s).time > written("${run_base(s.file)}.route-status.json") + 5 {
+        s.follow_state.own_run = false
+    }
+    if s.follow_state.acted {
+        s.follow_state.acted = false
+        s.follow_state.person_ms = now_ms
+    }
+    let first = !s.follow_state.seen
+    s.follow_state.seen = true
+    // The next stage of the work, and the person did nothing for a while.
+    if !first && act.kind != s.follow_state.act.kind && now_ms - s.follow_state.person_ms > IDLE_MS {
+        s.follow = true
+    }
+    s.follow_state.act = act.clone()
+    let kind: str = act.kind.clone()
+    // A run keeps one key while it goes on: the view jumps to it one time.
+    let key: str = if kind == "route" || kind == "factory" { "$kind ${act.text}" } else { "${act.time} $kind ${act.text}" }
+    let fresh = key != s.follow_state.shown && (now_s - act.time <= QUIET_S || s.run.running)
+    // A run of this window or of a person is not the agent.
+    let own = s.run.running && (s.follow_state.own_run || person_run(s.file))
+    s.follow_state.hint = s.follow && !own && s.follow_state.hint_ms > now_ms
+    s.follow_state.mark_lines = s.follow_state.lines_ms > now_ms
+    s.busy = match mcp.activity(s.file) {
+        // A long call writes once: ten minutes is the limit for a dead one.
+        .Some(a) => if a.state == "running" && a.who == "agent" && now_s - a.time.to_i64() < 600 && !s.run.running && a.kind != "route" && agent_lives(s.file) { a.text.clone() } else { "" },
+        .None => "",
+    }
+    let words = say(s, now_s)
+    s.follow_state.line = words.0.clone()
+    s.follow_state.live = words.1
+    s.follow_state.pulse = words.1 && !s.follow_state.pulse
+    if first && !s.run.running {
+        // What happened before the window opened does not move it.
+        s.follow_state.shown = key
+        return
+    }
+    if !fresh || !s.follow || s.edit.on || typing(s) || now_ms - s.follow_state.jumped_ms < JUMP_GAP_MS {
+        return
+    }
+    s.follow_state.shown = key
+    s.follow_state.jumped_ms = now_ms
+    let tab: str = if kind == "code" { "code" } else if kind == "schematic" { "schematic" } else if kind == "place" || kind == "route" { "board" } else if kind == "factory" { "3d" } else { "" }
+    // The view never goes to a locked stage.
+    if tab.is_empty() || !locked(s, tab_level(tab)).is_empty() {
+        return
+    }
+    s.panel = ""
+    s.walking = false
+    s.chosen = 0
+    s.on_block = true
+    open_tab(mut s, tab)
+    if tab == "code" {
+        for i in 0..s.code.lines.len() {
+            if s.code.fresh.contains(s.code.lines[i]) {
+                s.code.top = if i > 3 { (i - 3).to_f64() } else { 0.0 }
+                s.follow_state.lines_ms = now_ms + 3000
+                s.follow_state.mark_lines = true
+                break
+            }
+        }
+    }
+    if s.follow_state.hint_ms == 0 {
+        s.follow_state.hint_ms = now_ms + 5000
+    }
+}
+
+/// The one word about the agent at the view switch: a quiet way back to it,
+/// after the person moved the view by hand. The left side says the rest.
+pub fn draw_agent_line(mut v: ui.View<Msg>, s: Viewer, k: Colors) {
+    let f = s.follow_state
+    if s.follow || !f.live || f.line == "The program works" {
+        return
+    }
+    let link = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_SEMIBOLD)).with_pad_xy(8.0, 7.0).with_radius(7.0).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.agent, 1.0)))
+    v.button_styled("follow", "Follow the agent", link, Msg.Follow)
+}

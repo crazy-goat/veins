@@ -1,0 +1,395 @@
+namespace kicad
+
+test "sexpr reads atoms, lists and quoted strings" {
+    let root = parse(r#"(kicad_pcb (version 20240108) (net 0 "") (net 1 "3V3") (title "a \"b\" c"))"#)?
+    assert root.is_list
+    assert root.items[0].atom == "kicad_pcb"
+    assert root.items.len() == 5
+    let version = root.items[1]
+    assert version.items[0].atom == "version"
+    assert version.items[1].atom == "20240108"
+    let title = root.items[4]
+    assert title.items[1].atom == "a \"b\" c"
+}
+
+test "sexpr rejects unbalanced and empty input" {
+    let bad_open = try {
+        parse("(kicad_pcb (version 1)")?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert !bad_open
+    let bad_close = try {
+        parse("(kicad_pcb))")?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert !bad_close
+    let empty = try {
+        parse("   ")?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert !empty
+}
+
+test "rotation turns local offsets around the footprint" {
+    let (x0, y0) = rotate_xy(2.0, 0.0, 0.0)
+    assert std.f64.abs(x0 - 2.0) < 1e-9 && std.f64.abs(y0) < 1e-9
+
+    let (x90, y90) = rotate_xy(2.0, 0.0, 90.0)
+    assert std.f64.abs(x90) < 1e-9 && std.f64.abs(y90 + 2.0) < 1e-9
+
+    let (x180, y180) = rotate_xy(2.0, 0.0, 180.0)
+    assert std.f64.abs(x180 + 2.0) < 1e-9 && std.f64.abs(y180) < 1e-9
+
+    let (x270, y270) = rotate_xy(2.0, 0.0, 270.0)
+    assert std.f64.abs(x270) < 1e-9 && std.f64.abs(y270 - 2.0) < 1e-9
+
+    let (x45, y45) = rotate_xy(1.0, 1.0, 45.0)
+    assert std.f64.abs(x45 - std.f64.sqrt(2.0)) < 1e-9
+    assert std.f64.abs(y45) < 1e-9
+}
+
+test "angle helpers normalize and detect quarter turns" {
+    assert std.f64.abs(norm_angle(-90.0) - 270.0) < 1e-9
+    assert std.f64.abs(norm_angle(450.0) - 90.0) < 1e-9
+    assert std.f64.abs(norm_angle(360.0)) < 1e-9
+    assert is_quarter_turn(90.0)
+    assert is_quarter_turn(-90.0)
+    assert is_quarter_turn(270.0)
+    assert !is_quarter_turn(0.0)
+    assert !is_quarter_turn(180.0)
+    assert !is_quarter_turn(45.0)
+}
+
+test "pad shapes map to round, rect or unsupported" {
+    assert pad_shape("circle") == "round"
+    assert pad_shape("oval") == "oval"
+    assert pad_shape("rect") == "rect"
+    assert pad_shape("roundrect") == "rect"
+    assert pad_shape("custom") == ""
+    assert pad_shape("trapezoid") == ""
+}
+
+test "fmt_num keeps a decimal point and rounds to 4 places" {
+    assert fmt_num(72.0) == "72.0"
+    assert fmt_num(70.76) == "70.76"
+    assert fmt_num(0.3) == "0.3"
+    assert fmt_num(1.23456) == "1.2346"
+    assert fmt_num(-0.00001) == "0.0"
+}
+
+test "extract builds pads, nets, skips and rotations" {
+    let src = r#"(kicad_pcb
+            (net 0 "")
+            (net 1 "GND")
+            (net 2 "VCC")
+            (gr_rect (start 10 20) (end 30 40) (layer "Edge.Cuts"))
+            (footprint "R" (layer "F.Cu")
+                (at 15 25 90)
+                (property "Reference" "R1")
+                (pad "1" thru_hole circle (at 2 0 90) (size 1.6 1.2) (drill oval 0.8) (layers "*.Cu" "*.Mask") (net 1 "GND"))
+                (pad "2" thru_hole rect (at -2 0) (size 1.6 1.2) (drill 0.8) (layers "*.Cu" "*.Mask") (net 2 "VCC"))
+                (pad "" np_thru_hole circle (at 0 0) (size 3 3) (drill 3) (layers "*.Cu") (net 0 ""))
+                (pad "3" thru_hole circle (at 0 1) (size 1 1) (drill 0.5) (layers "*.Cu") (net 0 ""))
+            )
+            (footprint "C" (layer "B.Cu")
+                (at 20 30 0)
+                (property "Reference" "C1")
+                (pad "1" smd roundrect (at 1 0) (size 2 1) (layers "F.Cu" "B.Cu") (net 1 "GND"))
+                (pad "1" smd rect (at 3 0) (size 2 1) (layers "B.Cu") (net 1 ""))
+                (pad "1" smd custom (at 4 0) (size 1 1) (layers "F.Cu") (net 2 "VCC"))
+            )
+    )"#
+    let root = parse(src)?
+    let (b, st) = extract(root, "mini", 0.3, 0.2)?
+    assert b.name == "mini"
+    assert std.f64.abs(b.width - 20.0) < 1e-9
+    assert std.f64.abs(b.height - 20.0) < 1e-9
+    assert st.footprints == 2
+    assert st.pads_total == 7
+    assert st.kept == 4
+    assert st.skipped_npth == 1
+    assert st.skipped_empty_net == 1
+    assert st.skipped_unsupported == 1
+    assert st.duplicate_ids == 1
+    assert st.warnings.len() == 1
+    assert b.nets.len() == 2
+    assert b.nets[0] == "GND" && b.nets[1] == "VCC"
+
+    let p0 = b.pads[0]
+    assert p0.id == "R1.1"
+    assert p0.shape == "round"
+    assert p0.side == "through"
+    assert std.f64.abs(p0.x - 5.0) < 1e-9
+    assert std.f64.abs(p0.y - 3.0) < 1e-9
+    assert std.f64.abs(p0.w - 1.2) < 1e-9
+    assert std.f64.abs(p0.h - 1.6) < 1e-9
+    assert std.f64.abs(p0.hole - 0.8) < 1e-9
+
+    let p1 = b.pads[1]
+    assert p1.id == "R1.2"
+    assert p1.shape == "rect"
+    assert std.f64.abs(p1.x - 5.0) < 1e-9
+    assert std.f64.abs(p1.y - 7.0) < 1e-9
+
+    let p2 = b.pads[2]
+    assert p2.id == "C1.1"
+    assert p2.side == "through"
+    assert p2.shape == "rect"
+    assert std.f64.abs(p2.w - 2.0) < 1e-9
+    assert std.f64.abs(p2.h - 1.0) < 1e-9
+
+    let p3 = b.pads[3]
+    assert p3.id == "C1.1#2"
+    assert p3.side == "bottom"
+    assert p3.net == "GND"
+    assert p3.hole == 0.0
+
+    let json = board_json(b)
+    let parsed = board.parse(json)?
+    assert parsed.name == "mini"
+    assert parsed.pads.len() == 4
+    assert parsed.nets.len() == 2
+    assert json.contains("\"shape\": \"round\"")
+}
+
+test "outline bbox needs an Edge.Cuts outline" {
+    let root = parse("(kicad_pcb (gr_line (start 0 0) (end 1 1) (layer \"F.SilkS\")))")?
+    let bad = try {
+        extract(root, "x", 0.3, 0.2)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert !bad
+}
+
+test "empty-net pad and keepout zone become keepout polygons" {
+    let src = r#"(kicad_pcb (net 0 "") (net 1 "A")
+      (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "x" (layer "F.Cu") (at 5 5)
+        (property "Reference" "U1")
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net 1 "A"))
+        (pad "2" thru_hole circle (at 2.54 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu")))
+      (zone (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed) (vias allowed))
+        (polygon (pts (xy 10 10) (xy 12 10) (xy 12 12) (xy 10 12))))
+      (zone (layer "F.Cu") (keepout (tracks allowed))
+        (polygon (pts (xy 1 1) (xy 2 1) (xy 2 2)))))"#
+    let (b, st) = extract(parse(src)?, "k", 0.3, 0.2)?
+    assert b.pads.len() == 1
+    assert st.skipped_empty_net == 1
+    assert b.keepouts.len() == 2
+    assert b.keepouts[0].len() == 16
+    assert b.keepouts[1].len() == 4
+    let back = board.parse(board_json(b))?
+    assert back.keepouts.len() == 2
+}
+test "via size comes from the Default class of the project" {
+    let pro = r#"{"meta":{},"net_settings":{"classes":[{"name":"Power","via_diameter":1.0,"via_drill":0.5},{"name":"Default","clearance":0.2,"via_diameter":0.8,"via_drill":0.4}]}}"#
+    let v = project_via(pro) ?? { assert false; return }
+    assert v.0 == 0.8 && v.1 == 0.4
+    assert project_via("{}").is_none()
+}
+
+test "net classes give width and clearance by assignment and pattern" {
+    let pro = r#"{"meta":{},"net_settings":{"classes":[{"name":"Default","track_width":0.2,"clearance":0.2},{"name":"Power","track_width":0.8,"clearance":0.25}],"netclass_assignments":{"VCC":"Power"},"netclass_patterns":[{"netclass":"Power","pattern":"GND*"}]}}"#
+    let root = parse("(kicad_pcb (net 1 \"VCC\") (net 2 \"GND\") (net 3 \"GND_SW\") (net 4 \"SIG\"))")?
+    let b = board.parse(r#"{"name":"c","width":10.0,"height":10.0,"track_width":0.2,"clearance":0.2,"nets":["VCC","GND","GND_SW","SIG"],"pads":[],"routes":[]}"#)?
+    apply_rules(mut b, root, pro, 0.0, -1.0)
+    assert board.net_width(b, "VCC") == 0.8
+    assert board.net_clearance(b, "VCC") == 0.25
+    assert board.net_width(b, "GND") == 0.8
+    assert board.net_width(b, "GND_SW") == 0.8
+    assert board.net_width(b, "SIG") == 0.2
+    assert board.net_clearance(b, "SIG") == 0.2
+}
+
+test "net without a class takes the widest existing track of the net" {
+    let root = parse("(kicad_pcb (net 1 \"PWR\") (net 2 \"SIG\") (segment (start 0 0) (end 1 0) (width 0.6) (layer \"F.Cu\") (net 1)) (segment (start 0 0) (end 1 0) (width 0.35) (layer \"F.Cu\") (net 1)))")?
+    let b = board.parse(r#"{"name":"w","width":10.0,"height":10.0,"track_width":0.3,"clearance":0.2,"nets":["PWR","SIG"],"pads":[],"routes":[]}"#)?
+    apply_rules(mut b, root, "", 0.0, -1.0)
+    assert board.net_width(b, "PWR") == 0.6
+    assert board.net_width(b, "SIG") == 0.3
+}
+
+test "a board width override replaces the class width" {
+    let root = parse("(kicad_pcb (net 1 \"PWR\") (segment (start 0 0) (end 1 0) (width 0.6) (layer \"F.Cu\") (net 1)))")?
+    let b = board.parse(r#"{"name":"w","width":10.0,"height":10.0,"track_width":0.3,"clearance":0.2,"nets":["PWR"],"pads":[],"routes":[]}"#)?
+    apply_rules(mut b, root, "", 0.4, -1.0)
+    assert board.net_width(b, "PWR") == 0.6
+    assert b.track_width == 0.4
+}
+
+test "mounting hole zone is the courtyard radius rounded up to 0.5 mm" {
+    let src = r#"(kicad_pcb (net 0 "") (net 1 "A")
+      (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 5 5)
+        (property "Reference" "H1")
+        (fp_circle (center 0 0) (end 3.45 0) (layer "F.CrtYd"))
+        (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))))"#
+    let (b, st) = extract(parse(src)?, "m", 0.3, 0.2)?
+    assert b.holes.len() == 1
+    assert b.holes[0].keepout == 3.5
+    assert b.holes[0].drill == 3.2
+    assert b.holes[0].x == 5.0
+    assert b.keepouts.len() == 1
+    assert st.hole_info.len() == 1
+    assert st.warnings.is_empty()
+}
+
+test "mounting hole without courtyard keeps the normal clearance and warns" {
+    let src = r#"(kicad_pcb (net 0 "") (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 5 5)
+        (property "Reference" "H2")
+        (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))))"#
+    let (b, st) = extract(parse(src)?, "m", 0.3, 0.2)?
+    assert b.holes.len() == 1
+    assert b.holes[0].keepout == 0.0
+    assert st.warnings.len() == 1
+    assert b.keepouts.len() == 1
+}
+
+test "a hole that is not a mounting hole gets no zone" {
+    let src = r#"(kicad_pcb (net 0 "") (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "Connector:PinHeader" (layer "F.Cu") (at 5 5)
+        (property "Reference" "J1")
+        (fp_circle (center 0 0) (end 3.45 0) (layer "F.CrtYd"))
+        (pad "" np_thru_hole circle (at 0 0) (size 1.0 1.0) (drill 1.0) (layers "*.Cu" "*.Mask"))))"#
+    let (b, st) = extract(parse(src)?, "p", 0.3, 0.2)?
+    assert b.holes.is_empty()
+    assert st.warnings.is_empty()
+}
+
+test "--hole-keepout overrides the zone and 0 switches it off" {
+    let src = r#"(kicad_pcb (net 0 "") (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 5 5)
+        (property "Reference" "H1")
+        (fp_circle (center 0 0) (end 3.45 0) (layer "F.CrtYd"))
+        (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))))"#
+    let (off, st0) = extract_opt(parse(src)?, "m", 0.3, 0.2, 0.0)?
+    assert off.holes[0].keepout == 0.0
+    assert st0.warnings.is_empty()
+    let (wide, _) = extract_opt(parse(src)?, "m", 0.3, 0.2, 2.0)?
+    assert wide.holes[0].keepout == 2.0
+}
+
+test "a track through a mounting zone is rejected, a track outside is accepted" {
+    let src = r#"(kicad_pcb (net 0 "") (net 1 "A") (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 5 5)
+        (property "Reference" "H1")
+        (fp_circle (center 0 0) (end 3.45 0) (layer "F.CrtYd"))
+        (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask")))
+      (footprint "x" (layer "F.Cu") (at 18 18) (property "Reference" "R1")
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A"))))"#
+    let (b, _) = extract(parse(src)?, "m", 0.3, 0.2)?
+    let through = Vec.new<board.Piece>()
+    through.push(board.Piece { kind: "line", x0: 0.0, y0: 5.0, x1: 10.0, y1: 5.0 })
+    let outside = Vec.new<board.Piece>()
+    outside.push(board.Piece { kind: "line", x0: 12.0, y0: 15.0, x1: 18.0, y1: 15.0 })
+    assert !board.route_ok(b, "A", 0.3, through)
+    assert board.route_ok(b, "A", 0.3, outside)
+}
+
+test "edge clearance comes from the project rules, else none" {
+    let pro = r#"{"meta":{},"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.4}}},"net_settings":{"classes":[]}}"#
+    assert project_edge(pro) is .Some(e) && e == 0.4
+    assert project_edge(r#"{"meta":{},"net_settings":{"classes":[]}}"#).is_none()
+}
+
+test "through-hole pad without a net keeps its keepout and is also kept as a pad" {
+    let src = r#"(kicad_pcb (net 0 "") (net 1 "A") (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "Connector:Header" (layer "F.Cu") (at 5 5)
+        (property "Reference" "J1")
+        (pad "1" thru_hole rect (at 0 0) (size 1.7 1.7) (drill 1.0) (layers "*.Cu" "*.Mask") (net 1 "A"))
+        (pad "2" thru_hole circle (at 2.54 0) (size 1.7 1.7) (drill 1.0) (layers "*.Cu" "*.Mask"))
+        (pad "3" thru_hole oval (at 5.08 0 90) (size 1.7 2.4) (drill 1.0) (layers "*.Cu" "*.Mask"))))"#
+    let (b, st) = extract(parse(src)?, "h", 0.3, 0.2)?
+    assert b.pads.len() == 1
+    assert b.keepouts.len() == 2
+    assert b.nonet_pads.len() == 2
+    assert b.nonet_pads[0].id == "J1.2"
+    assert b.nonet_pads[0].shape == "round"
+    assert b.nonet_pads[0].net == ""
+    assert b.nonet_pads[0].hole == 1.0
+    assert b.nonet_pads[1].shape == "oval"
+    assert b.nonet_pads[1].w == 2.4
+    assert b.nonet_pads[1].h == 1.7
+    assert st.warnings.is_empty()
+    let back = board.parse(board_json(b))?
+    assert back.nonet_pads.len() == 2
+    assert back.nonet_pads[1].w == 2.4
+    assert back.keepouts.len() == 2
+}
+
+test "a track that crosses to the other layer through a via becomes two routes and one via" {
+    let src = r#"(kicad_pcb (net 0 "") (net 1 "SIG") (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+      (segment (start 2 2) (end 5 2) (width 0.25) (layer "F.Cu") (net 1))
+      (via (at 5 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+      (segment (start 5 2) (end 8 2) (width 0.25) (layer "B.Cu") (net 1)))"#
+    let root = parse(src)?
+    let (b, _) = extract_opt(root, "x", 0.3, 0.2, -1.0)?
+    let st = fill_tracks(root, mut b)?
+    assert st.routes == 2 && st.pieces == 2 && st.vias == 1 && st.skipped == 0
+    assert b.routes.len() == 2
+    assert b.routes[0].net == "SIG"
+    assert b.routes[0].layer == "top"
+    assert b.routes[0].width == 0.25
+    assert b.routes[1].layer == "bottom"
+    assert b.vias.len() == 1
+    assert b.vias[0].x == 5.0 && b.vias[0].y == 2.0
+    assert b.vias[0].d == 0.6 && b.vias[0].drill == 0.3
+    let back = board.parse(board_json(b))?
+    assert back.routes.len() == 2
+    assert back.routes[1].layer == "bottom"
+    assert back.vias.len() == 1
+    assert back.vias[0].net == "SIG"
+}
+
+test "segments that follow each other form one route, and an arc keeps its end" {
+    let src = r#"(kicad_pcb (net 0 "") (net 1 "SIG") (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+      (segment (start 1 1) (end 3 1) (width 0.3) (layer "F.Cu") (net 1))
+      (segment (start 5 3) (end 3 1) (width 0.3) (layer "F.Cu") (net 1))
+      (arc (start 5 3) (mid 6 4) (end 5 5) (width 0.3) (layer "F.Cu") (net 1)))"#
+    let root = parse(src)?
+    let (b, _) = extract_opt(root, "x", 0.3, 0.2, -1.0)?
+    let st = fill_tracks(root, mut b)?
+    assert st.routes == 1 && st.pieces == 3 && st.arcs == 1
+    assert b.routes.len() == 1
+    assert b.vias.is_empty()
+    let r = b.routes[0]
+    assert r.pieces[0].kind == "line"
+    assert r.pieces[2].kind == "arc"
+    let p0 = board.piece_start(r.pieces[0])
+    assert std.f64.abs(p0.x - 1.0) < 1e-6 && std.f64.abs(p0.y - 1.0) < 1e-6
+    let joint = board.piece_end(r.pieces[0])
+    assert std.f64.abs(joint.x - 3.0) < 1e-6 && std.f64.abs(joint.y - 1.0) < 1e-6
+    let joint2 = board.piece_start(r.pieces[1])
+    assert std.f64.abs(joint2.x - 3.0) < 1e-6 && std.f64.abs(joint2.y - 1.0) < 1e-6
+    let mid_at_start = board.piece_start(r.pieces[2])
+    assert std.f64.abs(mid_at_start.x - 5.0) < 1e-3 && std.f64.abs(mid_at_start.y - 3.0) < 1e-3
+    let tail = board.piece_end(r.pieces[2])
+    assert std.f64.abs(tail.x - 5.0) < 1e-3 && std.f64.abs(tail.y - 5.0) < 1e-3
+    assert std.f64.abs(r.pieces[2].sweep - 180.0) < 1e-3
+}
+
+test "without the tracks option the board JSON has no routes and no vias" {
+    let src = r#"(kicad_pcb (net 0 "") (net 1 "SIG") (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+      (segment (start 2 2) (end 5 2) (width 0.25) (layer "F.Cu") (net 1))
+      (via (at 5 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1)))"#
+    let (b, _) = extract_opt(parse(src)?, "x", 0.3, 0.2, -1.0)?
+    let text = board_json(b)
+    assert text.ends_with("\"routes\": []\n}")
+    assert !text.contains("\"vias\"")
+}
+
+test "the project clearance is the Default class value" {
+    let pro = r#"{"net_settings":{"classes":[{"name":"Power","clearance":0.5},{"name":"Default","clearance":0.3}]}}"#
+    assert (project_clearance(pro) ?? 0.0f64) == 0.3f64
+    assert project_clearance("{}").is_none()
+    assert project_clearance("").is_none()
+}

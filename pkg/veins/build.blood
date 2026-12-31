@@ -1,0 +1,334 @@
+namespace veins
+
+// `veins build`: a Lua script describes a board, Veins writes the board file.
+// The Lua VM has no files, no network and no processes. The script only fills
+// a list of calls (PRELUDE is plain Lua); after the script ends, each call
+// runs the same tool that MCP uses, so pin names and type names are checked
+// by the library.
+
+const BUILD_USAGE: str = "usage: veins build <script.lua> [--out name.board.json]"
+const HOSTS: [str; 13] = ["rule", "board", "part", "net", "nc", "circle", "chain", "text", "panel", "buy", "pin_labels", "zone", "track"]
+
+const PRELUDE: str = """
+local ops = {}
+__ops = ops
+__line = 0
+function __at(n, f) __line = n return f end
+local function push(kind, a)
+  if #ops >= 2000 then error("more than 2000 board calls") end
+  ops[#ops + 1] = {kind = kind, line = __line, a = a}
+end
+function board(t) push("board", t) end
+function part(ref, kind, o)
+  if type(kind) == "table" then kind, o = nil, kind end
+  push("part", {ref = ref, type = kind, o = o})
+end
+function net(name, pins, o) push("net", {name = name, pins = pins, o = o}) end
+function nc(pins) push("nc", {pins = pins}) end
+function circle(prefix, count, kind, o)
+  if type(kind) == "table" then kind, o = nil, kind end
+  push("circle", {prefix = prefix, count = count, type = kind, o = o})
+end
+function chain(prefix, first, last, out_pin, in_pin, o)
+  push("chain", {prefix = prefix, first = first, last = last, from = out_pin, to = in_pin, o = o})
+end
+function text(t) push("text", t) end
+function zone(t) push("zone", t) end
+function track(t) push("track", t) end
+function panel(label, parts) push("panel", {label = label, parts = parts}) end
+function rule(r) push("rule", r) end
+function buy(ref, what) push("buy", {ref = ref, what = what}) end
+function pin_labels(ref, words) push("pin_labels", {ref = ref, words = words}) end
+"""
+
+fn word_byte(c: u8) -> bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95
+}
+
+/// The end of the long bracket that starts at `i` ("[[", "[=["), or None.
+fn long_end(s: [u8], i: u64) -> Option<u64> {
+    if i >= s.len() || s[i] != 91 {
+        return .None
+    }
+    let j = i + 1
+    while j < s.len() && s[j] == 61 {
+        j += 1
+    }
+    if j >= s.len() || s[j] != 91 {
+        return .None
+    }
+    let level = j - i - 1
+    let k = j + 1
+    while k < s.len() {
+        if s[k] == 93 {
+            let m = k + 1
+            while m < s.len() && s[m] == 61 {
+                m += 1
+            }
+            if m < s.len() && s[m] == 93 && m - k - 1 == level {
+                return .Some(m + 1)
+            }
+        }
+        k += 1
+    }
+    .Some(s.len())
+}
+
+/// Words after which a new line does not start a statement.
+const OPEN_WORDS: [str; 9] = ["and", "or", "not", "local", "return", "function", "in", "if", "elseif"]
+/// Words that must not get a mark before them.
+const NO_MARK: [str; 8] = ["and", "or", "then", "do", "else", "elseif", "end", "until"]
+
+/// The VM gives no line numbers at run time, so the script is marked, on the
+/// same lines. A board call `net(` becomes `__at(12,net)(`. A line that
+/// starts a statement gets `__line=12 `: it is outside brackets, strings and
+/// comments, starts with a word, and the text before it is a complete one.
+fn with_lines(text: str) -> Vec<u8> {
+    let s = std.bytes.of_str(text)
+    let out = Vec.new<u8>()
+    let line: u64 = 1
+    let i: u64 = 0
+    let before = "" // the last word or sign
+    let depth: i64 = 0
+    let marked: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let end = i + 1
+        if c == 45 && i + 1 < s.len() && s[i + 1] == 45 {
+            if long_end(s.view_of(), i + 2) is .Some(e) {
+                end = e
+            } else {
+                while end < s.len() && s[end] != 10 {
+                    end += 1
+                }
+            }
+        } else if c == 34 || c == 39 {
+            while end < s.len() && s[end] != c && s[end] != 10 {
+                end += if s[end] == 92 { 2 } else { 1 }
+            }
+            end = if end < s.len() { end + 1 } else { s.len() }
+            before = "\""
+        } else if long_end(s.view_of(), i) is .Some(e) {
+            end = e
+            before = "\""
+        } else if word_byte(c) {
+            while end < s.len() && word_byte(s[end]) {
+                end += 1
+            }
+            let word = text[i..end].clone()
+            let complete = before != "." && before != ":" && before != "+" && !OPEN_WORDS.to_vec().contains(before)
+            if line != marked && depth == 0 && complete && (c < 48 || c > 57) && !NO_MARK.to_vec().contains(word) && line_start(s.view_of(), i) {
+                for b in std.bytes.of_str("__line=${line} ") {
+                    out.push(b)
+                }
+                marked = line
+            }
+            let next = end
+            while next < s.len() && (s[next] == 32 || s[next] == 9) {
+                next += 1
+            }
+            let called = next < s.len() && (s[next] == 40 || s[next] == 123)
+            if called && HOSTS.to_vec().contains(word) && before != "." && before != ":" && before != "function" {
+                for b in std.bytes.of_str("__at(${line},${word})") {
+                    out.push(b)
+                }
+                before = word
+                i = end
+                continue
+            }
+            before = word
+        } else if c != 32 && c != 9 && c != 10 && c != 13 {
+            // ( [ { open and ) ] } close.
+            if c == 40 || c == 91 || c == 123 {
+                depth += 1
+            }
+            if c == 41 || c == 93 || c == 125 {
+                depth -= 1
+            }
+            // A closing bracket or ";" ends a value or a statement.
+            before = if c == 46 { "." } else if c == 58 { ":" } else if c == 41 || c == 93 || c == 125 || c == 59 { ")" } else { "+" }
+        }
+        let stop = if end < s.len() { end } else { s.len() }
+        for k in i..stop {
+            if s[k] == 10 {
+                line += 1
+            }
+            out.push(s[k])
+        }
+        i = stop
+    }
+    out
+}
+
+/// True when only spaces stand before `i` on its line.
+fn line_start(s: [u8], i: u64) -> bool {
+    let j = i
+    while j > 0 && (s[j - 1] == 32 || s[j - 1] == 9) {
+        j -= 1
+    }
+    j == 0 || s[j - 1] == 10
+}
+
+fn number_text(n: f64) -> str {
+    let whole = n.to_i64()
+    if whole.to_f64() == n { "${whole}" } else { "${n}" }
+}
+
+/// A Lua value as JSON text. A table with the keys 1..n is a list.
+fn lua_json(v: lua.Value) -> str {
+    match v {
+        .Nil => "null",
+        .Bool(b) => "${b}",
+        .Num(n) => number_text(n),
+        .Str(_) => std.json.encode(lua.Value.to_str(v) ?? ""),
+        .Function => "null",
+        .Table(entries) => {
+            let list = Vec.new<str>()
+            for i in 1..(entries.len() + 1) {
+                for e in entries {
+                    if e.key == lua.Value.Num(i.to_f64()) {
+                        list.push(lua_json(e.value))
+                        break
+                    }
+                }
+            }
+            if list.len() == entries.len() {
+                return "[${std.text.join(list, ",")}]"
+            }
+            let fields = Vec.new<str>()
+            for e in entries {
+                let key: str = lua.Value.to_str(e.key) ?? lua_json(e.key)
+                fields.push("${std.json.encode(key)}:${lua_json(e.value)}")
+            }
+            "{${std.text.join(fields, ",")}}"
+        },
+    }
+}
+
+/// The board calls that the script made, and its error ("" when it ran to the end).
+struct Ran {
+    calls: Vec<mcp.ScriptCall>
+    error: str
+}
+
+fn lua_field(v: lua.Value, key: str) -> lua.Value {
+    if v is .Table(entries) {
+        for e in entries {
+            if (lua.Value.to_str(e.key.clone()) ?? "") == key {
+                return e.value.clone()
+            }
+        }
+    }
+    .Nil
+}
+
+/// Run the script in the sandbox.
+fn run_script(source: str) -> Ran {
+    let calls = Vec.new<mcp.ScriptCall>()
+    let vm_made = try {
+        lua.Vm.new()?
+    } catch {
+        lua.Error { message, .. } => return Ran { calls: calls, error: " ${message}" },
+    }
+    let vm = vm_made
+    let error = ""
+    try {
+        let _ = vm.eval(std.bytes.of_str(PRELUDE).view_of())?
+        let _ = vm.eval(with_lines(source).view_of())?
+    } catch {
+        lua.Error { message, .. } => {
+            let line: i64 = try {
+                lua.Value.as_i64(vm.get_global("__line")?) ?? 0
+            } catch {
+                lua.Error { .. } => 0,
+            }
+            error = if message.starts_with("[string]:") { message[9..message.len()].clone() } else if line > 0 { "${line}: ${message}" } else { " ${message}" }
+        },
+    }
+    let found: lua.Value = try {
+        vm.get_global("__ops")?
+    } catch {
+        lua.Error { .. } => .Nil,
+    }
+    if found is .Table(entries) {
+        for i in 1..(entries.len() + 1) {
+            for e in entries {
+                if e.key == lua.Value.Num(i.to_f64()) {
+                    let kind: str = lua.Value.to_str(lua_field(e.value, "kind")) ?? ""
+                    let line = lua.Value.as_i64(lua_field(e.value, "line")) ?? 0
+                    calls.push(mcp.ScriptCall { kind: kind, line: line.to_u64(), args: lua_json(lua_field(e.value, "a")) })
+                }
+            }
+        }
+    }
+    Ran { calls: calls, error: error }
+}
+
+fn build_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !(args.len() == 1 || args.len() == 3 && args[1] == "--out") || !args[0].ends_with(".lua") {
+        std.sys.Stdio.eprintln(BUILD_USAGE)
+        return 2
+    }
+    let script = args[0].clone()
+    let out: str = if args.len() == 3 { args[2].clone() } else { "${script[0..script.len() - 4]}.board.json" }
+    if !out.ends_with(".board.json") {
+        std.sys.Stdio.eprintln(BUILD_USAGE)
+        return 2
+    }
+    let source = try {
+        std.sys.Fs.read_text(script)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("veins build: cannot read ${script}")
+            return 2
+        },
+    }
+    if mcp.uses_library(source) && parts.library_missing(parts.default_dir()) {
+        std.sys.Stdio.eprintln(parts.LIBRARY_GET)
+    }
+    let ran = run_script(source)
+    // The file is built beside the target, so "parts/" resolves the same way.
+    let work = "${out[0..out.len() - 11]}.building.board.json"
+    let _ = try std.sys.Fs.remove(work)
+    let faults = Vec.new<(u64, str)>()
+    let boards = !ran.calls.is_empty() && ran.calls[0].kind == "board"
+    if boards {
+        faults = mcp.script_write(work, ran.calls.clone())
+    }
+    // Every fault at once: the refused calls, then where the script stopped.
+    for i in 0..faults.len() {
+        if i < 30 {
+            std.sys.Stdio.eprintln("${script}:${faults[i].0}: ${faults[i].1}")
+        }
+    }
+    if faults.len() > 30 {
+        std.sys.Stdio.eprintln("... and ${faults.len() - 30} more")
+    }
+    if !ran.error.is_empty() {
+        std.sys.Stdio.eprintln("${script}:${ran.error}")
+    } else if !boards {
+        std.sys.Stdio.eprintln("${script}:1: the first board call must be board{name=..., width=..., height=...}")
+        return 1
+    }
+    if !faults.is_empty() || !ran.error.is_empty() {
+        std.sys.Stdio.eprintln("veins build: ${if ran.error.is_empty() { "" } else { "the script stopped; " }}nothing written")
+        let _ = try std.sys.Fs.remove(work)
+        return 1
+    }
+    let kept = mcp.script_keep(out, work)
+    try {
+        std.sys.Fs.rename(work, out)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("veins build: cannot write ${out}")
+            return 2
+        },
+    }
+    say("made ${out} (${ran.calls.len()} calls${if kept > 0 { ", ${kept} places kept" } else { "" }})")
+    let code = check_command([out.clone()].to_vec())
+    say("${out} is written and can be used. Left to do: what the lines above name (a new board: veins place ${out}, then veins route ${out}).")
+    if code != 0 {
+        say("Errors above: repair ${script} and build again before you route.")
+    }
+    code
+}

@@ -1,0 +1,188 @@
+namespace mcp
+
+// The agent mark: a file beside the board that says that an agent works on the
+// boards of this directory. The window does not let a person edit then.
+
+/// The name of the mark file in the directory of a board.
+pub const AGENT_MARK: str = ".veins-agent.json"
+
+@derive(std.Json) pub struct AgentMark {
+    pid: u64
+    client: str
+    file: str
+    /// Start, in seconds since 1970.
+    since: u64
+}
+
+/// What the server remembers for the mark: the client name and the marked
+/// directories.
+pub struct Session {
+    client: str = "agent"
+    dirs: Vec<str> = []
+    /// Board file of the newest call: its notes go to tools without a file.
+    pub last_file: str = ""
+}
+
+/// The directory of a path: "." for a bare file name.
+fn dir_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' {
+        end -= 1
+    }
+    if end == 0 { "." } else if end == 1 { "/" } else { path[0..end - 1].clone() }
+}
+
+/// True for a tool that writes or runs something on a board.
+fn writes(name: str) -> bool {
+    for n in ["board_new", "part_add", "part_move", "part_remove", "net_add", "net_remove", "zone_add", "zone_remove", "board_set", "board_place", "net_set", "erc_accept", "manual_note", "schematic_approve", "part_set", "board_export", "group_add", "board_route", "board_bend", "board_optimize", "route_stop", "board_back"] {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Look at a message before it is handled: keep the client name of
+/// initialize, and write the mark before the first call that changes a board.
+pub fn note_message(mut s: Session, line: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let msg = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    let params = match msg.get_view("params") {
+        .Some(p) => p.to_owned(),
+        .None => return,
+    }
+    let method = text_or(msg, "method", "")
+    if method == "initialize" {
+        if params.get_view("clientInfo") is .Some(info) {
+            s.client = text_or(info.to_owned(), "name", "agent")
+        }
+        return
+    }
+    if method != "tools/call" {
+        return
+    }
+    let file = match params.get_view("arguments") {
+        .Some(a) => text_or(a.to_owned(), "file", ""),
+        .None => "",
+    }
+    if file.is_empty() {
+        return
+    }
+    s.last_file = file.clone()
+    if !writes(text_or(params, "name", "")) {
+        return
+    }
+    let dir = dir_of(file)
+    for d in s.dirs {
+        if d == dir {
+            return
+        }
+    }
+    let now = std.time.wall_ns() / 1000000000
+    let mark = AgentMark { pid: std.sys.Process.pid().to_u64(), client: s.client.clone(), file: file.clone(), since: if now < 0 { 0u64 } else { now.to_u64() } }
+    if write_whole("${dir}/${AGENT_MARK}", std.json.encode(mark)) {
+        s.dirs.push(dir)
+    }
+}
+
+fn read_mark(dir: str) -> Option<AgentMark> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${dir}/${AGENT_MARK}") else {
+        return .None
+    }
+    try {
+        .Some(std.json.decode<AgentMark>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The mark of a directory, when its process lives. A mark that a crash left
+/// behind gives None.
+pub fn agent_mark(dir: str) -> Option<AgentMark> needs { std.sys.Fs, std.sys.Process } {
+    let m = match read_mark(dir) {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    if m.pid == 0 || m.pid > 2147483647 {
+        return .None
+    }
+    let alive = try std.sys.Process.kill(m.pid, 0)
+    if alive.is_ok() { .Some(m) } else { .None }
+}
+
+/// The mark that blocks a command: of a living process that is not younger than
+/// the mark. It asks `ps`, so the window, which looks often, uses agent_mark.
+pub fn holding_mark(dir: str) -> Option<AgentMark> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(m) = agent_mark(dir) else { return .None }
+    if born_after(m.pid, m.since) { .None } else { .Some(m) }
+}
+
+/// True when the process is younger than the mark: after a crash another
+/// process has this number. False when the age cannot be read.
+fn born_after(pid: u64, since: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    // Not a time of this century: nothing to compare with.
+    if since < 1000000000 { return false }
+    let ask = std.sys.command("ps")
+    std.sys.arg(mut ask, "-o")
+    std.sys.arg(mut ask, "etime=")
+    std.sys.arg(mut ask, "-p")
+    std.sys.arg(mut ask, "$pid")
+    let said = try {
+        std.sys.Process.run(ask)?.stdout
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    let .Some(age) = seconds_of(said.trim().clone()) else { return false }
+    let now = std.time.wall_ns() / 1000000000
+    let now_s: u64 = if now < 0 { 0u64 } else { now.to_u64() }
+    // A few seconds of slack: both numbers are whole seconds.
+    now_s > since + age + 5
+}
+
+/// "[[days-]hours:]minutes:seconds" of ps.
+fn seconds_of(etime: str) -> Option<u64> {
+    let days = etime.split("-")
+    let clock: str = if days.len() == 2 { days[1].clone() } else { etime.clone() }
+    let total: u64 = 0
+    for part in clock.split(":") {
+        let n = std.num.parse_u64(part.clone()) ?? 100000000000
+        if n == 100000000000 { return .None }
+        total = total * 60 + n
+    }
+    if days.len() == 2 {
+        let d = std.num.parse_u64(days[0].clone()) ?? 100000000000
+        if d == 100000000000 { return .None }
+        total += d * 86400
+    }
+    .Some(total)
+}
+
+/// Remove the marks of this process.
+pub fn clear_marks(s: Session) needs { std.sys.Fs, std.sys.Process } {
+    for dir in s.dirs {
+        if read_mark(dir) is .Some(m) {
+            if m.pid == std.sys.Process.pid().to_u64() {
+                let _ = remove_file("${dir}/${AGENT_MARK}")
+                // The server ends: the agent has closed its boards.
+                close_activity(m.file)
+                close_activity(s.last_file)
+            }
+        }
+    }
+}
+
+/// Say in the activity of a board that this process has finished with it.
+fn close_activity(board_path: str) needs { std.sys.Fs, std.sys.Process } {
+    if activity(board_path) is .Some(a) {
+        if a.pid == std.sys.Process.pid().to_u64() {
+            let end = a.clone()
+            end.state = "done"
+            end.session_done = true
+            let _ = write_whole("${run_base(board_path)}.activity.json", std.json.encode(end))
+        }
+    }
+}

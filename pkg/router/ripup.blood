@@ -1,0 +1,44 @@
+namespace router
+
+// Rip-up of single links: the search may cross foreign tracks at a price, only
+// the crossed routes are removed and their nets are laid again.
+
+/// The most turns over the open nets.
+const CONNECT_TURNS: u64 = 8
+/// Price of one crossing in the first turn, in cells of the blocker search.
+const CROSS_COST: f64 = 20.0
+
+/// A board where a net got through, and the nets that lost a route.
+struct Pushed {
+    board: board.Board
+    lost: Vec<str>
+}
+
+/// Join one missing connection of net through foreign tracks. The crossed
+/// routes are removed, the net is laid, then the nets that lost a route.
+/// None when no path exists or the net does not gain.
+fn push_through(b: board.Board, net: str, price: f64, mode: Mode, mut clk: route.Work) -> Option<Pushed> needs { route.Sink, route.Timer } {
+    let .Some(join) = join_task(b, net) else { return .None }
+    let banned = Vec.new<u64>()
+    for i in 0..b.routes.len() {
+        // A neck stays, and so does the GND copper of a plane (see pkg/plane).
+        if b.routes[i].kind == "neck" || b.routes[i].net == "GND#plane" { banned.push(i) }
+    }
+    let config = route.BlockerConfig { cell: route.cell_for_board(b), cross_cost: price }
+    let bp = route.find_blocker_path(b, net, join.sources.view_of(), join.target, board.net_width(b, net), config, banned.view_of())
+    if !bp.found || bp.blockers.is_empty() { return .None }
+    let drop = Vec.new<u64>()
+    let lost = Vec.new<str>()
+    for bl in bp.blockers {
+        drop.push(bl.route)
+        if !contains(lost.view_of(), bl.net) { lost.push(bl.net.clone()) }
+    }
+    let cand = prune_dangling(without_routes(b, drop))
+    let before = net_missing(b, net)
+    fill_net(mut cand, net, mode, mut clk, false)
+    if net_missing(cand, net) >= before { return .None }
+    for n in lost {
+        fill_net(mut cand, n, mode, mut clk, false)
+    }
+    .Some(Pushed { board: cand, lost: lost })
+}

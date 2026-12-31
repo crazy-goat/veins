@@ -1,0 +1,162 @@
+namespace mcp
+
+// Notes of the person to the agent, in <name>.notes.json beside the board. A
+// separate file: the agent writes the whole board file. Each write takes a
+// lock, so that two writers lose nothing.
+
+@derive(std.Json)
+pub struct Note {
+    /// Number of the note on this board, from 1.
+    id: u64
+    /// Time in seconds since 1970.
+    time: u64
+    /// Block that the note is about. Empty: the whole board.
+    block: str
+    /// The words of the person.
+    text: str
+    /// True when the agent has got the note.
+    read: bool = false
+    /// Answer of the agent. Empty: none.
+    answer: str = ""
+}
+
+@derive(std.Json)
+struct Notes {
+    notes: Vec<Note>
+}
+
+fn notes_path(board_path: str) -> str {
+    "${run_base(board_path)}.notes.json"
+}
+
+/// All notes of a board, oldest first. No file or a bad file: none.
+pub fn notes(board_path: str) -> Vec<Note> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe(notes_path(board_path)) else {
+        return Vec.new<Note>()
+    }
+    try {
+        std.json.decode<Notes>(text)?.notes.clone()
+    } catch {
+        std.json.Bad { .. } => Vec.new<Note>(),
+    }
+}
+
+enum Change {
+    Add(str, str)
+    Take
+    Answer(u64, str)
+}
+
+/// One change under the lock. Returns the notes that it touched. None: the
+/// file cannot be locked, read or written; then the file stays as it is.
+fn change(board_path: str, c: Change) -> Option<Vec<Note>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = notes_path(board_path)
+    for _try in 0..300 {
+        try {
+            match std.sys.Fs.try_lock_path("${run_base(board_path)}.notes")? {
+                .Some(lock) => {
+                    let done = changed(path, c)
+                    std.sys.Fs.Lock.release(move lock)
+                    return done
+                }
+                .None => std.sys.Clock.sleep(std.time.millis(10)),
+            }
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+    }
+    .None
+}
+
+fn changed(path: str, c: Change) -> Option<Vec<Note>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all = Vec.new<Note>()
+    if read_maybe(path) is .Some(text) {
+        try {
+            all = std.json.decode<Notes>(text)?.notes.clone()
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+    }
+    let out = Vec.new<Note>()
+    match c {
+        Change.Add(block, text) => {
+            let now = std.time.wall_ns() / 1000000000
+            let n = Note { id: all.len() + 1, time: if now < 0 { 0u64 } else { now.to_u64() }, block: block.clone(), text: text.clone() }
+            all.push(n.clone())
+            out.push(n)
+        }
+        Change.Take => {
+            for i in 0..all.len() {
+                if !all[i].read {
+                    all[i].read = true
+                    out.push(all[i].clone())
+                }
+            }
+            if out.is_empty() {
+                return .Some(out)
+            }
+        }
+        Change.Answer(id, answer) => {
+            for i in 0..all.len() {
+                if all[i].id == id {
+                    all[i].read = true
+                    all[i].answer = answer.clone()
+                    out.push(all[i].clone())
+                }
+            }
+            if out.is_empty() {
+                return .Some(out)
+            }
+        }
+    }
+    if write_whole(path, std.json.encode(Notes { notes: all })) { .Some(out) } else { .None }
+}
+
+/// The person writes a note. False: it is not stored.
+pub fn note_add(board_path: str, block: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    change(board_path, Change.Add(block.clone(), text.clone())).is_some()
+}
+
+/// The unread notes of a board; they are read now.
+fn notes_take(board_path: str) -> Vec<Note> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fs: bool = read_maybe(notes_path(board_path)).is_some()
+    if !fs {
+        return Vec.new<Note>()
+    }
+    change(board_path, Change.Take) ?? Vec.new<Note>()
+}
+
+fn note_answer(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = text_or(args, "file", "")
+    let text = text_or(args, "text", "")
+    let id = arg_num(args, "id") ?? 0.0
+    if path.is_empty() || text.is_empty() || !(id >= 1.0 && id < 1000000.0) {
+        return tool_error("give file, id (the number of the note) and text")
+    }
+    match change(path, Change.Answer(id.to_u64(), text)) {
+        .Some(done) => if done.is_empty() {
+            tool_error("there is no note with this id")
+        } else {
+            ToolOut { text: "{\"answered\": true}", is_error: false, image: "" }
+        },
+        .None => tool_error("cannot write the notes file of this board"),
+    }
+}
+
+/// Put the notes at the top of an answer, marked as words of the person.
+fn with_notes(o: ToolOut, got: Vec<Note>) -> ToolOut {
+    if got.is_empty() {
+        return o.clone()
+    }
+    let rows = Vec.new<str>()
+    for n in got {
+        rows.push("{\"id\": ${n.id}, \"block\": ${std.json.encode(n.block)}, \"words_of_the_person\": ${std.json.encode(n.text)}}")
+    }
+    let block = "\"notes_from_the_person\": [${std.text.join(rows, ", ")}], \"notes_hint\": \"new notes, shown one time: act on them and answer each with note_answer\""
+    let text = if o.text.starts_with("{") && o.text.len() > 2 {
+        "{${block}, ${o.text[1..o.text.len()]}"
+    } else {
+        "{${block}}\n${o.text}"
+    }
+    ToolOut { text: text, is_error: o.is_error, image: o.image.clone() }
+}

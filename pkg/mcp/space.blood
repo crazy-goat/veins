@@ -1,0 +1,311 @@
+namespace mcp
+
+// How full a board is, told before place fails: the area that the parts need
+// with their room, against the area of the front.
+
+/// Above this share of the board, place often leaves parts without a place
+/// (measured on 6 boards: all parts found one up to 85 %, some did not from 92 %).
+const FULL: f64 = 0.88
+
+/// The width and height of the place box of a part at turn 0.
+fn box_size(f: BoardFile, p: Part, t: PartType) -> (f64, f64) {
+    let b = shape_of(f, p, t, 0, Vec.new<str>()).box
+    (b.x1 - b.x0, b.y1 - b.y0)
+}
+
+/// The share of the board that the parts need. A part on the back counts too:
+/// its legs take room on the front, so it rarely lies under another part.
+pub fn fill_of(f: BoardFile) -> f64 {
+    if !has_size(f) {
+        return 0.0
+    }
+    let need = 0.0
+    for p in resolved(f).parts {
+        if type_of(p) is .Some(t) {
+            let s = box_size(f, p, t)
+            let area = (s.0 + 1.0) * (s.1 + 1.0)
+            need += area
+        }
+    }
+    need / board_area(f)
+}
+
+/// Why the board is too full and what helps, or "" for a board with room.
+pub fn space_text(f: BoardFile) -> str {
+    let share = fill_of(f)
+    if share <= FULL {
+        return ""
+    }
+    let have = board_area(f)
+    let flat = Vec.new<str>()
+    let big = Vec.new<(f64, str)>()
+    for p in resolved(f).parts {
+        if type_of(p) is .Some(t) {
+            let s = box_size(f, p, t)
+            if p.side != "back" && (p.kind.starts_with("R-") || p.kind.starts_with("D-") || p.kind.starts_with("C-")) {
+                flat.push(p.ref.clone())
+            }
+            if t.name != "M3" {
+                big.push((s.0 * s.1, "${p.ref} ${num(std.f64.ceil(s.0))} x ${num(std.f64.ceil(s.1))} mm"))
+            }
+        }
+    }
+    let largest = Vec.new<str>()
+    let limit: f64 = 1e30
+    for _ in 0..3 {
+        let best: f64 = 0.0
+        let text = ""
+        for one in big {
+            if one.0 > best && one.0 < limit {
+                best = one.0
+                text = one.1.clone()
+            }
+        }
+        if best > 0.0 {
+            largest.push(text)
+        }
+        limit = best
+    }
+    let need = share * have
+    let grow = std.f64.sqrt(share / 0.85)
+    let out = "parts need ${num(std.f64.round(need / 100.0))} cm2 of ${num(std.f64.round(have / 100.0))} cm2 on the front (${num(std.f64.round(share * 100.0))} %): too full, some parts will find no place. Ways: a board of at least ${num(std.f64.ceil(f.width * grow))}x${num(std.f64.ceil(f.height * grow))} mm"
+    if !flat.is_empty() {
+        let more = if flat.len() > 12 { " and ${flat.len() - 12} more" } else { "" }
+        let shown = Vec.new<str>()
+        for r in flat {
+            if shown.len() < 12 {
+                shown.push(r.clone())
+            }
+        }
+        out.push("; or \"side\": \"back\" for flat parts (helps only a little): ${std.text.join(shown, ", ")}${more}")
+    }
+    out.push("; or smaller parts for the largest: ${std.text.join(largest, ", ")}")
+    for p in resolved(f).parts {
+        if type_of(p) is .Some(t) && p.kind.contains("Potentiometer") && std.f64.max(box_size(f, p, t).0, box_size(f, p, t).1) > 11.0 {
+            out.push("; a small screw trimmer is about 10 x 5 mm: \"from\": \"kicad:Potentiometer_THT:Potentiometer_Bourns_3296W_Vertical\"")
+            break
+        }
+    }
+    out
+}
+
+/// The largest free rectangle of one side, in whole mm, between the parts
+/// that have a place: the bodies of that side and the legs of the other one.
+/// Parts in `skip` have no place.
+fn free_gap(f: BoardFile, skip: Vec<str>, back: bool) -> (u64, u64, u64, u64) {
+    let nx = std.f64.floor(f.width).to_u64()
+    let ny = std.f64.floor(f.height).to_u64()
+    let taken = Vec.filled<bool>(nx * ny, false)
+    for p in resolved(f).parts {
+        if !p.placed || skip.contains(p.ref) {
+            continue
+        }
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        let shape = shape_of(f, p, t, quarter(p.rotation) ?? 0, Vec.new<str>())
+        let areas = if (p.side == "back") == back || t.pads.is_empty() { [shape.box].to_vec() } else { shape.legs.clone() }
+        for b in areas {
+            for x in 0..nx {
+                let cx = x.to_f64() + 0.5
+                if cx < p.x + b.x0 - 0.5 || cx > p.x + b.x1 + 0.5 {
+                    continue
+                }
+                for y in 0..ny {
+                    let cy = y.to_f64() + 0.5
+                    if cy >= p.y + b.y0 - 0.5 && cy <= p.y + b.y1 + 0.5 {
+                        taken[y * nx + x] = true
+                    }
+                }
+            }
+        }
+    }
+    let high = Vec.filled<u64>(nx, 0)
+    let best: (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for y in 0..ny {
+        for x in 0..nx {
+            high[x] = if taken[y * nx + x] { 0 } else { high[x] + 1 }
+        }
+        for x in 0..nx {
+            let low = high[x]
+            let w: u64 = 0
+            while x + w < nx && high[x + w] > 0 {
+                low = std.num.min(low, high[x + w])
+                w += 1
+                if w * low > best.0 * best.1 {
+                    best = (w, low, x, y + 1 - low)
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The smallest larger board of the same shape on which all parts fit, found
+/// by placing them: "" when none of the trials did.
+pub fn tried_size(f: BoardFile) -> str {
+    if !has_size(f) {
+        return ""
+    }
+    for k: u64 in 1..9 {
+        let more = 1.0 + 0.05 * k.to_f64()
+        let wide = std.f64.ceil(f.width * more)
+        let high = std.f64.ceil(f.height * more)
+        if holds(f, wide, high) {
+            return "does not fit on ${num(f.width)} x ${num(f.height)} mm; on ${num(wide)}x${num(high)} mm all parts fit (tried): write this \"width\" and \"height\""
+        }
+    }
+    ""
+}
+
+/// True when all parts find a place on a board of this size: tried by packing
+/// them. The one trial of a size, for a larger and for a smaller board.
+pub fn holds(f: BoardFile, width: f64, height: f64) -> bool {
+    let other = f.clone()
+    other.width = width
+    other.height = height
+    other.overrides = Vec.new<Placement>()
+    place.fits(problem_of(other, true, []).problem)
+}
+
+/// Above this fill a complete board is also tried a little larger.
+const SNUG: f64 = 0.75
+/// The growth of that trial, and the fewest saved vias worth telling.
+const GROWN: f64 = 1.07
+const SAVED: f64 = 0.2
+
+/// For a tight board on which all parts found a place: what a little more
+/// room saves. It places the larger board once and compares the crossings of
+/// the airwires, from which the vias come. "" when that is not much.
+pub fn roomier(f: BoardFile) -> str needs { std.tasks.Tasks } {
+    if !has_size(f) || fill_of(f) <= SNUG {
+        return ""
+    }
+    let now = crossings_of(f)
+    let other = f.clone()
+    other.width = std.f64.ceil(f.width * GROWN)
+    other.height = std.f64.ceil(f.height * GROWN)
+    other.overrides = Vec.new<Placement>()
+    let done = place_board(other, true)
+    if !done.unplaced.is_empty() || now == 0 {
+        return ""
+    }
+    let saved = 1.0 - crossings_of(done.file).to_f64() / now.to_f64()
+    if saved < SAVED {
+        return ""
+    }
+    "the board is tight; on ${num(other.width)} x ${num(other.height)} mm about ${num(std.f64.floor(saved * 10.0 + 0.5) * 10.0)} % fewer vias (estimate): set this \"width\" and \"height\" if the box allows it"
+}
+
+/// For each part without a place: what it needs and what is free.
+pub fn no_room_why(f: BoardFile, lost: Vec<str>) -> Vec<str> {
+    let gap = free_gap(f, lost.clone(), false)
+    let back = free_gap(f, lost.clone(), true)
+    let out = Vec.new<str>()
+    for p in resolved(f).parts {
+        if lost.contains(p.ref) && type_of(p) is .Some(t) {
+            let s = box_size(f, p, t)
+            out.push("${p.ref} needs ${num(std.f64.ceil(s.0 + 1.0))} x ${num(std.f64.ceil(s.1 + 1.0))} mm with its room; the largest free space is ${gap.0} x ${gap.1} mm on the front (at x ${gap.2}, y ${gap.3}), ${back.0} x ${back.1} mm on the back (at x ${back.2}, y ${back.3})")
+        }
+    }
+    for line in short_edges(f, lost) {
+        out.push(line.clone())
+    }
+    out
+}
+
+/// Parts of one edge that are longer together than the edge: which edge, how
+/// many mm they need, and which edge has room.
+fn short_edges(f: BoardFile, lost: Vec<str>) -> Vec<str> {
+    let names = ["bottom", "right", "top", "left"]
+    let need = [0.0f64, 0.0, 0.0, 0.0].to_vec()
+    let refs = [Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Vec.new<str>()].to_vec()
+    let corners = false
+    for p in resolved(f).parts {
+        corners = corners || type_of(p) is .Some(t) && t.drill > 0.0
+    }
+    for p in resolved(f).parts {
+        let side = p.edge_side.clone()
+        for g in f.panel {
+            if g.parts.contains(p.ref) {
+                side = if g.edge == "top" { "top" } else { "bottom" }
+            }
+        }
+        for k in 0..4u64 {
+            if side == names[k] && type_of(p) is .Some(t) {
+                let s = box_size(f, p, t)
+                need[k] += std.f64.max(s.0, s.1) + 1.0
+                refs[k].push(p.ref.clone())
+            }
+        }
+    }
+    // A mounting hole takes about 8 mm at each end of an edge.
+    let taken: f64 = if corners { 16.0 } else { 2.0 }
+    let free = [f.width - taken, f.height - taken, f.width - taken, f.height - taken].to_vec()
+    let out = Vec.new<str>()
+    for k in 0..4u64 {
+        let hit = false
+        for r in lost {
+            hit = hit || refs[k].contains(r)
+        }
+        if !hit || need[k] <= free[k] {
+            continue
+        }
+        let best: u64 = (k + 2) % 4
+        for j in 0..4u64 {
+            if j != k && free[j] - need[j] > free[best] - need[best] {
+                best = j
+            }
+        }
+        let has = std.f64.floor(free[best] - need[best])
+        out.push("the ${names[k]} edge is too short: ${std.text.join(refs[k].clone(), ", ")} need ${num(std.f64.ceil(need[k]))} mm side by side and ${num(std.f64.floor(free[k]))} mm are free there; the ${names[best]} edge has ${num(std.f64.max(has, 0.0))} mm free: move some of them with \"edge\": \"${names[best]}\", or make the board ${num(std.f64.ceil(need[k] - free[k]))} mm longer on that edge")
+    }
+    out
+}
+
+/// The area of the outline: rounded corners take from the rectangle.
+fn board_area(f: BoardFile) -> f64 {
+    let radii = radii_of(f)
+    let edges = edges_of(f)
+    if !edges.is_empty() {
+        let area = std.f64.abs(area_of(edges[0].view_of()))
+        for i in 1..edges.len() { area -= std.f64.abs(area_of(edges[i].view_of())) }
+        return area
+    }
+    f.width * f.height - (4.0 - std.f64.PI) * radii.0 * radii.1
+}
+
+/// Below this fill a smaller board is tried, for boards of this many parts at
+/// most: each trial is a whole placement.
+const SPARE: f64 = 0.6
+const SPARE_PARTS: u64 = 40
+const FULL_TRIALS: u64 = 4
+
+/// For a board with much empty room: the smaller size of the same shape on
+/// which the placement still has no fault and no longer connections. "" when
+/// there is none. The size is never changed here.
+pub fn snugger(f: BoardFile, mm: f64) -> str needs { std.tasks.Tasks } {
+    if !has_size(f) || !f.outline.is_empty() || f.parts.len() > SPARE_PARTS || fill_of(f) >= SPARE {
+        return ""
+    }
+    // Smallest area first; the sides may shrink by themselves. A quick packing
+    // drops the hopeless ones, and at most FULL_TRIALS whole placements run.
+    let tries: u64 = 0
+    for (a, b) in [(0.75f64, 0.75f64), (0.85, 0.75), (0.75, 0.85), (0.92, 0.75), (0.85, 0.85), (0.75, 1.0), (1.0, 0.75), (0.92, 0.85), (0.85, 0.92), (0.92, 0.92)] {
+        let wide = std.f64.ceil(f.width * a)
+        let high = std.f64.ceil(f.height * b)
+        if tries == FULL_TRIALS || !holds(f, wide, high) {
+            continue
+        }
+        tries += 1
+        let other = f.clone()
+        other.width = wide
+        other.height = high
+        other.overrides = Vec.new<Placement>()
+        let done = place_board(other, true)
+        if done.unplaced.is_empty() && done.after_mm <= mm * 1.05 && check(done.file).is_empty() {
+            return "much of the board stays empty: all parts also fit on ${num(wide)} x ${num(high)} mm with connections not longer (tried): set this \"width\" and \"height\" if the box allows it"
+        }
+    }
+    ""
+}

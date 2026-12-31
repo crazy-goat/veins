@@ -1,0 +1,134 @@
+namespace mcp
+
+/// A ready module on a header covers more board than the header. Parts up to
+/// this height, mm, fit below it.
+const MODULE_LIMIT: f64 = 8.0
+
+/// The body of the module of `p` (width, height, shift x, shift y, mm; the
+/// centre is that of the header), at the place and turn of `p`.
+fn module_box(p: Part, t: PartType) -> Option<place.Rect> {
+    if p.module.len() < 2 {
+        return .None
+    }
+    let shift_x = if p.module.len() > 2 { p.module[2] } else { 0.0 }
+    let shift_y = if p.module.len() > 3 { p.module[3] } else { 0.0 }
+    let cx = (t.x0 + t.x1) / 2.0 + shift_x
+    let cy = (t.y0 + t.y1) / 2.0 + shift_y
+    let a = geom_place(p, cx - p.module[0] / 2.0, cy - p.module[1] / 2.0)
+    let b = geom_place(p, cx + p.module[0] / 2.0, cy + p.module[1] / 2.0)
+    .Some(union(union(nothing(), a.x, a.y, a.x, a.y), b.x, b.y, b.x, b.y))
+}
+
+/// "module": {"width": 32, "height": 24, "shift_x": 0, "shift_y": 0}
+pub fn module_of(v: std.json.Value) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let w = num_or(v, "width", 0.0)
+    let h = num_or(v, "height", 0.0)
+    if w > 0.0 && h > 0.0 {
+        out.push(w)
+        out.push(h)
+        out.push(num_or(v, "shift_x", 0.0))
+        out.push(num_or(v, "shift_y", 0.0))
+    }
+    out
+}
+
+/// A part that stands or plugs in where the module of another part is.
+fn check_modules(f: BoardFile, mut out: Vec<Problem>) {
+    for m in f.parts {
+        if !m.placed {
+            continue
+        }
+        let .Some(t) = type_of(m) else {
+            continue
+        }
+        let .Some(c) = module_box(m, t) else {
+            continue
+        }
+        for p in f.parts {
+            if !p.placed || p.ref == m.ref || p.side != m.side && p.side != "both" || fits_under_part(p, MODULE_LIMIT) {
+                continue
+            }
+            if type_of(p) is .Some(u) {
+                let b = shape_of(f, p, u, quarter(p.rotation) ?? 0, Vec.new<str>()).box
+                if std.f64.min(c.x1, p.x + b.x1) - std.f64.max(c.x0, p.x + b.x0) > 1e-6 && std.f64.min(c.y1, p.y + b.y1) - std.f64.max(c.y0, p.y + b.y0) > 1e-6 {
+                    out.push(Problem { location: "part ${p.ref} under the module of ${m.ref}", reason: "the module covers it; only parts up to ${num(MODULE_LIMIT)} mm high fit below, and no plug or switch", hint: "Move ${p.ref} or ${m.ref}, or call board_place." })
+                }
+            }
+        }
+    }
+}
+
+/// A word such as DS3231 or HC-SR501: letters first, then two digits or more.
+fn has_type_code(text: str) -> bool {
+    for word in lower(text).split(" ") {
+        let digits: u64 = 0
+        for i in 0..word.len() {
+            if word.byte(i) >= 48 && word.byte(i) <= 57 {
+                digits += 1
+            }
+        }
+        if digits >= 2 && word.len() > 0 && word.byte(0) >= 97 && word.byte(0) <= 122 {
+            return true
+        }
+    }
+    false
+}
+
+fn says_module(text: str) -> bool {
+    let low = " ${lower(text)} "
+    low.contains("module") || low.contains(" pir ") || low.contains(" oled ") || low.contains("breakout")
+}
+
+/// The header or socket that gets a module and has no size for it: one line.
+pub fn body_hint(f: BoardFile) -> str {
+    let refs = Vec.new<str>()
+    for p in f.parts {
+        if !(p.kind.starts_with("PinHeader") || p.kind.starts_with("PinSocket")) || p.module.len() > 1 {
+            continue
+        }
+        let buy = ""
+        for m in f.manual_parts {
+            if m.ref == p.ref {
+                buy = m.buy.clone()
+            }
+        }
+        if says_module(p.value) || says_module(buy) || has_type_code(p.value) || has_type_code(buy) {
+            refs.push(p.ref.clone())
+        }
+    }
+    if refs.is_empty() {
+        return ""
+    }
+    "${std.text.join(refs, ", ")}: a module plugs in and covers board; give its size from your module, for example \"module\": {\"width\": 32, \"height\": 24, \"shift_x\": 0, \"shift_y\": 0} on the part"
+}
+
+test "a type code is a word of letters and digits" {
+    assert has_type_code("HC-SR501") && has_type_code("PIR DS3231") && !has_type_code("4xAA 2.54mm 5V on-off")
+}
+
+test "a module on a socket: one hint, and no switch below it" {
+    let f = new_file("t", 60.0, 40.0)
+    f.parts.push(Part { ref: "J2", kind: "PinSocket-1x3", x: 20.0, y: 10.0, value: "PIR HC-SR501" })
+    assert body_hint(f).contains("J2: a module plugs in")
+    f.parts[0].module = [32.0f64, 24.0, 0.0, 0.0].to_vec()
+    assert body_hint(f).is_empty()
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 22.0, y: 14.0 })
+    f.parts.push(Part { ref: "J3", kind: "Terminal-3.5-1x2", x: 24.0, y: 16.0 })
+    let out = Vec.new<Problem>()
+    check_modules(f, mut out)
+    assert out.len() == 1 && out[0].location.contains("J3")
+}
+
+test "short net names at a plug get a hint until words are given" {
+    let f = new_file("t", 60.0, 40.0)
+    f.parts.push(Part { ref: "J2", kind: "Terminal-3.5-1x2", x: 10.0, y: 10.0 })
+    f.nets.push(Net { name: "N1", pins: ["J2.1"].to_vec() })
+    assert pin_names_hint(f).contains("J2: the print shows N1")
+    f.pin_words.push(PinWords { ref: "J2", words: ["common", "full"].to_vec() })
+    assert pin_names_hint(f).is_empty()
+}
+
+test "the middle pad of a trimmer is a fact of the drawing, and a 9 V plug names its clip" {
+    assert outside_part("9V battery", false).contains("battery clip")
+}

@@ -1,0 +1,102 @@
+namespace parts
+
+test "fetch a library from a local server, record it and remove it" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let base = "${home}/tmp/veins-libs/tests/${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all("${base}/web/X.pretty")
+        let mod = "(footprint \"A\" (pad \"1\" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers \"*.Cu\")))"
+        try std.sys.Fs.write_atomic("${base}/web/X.pretty/A.kicad_mod", std.bytes.of_str(mod).view_of())
+        let pack = std.sys.command("tar")
+        for a in ["-czf", "${base}/web/x.tar.gz", "-C", "${base}/web", "X.pretty"] {
+            std.sys.arg(mut pack, a)
+        }
+        let _ = try std.sys.Process.run_status(pack)
+        // Port 0: the system picks a free one, the server writes it to a file.
+        let script = "import http.server,os,sys,functools\nd=sys.argv[1]\ns=http.server.HTTPServer(('127.0.0.1',0),functools.partial(http.server.SimpleHTTPRequestHandler,directory=d+'/web'))\nopen(d+'/port.tmp','w').write(str(s.server_port))\nos.rename(d+'/port.tmp',d+'/port')\ns.serve_forever()"
+        let serve = std.sys.command("python3")
+        for a in ["-I", "-c", script, base.clone()] {
+            std.sys.arg(mut serve, a)
+        }
+        let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true }
+        let started: Option<bool> = try {
+            let server = std.sys.spawn_io(serve, options)?
+            let port = ""
+            for _ in 0..3000 {
+                let text: Option<str> = try std.sys.Fs.read_text("${base}/port")
+                if text is .Some(t) {
+                    port = t.clone()
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            let item = Item { name: "X", kind: "footprints", url: "http://127.0.0.1:${port}/x.tar.gz", version: "1", licence: "own", file: "X" }
+            let dir = "${base}/lib"
+            let got: Option<Record> = try { .Some(fetch(dir, item, |n: u64| true)?) } catch { _ => .None }
+            std.sys.IoChild.abort(move server)
+            assert got is .Some(_)
+            assert list(dir, [item.clone()].to_vec())[0].fetched is .Some(_)
+            let there: bool = std.sys.Fs.exists("${dir}/X.pretty/A.kicad_mod")?
+            assert there
+            try remove(dir, item)
+            assert records(dir).is_empty()
+            .Some(true)
+        } catch {
+            _ => .None
+        }
+        assert started is .Some(_)
+    }
+}
+
+test "a new converter reads the kept archive again, without a network" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let base = "${home}/tmp/veins-libs/tests/again-${std.sys.Process.pid()}"
+        let dir = "${base}/lib"
+        try std.sys.Fs.make_dir_all("${base}/src/X.pretty")
+        try std.sys.Fs.make_dir_all("${dir}/archives")
+        try std.sys.Fs.make_dir_all("${dir}/collection")
+        let mod = "(footprint \"A\" (pad \"\" np_thru_hole oval (at 0 0) (size 1 2) (drill oval 1 2) (layers \"*.Cu\")))"
+        try std.sys.Fs.write_atomic("${base}/src/X.pretty/A.kicad_mod", std.bytes.of_str(mod).view_of())
+        try std.sys.Fs.write_atomic("${dir}/collection/index.tsv", std.bytes.of_str("").view_of())
+        let pack = std.sys.command("tar")
+        for a in ["-czf", "${dir}/archives/all-footprints.tar.gz", "-C", "${base}/src", "X.pretty"] {
+            std.sys.arg(mut pack, a)
+        }
+        let _ = try std.sys.Process.run_status(pack)
+        let first: bool = try { refresh(dir)? } catch { _ => false }
+        let second: bool = try { refresh(dir)? } catch { _ => true }
+        assert first && !second
+        let made = footprint_named(dir, "X", "A")
+        assert made is .Some(_)
+        if made is .Some(c) {
+            assert c.footprint.holes[0].h == 2.0 && !stale(c)
+        }
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+test "the library is missing when empty, half or cut off" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-libs/tests/missing-${std.sys.Process.pid()}"
+        let line = std.bytes.of_str("x\ts/X\n")
+        assert library_missing(dir)
+        // Footprints only.
+        try std.sys.Fs.make_dir_all("${dir}/collection/f")
+        try std.sys.Fs.make_dir_all("${dir}/collection/s")
+        try std.sys.Fs.write_atomic("${dir}/collection/f/X.jsonl", line.view_of())
+        assert library_missing(dir) && bundle_there(dir, "footprints") && !bundle_there(dir, "symbols")
+        try std.sys.Fs.write_atomic("${dir}/collection/s/X.jsonl", line.view_of())
+        try std.sys.Fs.write_atomic("${dir}/collection/index.tsv", line.view_of())
+        assert !library_missing(dir)
+        // Cut off while converting: an unpacked file is left.
+        try std.sys.Fs.write_atomic("${dir}/Y.kicad_sym", line.view_of())
+        assert library_missing(dir)
+        // Symbols only.
+        try std.sys.Fs.remove("${dir}/Y.kicad_sym")
+        try std.sys.Fs.remove("${dir}/collection/f/X.jsonl")
+        assert library_missing(dir)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

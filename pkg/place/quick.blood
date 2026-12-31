@@ -1,0 +1,178 @@
+namespace place
+
+// The quick price of a placement, kept up to date move by move: airwire
+// trees, their crossings, and the rules (overlap, room for a soldering iron,
+// edge, zones, ties) of the items that moved. Every search method needs this
+// and no more; the schedule of the search is not here.
+
+/// The airwires of a net with more pins are not counted: a supply net costs
+/// most of the time and says little about the place of one part.
+const BIG_NET: u64 = 8
+
+/// The box of the airwires of one net, to skip the far ones.
+@derive(Copy)
+struct Box {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+pub struct Quick {
+    p: Problem
+    placed: Vec<bool>
+    nets: Vec<Vec<(u64, u64)>>
+    trees: Vec<Vec<Seg>>
+    boxes: Vec<Box>
+    /// Of the last shift, for undo.
+    back_items: Vec<(u64, Spot)>
+    back_trees: Vec<(u64, Vec<Seg>)>
+}
+
+fn box_of(s: Vec<Seg>) -> Box {
+    let b = Box { x0: 1e30, y0: 1e30, x1: -1e30, y1: -1e30 }
+    for w in s {
+        b.x0 = std.f64.min(b.x0, std.f64.min(w.a.x, w.b.x))
+        b.y0 = std.f64.min(b.y0, std.f64.min(w.a.y, w.b.y))
+        b.x1 = std.f64.max(b.x1, std.f64.max(w.a.x, w.b.x))
+        b.y1 = std.f64.max(b.y1, std.f64.max(w.a.y, w.b.y))
+    }
+    b
+}
+
+fn apart(a: Box, b: Box) -> bool {
+    a.x1 < b.x0 || b.x1 < a.x0 || a.y1 < b.y0 || b.y1 < a.y0
+}
+
+/// A scorer of the items where they stand.
+pub fn quick(p: Problem) -> Quick {
+    quick_of(p, BIG_NET)
+}
+
+/// quick that counts the nets of up to `most` pins.
+pub fn quick_of(p: Problem, most: u64) -> Quick {
+    let nets = Vec.new<Vec<(u64, u64)>>()
+    for _ in 0..p.weights.len() {
+        nets.push(Vec.new<(u64, u64)>())
+    }
+    let placed = Vec.new<bool>()
+    for i in 0..p.items.len() {
+        placed.push(true)
+        for k in 0..p.items[i].shapes[0].pins.len() {
+            nets[p.items[i].shapes[0].pins[k].net].push((i, k))
+        }
+    }
+    let trees = Vec.new<Vec<Seg>>()
+    let boxes = Vec.new<Box>()
+    for n in 0..nets.len() {
+        if nets[n].len() > most { nets[n] = Vec.new<(u64, u64)>() }
+        trees.push(tree(p, placed, nets[n]))
+        boxes.push(box_of(trees[n]))
+    }
+    Quick { p: p.clone(), placed: placed, nets: nets, trees: trees, boxes: boxes, back_items: Vec.new<(u64, Spot)>(), back_trees: Vec.new<(u64, Vec<Seg>)>() }
+}
+
+/// Length and crossings of the nets `changed` against all, and the rules of
+/// the items `moved`.
+fn part_price(q: Quick, moved_items: Vec<(u64, Spot)>, changed: Vec<u64>) -> f64 {
+    let cost = 0.0
+    for k in 0..changed.len() {
+        let n = changed[k]
+        cost += q.p.weights[n] * length(q.trees[n])
+        for m in 0..q.trees.len() {
+            // A pair of two changed nets counts once.
+            let again = false
+            for j in 0..k + 1 {
+                if changed[j] == m { again = true }
+            }
+            if !again && !apart(q.boxes[n], q.boxes[m]) {
+                cost += CROSS_MM * crossings(q.trees[n], q.trees[m]).to_f64()
+            }
+        }
+    }
+    for k in 0..moved_items.len() {
+        let i = moved_items[k].0
+        let c = local(q.p, q.placed, i)
+        cost += c.0 + c.1
+        // A pair of two moved items counts once.
+        for j in 0..k {
+            let o = moved_items[j].0
+            cost -= local_pair(q.p, i, o)
+        }
+    }
+    cost
+}
+
+/// Put the items at new spots. Returns the change of the price: below 0 is
+/// better, 1000 and more breaks a rule. undo takes it back.
+pub fn shift(mut q: Quick, spots: [(u64, Spot)]) -> f64 {
+    let changed = Vec.new<u64>()
+    q.back_items = Vec.new<(u64, Spot)>()
+    q.back_trees = Vec.new<(u64, Vec<Seg>)>()
+    for s in spots {
+        let i = s.0
+        q.back_items.push((i, Spot { x: q.p.items[i].x, y: q.p.items[i].y, turn: q.p.items[i].turn }))
+        for pin in q.p.items[i].shapes[0].pins {
+            if !q.nets[pin.net].is_empty() && !changed.contains(pin.net) { changed.push(pin.net) }
+        }
+    }
+    let before = part_price(q, q.back_items, changed)
+    for s in spots {
+        q.p.items[s.0].x = s.1.x
+        q.p.items[s.0].y = s.1.y
+        q.p.items[s.0].turn = s.1.turn
+    }
+    for n in changed {
+        q.back_trees.push((n, q.trees[n].clone()))
+        q.trees[n] = tree(q.p, q.placed, q.nets[n])
+        q.boxes[n] = box_of(q.trees[n])
+    }
+    part_price(q, q.back_items, changed) - before
+}
+
+/// Take back the last shift.
+pub fn undo(mut q: Quick) {
+    for s in q.back_items {
+        q.p.items[s.0].x = s.1.x
+        q.p.items[s.0].y = s.1.y
+        q.p.items[s.0].turn = s.1.turn
+    }
+    for t in q.back_trees {
+        q.trees[t.0] = t.1.clone()
+        q.boxes[t.0] = box_of(t.1)
+    }
+    q.back_items = Vec.new<(u64, Spot)>()
+    q.back_trees = Vec.new<(u64, Vec<Seg>)>()
+}
+
+/// The price of the whole placement, rules of each item included.
+pub fn whole(q: Quick) -> f64 {
+    let cost = 0.0
+    for n in 0..q.trees.len() {
+        cost += q.p.weights[n] * length(q.trees[n])
+        for m in n + 1..q.trees.len() {
+            if !apart(q.boxes[n], q.boxes[m]) {
+                cost += CROSS_MM * crossings(q.trees[n], q.trees[m]).to_f64()
+            }
+        }
+    }
+    for i in 0..q.p.items.len() {
+        for u in q.p.items[i].shapes[q.p.items[i].turn].boxes {
+            cost += outside(q.p, moved(u, q.p.items[i].x, q.p.items[i].y))
+        }
+        for j in i + 1..q.p.items.len() {
+            cost += local_pair(q.p, i, j)
+        }
+    }
+    cost
+}
+
+/// How much item i breaks a rule where it stands: 0 for a legal place.
+pub fn broken(q: Quick, i: u64) -> f64 {
+    local(q.p, q.placed, i).0
+}
+
+/// Where item i stands.
+pub fn spot(q: Quick, i: u64) -> Spot {
+    Spot { x: q.p.items[i].x, y: q.p.items[i].y, turn: q.p.items[i].turn }
+}

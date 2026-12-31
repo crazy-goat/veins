@@ -1,0 +1,70 @@
+namespace drops
+
+fn one_pad(w: f64, extra: Vec<board.Pad>) -> board.Board {
+    let pads: Vec<board.Pad> = [board.Pad { id: "P.1", x: 10.0, y: 10.0, w: 2.0, h: 2.0, shape: "round", side: "bottom", net: "A" }]
+    for p in extra { pads.push(p.clone()) }
+    let l = board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 20.0, y1: 10.0 }
+    board.Board { name: "d", width: 30.0, height: 20.0, pads: pads, nets: ["A", "B"], routes: [board.Route { net: "A", width: w, pieces: [l], layer: "bottom" }] }
+}
+
+test "a pad gets a drop on both sides and the copper length stays" {
+    let b = one_pad(0.2, Vec.new<board.Pad>())
+    let c = add_drops(mut b)
+    assert c.full == 1 && b.routes.len() == 3
+    let r = verify.verify_board(b)
+    assert r.ok && r.warnings.len() == 1
+    assert std.f64.abs(r.metrics.copper_mm - 10.0) < 1e-3
+}
+
+test "a pad of another net makes the drop smaller or removes that side" {
+    let near: Vec<board.Pad> = [board.Pad { id: "Q.1", x: 11.2, y: 10.65, w: 0.5, h: 0.5, shape: "round", side: "bottom", net: "B" }]
+    let b = one_pad(0.2, near)
+    let c = add_drops(mut b)
+    assert c.full == 0 && c.smaller == 1
+}
+
+test "a track as wide as the pad gets no drop" {
+    let b = one_pad(2.0, Vec.new<board.Pad>())
+    let c = add_drops(mut b)
+    assert c.wide == 1 && b.routes.len() == 1
+}
+
+test "two tracks at a small angle get one fillet and verify stays ok" {
+    let a = board.Piece { kind: "line", x0: 5.0, y0: 10.0, x1: 20.0, y1: 10.0 }
+    let c = board.Piece { kind: "line", x0: 5.0, y0: 10.0, x1: 19.0, y1: 14.0 }
+    let b = board.Board { name: "w", width: 30.0, height: 20.0, pads: Vec.new<board.Pad>(), nets: ["A"], routes: [board.Route { net: "A", width: 0.8, pieces: [a], layer: "bottom" }, board.Route { net: "A", width: 0.8, pieces: [c], layer: "bottom" }] }
+    let n = add_drops(mut b)
+    assert n.fillets == 1
+    assert verify.verify_board(b).ok
+}
+
+test "a narrow slot between two tracks of one net is closed" {
+    let l = board.Piece { kind: "line", x0: 5.0, y0: 10.0, x1: 15.0, y1: 10.0 }
+    let m = board.Piece { kind: "line", x0: 5.0, y0: 10.7, x1: 15.0, y1: 10.7 }
+    let b = board.Board { name: "s", width: 30.0, height: 20.0, pads: [], nets: ["A"], clearance: 0.2, routes: [board.Route { net: "A", width: 0.6, pieces: [l], layer: "bottom" }, board.Route { net: "A", width: 0.6, pieces: [m], layer: "bottom" }] }
+    assert slits(b) == 1
+    let _ = add_drops(mut b)
+    assert slits(b) == 0
+}
+
+test "a drop on a square pin pad reaches its corners" {
+    let b = one_pad(0.4, Vec.new<board.Pad>())
+    b.pads[0].shape = "rect"
+    b.pads[0].side = "through"
+    b.pads[0].hole = 0.8
+    let c = add_drops(mut b)
+    assert c.full == 1
+    assert b.routes.len() == 3
+    // The curves reach the corners on the side of the track (x = 11, y = 9 and 11).
+    let top = 10.0
+    let low = 10.0
+    for r in b.routes {
+        for p in r.pieces {
+            top = std.f64.min(top, board.piece_start(p).y)
+            low = std.f64.max(low, board.piece_start(p).y)
+        }
+    }
+    assert top < 9.15
+    assert low > 10.85
+    assert verify.verify_board(b).ok
+}

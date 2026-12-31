@@ -1,0 +1,77 @@
+namespace mcp
+
+// Parts that stay in a corner of the board, for mounting holes, and the
+// estimate of the smallest board.
+
+/// Distance of the centre from both edges when the file gives none, in mm.
+const INSET: f64 = 3.5
+
+const CORNERS: [str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"]
+
+fn is_corner(name: str) -> bool {
+    for c in CORNERS {
+        if c == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Put each part with a corner at its place. Without a board size it stays not
+/// placed.
+fn to_corners(mut f: BoardFile) {
+    if !has_size(f) {
+        return
+    }
+    for i in 0..f.parts.len() {
+        let corner = f.parts[i].corner.clone()
+        if !is_corner(corner) {
+            continue
+        }
+        let inset = if f.parts[i].inset > 0.0 { f.parts[i].inset } else { INSET }
+        // On a round or rounded board: in along the diagonal to the outline.
+        let radii = radii_of(f)
+        let x = inset
+        let y = inset
+        for _ in 0..400 {
+            let at_x = if corner.ends_with("left") { x } else { f.width - x }
+            let at_y = if corner.starts_with("top") { y } else { f.height - y }
+            if board.inside_outline(f.width, f.height, radii, edges_of(f).view_of(), at_x, at_y, inset) { break }
+            x += f.width / 800.0
+            y += f.height / 800.0
+        }
+        x = std.f64.ceil(x * 10.0) / 10.0
+        y = std.f64.ceil(y * 10.0) / 10.0
+        if radii.0 <= inset && f.outline.is_empty() && f.cutouts.is_empty() { x = inset }
+        if radii.0 <= inset && f.outline.is_empty() && f.cutouts.is_empty() { y = inset }
+        f.parts[i].x = if corner.ends_with("left") { x } else { f.width - x }
+        f.parts[i].y = if corner.starts_with("top") { y } else { f.height - y }
+        f.parts[i].placed = true
+    }
+}
+
+/// True when the file itself says where the part is.
+fn given(f: BoardFile, i: u64) -> bool {
+    f.parts[i].placed || (has_size(f) && is_corner(f.parts[i].corner))
+}
+
+/// An estimate of the smallest board for these parts, with the present ratio
+/// of the sides. It is from the area of the parts, not a proof.
+fn smallest_size(f: BoardFile) -> str {
+    let area = 0.0
+    let longest = 0.0
+    for p in f.parts {
+        if type_of(p) is .Some(t) {
+            let b = shape_of(f, p, t, 0, Vec.new<str>()).box
+            let w = b.x1 - b.x0
+            let h = b.y1 - b.y0
+            area += (w + 1.5) * (h + 1.5)
+            longest = std.f64.max(longest, std.f64.max(w, h))
+        }
+    }
+    let ratio = if has_size(f) { f.width / f.height } else { 1.0 }
+    let total = area / 0.6
+    let width = std.f64.ceil(std.f64.max(std.f64.sqrt(total * ratio), longest + 1.0))
+    let height = std.f64.ceil(std.f64.max(total / width, longest + 1.0))
+    "about ${num(width)} x ${num(height)} mm (estimate from the part areas)"
+}

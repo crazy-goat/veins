@@ -1,0 +1,1545 @@
+/// The layout: titled blocks, and in each block rows that follow the nets from
+/// the output connector at the right back to the input at the left.
+namespace schematic
+
+/// A block of the design that the author named: its title and its parts.
+pub struct Block {
+    pub name: str
+    pub parts: Vec<str>
+}
+
+/// What all drawing steps read, and the parts and gates that are drawn already.
+struct Sheet {
+    items: Vec<Item>
+    nets: Vec<Wiring>
+    nc: Vec<str>
+    /// The parts of the present block.
+    own: Vec<bool>
+    done: Vec<bool>
+    /// True: the name of the next wire is at its right end already.
+    quiet: bool = false
+    /// True: the author gave no blocks.
+    plain: bool = false
+}
+
+fn pin_of(sh: Sheet, i: u64, k: u64) -> str {
+    "${sh.items[i].ref}.${sh.items[i].pins[k]}"
+}
+
+fn free(sh: Sheet, i: u64) -> bool {
+    sh.own[i] && !sh.done[i]
+}
+
+fn power_pin(sh: Sheet, pin: str) -> bool {
+    match net_at(sh.nets, pin) {
+        .Some(n) => is_power(sh.nets[n]),
+        .None => false,
+    }
+}
+
+fn dot(mut d: Drawing, x: f64, y: f64) {
+    circle(mut d, x, y, 2.5, true, INK)
+}
+
+/// A supply name above (x, y), or the ground symbol below it.
+fn rail(mut d: Drawing, x: f64, y: f64, name: str) {
+    tag(mut d, name, x, y, 1.0)
+    if name == "GND" {
+        line(mut d, x, y, x, y + 4.0, INK)
+        line(mut d, x - 7.0, y + 4.0, x + 7.0, y + 4.0, INK)
+        line(mut d, x - 4.5, y + 7.0, x + 4.5, y + 7.0, INK)
+        line(mut d, x - 2.0, y + 10.0, x + 2.0, y + 10.0, INK)
+    } else {
+        line(mut d, x, y, x, y - 4.0, POWER)
+        line(mut d, x - 7.0, y - 4.0, x + 7.0, y - 4.0, POWER)
+        text(mut d, x, y - 7.0, name, 1, POWER)
+    }
+}
+
+/// A supply name below (x, y): a part whose lower end is not on ground.
+fn rail_under(mut d: Drawing, x: f64, y: f64, name: str) {
+    tag(mut d, name, x, y, 1.0)
+    line(mut d, x, y, x, y + 4.0, POWER)
+    line(mut d, x - 7.0, y + 4.0, x + 7.0, y + 4.0, POWER)
+    text(mut d, x, y + 13.0, name, 1, POWER)
+}
+
+/// A two-pin part that stands upright from (x, y), down or up. near is the pin
+/// at (x, y). Returns the other end.
+fn upright(mut d: Drawing, it: Item, near: u64, x: f64, y: f64, down: bool) -> f64 {
+    let flat = Drawing {}
+    symbol(mut flat, it, near, 0.0, 0.0, 1.0)
+    let s = if down { 1.0 } else { -1.0 }
+    for e in flat.ends {
+        end_of(mut d, e.pin, x - e.y, y + s * e.x)
+    }
+    for l in flat.lines {
+        line(mut d, x - l.y0, y + s * l.x0, x - l.y1, y + s * l.x1, l.ink)
+    }
+    for c in flat.circles {
+        circle(mut d, x - c.y, y + s * c.x, c.r, c.filled, c.ink)
+    }
+    spot(mut d, it.ref, x - 9.0, y, x + 9.0, y + s * BODY)
+    let mid = y + s * BODY / 2.0
+    text(mut d, x + 11.0, mid, it.ref, 0, TEXT)
+    text(mut d, x + 11.0, mid + 10.0, it.value, 0, TEXT)
+    let kind = symbol_kind(it)
+    let plus = first_pin(it)
+    if kind == "capp" || kind == "bat" {
+        let u = if near == plus { 8.0 } else { BODY - 8.0 }
+        text(mut d, x - 11.0, y + s * u + 3.0, "+", 1, INK)
+    } else if kind.is_empty() {
+        text(mut d, x, mid + 3.0, "?", 1, INK)
+        for k in 0..2u64 {
+            let u = if k == near { 4.0 } else { BODY - 4.0 }
+            text(mut d, x - 4.0, y + s * u + 3.0, pin_text(it, k), 2, TEXT)
+        }
+    }
+    y + s * BODY
+}
+
+/// The free two-pin parts in series from a net to a supply, starting with
+/// part i at its pin k: (part, near pin) pairs and the supply name.
+fn stack(sh: Sheet, i: u64, k: u64) -> Option<(Vec<(u64, u64)>, str)> {
+    let list = [(i, k)].to_vec()
+    let cur = i
+    let near = k
+    for _ in 0..4u64 {
+        let far = pin_of(sh, cur, 1 - near)
+        let n = net_at(sh.nets, far)?
+        if is_power(sh.nets[n]) {
+            return .Some((list, sh.nets[n].name.clone()))
+        }
+        if sh.nets[n].pins.len() != 2 {
+            return .None
+        }
+        let found = false
+        for j in 0..sh.items.len() {
+            if j == cur || !free(sh, j) || !two_pin(sh.items[j]) {
+                continue
+            }
+            for m in 0..2u64 {
+                if !found && has(sh.nets[n].pins, pin_of(sh, j, m)) {
+                    cur = j
+                    near = m
+                    found = true
+                }
+            }
+        }
+        if !found {
+            return .None
+        }
+        list.push((cur, near))
+    }
+    .None
+}
+
+/// Draw net n to the left of (x, y): the parts that hang on it, then what
+/// drives it, or its name when it comes from another block.
+fn walk(mut d: Drawing, mut sh: Sheet, n: u64, x: f64, y: f64) {
+    let name = sh.nets[n].name.clone()
+    // Quiet is for this net only: a net behind a series part needs its name.
+    let quiet = sh.quiet
+    sh.quiet = false
+    if is_power(sh.nets[n]) {
+        line(mut d, x, y, x - 10.0, y, INK)
+        rail(mut d, x - 10.0, y, name)
+        return
+    }
+    let at = x
+    // Parts to a supply hang on the wire.
+    for i in 0..sh.items.len() {
+        if !free(sh, i) || !two_pin(sh.items[i]) {
+            continue
+        }
+        for k in 0..2u64 {
+            if !free(sh, i) || !has(sh.nets[n].pins, pin_of(sh, i, k)) {
+                continue
+            }
+            if stack(sh, i, k) is .Some(found) {
+                let px = at - 58.0
+                line(mut d, at, y, px, y, INK)
+                dot(mut d, px, y)
+                let down = found.1 == "GND"
+                let py = y
+                for part in found.0 {
+                    sh.done[part.0] = true
+                    let start = if down { py + 6.0 } else { py - 6.0 }
+                    line(mut d, px, py, px, start, INK)
+                    py = upright(mut d, sh.items[part.0], part.1, px, start, down)
+                }
+                let end = if down { py + 4.0 } else { py - 4.0 }
+                line(mut d, px, py, px, end, INK)
+                rail(mut d, px, end, found.1)
+                at = px
+            }
+        }
+    }
+    let len = wire_len(name) + 6.0
+    // A gate output, a transistor collector or a part in series drives it.
+    for i in 0..sh.items.len() {
+        if !sh.own[i] {
+            continue
+        }
+        let it = sh.items[i].clone()
+        if quad125(it) {
+            for g in 0..4u64 {
+                let pins: [[u64; 3]; 4] = [[0, 1, 2], [3, 4, 5], [9, 8, 7], [12, 11, 10]]
+                if has(sh.nets[n].pins, pin_of(sh, i, pins[g][2])) {
+                    let gx = at - len
+                    line(mut d, at, y, gx, y, INK)
+                    text(mut d, at - len / 2.0, y - 3.0, name, 1, NAME)
+                    tag(mut d, name, at, y, -1.0)
+                    let input = pin_of(sh, i, pins[g][1])
+                    put(mut d, gate_block(it, sh.nets, sh.nc, g, input), gx - 64.0, y)
+                    match net_at(sh.nets, input) {
+                        .Some(m) => walk(mut d, mut sh, m, gx - 64.0, y),
+                        .None => pin_end(mut d, sh.nets, sh.nc, input, gx - 64.0, y, -1.0),
+                    }
+                    return
+                }
+            }
+        } else if free(sh, i) && is_transistor(it) {
+            let (b, up, low) = terminals(it)
+            if has(sh.nets[n].pins, pin_of(sh, i, up)) {
+                sh.done[i] = true
+                let qx = at - len - 34.0
+                line(mut d, at, y, qx + 34.0, y, INK)
+                text(mut d, at - len / 2.0, y - 3.0, name, 1, NAME)
+                    tag(mut d, name, at, y, -1.0)
+                transistor(mut d, it, qx, y + 16.0)
+                let e = pin_of(sh, i, low)
+                match net_at(sh.nets, e) {
+                    .Some(m) => {
+                        if sh.nets[m].name == "GND" {
+                            line(mut d, qx + 34.0, y + 32.0, qx + 34.0, y + 38.0, INK)
+                            rail(mut d, qx + 34.0, y + 38.0, "GND")
+                        } else {
+                            pin_end(mut d, sh.nets, sh.nc, e, qx + 34.0, y + 32.0, 1.0)
+                        }
+                    }
+                    .None => pin_end(mut d, sh.nets, sh.nc, e, qx + 34.0, y + 32.0, 1.0),
+                }
+                let base = pin_of(sh, i, b)
+                match net_at(sh.nets, base) {
+                    .Some(m) => walk(mut d, mut sh, m, qx, y + 16.0),
+                    .None => pin_end(mut d, sh.nets, sh.nc, base, qx, y + 16.0, -1.0),
+                }
+                return
+            }
+        } else if free(sh, i) && two_pin(it) {
+            for k in 0..2u64 {
+                if has(sh.nets[n].pins, pin_of(sh, i, k)) {
+                    sh.done[i] = true
+                    let sx = at - len
+                    line(mut d, at, y, sx, y, INK)
+                    text(mut d, at - len / 2.0, y - 3.0, name, 1, NAME)
+                    tag(mut d, name, at, y, -1.0)
+                    symbol(mut d, it, k, sx, y, -1.0)
+                    let other = pin_of(sh, i, 1 - k)
+                    match net_at(sh.nets, other) {
+                        .Some(m) => walk(mut d, mut sh, m, sx - BODY, y),
+                        .None => pin_end(mut d, sh.nets, sh.nc, other, sx - BODY, y, -1.0),
+                    }
+                    return
+                }
+            }
+        }
+    }
+    if !quiet {
+        line(mut d, at, y, at - 16.0, y, INK)
+        label(mut d, name, at - 16.0, y, -1.0, at - 20.0, y + 3.0, 2)
+    }
+}
+
+/// A connector whose pins are at the given heights: (pin index, y). The pins
+/// face left (dir -1) or right, and the body is at x from 0 to 14.
+fn plug(mut d: Drawing, it: Item, rows: Vec<(u64, f64)>, dir: f64) {
+    let lo = 1e30
+    let hi = -1e30
+    for r in rows {
+        lo = std.f64.min(lo, r.1)
+        hi = std.f64.max(hi, r.1)
+    }
+    spot(mut d, it.ref, 0.0, lo - 15.0, 14.0, hi + 15.0)
+    fill_rect(mut d, 0.0, lo - 15.0, 14.0, hi + 15.0, FILL)
+    frame(mut d, 0.0, lo - 15.0, 14.0, hi + 15.0)
+    text(mut d, 7.0, lo - 20.0, it.ref, 1, TEXT)
+    text(mut d, 7.0, hi + 25.0, it.value, 1, TEXT)
+    let edge = if dir < 0.0 { 0.0 } else { 14.0 }
+    for r in rows {
+        line(mut d, edge, r.1, edge + dir * STUB, r.1, INK)
+        end_of(mut d, "${it.ref}.${it.pins[r.0]}", edge + dir * STUB, r.1)
+        text(mut d, edge + dir * 5.0, r.1 - 2.0, it.pins[r.0], 1, TEXT)
+        let m = if dir < 0.0 { 0.0 } else { 7.0 }
+        fill_rect(mut d, m, r.1 - 1.5, m + 7.0, r.1 + 1.5, INK)
+    }
+}
+
+/// An output connector with all that leads to its pins. Signals are on top,
+/// then supplies, then open and unused pins, then ground.
+fn output_row(mut sh: Sheet, j: u64) -> Drawing {
+    let d = Drawing {}
+    let it = sh.items[j].clone()
+    sh.done[j] = true
+    let order = Vec.new<u64>()
+    for rank in 0..4u64 {
+        for k in 0..it.pins.len() {
+            let mine = match net_at(sh.nets, pin_of(sh, j, k)) {
+                .Some(n) => if sh.nets[n].name == "GND" { 3u64 } else if is_power(sh.nets[n]) { 1u64 } else { 0u64 },
+                .None => 2u64,
+            }
+            if mine == rank {
+                order.push(k)
+            }
+        }
+    }
+    let rows = Vec.new<(u64, f64)>()
+    for r in 0..order.len() {
+        rows.push((order[r], PITCH * r.to_f64()))
+    }
+    plug(mut d, it, rows, -1.0)
+    for r in rows {
+        let pin = pin_of(sh, j, r.0)
+        match net_at(sh.nets, pin) {
+            .Some(n) => {
+                if is_power(sh.nets[n]) {
+                    pin_end(mut d, sh.nets, sh.nc, pin, 0.0 - STUB, r.1, -1.0)
+                } else {
+                    walk(mut d, mut sh, n, 0.0 - STUB, r.1)
+                }
+            }
+            .None => pin_end(mut d, sh.nets, sh.nc, pin, 0.0 - STUB, r.1, -1.0),
+        }
+    }
+    d
+}
+
+/// A relay with its driver at the left and the connector of its contacts at
+/// the right.
+fn relay_part(mut sh: Sheet, r: u64) -> Drawing {
+    let it = sh.items[r].clone()
+    sh.done[r] = true
+    let wired = Vec.new<str>()
+    // (pin name index of the relay, its height at the right side)
+    let contacts: [(u64, f64); 3] = [(3, 0.0), (2, 30.0), (0, 60.0)]
+    let out: Option<u64> = .None
+    let joins: Vec<(u64, f64, u64)> = Vec.new<(u64, f64, u64)>()
+    for j in 0..sh.items.len() {
+        if out.is_some() || !free(sh, j) || !connector(sh.items[j].kind) {
+            continue
+        }
+        for k in 0..sh.items[j].pins.len() {
+            for c in contacts {
+                if net_at(sh.nets, pin_of(sh, j, k)) is .Some(n) {
+                    if !is_power(sh.nets[n]) && has(sh.nets[n].pins, pin_of(sh, r, c.0)) {
+                        joins.push((k, c.1, n))
+                        wired.push(pin_of(sh, r, c.0))
+                        out = .Some(j)
+                    }
+                }
+            }
+        }
+    }
+    let coil = pin_of(sh, r, 1)
+    wired.push(coil.clone())
+    let d = box_block(sh.items, sh.nets, sh.nc, false, wired, Vec.new<Hang>(), r, Vec.new<str>())
+    if out is .Some(j) {
+        sh.done[j] = true
+        let end = 100.0 + STUB
+        let far = end + 90.0
+        let rows = Vec.new<(u64, f64)>()
+        for q in joins {
+            rows.push((q.0, q.1))
+            line(mut d, end, q.1, far, q.1, INK)
+            text(mut d, (end + far) / 2.0, q.1 - 3.0, sh.nets[q.2].name, 1, NAME)
+            tag(mut d, sh.nets[q.2].name, end, q.1, 1.0)
+        }
+        let body = Drawing {}
+        plug(mut body, sh.items[j], rows, -1.0)
+        put(mut d, body, far + STUB, 0.0)
+    }
+    match net_at(sh.nets, coil) {
+        .Some(n) => walk(mut d, mut sh, n, 0.0 - STUB, 60.0),
+        .None => pin_end(mut d, sh.nets, sh.nc, coil, 0.0 - STUB, 60.0, -1.0),
+    }
+    d
+}
+
+/// True when all connected pins of a part are on supplies.
+fn supply_only(sh: Sheet, i: u64) -> bool {
+    for k in 0..sh.items[i].pins.len() {
+        let pin = pin_of(sh, i, k)
+        if net_at(sh.nets, pin).is_some() && !power_pin(sh, pin) {
+            return false
+        }
+    }
+    true
+}
+
+/// The supply input: the connector at the left, its capacitors beside it.
+fn supply_part(mut sh: Sheet, j: u64) -> Drawing {
+    let d = Drawing {}
+    let it = sh.items[j].clone()
+    sh.done[j] = true
+    let rows = Vec.new<(u64, f64)>()
+    for k in 0..it.pins.len() {
+        rows.push((k, 50.0 * k.to_f64()))
+    }
+    plug(mut d, it, rows, 1.0)
+    for r in rows {
+        pin_end(mut d, sh.nets, sh.nc, pin_of(sh, j, r.0), 14.0 + STUB, r.1, 1.0)
+    }
+    let x = 100.0
+    for i in 0..sh.items.len() {
+        if free(sh, i) && two_pin(sh.items[i]) && supply_only(sh, i) {
+            put(mut d, decoupling(mut sh, i), x, 0.0)
+            x += 75.0
+        }
+    }
+    d
+}
+
+/// A part between two supplies, upright: supply up, ground down.
+fn decoupling(mut sh: Sheet, i: u64) -> Drawing {
+    let d = Drawing {}
+    sh.done[i] = true
+    let ground = match net_at(sh.nets, pin_of(sh, i, 0)) {
+        .Some(n) => sh.nets[n].name == "GND",
+        .None => false,
+    }
+    let top: u64 = if ground { 1 } else { 0 }
+    let y = upright(mut d, sh.items[i], top, 0.0, 0.0, true)
+    for (k, end) in [(top, 0.0f64), (1 - top, y)] {
+        if net_at(sh.nets, pin_of(sh, i, k)) is .Some(n) {
+            let name = sh.nets[n].name.clone()
+            if k == top || name == "GND" {
+                rail(mut d, 0.0, end, name)
+            } else {
+                rail_under(mut d, 0.0, end, name)
+            }
+        }
+    }
+    d
+}
+
+/// The parts that go straight to a pin of box i: the net of the pin has only
+/// the pin and the part, and the part leads to a supply.
+fn hanging(mut sh: Sheet, i: u64) -> Vec<Hang> {
+    let out = Vec.new<Hang>()
+    let chip = sh.items[i].pins.len() >= 5 && !connector(sh.items[i].kind)
+    if chip {
+        crystals(mut sh, i, mut out)
+    }
+    for k in 0..sh.items[i].pins.len() {
+        let pin = pin_of(sh, i, k)
+        let n = match net_at(sh.nets, pin) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if chip && !is_power(sh.nets[n]) && sh.nets[n].pins.len() >= 3 {
+            // A pull-up or pull-down stands at its pin.
+            for j in 0..sh.items.len() {
+                let found = false
+                for m in 0..2u64 {
+                    if !found && free(sh, j) && two_pin(sh.items[j]) && symbol_kind(sh.items[j]) == "res" && has(sh.nets[n].pins, pin_of(sh, j, m)) && power_pin(sh, pin_of(sh, j, 1 - m)) {
+                        sh.done[j] = true
+                        out.push(Hang { pin: pin.clone(), parts: [(j, m)].to_vec(), mode: 1 })
+                        found = true
+                    }
+                }
+                if found {
+                    break
+                }
+            }
+        }
+        if is_power(sh.nets[n]) || sh.nets[n].pins.len() != 2 {
+            continue
+        }
+        for j in 0..sh.items.len() {
+            for m in 0..2u64 {
+                if !free(sh, j) || !two_pin(sh.items[j]) || !has(sh.nets[n].pins, pin_of(sh, j, m)) {
+                    continue
+                }
+                if stack(sh, j, m) is .Some(found) {
+                    for part in found.0 {
+                        sh.done[part.0] = true
+                    }
+                    out.push(Hang { pin: pin.clone(), parts: found.0.clone() })
+                } else if symbol_kind(sh.items[j]) == "res" && sh.items[i].pins.len() >= 4 {
+                    sh.done[j] = true
+                    out.push(Hang { pin: pin.clone(), parts: [(j, m)].to_vec() })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Where a pin ends in a drawing.
+fn end_at(d: Drawing, pin: str) -> Option<(f64, f64)> {
+    for e in d.ends {
+        if e.pin == pin {
+            return .Some((e.x, e.y))
+        }
+    }
+    .None
+}
+
+/// The signal nets on the right side of a box, from the top.
+fn facing_nets(sh: Sheet, i: u64, mirrored: bool) -> Vec<str> {
+    let it = sh.items[i].clone()
+    let at = places(it, sh.nets, Vec.new<str>())
+    let out = Vec.new<str>()
+    // The side that faces it first, then the pins of the other side.
+    for near in [true, false] {
+        for row in 0..it.pins.len() {
+            for k in 0..it.pins.len() {
+                if at[k].1 == row && ((at[k].0 > 0.0) != mirrored) == near {
+                    if net_at(sh.nets, pin_of(sh, i, k)) is .Some(m) {
+                        out.push(sh.nets[m].name.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Put beside box i, above its pins, one capacitor for each of its supply
+/// pins, as long as free capacitors of that supply are there.
+/// All capacitors of the supplies of box i, in one row right above it.
+fn caps_above(mut sh: Sheet, mut block: Drawing, i: u64) {
+    let x: f64 = 0.0
+    for j in 0..sh.items.len() {
+        if j == i || !free(sh, j) || !two_pin(sh.items[j]) || !supply_only(sh, j) || !symbol_kind(sh.items[j]).starts_with("cap") {
+            continue
+        }
+        let mine = false
+        for k in 0..sh.items[i].pins.len() {
+            if net_at(sh.nets, pin_of(sh, i, k)) is .Some(n) {
+                if is_power(sh.nets[n]) && sh.nets[n].name != "GND" {
+                    mine = mine || has(sh.nets[n].pins, pin_of(sh, j, 0)) || has(sh.nets[n].pins, pin_of(sh, j, 1))
+                }
+            }
+        }
+        if mine {
+            let cap = decoupling(mut sh, j)
+            let c = bounds(cap)
+            put(mut block, cap, x - c.0, -40.0 - c.3)
+            x += c.2 - c.0 + 12.0
+        }
+    }
+}
+
+fn caps_beside(mut sh: Sheet, mut block: Drawing, i: u64) {
+    if sh.items[i].pins.len() < 6 {
+        return
+    }
+    if sh.plain {
+        caps_above(mut sh, mut block, i)
+        return
+    }
+    let b = bounds(block)
+    let x = b.2 + 30.0
+    for k in 0..sh.items[i].pins.len() {
+        let n = match net_at(sh.nets, pin_of(sh, i, k)) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !is_power(sh.nets[n]) || sh.nets[n].name == "GND" {
+            continue
+        }
+        for j in 0..sh.items.len() {
+            if j == i || !free(sh, j) || !two_pin(sh.items[j]) || !supply_only(sh, j) || !symbol_kind(sh.items[j]).starts_with("cap") {
+                continue
+            }
+            let mine = has(sh.nets[n].pins, pin_of(sh, j, 0)) || has(sh.nets[n].pins, pin_of(sh, j, 1))
+            if mine {
+                let cap = decoupling(mut sh, j)
+                let c = bounds(cap)
+                put(mut block, cap, x - c.0, -30.0 - c.1)
+                x += c.2 - c.0 + 20.0
+                break
+            }
+        }
+    }
+}
+
+/// The free capacitor from net n to ground: (part, its pin on the net).
+fn ground_cap(sh: Sheet, n: u64) -> Option<(u64, u64)> {
+    for j in 0..sh.items.len() {
+        for m in 0..2u64 {
+            if free(sh, j) && two_pin(sh.items[j]) && symbol_kind(sh.items[j]) == "cap" && has(sh.nets[n].pins, pin_of(sh, j, m)) {
+                if net_at(sh.nets, pin_of(sh, j, 1 - m)) is .Some(o) {
+                    if sh.nets[o].name == "GND" {
+                        return .Some((j, m))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// A crystal on two neighbour pins of box i, each with its capacitor.
+fn crystals(mut sh: Sheet, i: u64, mut out: Vec<Hang>) {
+    let it = sh.items[i].clone()
+    let at = places(it, sh.nets, Vec.new<str>())
+    for j in 0..sh.items.len() {
+        if !free(sh, j) || !two_pin(sh.items[j]) || symbol_kind(sh.items[j]) != "xtal" {
+            continue
+        }
+        for a in 0..it.pins.len() {
+            for b in 0..it.pins.len() {
+                if !free(sh, j) || at[a].0 != at[b].0 || at[a].1 + 1 != at[b].1 {
+                    continue
+                }
+                let one = match net_at(sh.nets, pin_of(sh, i, a)) {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                let two = match net_at(sh.nets, pin_of(sh, i, b)) {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                for m in 0..2u64 {
+                    if !free(sh, j) || one == two || !has(sh.nets[one].pins, pin_of(sh, j, m)) || !has(sh.nets[two].pins, pin_of(sh, j, 1 - m)) || sh.nets[one].pins.len() != 3 || sh.nets[two].pins.len() != 3 {
+                        continue
+                    }
+                    if ground_cap(sh, one) is .Some(first) {
+                        if ground_cap(sh, two) is .Some(second) {
+                            sh.done[j] = true
+                            sh.done[first.0] = true
+                            sh.done[second.0] = true
+                            out.push(Hang { pin: pin_of(sh, i, a), parts: [(j, m), first, second].to_vec(), mode: 2, other: pin_of(sh, i, b) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The large boxes of a block, side by side. Of two, the first faces left.
+fn boxes(mut sh: Sheet) -> Option<Drawing> {
+    let d = Drawing {}
+    let list = Vec.new<u64>()
+    for i in 0..sh.items.len() {
+        let it = sh.items[i].clone()
+        let special = it.pins.len() <= 3 && !connector(it.kind)
+        if free(sh, i) && !special && !quad125(it) && !it.kind.starts_with("Terminal") && !it.kind.starts_with("Relay") {
+            list.push(i)
+        }
+    }
+    if list.is_empty() {
+        return .None
+    }
+    // Many boxes, for example a chain of lights: rows of equal cells.
+    let cols = 1u64
+    while cols * cols * 5 < list.len() * 8 {
+        cols += 1
+    }
+    let grid = list.len() >= 8
+    // In the grid, the end of a row links to the start of the next one by a
+    // wire that goes through the gap between the rows.
+    let turns = Vec.new<(str, str)>()
+    // For each link: the row that it ends, or 0 inside a row.
+    let ends_row = Vec.new<u64>()
+    if grid {
+        for c in 0..list.len() - 1 {
+            for n in sh.nets {
+                if is_power(n) || n.pins.len() != 2 {
+                    continue
+                }
+                for k in 0..2u64 {
+                    let from = n.pins[k].clone()
+                    let to = n.pins[1 - k].clone()
+                    if from.starts_with("${sh.items[list[c]].ref}.") && to.starts_with("${sh.items[list[c + 1]].ref}.") {
+                        turns.push((from, to))
+                        ends_row.push(if c % cols == cols - 1 { c / cols + 1 } else { 0 })
+                    }
+                }
+            }
+        }
+    }
+    let skip = Vec.new<str>()
+    for t in turns {
+        skip.push(t.0.clone())
+        skip.push(t.1.clone())
+    }
+    let made = Vec.new<Drawing>()
+    let lows = Vec.new<f64>()
+    for c in 0..list.len() {
+        let i = list[c]
+        sh.done[i] = true
+        let hang = hanging(mut sh, i)
+        let mirror = c == 0 && list.len() > 1 && !grid
+        let face = Vec.new<str>()
+        if c > 0 && !grid {
+            face = facing_nets(sh, list[c - 1], c == 1)
+        }
+        let block = box_block(sh.items, sh.nets, sh.nc, mirror, skip.clone(), hang, i, face)
+        // Its decoupling capacitors stand beside its supply pins, above.
+        caps_beside(mut sh, mut block, i)
+        made.push(block)
+    }
+    // In the grid the boxes of one column stand exactly one above the other.
+    let lefts = Vec.new<f64>()
+    let rights = Vec.new<f64>()
+    for c in 0..made.len() {
+        let b = bounds(made[c])
+        let k = if grid { c % cols } else { c }
+        if k == lefts.len() {
+            lefts.push(0.0 - b.0)
+            rights.push(b.2)
+        } else {
+            lefts[k] = std.f64.max(lefts[k], 0.0 - b.0)
+            rights[k] = std.f64.max(rights[k], b.2)
+        }
+    }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let low: f64 = 0.0
+    for c in 0..made.len() {
+        let k = if grid { c % cols } else { c }
+        if grid && c > 0 && k == 0 {
+            x = 0.0
+            y = low + 56.0
+        }
+        let b = bounds(made[c])
+        put(mut d, made[c], x + lefts[k], y)
+        x += lefts[k] + rights[k] + 24.0
+        low = std.f64.max(low, y + b.3)
+        lows.push(low)
+    }
+    let all = bounds(d)
+    for t in 0..turns.len() {
+        let a = end_at(d, turns[t].0)
+        let b = end_at(d, turns[t].1)
+        if a is .Some(from) {
+            if b is .Some(to) {
+                if ends_row[t] == 0 {
+                    let mid = (from.0 + to.0) / 2.0
+                    line(mut d, from.0, from.1, mid, from.1, INK)
+                    line(mut d, mid, from.1, mid, to.1, INK)
+                    line(mut d, mid, to.1, to.0, to.1, INK)
+                    continue
+                }
+                let gap = lows[ends_row[t] * cols - 1] + 14.0
+                let right = all.2 + 12.0
+                // Just beside the data pins, inside of what comes to the first one.
+                let left = to.0 - 10.0
+                line(mut d, from.0, from.1, right, from.1, INK)
+                line(mut d, right, from.1, right, gap, INK)
+                line(mut d, right, gap, left, gap, INK)
+                line(mut d, left, gap, left, to.1, INK)
+                line(mut d, left, to.1, to.0, to.1, INK)
+            }
+        }
+    }
+    .Some(d)
+}
+
+/// Draw the parts that `own` marks, one below the other.
+fn block_body(mut sh: Sheet) -> Drawing {
+    let rows = Vec.new<Drawing>()
+    if boxes(mut sh) is .Some(d) {
+        rows.push(d)
+    }
+    for i in 0..sh.items.len() {
+        if free(sh, i) && sh.items[i].kind.starts_with("Relay") && sh.items[i].pins.len() == 5 {
+            rows.push(relay_part(mut sh, i))
+        }
+    }
+    let outputs = Vec.new<Drawing>()
+    for i in 0..sh.items.len() {
+        if free(sh, i) && sh.items[i].kind.starts_with("Terminal") {
+            if supply_only(sh, i) {
+                rows.push(supply_part(mut sh, i))
+            } else {
+                outputs.push(output_row(mut sh, i))
+            }
+        }
+    }
+    // Many equal rows stand in two columns.
+    if outputs.len() > 4 {
+        let half = (outputs.len() + 1) / 2
+        let first = Vec.new<Drawing>()
+        let second = Vec.new<Drawing>()
+        for i in 0..outputs.len() {
+            if i < half { first.push(outputs[i].clone()) } else { second.push(outputs[i].clone()) }
+        }
+        let pair = stacked(first)
+        let other = stacked(second)
+        let a = bounds(pair)
+        let b = bounds(other)
+        put(mut pair, other, a.2 - b.0 + 30.0, a.1 - b.1)
+        rows.push(pair)
+    } else {
+        for o in outputs {
+            rows.push(o.clone())
+        }
+    }
+    // Signals that only leave the block: the name at the right.
+    for n in 0..sh.nets.len() {
+        if is_power(sh.nets[n]) {
+            continue
+        }
+        let here = false
+        for i in 0..sh.items.len() {
+            if free(sh, i) && two_pin(sh.items[i]) {
+                for k in 0..2u64 {
+                    if has(sh.nets[n].pins, pin_of(sh, i, k)) && stack(sh, i, k).is_some() {
+                        here = true
+                    }
+                }
+            }
+        }
+        if here {
+            let d = Drawing {}
+            line(mut d, 0.0, 0.0, 24.0, 0.0, INK)
+            label(mut d, sh.nets[n].name, 24.0, 0.0, 1.0, 28.0, 3.0, 0)
+            d.tags[d.tags.len() - 1].tail = true
+            sh.quiet = true
+            walk(mut d, mut sh, n, 0.0, 0.0)
+            sh.quiet = false
+            rows.push(d)
+        }
+    }
+    // What is left: parts between supplies side by side, then the rest.
+    let caps = Drawing {}
+    let x: f64 = 0.0
+    for i in 0..sh.items.len() {
+        if free(sh, i) && two_pin(sh.items[i]) && supply_only(sh, i) && !sh.items[i].kind.starts_with("LED") {
+            put(mut caps, decoupling(mut sh, i), x, 0.0)
+            x += 75.0
+        }
+    }
+    if x > 0.0 {
+        rows.push(caps)
+    }
+    for i in 0..sh.items.len() {
+        let it = sh.items[i].clone()
+        if !free(sh, i) || quad125(it) {
+            continue
+        }
+        let d = Drawing {}
+        if two_pin(it) {
+            line(mut d, -8.0, 0.0, 0.0, 0.0, INK)
+            pin_end(mut d, sh.nets, sh.nc, pin_of(sh, i, 0), -8.0, 0.0, -1.0)
+            run(mut d, sh.items, sh.nets, sh.nc, mut sh.done, i, 0, 0.0, 0.0, 1.0)
+        } else if is_transistor(it) {
+            sh.done[i] = true
+            d = lone_transistor(it, sh.nets, sh.nc)
+        } else {
+            sh.done[i] = true
+            d = box_block(sh.items, sh.nets, sh.nc, false, Vec.new<str>(), Vec.new<Hang>(), i, Vec.new<str>())
+        }
+        rows.push(d)
+    }
+    stacked(rows)
+}
+
+/// Drawings one below the other, with their right edges in one line.
+fn stacked(rows: Vec<Drawing>) -> Drawing {
+    let out = Drawing {}
+    let right: f64 = 0.0
+    for r in rows {
+        right = std.f64.max(right, bounds(r).2)
+    }
+    let y: f64 = 0.0
+    for r in rows {
+        let b = bounds(r)
+        // Rows with their connector at the right share that edge.
+        put(mut out, r, right - b.2, y - b.1)
+        y += b.3 - b.1 + 18.0
+    }
+    out
+}
+
+/// The gates without a signal, and the power units with their capacitors.
+fn spare_units(mut sh: Sheet) -> Option<Drawing> {
+    let d = Drawing {}
+    let y: f64 = 0.0
+    let any = false
+    for i in 0..sh.items.len() {
+        let it = sh.items[i].clone()
+        if !quad125(it) {
+            continue
+        }
+        any = true
+        let x: f64 = 0.0
+        for g in 0..4u64 {
+            let pins: [[u64; 3]; 4] = [[0, 1, 2], [3, 4, 5], [9, 8, 7], [12, 11, 10]]
+            if net_at(sh.nets, pin_of(sh, i, pins[g][2])).is_none() {
+                let gate = gate_block(it, sh.nets, sh.nc, g, "")
+                let b = bounds(gate)
+                put(mut d, gate, x - b.0, y)
+                x += b.2 - b.0 + 24.0
+            }
+        }
+        let power = power_block(sh.items, sh.nets, sh.nc, mut sh.done, i)
+        let b = bounds(power)
+        put(mut d, power, 0.0 - b.0, y + 66.0 - b.1)
+        y += 66.0 + b.3 - b.1 + 24.0
+    }
+    if any { .Some(d) } else { .None }
+}
+
+/// A block in its frame, with the title.
+fn framed(title: str, body: Drawing) -> Drawing {
+    let d = Drawing {}
+    let b = bounds(body)
+    let w = std.f64.max(b.2 - b.0, title.len().to_f64() * TITLE * CHAR_W)
+    frame_in(mut d, 0.0, 0.0, w + 28.0, b.3 - b.1 + 62.0, FRAME)
+    d.texts.push(Text { x: 10.0, y: 28.0, size: TITLE, text: title.clone(), anchor: 0, ink: TEXT })
+    put(mut d, body, 14.0 - b.0 + (w - (b.2 - b.0)) / 2.0, 48.0 - b.1)
+    d
+}
+
+/// True when part i shares a net with a part of the block: a signal net, or
+/// with `supply` also a supply other than ground.
+fn joined(items: Vec<Item>, nets: Vec<Wiring>, own: Vec<bool>, i: u64, supply: bool) -> bool {
+    for n in nets {
+        if n.name == "GND" || is_power(n) != supply {
+            continue
+        }
+        let mine = false
+        for p in items[i].pins {
+            mine = mine || has(n.pins, "${items[i].ref}.${p}")
+        }
+        if !mine {
+            continue
+        }
+        for j in 0..items.len() {
+            if own[j] {
+                for p in items[j].pins {
+                    if has(n.pins, "${items[j].ref}.${p}") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A ref without its number: "CW" of CW12.
+fn stem(r: str) -> str {
+    let n = r.len()
+    while n > 0 && r.byte(n - 1) >= '0' && r.byte(n - 1) <= '9' {
+        n -= 1
+    }
+    r[0..n]
+}
+
+/// The two nets of a two-pin part, the smaller index first.
+fn net_pair(it: Item, nets: Vec<Wiring>) -> Option<(u64, u64)> {
+    let a = match net_at(nets, "${it.ref}.${it.pins[0]}") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match net_at(nets, "${it.ref}.${it.pins[1]}") {
+        .Some(b) => .Some((std.num.min(a, b), std.num.max(a, b))),
+        .None => .None,
+    }
+}
+
+/// Many equal capacitors between the same two supplies, in no block of the
+/// author, become one symbol: (the ref that stays, "CW1..CW60"). The others
+/// leave the items and the nets.
+fn one_for_many(mut items: Vec<Item>, mut nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(str, str)> {
+    let shown = Vec.new<(str, str)>()
+    let gone = Vec.new<str>()
+    let kept = Vec.new<Item>()
+    for i in 0..items.len() {
+        let it = items[i].clone()
+        if has(gone, it.ref) {
+            continue
+        }
+        let same = Vec.new<str>()
+        if two_pin(it) && symbol_kind(it).starts_with("cap") && !listed(blocks, it.ref) {
+            if net_pair(it, nets) is .Some(pair) {
+                if is_power(nets[pair.0]) && is_power(nets[pair.1]) {
+                    for j in i + 1..items.len() {
+                        let o = items[j].clone()
+                        if two_pin(o) && o.value == it.value && stem(o.ref) == stem(it.ref) && symbol_kind(o) == symbol_kind(it) && !listed(blocks, o.ref) {
+                            if net_pair(o, nets) is .Some(q) {
+                                if q.0 == pair.0 && q.1 == pair.1 {
+                                    same.push(o.ref.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if same.len() >= 3 {
+            shown.push((it.ref.clone(), "${it.ref}..${same[same.len() - 1]}"))
+            it.value = "${same.len() + 1} x ${it.value}"
+            for r in same {
+                gone.push(r.clone())
+            }
+        }
+        kept.push(it)
+    }
+    if gone.is_empty() {
+        return shown
+    }
+    for n in 0..nets.len() {
+        let pins = Vec.new<str>()
+        for pin in nets[n].pins {
+            let out = false
+            for r in gone {
+                out = out || pin.starts_with("$r.")
+            }
+            if !out {
+                pins.push(pin.clone())
+            }
+        }
+        nets[n].pins = pins
+    }
+    items = kept
+    shown
+}
+
+fn listed(blocks: Vec<Block>, r: str) -> bool {
+    for b in blocks {
+        if has(b.parts, r) {
+            return true
+        }
+    }
+    false
+}
+
+/// Equal parts of which one feeds the next: the members, 4 or more.
+fn chain(items: Vec<Item>, nets: Vec<Wiring>, taken: Vec<bool>) -> Vec<u64> {
+    for i in 0..items.len() {
+        let it = items[i].clone()
+        if taken[i] || it.pins.len() < 4 || connector(it.kind) {
+            continue
+        }
+        let list = [i].to_vec()
+        let grown = 0u64
+        while grown < list.len() {
+            let from = list[grown]
+            grown += 1
+            for j in 0..items.len() {
+                if taken[j] || in_list(list, j) || items[j].kind != it.kind || items[j].value != it.value {
+                    continue
+                }
+                if linked(items, nets, from, j) {
+                    list.push(j)
+                }
+            }
+        }
+        if list.len() >= 4 {
+            return list
+        }
+    }
+    Vec.new<u64>()
+}
+
+fn in_list(list: Vec<u64>, v: u64) -> bool {
+    for x in list {
+        if x == v {
+            return true
+        }
+    }
+    false
+}
+
+/// A signal net of two pins joins the parts a and b.
+fn linked(items: Vec<Item>, nets: Vec<Wiring>, a: u64, b: u64) -> bool {
+    for n in nets {
+        if is_power(n) || n.pins.len() != 2 {
+            continue
+        }
+        for k in 0..2u64 {
+            if n.pins[k].starts_with("${items[a].ref}.") && n.pins[1 - k].starts_with("${items[b].ref}.") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when the LED j hangs on a pin of part u through a series resistor.
+fn on_pin(items: Vec<Item>, nets: Vec<Wiring>, j: u64, u: u64) -> bool {
+    for r in 0..items.len() {
+        if symbol_kind(items[r]) != "res" || items[r].pins.len() != 2 || !linked(items, nets, j, r) {
+            continue
+        }
+        if linked(items, nets, r, u) {
+            return true
+        }
+    }
+    false
+}
+
+/// The title of an automatic block, in plain words where the kind tells.
+fn plain_title(items: Vec<Item>, own: Vec<bool>, i: u64, main: u64) -> str {
+    let it = items[i].clone()
+    let text = "${it.ref} ${it.kind} ${it.value} ${it.about}"
+    if text.contains("USB") || text.contains("Barrel") {
+        return "Power input"
+    }
+    if text.contains("ISP") {
+        return "Programming"
+    }
+    if i == main {
+        let lamps = 0u64
+        for j in 0..items.len() {
+            if own[j] && symbol_kind(items[j]) == "led" {
+                lamps += 1
+            }
+        }
+        return if lamps >= 4 { "Main chip and $lamps lights" } else { "Main chip" }
+    }
+    if text.contains("DS3231") || text.contains("DS1307") || text.contains("PCF8563") {
+        for j in 0..items.len() {
+            if own[j] && symbol_kind(items[j]) == "bat" {
+                return "Clock chip and battery"
+            }
+        }
+        return "Clock chip"
+    }
+    label_of(it)
+}
+
+/// The blocks of the author, then automatic blocks for the parts in none.
+fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(str, Vec<bool>)> {
+    let out = Vec.new<(str, Vec<bool>)>()
+    let taken = Vec.new<bool>()
+    for _ in items {
+        taken.push(false)
+    }
+    for blk in blocks {
+        let own = Vec.new<bool>()
+        for i in 0..items.len() {
+            let mine = !taken[i] && has(blk.parts, items[i].ref)
+            own.push(mine)
+            taken[i] = taken[i] || mine
+        }
+        out.push((blk.name.clone(), own))
+    }
+    // In no block: a chain of equal parts is one block; so are the buttons
+    // and the lights beside a chip.
+    let list = chain(items, nets, taken)
+    while !list.is_empty() {
+        let own = Vec.new<bool>()
+        for i in 0..items.len() {
+            own.push(in_list(list, i))
+            taken[i] = taken[i] || own[i]
+        }
+        // The capacitors that stand for many serve the chain.
+        for i in 0..items.len() {
+            if !taken[i] && items[i].value.contains(" x ") {
+                own[i] = true
+                taken[i] = true
+            }
+        }
+        let first = items[list[0]].clone()
+        let what = if first.kind.starts_with("WS28") || first.kind.starts_with("SK68") { "colour lights" } else { "x ${first.kind}" }
+        let last = list[0]
+        for i in list {
+            last = std.num.max(last, i)
+        }
+        out.push(("${list.len()} $what ${first.ref}..${items[last].ref}", own))
+        list = chain(items, nets, taken)
+    }
+    let main = items.len()
+    for i in 0..items.len() {
+        if !taken[i] && !connector(items[i].kind) && items[i].pins.len() >= 8 && (main == items.len() || items[i].pins.len() > items[main].pins.len()) {
+            main = i
+        }
+    }
+    if main < items.len() {
+        let keys = Vec.new<bool>()
+        let lamps = Vec.new<bool>()
+        let count = 0u64
+        let some = false
+        let from = ""
+        let to = ""
+        for i in 0..items.len() {
+            let kind = symbol_kind(items[i])
+            keys.push(!taken[i] && (kind == "button" || kind == "switch"))
+            lamps.push(!taken[i] && kind == "led")
+            some = some || keys[i]
+            if lamps[i] {
+                count += 1
+                if from.is_empty() {
+                    from = items[i].ref.clone()
+                }
+                to = items[i].ref.clone()
+            }
+        }
+        if some {
+            for i in 0..items.len() {
+                taken[i] = taken[i] || keys[i]
+            }
+            out.push(("Buttons", keys))
+        }
+        // Lights that hang on pins of the chip are drawn at those pins.
+        let at_pins = 0u64
+        for i in 0..items.len() {
+            if lamps[i] && on_pin(items, nets, i, main) {
+                at_pins += 1
+            }
+        }
+        if count >= 4 && at_pins < count {
+            for i in 0..items.len() {
+                taken[i] = taken[i] || lamps[i]
+            }
+            // With the resistors in series.
+            for i in 0..items.len() {
+                if !taken[i] && symbol_kind(items[i]) == "res" && joined(items, nets, lamps, i, false) {
+                    lamps[i] = true
+                    taken[i] = true
+                }
+            }
+            out.push(("$count lights $from..$to", lamps))
+        }
+    }
+    // In no block: each IC, module and connector starts one, and the small
+    // parts go to the one with which they share a net, the smallest first.
+    let first = out.len()
+    let anchors = Vec.new<u64>()
+    for size in 3..200u64 {
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            let anchor = connector(it.kind) || it.pins.len() > 3 || it.pins.len() == 3 && it.device.is_empty() && !it.kind.starts_with("TO92") || it.kind.starts_with("TO92") && it.device.is_empty()
+            let rank = if connector(it.kind) { 3u64 } else { it.pins.len() }
+            if taken[i] || !anchor || rank != size || quad125(it) {
+                continue
+            }
+            let own = Vec.new<bool>()
+            for j in 0..items.len() {
+                own.push(j == i)
+            }
+            taken[i] = true
+            anchors.push(i)
+            out.push((label_of(items[i]), own))
+        }
+    }
+    // Signal nets first, then supplies (for capacitors); ground joins nothing.
+    for supply in [false, true] {
+        let more = true
+        while more {
+            more = false
+            let order = Vec.new<u64>()
+            for b in first..out.len() {
+                if supply && anchors[b - first] == main {
+                    order.push(b)
+                }
+            }
+            for b in first..out.len() {
+                if !supply || anchors[b - first] != main {
+                    order.push(b)
+                }
+            }
+            for b in order {
+                for i in 0..items.len() {
+                    if !taken[i] && items[i].pins.len() <= 3 && !quad125(items[i]) && joined(items, nets, out[b].1, i, supply) {
+                        out[b].1[i] = true
+                        taken[i] = true
+                        more = true
+                    }
+                }
+            }
+        }
+    }
+    for b in first..out.len() {
+        out[b].0 = plain_title(items, out[b].1, anchors[b - first], main)
+    }
+    let rest = Vec.new<bool>()
+    let any = false
+    for i in 0..items.len() {
+        // A capacitor beside a buffer goes to its power unit.
+        rest.push(!taken[i])
+        any = any || !taken[i]
+    }
+    if any {
+        out.push(("Other", rest))
+    }
+    out
+}
+
+/// Draw the schematic without named blocks.
+pub fn draw(items: Vec<Item>, nets: Vec<Wiring>, nc: Vec<str>) -> Drawing {
+    draw_blocks(items, nets, nc, Vec.new<Block>())
+}
+
+/// Draw the schematic. Inputs are in the left column, the largest module in the
+/// middle, and the blocks with output connectors at the right.
+pub fn draw_blocks(items: Vec<Item>, nets: Vec<Wiring>, nc: Vec<str>, blocks: Vec<Block>) -> Drawing {
+    draw_noted(items, nets, nc, blocks, Vec.new<Note>())
+}
+
+/// Draw the schematic with the notes of the author.
+pub fn draw_noted(given: Vec<Item>, wiring: Vec<Wiring>, nc: Vec<str>, blocks: Vec<Block>, notes: Vec<Note>) -> Drawing {
+    let items = given.clone()
+    let nets = wiring.clone()
+    let many = one_for_many(mut items, mut nets, blocks)
+    let none = Vec.new<bool>()
+    for _ in items {
+        none.push(false)
+    }
+    let sh = Sheet { items: items.clone(), nets: nets.clone(), nc: nc.clone(), own: none.clone(), done: none, plain: blocks.is_empty() }
+    let supply = Vec.new<Drawing>()
+    let left = Vec.new<Drawing>()
+    let middle = Vec.new<Drawing>()
+    let right = Vec.new<Drawing>()
+    // The automatic block is last: the power units take their capacitors first.
+    let list = all_blocks(items, nets, blocks)
+    let path = if blocks.is_empty() { plug_chain(items, nets) } else { Vec.new<u64>() }
+    if !path.is_empty() {
+        let named = Vec.new<str>()
+        let frames = chain_page(mut sh, path, mut named)
+        sh.own = none_of(sh.done)
+        if block_left(mut sh) is .Some(rest) {
+            frames.push(framed("Other", rest))
+        }
+        let out = in_a_row(frames)
+        out.named = named
+        return finished(out, items, nets, notes, many, true)
+    }
+    let spare: Option<Drawing> = .None
+    for c in 0..list.len() {
+        if c + 1 == list.len() && list[c].0 == "Other" {
+            spare = spare_units(mut sh)
+        }
+        sh.own = list[c].1.clone()
+        let power = false
+        let output = false
+        let module = false
+        for i in 0..items.len() {
+            if !sh.own[i] {
+                continue
+            }
+            let it = items[i].clone()
+            if it.kind.starts_with("Terminal") {
+                if supply_only(sh, i) { power = true } else { output = true }
+            }
+            module = module || it.pins.len() >= 16
+        }
+        let body = block_body(mut sh)
+        if body.lines.is_empty() {
+            continue
+        }
+        // The notes of the block, below its parts.
+        for n in notes {
+            if n.block == list[c].0 && n.at.len() != 2 {
+                let note = note_drawing(n)
+                let a = bounds(body)
+                let b = bounds(note)
+                put(mut body, note, a.0 - b.0, a.3 + 14.0 - b.1)
+            }
+        }
+        let d = framed(list[c].0, body)
+        if module {
+            middle.push(d)
+        } else if power || list[c].0 == "Power input" && blocks.is_empty() {
+            supply.push(d)
+        } else if output {
+            right.push(d)
+        } else {
+            left.push(d)
+        }
+    }
+    if list.is_empty() || list[list.len() - 1].0 != "Other" {
+        spare = spare_units(mut sh)
+    }
+    if spare is .Some(body) {
+        left.push(framed("Buffer power and unused gates", body))
+    }
+    for b in left {
+        supply.push(b.clone())
+    }
+    // Notes of the whole sheet, or of a block that is not there.
+    for n in notes {
+        let found = false
+        for b in list {
+            found = found || b.0 == n.block
+        }
+        if !found && n.at.len() != 2 {
+            supply.push(note_drawing(n))
+        }
+    }
+    let out = arrange(supply, middle, right, nets)
+    finished(out, items, nets, notes, many, blocks.is_empty())
+}
+
+/// The parts that are not drawn yet, as one block body.
+fn block_left(mut sh: Sheet) -> Option<Drawing> {
+    let left = false
+    for i in 0..sh.items.len() {
+        sh.own[i] = !sh.done[i]
+        left = left || sh.own[i]
+    }
+    if left { .Some(block_body(mut sh)) } else { .None }
+}
+
+fn none_of(list: Vec<bool>) -> Vec<bool> {
+    let out = Vec.new<bool>()
+    for _ in list {
+        out.push(false)
+    }
+    out
+}
+
+/// The blocks side by side, their middles on one line.
+fn in_a_row(frames: Vec<Drawing>) -> Drawing {
+    let out = Drawing {}
+    let high: f64 = 0.0
+    for f in frames {
+        let b = bounds(f)
+        high = std.f64.max(high, b.3 - b.1)
+    }
+    let x: f64 = 16.0
+    for f in frames {
+        let b = bounds(f)
+        let y = 16.0 + (high - (b.3 - b.1)) / 2.0
+        put(mut out, f, x - b.0, y - b.1)
+        out.frames.push((x, y, x + b.2 - b.0, y + b.3 - b.1))
+        x += b.2 - b.0 + 40.0
+    }
+    out.width = x - 24.0
+    out.height = high + 32.0
+    out
+}
+
+/// Marks, notes with a place, wires and markup on the placed blocks.
+fn finished(move out: Drawing, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<Note>, many: Vec<(str, str)>, plain: bool) -> Drawing {
+    badges(mut out, items)
+    // A note with a place from a person stays there.
+    for n in notes {
+        if n.at.len() == 2 {
+            let note = note_drawing(n)
+            let b = bounds(note)
+            put(mut out, note, n.at[0] - b.0, n.at[1] - b.1)
+            out.width = std.f64.max(out.width, n.at[0] + b.2 - b.0 + 16.0)
+            out.height = std.f64.max(out.height, n.at[1] + b.3 - b.1 + 16.0)
+        }
+    }
+    for m in many {
+        for i in 0..out.texts.len() {
+            if out.texts[i].text == m.0 {
+                out.texts[i].text = m.1.clone()
+            }
+        }
+    }
+    // Without blocks of the author the drawing keeps only easy wires.
+    out.cap = if plain { 6 } else { 0 }
+    wire_up(mut out, nets)
+    markup(mut out)
+    out
+}
+
+/// Turn the markup of pin and net names into a drawing: ~{X} is X with a line
+/// over it, _{X} is plain X.
+/// The byte after the character that starts at `k`.
+fn next_char(s: str, k: u64) -> u64 {
+    let end = k + 1
+    while end < s.len() && s.byte(end).to_u64() >= 128 && s.byte(end).to_u64() < 192 {
+        end += 1
+    }
+    end
+}
+
+fn markup(mut d: Drawing) {
+    for i in 0..d.texts.len() {
+        let t = d.texts[i].clone()
+        if !t.text.contains("~{") && !t.text.contains("_{") {
+            continue
+        }
+        // The text is cut byte by byte: leave a text with other letters alone.
+        let ascii = true
+        for k in 0..t.text.len() {
+            ascii = ascii && t.text.byte(k) < 128
+        }
+        if !ascii {
+            continue
+        }
+        let out = ""
+        let bars = Vec.new<(u64, u64)>()
+        let from: Option<u64> = .None
+        let open = false
+        let k = 0u64
+        while k < t.text.len() {
+            let c = t.text.byte(k)
+            if (c == '~' || c == '_') && k + 1 < t.text.len() && t.text.byte(k + 1) == '{' {
+                open = true
+                if c == '~' {
+                    from = .Some(out.len())
+                }
+                k += 2
+                continue
+            }
+            if c == '}' && open {
+                if from is .Some(a) {
+                    bars.push((a, out.len()))
+                }
+                from = .None
+                open = false
+            } else {
+                let end = next_char(t.text, k)
+                out.push(t.text[k..end])
+                k = end
+                continue
+            }
+            k += 1
+        }
+        let step = t.size * CHAR_W
+        let w = out.len().to_f64() * step
+        let start = if t.anchor == 0 { t.x } else if t.anchor == 1 { t.x - w / 2.0 } else { t.x - w }
+        for b in bars {
+            line(mut d, start + b.0.to_f64() * step, t.y - t.size + 0.5, start + b.1.to_f64() * step, t.y - t.size + 0.5, t.ink)
+        }
+        d.texts[i].text = out
+    }
+}
+
+/// The warning numbers of a part, in a circle left of its ref.
+fn badges(mut d: Drawing, items: Vec<Item>) {
+    for it in items {
+        if it.mark.is_empty() {
+            continue
+        }
+        for i in 0..d.texts.len() {
+            let t = d.texts[i].clone()
+            if t.text == it.ref || t.text.starts_with("${it.ref} ") || quad125(it) && t.text.starts_with("${it.ref}A ") {
+                let w = t.text.len().to_f64() * t.size * CHAR_W
+                let start = if t.anchor == 0 { t.x } else if t.anchor == 1 { t.x - w / 2.0 } else { t.x - w }
+                let r = std.f64.max(6.5, it.mark.len().to_f64() * SIZE * CHAR_W / 2.0 + 3.0)
+                circle(mut d, start - r - 2.0, t.y - 3.0, r, false, RED)
+                text(mut d, start - r - 2.0, t.y, it.mark, 1, RED)
+                break
+            }
+        }
+    }
+}
+
+/// Put the blocks on the page, then draw wires between the labels.
+fn arrange(left: Vec<Drawing>, middle: Vec<Drawing>, right: Vec<Drawing>, nets: Vec<Wiring>) -> Drawing {
+    let blocks = Vec.new<Drawing>()
+    for group in [left.clone(), middle.clone(), right.clone()].to_vec() {
+        for b in group {
+            blocks.push(b.clone())
+        }
+    }
+    place(blocks, nets, left.len())
+}
+
+test "a label with letters of many bytes is walked letter by letter" {
+    let s = "µΩ€"
+    let k = 0u64
+    let seen = Vec.new<str>()
+    while k < s.len() {
+        let end = next_char(s, k)
+        seen.push(s[k..end].clone())
+        k = end
+    }
+    assert seen.len() == 3 && seen[2] == "€"
+}

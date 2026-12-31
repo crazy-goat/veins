@@ -1,0 +1,147 @@
+namespace place
+
+// The way of a wide supply net from its source to its loads, as a price of
+// the places. A row of pins that the wide track cannot pass is a wall: the way
+// goes round its ends. The airwires do not see this: a load 17 mm from the
+// source behind a pin row needs 90 mm of copper.
+
+/// The way keeps this far from the end of a wall, mm.
+const WALL_ROUND: f64 = 2.0
+/// A crossing this near to the start or the end of a way is its own pad.
+const OWN_PAD: f64 = 0.8
+/// A load that no way reaches costs this much more than the straight line, mm.
+const NO_WAY: f64 = 100.0
+
+/// Weight of the way round the walls above the straight line, and of the mean
+/// way from the source to a load.
+const SUPPLY_ROUND: f64 = 2.0
+const SUPPLY_WAY: f64 = 4.0
+
+@derive(Copy)
+struct Wall {
+    a: geom.Pt
+    b: geom.Pt
+}
+
+/// The pin rows of all items that a track with `need` mm of room cannot pass.
+fn walls(p: Problem, need: f64) -> Vec<Wall> {
+    let out = Vec.new<Wall>()
+    for it in p.items {
+        let legs = it.shapes[it.turn].legs
+        if legs.len() < 2 { continue }
+        for across in [true, false] {
+            // (line, along, half size along) of each leg.
+            let all = Vec.new<(f64, f64, f64)>()
+            for r in legs {
+                let cx = it.x + (r.x0 + r.x1) / 2.0
+                let cy = it.y + (r.y0 + r.y1) / 2.0
+                all.push(if across { (cy, cx, (r.x1 - r.x0) / 2.0) } else { (cx, cy, (r.y1 - r.y0) / 2.0) })
+            }
+            all.sort_by { a, b => if a.0 < b.0 - 0.05 { Ordering.Less } else if a.0 > b.0 + 0.05 { Ordering.Greater } else if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater } else { Ordering.Equal } }
+            let from: u64 = 0
+            for k in 1..all.len() + 1 {
+                let goes = k < all.len() && std.f64.abs(all[k].0 - all[k - 1].0) <= 0.05 && all[k].1 - all[k].2 - all[k - 1].1 - all[k - 1].2 < need
+                if goes { continue }
+                if k - from >= 2 {
+                    let line = all[from].0
+                    let lo = all[from].1
+                    let hi = all[k - 1].1
+                    out.push(if across { Wall { a: geom.Pt { x: lo, y: line }, b: geom.Pt { x: hi, y: line } } } else { Wall { a: geom.Pt { x: line, y: lo }, b: geom.Pt { x: line, y: hi } } })
+                }
+                from = k
+            }
+        }
+    }
+    out
+}
+
+/// True when the way from s to t crosses a wall, its own pads apart.
+fn walled(ws: Vec<Wall>, s: geom.Pt, t: geom.Pt, from: geom.Pt, to: geom.Pt) -> bool {
+    for w in ws {
+        let d1 = side(s, t, w.a)
+        let d2 = side(s, t, w.b)
+        let d3 = side(w.a, w.b, s)
+        let d4 = side(w.a, w.b, t)
+        if !(d1 * d2 < 0.0 && d3 * d4 <= 0.0) { continue }
+        // Where the way meets the wall.
+        let u = d3 / (d3 - d4)
+        let x = geom.Pt { x: s.x + (t.x - s.x) * u, y: s.y + (t.y - s.y) * u }
+        if geom.dist(x, from) <= OWN_PAD || geom.dist(x, to) <= OWN_PAD { continue }
+        return true
+    }
+    false
+}
+
+/// The shortest way from s to t round the walls, mm.
+fn way(ws: Vec<Wall>, s: geom.Pt, t: geom.Pt) -> f64 {
+    if !walled(ws, s, t, s, t) { return geom.dist(s, t) }
+    let nodes = [s, t].to_vec()
+    for w in ws {
+        let len = std.f64.max(geom.dist(w.a, w.b), 0.001)
+        let ux = (w.b.x - w.a.x) / len * WALL_ROUND
+        let uy = (w.b.y - w.a.y) / len * WALL_ROUND
+        nodes.push(geom.Pt { x: w.a.x - ux, y: w.a.y - uy })
+        nodes.push(geom.Pt { x: w.b.x + ux, y: w.b.y + uy })
+    }
+    let n = nodes.len()
+    let best = Vec.filled<f64>(n, 1.0e30)
+    let done = Vec.filled<bool>(n, false)
+    best[0] = 0.0
+    for _ in 0..n {
+        let u = n
+        for i in 0..n {
+            if !done[i] && best[i] < 1.0e29 && (u == n || best[i] < best[u]) { u = i }
+        }
+        if u == n || u == 1 { break }
+        done[u] = true
+        for v in 0..n {
+            if done[v] { continue }
+            let d = best[u] + geom.dist(nodes[u], nodes[v])
+            if d < best[v] && !walled(ws, nodes[u], nodes[v], s, t) { best[v] = d }
+        }
+    }
+    if best[1] < 1.0e29 { best[1] } else { geom.dist(s, t) + NO_WAY }
+}
+
+/// The price of the supply ways of the places: for each wide net with a plug
+/// as its source, what the ways to its loads are longer than straight lines,
+/// and the mean way. 0 for a board without such a net.
+pub fn supply_price(p: Problem) -> f64 {
+    let cost = 0.0
+    for n in 0..p.wide.len() {
+        if p.wide[n] <= 0.0 { continue }
+        // The source: a plug for a cable before another edge part or connector.
+        let rank: u64 = 0
+        let source = geom.Pt { x: 0.0, y: 0.0 }
+        let all = Vec.new<geom.Pt>()
+        let which: u64 = 0
+        for it in p.items {
+            let r: u64 = if it.plug { 3 } else if it.edge { 2 } else if it.pull { 1 } else { 0 }
+            for pin in it.shapes[it.turn].pins {
+                if pin.net != n { continue }
+                let at = geom.Pt { x: it.x + pin.dx, y: it.y + pin.dy }
+                if r > rank {
+                    rank = r
+                    source = at
+                    which = all.len()
+                }
+                all.push(at)
+            }
+        }
+        let found = rank > 0
+        let loads = Vec.new<geom.Pt>()
+        for k in 0..all.len() {
+            if k != which { loads.push(all[k]) }
+        }
+        if !found || loads.is_empty() { continue }
+        let ws = walls(p, p.wide[n])
+        let sum = 0.0
+        for t in loads {
+            let w = way(ws, source, t)
+            sum += w
+            cost += SUPPLY_ROUND * (w - geom.dist(source, t))
+        }
+        cost += SUPPLY_WAY * sum / loads.len().to_f64()
+    }
+    cost
+}

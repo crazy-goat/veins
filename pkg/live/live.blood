@@ -1,0 +1,1666 @@
+namespace live
+
+/// Default grace after a done event before the SSE connection closes (milliseconds).
+pub const DONE_GRACE_MS: u64 = 1500
+/// Server keeps accepting connections for this long after the events file has done.
+pub const SERVER_GRACE_MS: u64 = 30000
+/// Idle time without new events before an SSE connection closes (milliseconds).
+pub const IDLE_TIMEOUT_MS: u64 = 60000
+/// Poll interval for appended event lines (milliseconds).
+pub const POLL_MS: u64 = 50
+/// Interval for SSE keep-alive comments (milliseconds).
+pub const PING_MS: u64 = 15000
+
+/// Split newline-terminated lines from a byte slice, starting at byte offset from.
+/// Returns complete lines only; a trailing partial line stays unread for the next poll.
+pub fn find_newline(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < data.len() {
+        if data[i] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn bytes_to_text(data: [u8], from: u64, to: u64) -> str {
+    let n = if to > from { to - from } else { 0u64 }
+    let v = Vec.with_capacity<u8>(n)
+    let i = from
+    while i < to {
+        v.push(data[i])
+        i = i + 1
+    }
+    let b = std.bytes.Bytes.from_vec(move v)
+    b.into_str_lossy()
+}
+
+/// Decode one complete event line, strip CR/LF and whitespace. Invalid UTF-8 is replaced.
+pub fn event_line_text(data: [u8], from: u64, to: u64) -> str {
+    bytes_to_text(data, from, to).trim()
+}
+
+/// Extract the event type from a JSONL event line. Accepts the canonical "event"
+/// key plus common aliases ("type", "ev", "e", "op", "t"), and infers the type
+/// from distinctive fields when no explicit key is present.
+pub fn event_type(line: str) -> str {
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw)
+    for key in ["event", "type", "ev", "e", "op", "t"] {
+        let t = opt_str(cur, key)
+        if t is .Some(v) {
+            if !v.is_empty() {
+                return v.clone()
+            }
+        }
+    }
+    if has_field(cur, "pads") || has_field(cur, "nets") {
+        return "start"
+    }
+    if has_field(cur, "cells") {
+        return "flood"
+    }
+    if has_field(cur, "drop") {
+        return "ripup"
+    }
+    if has_field(cur, "pieces") {
+        return "vein"
+    }
+    if has_field(cur, "metrics") {
+        return "done"
+    }
+    if has_field(cur, "stage") {
+        return "error"
+    }
+    if has_field(cur, "reason") {
+        return "attempt_fail"
+    }
+    if has_field(cur, "trial") {
+        return "final"
+    }
+    if has_field(cur, "routed") {
+        return "trial_end"
+    }
+    if has_field(cur, "idx") {
+        return "trial"
+    }
+    if has_field(cur, "net") {
+        return "net_start"
+    }
+    ""
+}
+
+pub fn line_is_done(line: str) -> bool {
+    let t = event_type(line)
+    if t == "done" {
+        return true
+    }
+    if t.is_empty() && line.contains("\"done\"") {
+        return true
+    }
+    false
+}
+
+fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        cur.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+fn has_field(cur: std.json.Cursor, key: str) -> bool {
+    try {
+        cur.opt_field(key)?.is_some()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Pure JSONL line feeder: append a chunk, return complete non-empty lines and
+/// keep the partial trailing line as pending text for the next chunk.
+pub fn split_jsonl(pending: str, chunk: str) -> (Vec<str>, str) {
+    let buf = pending.clone()
+    buf.push(chunk)
+    let out = Vec.new<str>()
+    let len = buf.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if buf.byte(i) == 10u8 {
+            let line = buf[start..i].trim()
+            if !line.is_empty() {
+                out.push(line.clone())
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let rest = if start < len { buf[start..len].clone() } else { "" }
+    (out, rest)
+}
+
+/// Complete lines of a JSONL document; a trailing line without a newline is dropped.
+pub fn parse_jsonl(data: str) -> Vec<str> {
+    let (lines, _rest) = split_jsonl("", data)
+    lines
+}
+
+/// Final static page path for an events path like out/name.events.jsonl.
+pub fn final_path_for(events_path: str) -> str {
+    let dir = try {
+        std.path.parent(events_path)?
+    } catch {
+        NotFound { .. } => "."
+    }
+    let name = leaf_name(events_path)
+    let stem = if name.ends_with(".events.jsonl") {
+        name[0..name.len() - 13].clone()
+    } else if name.ends_with(".jsonl") {
+        name[0..name.len() - 6].clone()
+    } else {
+        name.clone()
+    }
+    std.path.join(dir, "${stem}.html")
+}
+
+fn leaf_name(path: str) -> str {
+    let i: u64 = 0
+    let last: u64 = 0
+    let len = path.len()
+    while i < len {
+        if path.byte(i) == 47u8 {
+            last = i + 1
+        }
+        i = i + 1
+    }
+    if last < len { path[last..len].clone() } else { path.clone() }
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let ms = ns / 1000000
+    if ms < 0 { 0u64 } else { ms.to_u64() }
+}
+
+fn append_str(mut b: std.bytes.Bytes, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        b.push_byte(text.byte(i))
+        i = i + 1
+    }
+}
+
+/// Listen token for the poll loop; client tokens are fd + 1.
+pub const LISTENER: u64 = 9223372036854775808
+
+/// One open HTTP connection. SSE clients keep the connection after the response head.
+struct Client {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    sse: bool,
+    framed: bool,
+    consumed: u64,
+    last_ping: u64,
+    close_after_flush: bool,
+}
+
+fn Client.new() -> Client {
+    Client {
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        sse: false,
+        framed: false,
+        consumed: 0u64,
+        last_ping: 0u64,
+        close_after_flush: false,
+    }
+}
+
+struct Server {
+    conns: Map<i32, Client>,
+    order: Vec<i32>,
+    accepted: u64,
+}
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+@derive(Copy)
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 8192)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn watch_token(mut poll: std.sys.Poller, fd: i32, raw_token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 32 {
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, 8192)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            break
+        }
+        let s = bytes_to_text(buf.view_of(), 0, buf.len())
+        if s.contains("\r\n\r\n") || s.contains("\n\n") {
+            return s
+        }
+        i = i + 1
+    }
+    bytes_to_text(buf.view_of(), 0, buf.len())
+}
+
+fn request_path(req: str) -> str {
+    let lines = req.lines()
+    if lines.is_empty() {
+        return "/"
+    }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 {
+        return "/"
+    }
+    let p = parts[1]
+    if p.contains("?") {
+        let q = p.split("?")
+        if !q.is_empty() {
+            return q[0].clone()
+        }
+    }
+    p.clone()
+}
+
+fn http_ok(content_type: str, body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}"
+}
+
+fn http_not_found() -> str {
+    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nnot found"
+}
+
+fn http_no_content() -> str {
+    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+fn sse_head() -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
+}
+
+fn serve_file_body(path: str) -> Option<str> needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        return .None
+    }
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if data.is_empty() {
+        return .None
+    }
+    let body = bytes_to_text(data.view_of(), 0, data.len())
+    .Some(body)
+}
+
+fn respond_http(mut c: Client, events_path: str, final_path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let req = bytes_to_text(c.inbox.view_of(), 0, c.inbox.len())
+    let path = request_path(req)
+    if path == "/events" {
+        append_str(mut c.outbox, sse_head())
+        c.sse = true
+        c.consumed = 0
+        c.last_ping = wall_ms()
+        c.close_after_flush = false
+    } else if path == "/" || path == "/index.html" {
+        append_str(mut c.outbox, http_ok("text/html; charset=utf-8", page_html()))
+        c.close_after_flush = true
+    } else if path == "/final.html" {
+        let body = serve_file_body(final_path)
+        if body is .Some(html) {
+            append_str(mut c.outbox, http_ok("text/html; charset=utf-8", html))
+        } else {
+            append_str(mut c.outbox, http_not_found())
+        }
+        c.close_after_flush = true
+    } else if path == "/favicon.ico" {
+        append_str(mut c.outbox, http_no_content())
+        c.close_after_flush = true
+    } else {
+        append_str(mut c.outbox, http_not_found())
+        c.close_after_flush = true
+    }
+    let _ = events_path
+    c.inbox.clear()
+    c.framed = true
+}
+
+fn append_events(mut c: Client, data: [u8], now_ms: u64) {
+    let size = data.len()
+    if size < c.consumed {
+        c.consumed = 0
+    }
+    while c.consumed < size {
+        let nl = find_newline(data, c.consumed)
+        if nl.is_none() {
+            break
+        }
+        let line = event_line_text(data, c.consumed, nl.unwrap_or(c.consumed))
+        c.consumed = nl.unwrap_or(c.consumed) + 1
+        if line.is_empty() {
+            continue
+        }
+        append_str(mut c.outbox, "data: ${line}\n\n")
+    }
+    if c.last_ping == 0 {
+        c.last_ping = now_ms
+    }
+    if now_ms >= c.last_ping + PING_MS {
+        append_str(mut c.outbox, ": ping\n\n")
+        c.last_ping = now_ms
+    }
+}
+
+fn flush_client(mut poll: std.sys.Poller, fd: i32, mut c: Client) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            let interest = if c.outbox.len() > 0 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+            let _ = watch(mut poll, fd, interest)
+            true
+        },
+        _ => false,
+    }
+}
+
+fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = s.conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let nonblocked = try {
+                    std.sys.Net.set_nonblocking(client, true)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                let _ = nonblocked
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.conns.insert(fd, Client.new())
+                    s.order.push(fd)
+                    s.accepted = s.accepted + 1
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool, events_path: str, final_path: str) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if !s.conns.contains(fd) {
+        return
+    }
+    if dead {
+        hang_up(mut s, mut poll, fd)
+        return
+    }
+    let held = s.conns.remove(fd)
+    let .Some(c0) = held else { return }
+    let c = c0
+    let open = true
+    let _ = writable
+    if !c.framed {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                let text = bytes_to_text(c.inbox.view_of(), 0, c.inbox.len())
+                if text.contains("\r\n\r\n") || text.contains("\n\n") {
+                    respond_http(mut c, events_path, final_path)
+                }
+                open = flush_client(mut poll, fd, mut c)
+            },
+            .Blocked => {
+                open = flush_client(mut poll, fd, mut c)
+            },
+            _ => open = false,
+        }
+    } else {
+        open = flush_client(mut poll, fd, mut c)
+    }
+    if open && !(c.close_after_flush && c.outbox.len() == 0) {
+        s.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+fn read_events_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>()
+    }
+}
+
+fn tick(mut s: Server, mut poll: std.sys.Poller, events_path: str) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let data = read_events_file(events_path)
+    let now_ms = wall_ms()
+    let i: u64 = 0
+    if s.order.len() == 0 {
+        return
+    }
+    let fds = s.order.clone()
+    while i < fds.len() {
+        let fd = fds[i]
+        if s.conns.contains(fd) {
+            let held = s.conns.remove(fd)
+            if held is .Some(c0) {
+                let c = c0
+                if c.sse {
+                    append_events(mut c, data.view_of(), now_ms)
+                }
+                let open = flush_client(mut poll, fd, mut c)
+                if open && !(c.close_after_flush && c.outbox.len() == 0) {
+                    s.conns.insert(fd, move c)
+                } else {
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    close_fd(fd)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Serve connections until the listener fails. Prints the local URL first.
+/// The server stays up until the process stops (Ctrl+C or kill), also after done.
+pub fn serve(events_path: str, port: u16) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let _ = serve_n(events_path, port, 0, true)?
+}
+
+/// Serve at most max_conns connections (0 = forever). Returns the bound port.
+pub fn serve_n(events_path: str, port: u16, max_conns: u64, announce: bool) -> u16 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if blocked is .Some(err) {
+        std.sys.Net.close_quiet(move listener)
+        fail err
+    }
+    let bound = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => port
+    }
+    let raw_listener = std.os.into_raw(move listener)
+    let queue = std.sys.Poll.open()?
+    let q = queue
+    defer std.sys.Poll.close(mut q) ?? ()
+    if announce {
+        let msg = "veins live: http://127.0.0.1:${bound}/  (Ctrl+C to stop)\n"
+        std.sys.Stdio.write_out(msg)?
+    }
+    let final_path = final_path_for(events_path)
+    let s = Server { conns: Map.new(), order: Vec.new<i32>(), accepted: 0u64 }
+    let watched = watch_token(mut q, raw_listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        close_fd(raw_listener)
+        fail std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let _ = try {
+            std.sys.Poll.wait(mut q, mut ready, .Some(20))?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => 0u64
+        }
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == LISTENER {
+                accept_all(mut s, mut q, raw_listener)
+            } else {
+                on_client(mut s, mut q, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error, events_path, final_path)
+            }
+        }
+        tick(mut s, mut q, events_path)
+        if max_conns > 0 && s.accepted >= max_conns && s.conns.len() == 0 {
+            break
+        }
+    }
+    // Close remaining clients before returning.
+    let n = s.order.len()
+    let k: u64 = 0
+    while k < n {
+        let fd = s.order[k]
+        if s.conns.contains(fd) {
+            let _ = s.conns.remove(fd)
+            std.sys.Poll.deregister(mut q, fd) ?? ()
+            close_fd(fd)
+        }
+        k = k + 1
+    }
+    close_fd(raw_listener)
+    bound
+}
+
+fn events_has_done(path: str) -> bool needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return false
+        }
+        std.Malformed { .. } => {
+            return false
+        }
+    }
+    for line in text.lines() {
+        if line_is_done(line) {
+            return true
+        }
+    }
+    false
+}
+
+/// HTML and JS for the live canvas viewer (single page, no external assets).
+pub fn page_html() -> str {
+    r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Veins — live</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(1100px 700px at 70% -10%,#24102a 0%,#0a0d18 55%,#04060d 100%);color:#e8eefc;font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif;display:flex;flex-direction:column;align-items:center;padding:22px 18px 30px;gap:14px}
+header{width:min(1180px,100%);display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.brand{font-weight:800;letter-spacing:.22em;font-size:15px;color:#ff4d6d;display:flex;align-items:center}
+.brand i{display:inline-block;width:10px;height:10px;border-radius:50%;background:#ff2a4d;box-shadow:0 0 12px #ff2a4d;margin-right:8px}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#ff2a4d;margin-left:10px;animation:pulse 1.2s ease-in-out infinite}
+.live-dot.off{animation:none;opacity:.35}
+@keyframes pulse{0%,100%{opacity:.35;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
+@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@keyframes shimmer{from{background-position:-160px 0}to{background-position:160px 0}}
+@keyframes rowpulse{0%,100%{box-shadow:inset 0 0 0 1px rgba(125,252,255,.25)}50%{box-shadow:inset 0 0 0 1px rgba(125,252,255,.75)}}
+@keyframes failfade{0%{opacity:0;transform:translateY(-4px)}10%{opacity:1;transform:none}80%{opacity:1}100%{opacity:0}}
+.active-pill{position:absolute;left:18px;top:18px;display:flex;align-items:center;gap:10px;background:linear-gradient(135deg,rgba(8,26,38,.94),rgba(8,14,28,.90));border:1px solid #2b6a80;border-radius:999px;padding:9px 18px 9px 12px;font:700 14px/1.1 ui-sans-serif,system-ui,sans-serif;letter-spacing:.03em;color:#d9fbff;box-shadow:0 0 0 1px rgba(125,252,255,.12),0 0 26px rgba(60,220,255,.28);pointer-events:none;transition:opacity .2s;max-width:78%}
+.active-pill.hidden{display:none}
+.active-pill .spinner{width:17px;height:17px;border-radius:50%;border:2.5px solid rgba(125,252,255,.22);border-top-color:#7dfcff;animation:spin .75s linear infinite;flex:0 0 auto}
+.active-pill .ap-dot{width:10px;height:10px;border-radius:50%;flex:0 0 auto;box-shadow:0 0 10px currentColor}
+.active-pill .ap-net{color:#7dfcff;max-width:42vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.active-pill .ap-el{font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#9fd8e6;font-variant-numeric:tabular-nums}
+.active-pill .ap-sub{font:500 11px/1 ui-sans-serif,system-ui,sans-serif;color:#8ea4c8;white-space:nowrap}
+.active-pill.paused{opacity:.8;border-color:#5a431f}.active-pill.paused .spinner{animation:none;border-top-color:#ffb347}
+.sub{color:#8ea4c8;font-size:13px}.sub b{color:#e8eefc}
+.controls{margin-left:auto;display:flex;gap:10px;align-items:center}
+button{background:#1c1236;color:#ffd6dd;border:1px solid #5b2a44;border-radius:999px;padding:7px 16px;font:600 12px/1 inherit;letter-spacing:.08em;cursor:pointer}
+button:hover{background:#2a1848}
+.conn{font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#8ea4c8;border:1px solid #1b2c4d;border-radius:999px;padding:5px 10px}
+.conn.live{color:#8effb0;border-color:#1f5a3a}
+.conn.err{color:#ffb347;border-color:#5a431f}
+main{width:min(1180px,100%);display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:16px}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+figure{margin:0;position:relative;background:#080e1c;border:1px solid #1b2c4d;border-radius:16px;padding:8px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+canvas#board{display:block;width:100%;height:min(72vh,760px);border-radius:10px;background:#050912}
+.status-overlay{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(8,14,28,.86);border:1px solid #1b2c4d;border-radius:999px;padding:10px 18px;color:#a9bcdc;font-size:13px;letter-spacing:.04em;text-align:center;max-width:80%;pointer-events:none;transition:opacity .25s}
+.status-overlay.hidden{opacity:0}
+aside{display:flex;flex-direction:column;gap:10px;min-width:0}
+.cards{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.card{background:#0a1224;border:1px solid #1b2c4d;border-radius:14px;padding:10px 12px}
+.card .k{font-size:10px;color:#8ea4c8;letter-spacing:.12em;text-transform:uppercase}
+.card .v{font-size:19px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.card .v small{font-size:11px;color:#8ea4c8;font-weight:500}
+.routes{background:#0a1224;border:1px solid #1b2c4d;border-radius:14px;padding:10px 12px;max-height:360px;overflow:auto}
+.progress-box{background:#0a1224;border:1px solid #1b2c4d;border-radius:14px;padding:10px 12px}
+.progress-head{display:flex;justify-content:space-between;align-items:baseline;font-size:11px;color:#8ea4c8;letter-spacing:.08em;text-transform:uppercase;margin-bottom:7px}
+.progress-head b{color:#e8eefc;font-size:13px;letter-spacing:0;text-transform:none;font-variant-numeric:tabular-nums}
+.progress-track{height:9px;border-radius:999px;background:#07101f;border:1px solid #16294a;overflow:hidden;position:relative}
+.progress-fill{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#2a8fb0,#7dfcff 55%,#c77dff);box-shadow:0 0 14px rgba(125,252,255,.55);transition:width .35s ease;position:relative}
+.progress-fill::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.35),transparent);background-size:160px 100%;animation:shimmer 1.6s linear infinite}
+.progress-fill.done{background:linear-gradient(90deg,#1f8a52,#8effb0);box-shadow:0 0 14px rgba(142,255,176,.5)}
+.progress-fill.done::after{animation:none;background:none}
+.fail-note{margin-top:7px;font-size:11px;color:#ffcf7a;background:rgba(90,67,31,.25);border:1px solid #5a431f;border-radius:8px;padding:4px 8px;display:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fail-note.show{display:block;animation:failfade 3.2s ease forwards}
+.card .v .sub2{font-size:11px;color:#8ea4c8;font-weight:500}
+.fail-count{color:#ffb347}
+.routes h2{margin:0 0 8px;font-size:10px;color:#8ea4c8;letter-spacing:.12em;text-transform:uppercase;font-weight:600}
+.net-row{display:flex;align-items:center;gap:8px;padding:4px 0;border-top:1px solid #13223d;font-size:12px}
+.net-row:first-of-type{border-top:0}
+.net-row .sw{width:10px;height:10px;border-radius:50%;flex:0 0 auto;box-shadow:0 0 8px currentColor}
+.net-row .n{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.net-row .m{color:#8ea4c8;font-variant-numeric:tabular-nums;font-size:11px}
+.net-row.active{color:#d9fbff;background:linear-gradient(90deg,rgba(125,252,255,.16),rgba(125,252,255,.02));border-radius:8px;padding-left:6px;margin-left:-4px;animation:rowpulse 1.4s ease-in-out infinite}
+.net-row.active .n{font-weight:800;color:#7dfcff}
+.net-row.active .sw{box-shadow:0 0 12px #7dfcff}
+.net-row.active .m{color:#7dfcff;font-weight:700}
+.net-row.failed .m{color:#ffb347}
+.net-row.routed .n{color:#c9f5d9}
+.final-box{background:#0a1224;border:1px solid #1b2c4d;border-radius:14px;padding:10px 12px}
+.final-link{display:block;text-align:center;text-decoration:none;color:#8ea4c8;border:1px solid #1b2c4d;border-radius:999px;padding:8px 12px;font-size:12px;letter-spacing:.06em;opacity:.55;pointer-events:none}
+.final-link.ready{opacity:1;pointer-events:auto;color:#ffd6dd;border-color:#5b2a44;background:#1c1236}
+.legend{display:flex;flex-wrap:wrap;gap:14px;width:min(1180px,100%);color:#8ea4c8;font-size:12px}
+.legend > span{display:inline-flex;align-items:center}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:-1px}
+.veinline{display:inline-block;width:26px;height:6px;border-radius:4px;background:linear-gradient(90deg,#4a0515,#a3142f,#ff3355);box-shadow:0 0 8px #ff2a4d;margin-right:6px}
+.dash{display:inline-block;width:18px;height:8px;border:1.5px dashed #5aa9ff;border-radius:2px;margin-right:6px}
+.netleg{display:inline-flex;align-items:center}
+@media(prefers-reduced-motion:reduce){.live-dot,.active-pill .spinner,.progress-fill::after,.net-row.active{animation:none}.status-overlay{transition:none}.progress-fill{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i></i>VEINS<span class="live-dot" id="live-dot"></span></div>
+  <div class="sub">live routing · <b id="board-name">waiting for router…</b> · <span id="trial-label">trial —</span></div>
+  <div class="controls"><button id="toggle" type="button">PAUSE</button><span id="conn-state" class="conn">connecting</span></div>
+</header>
+<main>
+  <figure>
+    <canvas id="board"></canvas>
+    <div id="active-pill" class="active-pill hidden"><span class="spinner"></span><span class="ap-dot" id="ap-dot"></span><span>routing <span class="ap-net" id="ap-net"></span>…</span><span class="ap-el" id="ap-el">0.0s</span><span class="ap-sub" id="ap-sub"></span></div>
+    <div id="status-overlay" class="status-overlay">waiting for router…</div>
+  </figure>
+  <aside>
+    <div class="cards">
+      <div class="card"><div class="k">routed nets</div><div class="v" id="hud-routed">–</div></div>
+      <div class="card"><div class="k">best copper</div><div class="v" id="hud-copper">–</div></div>
+      <div class="card"><div class="k">trials</div><div class="v" id="hud-trials">0</div></div>
+      <div class="card"><div class="k">elapsed</div><div class="v" id="hud-elapsed">0.0s</div></div>
+      <div class="card"><div class="k">missing links</div><div class="v" id="hud-missing">–</div></div>
+      <div class="card"><div class="k">vias</div><div class="v" id="hud-vias">0</div></div>
+    </div>
+    <div class="progress-box">
+      <div class="progress-head"><span>routing progress</span><b id="hud-progress">0 / 0</b></div>
+      <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+      <div id="fail-note" class="fail-note"></div>
+    </div>
+    <div class="routes"><h2>nets · <span id="hud-nets">0</span></h2><div id="net-list"></div></div>
+    <div class="final-box"><a id="final-link" class="final-link" href="/final.html">open final board →</a></div>
+  </aside>
+</main>
+<div class="legend" id="legend">
+  <span><span class="veinline" style="background:#ff3b30;box-shadow:none"></span>front copper</span>
+  <span><span class="veinline" style="background:#2f8cff;box-shadow:none"></span>back copper</span>
+  <span><span class="dot" style="background:#070c16;border:3px solid #e8eefc"></span>via</span>
+  <span><span class="dot" style="background:#f5c451"></span>through-hole</span>
+</div>
+<script>
+(function(){
+"use strict";
+const $ = (id) => document.getElementById(id);
+const canvas = $("board");
+const ctx = canvas.getContext("2d");
+const reduced = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+// Colour means copper side, not net: front red, back blue.
+const SIDE = { top: { deep:"#4a0505", mid:"#b01919", hi:"#ff3b30" }, bottom: { deep:"#05164a", mid:"#1a4fb0", hi:"#2f8cff" } };
+const NEUTRAL = "#cbd5e1";
+const FLOOD_LIFE = 0.8;
+const board = { name:"", w:0, h:0, cell:0.5, track_width:0.3, clearance:0.2, nets:[], pads:[], routes:[], vias:[] };
+const st = {
+  holdUntil:0, speed:1, phase:"wait", trialIdx:0, trialKind:"", activeNet:null,
+  trialVeins:[],
+  baseVeins:[], ghosts:[], flashes:[], fails:[], floods:new Map(),
+  snapshot:null, best:null, trials:0, bestCopper:0, lastTrial:null,
+  startedAt:0, endedAt:0, done:false, metrics:null, paused:false,
+  instant:reduced, error:"", floodTotal:0, lastHud:0, lastEventAt:0,
+  activeSince:0, floodBatches:0, floodCount:0, failCount:0, failNote:null, failedNets:new Map()
+};
+function fmtCount(n){
+  n = Number(n) || 0;
+  if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+  if (n >= 10000) return (n / 1000).toFixed(1) + "k";
+  return String(Math.round(n));
+}
+function fmt3(v){ const n = Number(v); return Number.isFinite(n) ? n.toFixed(3) : "0.000"; }
+function rgba(hex, a){
+  const h = String(hex || "#ff3355").replace("#","");
+  const n = parseInt(h.length === 3 ? h.split("").map(c=>c+c).join("") : h, 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return "rgba(" + r + "," + g + "," + b + "," + Math.max(0, Math.min(1, a)).toFixed(3) + ")";
+}
+function pal(layer){ return SIDE[layer] || SIDE.bottom; }
+function setConn(text, cls){
+  const el = $("conn-state"); if (!el) return;
+  el.textContent = text;
+  el.className = "conn" + (cls ? " " + cls : (text === "live" ? " live" : (text === "done" ? " live" : (text === "error" ? " err" : ""))));
+}
+function setOverlay(text, hidden){
+  const el = $("status-overlay"); if (!el) return;
+  if (text != null) el.textContent = text;
+  el.classList.toggle("hidden", !!hidden);
+}
+function arcPt(cx, cy, r, deg){ const a = deg * Math.PI / 180; return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; }
+function bezPt(p0, p1, p2, p3, t){
+  const u = 1 - t, b0 = u*u*u, b1 = 3*u*u*t, b2 = 3*u*t*t, b3 = t*t*t;
+  return [b0*p0[0]+b1*p1[0]+b2*p2[0]+b3*p3[0], b0*p0[1]+b1*p1[1]+b2*p2[1]+b3*p3[1]];
+}
+function samplePieces(pieces){
+  const out = [];
+  const add = (q) => {
+    if (!out.length) { out.push(q); return; }
+    const p = out[out.length-1];
+    if (Math.abs(p[0]-q[0]) > 1e-6 || Math.abs(p[1]-q[1]) > 1e-6) out.push(q);
+  };
+  for (const p of (pieces || [])) {
+    if (!p || typeof p !== "object") continue;
+    const kind = p.kind || "line";
+    if (kind === "arc") {
+      const cx = Number(p.cx)||0, cy = Number(p.cy)||0, r = Number(p.r)||0, a0 = Number(p.a0)||0, sweep = Number(p.sweep)||0;
+      const n = Math.max(1, Math.ceil(Math.abs(sweep) / 5.0));
+      for (let i = 0; i <= n; i++) add(arcPt(cx, cy, r, a0 + sweep * i / n));
+    } else if (kind === "bezier") {
+      const p0 = [Number(p.x0)||0, Number(p.y0)||0];
+      const p1 = [Number(p.p1x)||0, Number(p.p1y)||0];
+      const p2 = [Number(p.p2x)||0, Number(p.p2y)||0];
+      const p3 = [Number(p.x1)||0, Number(p.y1)||0];
+      for (let i = 0; i <= 24; i++) add(bezPt(p0, p1, p2, p3, i / 24));
+    } else {
+      add([Number(p.x0)||0, Number(p.y0)||0]);
+      add([Number(p.x1)||0, Number(p.y1)||0]);
+    }
+  }
+  return out;
+}
+function polyCum(poly){
+  const cum = [0];
+  for (let i = 1; i < poly.length; i++) {
+    const dx = poly[i][0] - poly[i-1][0], dy = poly[i][1] - poly[i-1][1];
+    cum.push(cum[i-1] + Math.hypot(dx, dy));
+  }
+  return cum;
+}
+function makeVein(seed, animate, slow){
+  const poly = samplePieces(seed.pieces || []);
+  const cum = polyCum(poly);
+  const total = cum.length ? cum[cum.length-1] : 0;
+  const dur = 0.15;
+  return {
+    net: String(seed.net == null ? "" : seed.net),
+    width: Number(seed.width) > 0 ? Number(seed.width) : (board.track_width || 0.3),
+    pieces: Array.isArray(seed.pieces) ? seed.pieces : [],
+    final: !!seed.final, poly: poly, cum: cum, total: total,
+    progress: 1, growing: false, dur: dur,
+    layer: seed.layer || defaultLayer(), vias: seed.vias || []
+  };
+}
+function cloneSeed(v){ return { net:v.net, width:v.width, pieces:v.pieces, final:!!v.final, layer:v.layer, vias:v.vias }; }
+// Copper side of an item that names no layer: the same rule as board.default_layer.
+function defaultLayer(){ return board.pads.some((p) => p.side === "top") ? "top" : "bottom"; }
+function viaList(list, net){
+  return (Array.isArray(list) ? list : []).filter((v) => v && typeof v === "object").map((v) => ({
+    net: String(v.net != null ? v.net : net), x: Number(v.x) || 0, y: Number(v.y) || 0,
+    d: Number(v.d) > 0 ? Number(v.d) : 0.6, drill: Number(v.drill) > 0 ? Number(v.drill) : 0.3
+  }));
+}
+// One seed per run of pieces on the same side; the first one carries the vias.
+function splitByLayer(seed){
+  const out = [];
+  for (const p of (seed.pieces || [])) {
+    const layer = (p && p.layer) || seed.layer || defaultLayer();
+    const last = out[out.length - 1];
+    if (last && last.layer === layer) last.pieces.push(p);
+    else out.push({ net: seed.net, width: seed.width, pieces: [p], final: seed.final, layer: layer, vias: [] });
+  }
+  if (!out.length) out.push({ net: seed.net, width: seed.width, pieces: [], final: seed.final, layer: seed.layer || defaultLayer(), vias: [] });
+  out[0].vias = seed.vias || [];
+  return out;
+}
+function allVias(){
+  const out = board.vias.slice();
+  for (const v of st.baseVeins.concat(st.trialVeins)) for (const x of v.vias) out.push(x);
+  return out;
+}
+function drawVias(c){
+  for (const v of allVias()) {
+    const r = v.d / 2;
+    c.fillStyle = "#e8eefc"; c.beginPath(); c.arc(v.x, v.y, r, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = "#ffe08a"; c.lineWidth = 0.14; c.stroke();
+    c.lineWidth = r * 0.3;
+    c.strokeStyle = SIDE.top.hi; c.beginPath(); c.arc(v.x, v.y, r * 0.72, Math.PI, Math.PI * 2); c.stroke();
+    c.strokeStyle = SIDE.bottom.hi; c.beginPath(); c.arc(v.x, v.y, r * 0.72, 0, Math.PI); c.stroke();
+    c.fillStyle = "#070c16"; c.beginPath(); c.arc(v.x, v.y, v.drill / 2, 0, Math.PI * 2); c.fill();
+  }
+}
+function veinEndPoint(v, len){
+  const poly = v.poly, cum = v.cum;
+  for (let i = 1; i < poly.length; i++) {
+    if (cum[i] >= len) {
+      const seg = cum[i] - cum[i-1];
+      const t = seg > 1e-9 ? (len - cum[i-1]) / seg : 1;
+      return [poly[i-1][0] + (poly[i][0]-poly[i-1][0]) * t, poly[i-1][1] + (poly[i][1]-poly[i-1][1]) * t];
+    }
+  }
+  return poly.length ? poly[poly.length-1] : [0, 0];
+}
+function pathPartial(c, v, len){
+  const poly = v.poly, cum = v.cum;
+  if (!poly || poly.length === 0) return false;
+  c.beginPath();
+  c.moveTo(poly[0][0], poly[0][1]);
+  if (poly.length === 1) return true;
+  let total = 0;
+  for (let i = 1; i < poly.length; i++) {
+    const seg = cum[i] - cum[i-1];
+    if (cum[i] <= len) {
+      c.lineTo(poly[i][0], poly[i][1]);
+      total = cum[i];
+    } else {
+      const t = seg > 1e-9 ? Math.max(0, (len - cum[i-1]) / seg) : 0;
+      if (t > 0) c.lineTo(poly[i-1][0] + (poly[i][0]-poly[i-1][0]) * t, poly[i-1][1] + (poly[i][1]-poly[i-1][1]) * t);
+      break;
+    }
+  }
+  return true;
+}
+function rrect(c, x, y, w, h, r){
+  const rr = Math.min(r, Math.abs(w)/2, Math.abs(h)/2);
+  c.beginPath();
+  c.moveTo(x + rr, y);
+  c.lineTo(x + w - rr, y); c.quadraticCurveTo(x + w, y, x + w, y + rr);
+  c.lineTo(x + w, y + h - rr); c.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+  c.lineTo(x + rr, y + h); c.quadraticCurveTo(x, y + h, x, y + h - rr);
+  c.lineTo(x, y + rr); c.quadraticCurveTo(x, y, x + rr, y);
+  c.closePath();
+}
+function resetTrialState(){
+  st.trialVeins = [];
+  st.floods = new Map(); st.ghosts = []; st.flashes = []; st.fails = []; st.snapshot = null;
+  st.activeNet = null; st.floodTotal = 0; st.activeSince = 0; st.floodBatches = 0; st.floodCount = 0;
+  st.failNote = null; st.failedNets = new Map();
+  const fn = $("fail-note"); if (fn) { fn.classList.remove("show"); fn.textContent = ""; }
+}
+function evType(ev){
+  for (const k of ["event","type","ev","e","op","t"]) {
+    const v = ev[k];
+    if (typeof v === "string" && v.length) return v;
+  }
+  if (Array.isArray(ev.pads) || Array.isArray(ev.nets)) return "start";
+  if (Array.isArray(ev.cells)) return "flood";
+  if (Array.isArray(ev.drop)) return "ripup";
+  if (Array.isArray(ev.pieces)) return "vein";
+  if (ev.metrics && typeof ev.metrics === "object") return "done";
+  if (typeof ev.stage === "string") return "error";
+  if (typeof ev.reason === "string") return "attempt_fail";
+  if (ev.trial != null) return "final";
+  if (ev.idx != null && ev.routed != null) return "trial_end";
+  if (ev.idx != null && ev.kind != null) return "trial";
+  if (ev.net != null && Object.keys(ev).length <= 2) return "net_start";
+  if (Object.keys(ev).length === 0) return "rollback";
+  return "";
+}
+function buildSidebar(){
+  const box = $("net-list"); box.textContent = "";
+  $("board-name").textContent = board.name ? (board.name + " · " + fmt3(board.w) + " × " + fmt3(board.h) + " mm") : "waiting…";
+  $("hud-nets").textContent = String(board.nets.length);
+  for (const net of board.nets) {
+    const col = NEUTRAL;
+    const row = document.createElement("div"); row.className = "net-row"; row.dataset.net = net;
+    const sw = document.createElement("span"); sw.className = "sw"; sw.style.background = col; sw.style.color = col;
+    const n = document.createElement("span"); n.className = "n"; n.textContent = net;
+    const m = document.createElement("span"); m.className = "m"; m.textContent = "";
+    row.appendChild(sw); row.appendChild(n); row.appendChild(m); box.appendChild(row);
+  }
+  if (!board.nets.length) {
+    const d = document.createElement("div"); d.className = "net-row"; d.textContent = "no nets yet"; box.appendChild(d);
+  }
+}
+function netVeins(net){
+  const out = [];
+  for (const v of st.baseVeins) if (v.net === net) out.push(v);
+  for (const v of st.trialVeins) if (v.net === net) out.push(v);
+  return out;
+}
+function linkStats(){
+  const veins = st.baseVeins.concat(st.trialVeins).filter((v) => v.poly.length);
+  let complete = 0, missing = 0;
+  for (const net of board.nets) {
+    const pads = board.pads.filter((p) => p.net === net);
+    const vs = veins.filter((v) => v.net === net);
+    const vias = allVias().filter((v) => v.net === net);
+    const par = pads.concat(vs, vias).map((_, i) => i);
+    const find = (i) => { while (par[i] !== i) i = par[i]; return i; };
+    const join = (a, b) => { par[find(a)] = find(b); };
+    const inPad = (pt, p) => Math.abs(pt[0] - p.x) <= p.w / 2 && Math.abs(pt[1] - p.y) <= p.h / 2;
+    const near = (pt, v, reach) => {
+      for (let i = 0; i < v.poly.length; i++) {
+        const a = v.poly[i], b = v.poly[Math.min(i + 1, v.poly.length - 1)];
+        const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+        const t = l2 > 0 ? Math.max(0, Math.min(1, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / l2)) : 0;
+        if (Math.hypot(a[0] + t * dx - pt[0], a[1] + t * dy - pt[1]) <= reach) return true;
+      }
+      return false;
+    };
+    // Tracks join pads and tracks of the same side; only vias and through-hole pads change side.
+    for (let k = 0; k < vs.length; k++) {
+      for (const pt of [vs[k].poly[0], vs[k].poly[vs[k].poly.length - 1]]) {
+        for (let i = 0; i < pads.length; i++)
+          if ((pads[i].side === "through" || pads[i].side === vs[k].layer) && inPad(pt, pads[i])) join(i, pads.length + k);
+        for (let m = 0; m < vs.length; m++)
+          if (m !== k && vs[m].layer === vs[k].layer && near(pt, vs[m], vs[m].width / 2 + 0.01)) join(pads.length + m, pads.length + k);
+      }
+    }
+    for (let j = 0; j < vias.length; j++) {
+      const v = vias[j], node = pads.length + vs.length + j;
+      for (let i = 0; i < pads.length; i++) if (inPad([v.x, v.y], pads[i])) join(i, node);
+      for (let k = 0; k < vs.length; k++) if (near([v.x, v.y], vs[k], vs[k].width / 2 + v.d / 2)) join(pads.length + k, node);
+    }
+    const miss = Math.max(0, new Set(pads.map((_, i) => find(i))).size - 1);
+    missing += miss;
+    if (!miss) complete++;
+  }
+  return { complete: complete, missing: missing };
+}function updateHud(now){
+  const counts = new Map();
+  const have = new Set();
+  for (const v of st.baseVeins) { have.add(v.net); counts.set(v.net, (counts.get(v.net)||0) + v.total); }
+  for (const v of st.trialVeins) { have.add(v.net); counts.set(v.net, (counts.get(v.net)||0) + v.total); }
+  const links = linkStats();
+  let routed = links.complete;
+  const hm = $("hud-missing"); if (hm) hm.textContent = String(links.missing);
+  const hv = $("hud-vias"); if (hv) hv.textContent = String(allVias().length);
+  if (st.done && st.metrics && st.metrics.routed != null) routed = Number(st.metrics.routed);
+  const totalNets = board.nets.length;
+  $("hud-routed").textContent = totalNets ? (routed + "/" + totalNets) : "–";
+  const pct = totalNets ? Math.max(0, Math.min(100, (routed / totalNets) * 100)) : 0;
+  const pf = $("progress-fill");
+  if (pf) {
+    pf.style.width = (st.done ? 100 : pct).toFixed(1) + "%";
+    pf.classList.toggle("done", !!st.done);
+  }
+  const hp = $("hud-progress");
+  if (hp) hp.textContent = totalNets ? (routed + " / " + totalNets + " nets · " + Math.round(st.done ? 100 : pct) + "%") : "0 / 0";
+  let copper = null;
+  if (st.done && st.metrics && st.metrics.copper_mm != null) copper = Number(st.metrics.copper_mm);
+  else if (st.best) copper = st.bestCopper;
+  $("hud-copper").textContent = copper == null ? "–" : (fmt3(copper) + " mm");
+  let trials = st.trials;
+  if (st.done && st.metrics && st.metrics.trials != null) trials = Number(st.metrics.trials);
+  $("hud-trials").textContent = String(trials);
+  if (!st.paused || now - st.lastHud > 200) {
+    const t0 = st.startedAt || now;
+    const end = st.endedAt || now;
+    $("hud-elapsed").textContent = ((Math.max(0, end - t0)) / 1000).toFixed(1) + "s";
+  }
+  const rows = $("net-list").children;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const net = row.dataset ? row.dataset.net : null;
+    if (net == null) continue;
+    const isActive = st.activeNet === net && !st.done;
+    row.classList.toggle("active", isActive);
+    row.classList.toggle("routed", have.has(net));
+    const failT = st.failedNets.get(net);
+    const isFailed = isActive && failT != null && (now - failT) < 3000;
+    row.classList.toggle("failed", isFailed);
+    if (isActive && !row.dataset.orig) row.dataset.orig = net;
+    const m = row.querySelector(".m");
+    if (m) {
+      const len = counts.get(net) || 0;
+      if (isActive) {
+        const el = Math.max(0, (now - (st.activeSince || now)) / 1000).toFixed(1) + "s";
+        m.textContent = isFailed ? ("✕ failed · " + el) : ("routing… " + el);
+      } else {
+        m.textContent = len > 0 ? (fmt3(len) + " mm") : "";
+      }
+    }
+  }
+  if (st.done && st.metrics) {
+    $("trial-label").textContent = "done · " + fmt3(st.metrics.copper_mm) + " mm · DRC " + Number(st.metrics.drc || 0) + " · " + Number(st.metrics.pieces || 0) + " pieces";
+  }
+}
+function updateActivePill(now){
+  const pill = $("active-pill"); if (!pill) return;
+  const net = st.activeNet;
+  if (!net || st.done) { pill.classList.add("hidden"); return; }
+  pill.classList.remove("hidden");
+  pill.classList.toggle("paused", !!st.paused);
+  const dot = $("ap-dot"); if (dot) { dot.style.background = NEUTRAL; dot.style.color = NEUTRAL; }
+  const an = $("ap-net"); if (an) an.textContent = net || "net";
+  const ae = $("ap-el"); if (ae) {
+    const el = Math.max(0, (now - (st.activeSince || now)) / 1000);
+    ae.textContent = (st.paused ? "paused · " : "") + el.toFixed(1) + "s";
+  }
+  const sub = $("ap-sub"); if (sub) {
+    const arr = st.floods.get(net);
+    sub.textContent = arr && arr.length ? ("· " + fmtCount(st.floodCount) + " cells") : "";
+  }
+}
+function hideOverlay(){ setOverlay("", true); }
+function showFinalLink(){
+  const a = $("final-link"); if (!a) return;
+  a.classList.add("ready");
+  a.textContent = "open final board →";
+}
+function waitFinal(){
+  fetch("/final.html", { method:"GET", cache:"no-store" }).then((r) => {
+    if (r && r.ok) { showFinalLink(); if (st.done) setOverlay("final board is ready", false); }
+    else setTimeout(waitFinal, 300);
+  }).catch(() => { setTimeout(waitFinal, 300); });
+}
+function handleEvent(ev){
+  const t = evType(ev);
+  const now = performance.now();
+  st.lastEventAt = now;
+  if (t === "start") {
+    board.name = String(ev.name == null ? "board" : ev.name);
+    board.w = Number(ev.w != null ? ev.w : (ev.width != null ? ev.width : 20)) || 20;
+    board.h = Number(ev.h != null ? ev.h : (ev.height != null ? ev.height : 10)) || 10;
+    board.cell = Number(ev.cell) > 0 ? Number(ev.cell) : 0.5;
+    board.track_width = Number(ev.track_width) > 0 ? Number(ev.track_width) : 0.3;
+    board.clearance = Number(ev.clearance) >= 0 ? Number(ev.clearance) : 0.2;
+    board.nets = Array.isArray(ev.nets) ? ev.nets.map(String) : [];
+    board.pads = Array.isArray(ev.pads) ? ev.pads.map((p) => ({
+      id: String(p && p.id != null ? p.id : ""), x: Number(p && p.x) || 0, y: Number(p && p.y) || 0,
+      w: Number(p && p.w) > 0 ? Number(p.w) : 1, h: Number(p && p.h) > 0 ? Number(p.h) : 1,
+      hole: Number(p && p.hole) > 0 ? Number(p.hole) : 0,
+      shape: String(p && p.shape ? p.shape : "rect"), side: String(p && p.side ? p.side : "top"),
+      net: String(p && p.net != null ? p.net : "")
+    })) : [];
+    board.routes = Array.isArray(ev.routes) ? ev.routes : [];
+    board.vias = viaList(ev.vias, "");
+    st.baseVeins = [];
+    for (const r of board.routes)
+      for (const seed of splitByLayer({ net:r.net, width:r.width, pieces:r.pieces || [], final:true, layer:r.layer }))
+        st.baseVeins.push(makeVein(seed, false, false));
+    resetTrialState();
+    st.phase = "route"; st.trialIdx = 0; st.trialKind = ""; st.best = null; st.trials = 0; st.bestCopper = 0;
+    st.lastTrial = null; st.startedAt = now; st.endedAt = 0; st.done = false; st.metrics = null; st.error = "";
+    st.failCount = 0; st.activeSince = 0;
+    buildSidebar(); resize(); hideOverlay(); updateHud(now);
+    setConn("live"); setOverlay("", true);
+  } else if (t === "trial") {
+    st.phase = "trial"; st.trialIdx = Number(ev.idx != null ? ev.idx : st.trials);
+    st.trialKind = String(ev.kind == null ? "" : ev.kind);
+    resetTrialState();
+    $("trial-label").textContent = "trial " + st.trialIdx + (st.trialKind ? (" · " + st.trialKind) : "");
+    updateHud(now);
+  } else if (t === "net_start") {
+    const net = String(ev.net == null ? "" : ev.net);
+    st.activeNet = net;
+    st.activeSince = now;
+    if (!st.floods.has(net)) st.floods.set(net, []);
+    const fn = $("fail-note"); if (fn && st.failNote && st.failNote.net !== net) { fn.classList.remove("show"); st.failNote = null; }
+    updateHud(now);
+  } else if (t === "flood") {
+    const net = String(ev.net == null ? "" : ev.net);
+    const cells = ev.cells;
+    if (!Array.isArray(cells)) return;
+    st.floodBatches++;
+    st.floodCount += cells.length;
+    let arr = st.floods.get(net); if (!arr) { arr = []; st.floods.set(net, arr); }
+    const cell = Number(ev.cell) > 0 ? Number(ev.cell) : (board.cell || 0.5);
+    const ox = Number(ev.ox) || 0, oy = Number(ev.oy) || 0;
+    const limit = 20000;
+    const startAt = now;
+    const backlog = queue.length;
+    const stride = backlog > 3500 ? 4 : (backlog > 1500 ? 2 : 1);
+    for (let i = 0; i < cells.length; i += stride) {
+      const c = cells[i];
+      if (!Array.isArray(c) || c.length < 2) continue;
+      const gx = Number(c[0]), gy = Number(c[1]);
+      if (!Number.isFinite(gx) || !Number.isFinite(gy)) continue;
+      arr.push({ x: ox + (gx + 0.5) * cell, y: oy + (gy + 0.5) * cell, t: startAt });
+    }
+    st.floodTotal += cells.length;
+    if (arr.length > limit) arr.splice(0, arr.length - limit);
+  } else if (t === "attempt_fail") {
+    const net = String(ev.net == null ? "" : ev.net);
+    let x = board.w / 2, y = board.h / 2;
+    const arr = st.floods.get(net);
+    if (arr && arr.length) { x = arr[arr.length-1].x; y = arr[arr.length-1].y; }
+    else {
+      let sx = 0, sy = 0, n = 0;
+      for (const p of board.pads) if (p.net === net) { sx += p.x; sy += p.y; n++; }
+      if (n > 0) { x = sx / n; y = sy / n; }
+    }
+    const reason = String(ev.reason == null ? "failed" : ev.reason);
+    st.fails.push({ net: net, reason: reason, x:x, y:y, t:now });
+    if (st.fails.length > 40) st.fails.splice(0, st.fails.length - 40);
+    st.failCount++;
+    st.failedNets.set(net, now);
+    st.failNote = { net: net, reason: reason, t: now };
+    const fn = $("fail-note");
+    if (fn) {
+      fn.classList.remove("show");
+      fn.textContent = "attempt failed · " + (net || "?") + " · " + reason;
+      void fn.offsetWidth;
+      fn.classList.add("show");
+    }
+  } else if (t === "ripup") {
+    const net = String(ev.net == null ? "" : ev.net);
+    const drop = Array.isArray(ev.drop) ? ev.drop.map(String) : [net];
+    const dropSet = new Set(drop.length ? drop : [net]);
+    st.snapshot = st.trialVeins.map(cloneSeed);
+    const keep = [];
+    for (const v of st.trialVeins) {
+      if (dropSet.has(v.net)) {
+        st.ghosts.push({ net:v.net, layer:v.layer, width:v.width, poly:v.poly, cum:v.cum, total:v.total, t0:now, dur:1.8 });
+        st.flashes.push({ poly:v.poly, cum:v.cum, total:v.total, width:v.width, t0:now, dur:0.9 });
+      } else keep.push(v);
+    }
+    st.trialVeins = keep;
+    updateHud(now);
+  } else if (t === "rollback") {
+    if (st.snapshot) {
+      st.trialVeins = st.snapshot.map((seed) => makeVein(seed, false, false));
+      st.snapshot = null;
+      st.ghosts = []; st.flashes = [];
+      updateHud(now);
+    }
+  } else if (t === "vein") {
+    const seed = {
+      net: String(ev.net == null ? "" : ev.net),
+      width: Number(ev.width) > 0 ? Number(ev.width) : (board.track_width || 0.3),
+      pieces: Array.isArray(ev.pieces) ? ev.pieces : [],
+      final: !!ev.final, layer: ev.layer, vias: viaList(ev.vias, ev.net)
+    };
+    for (const run of splitByLayer(seed)) st.trialVeins.push(makeVein(run, false, seed.final));
+    updateHud(now);
+  } else if (t === "trial_end") {
+    st.trials++;
+    const routed = Number(ev.routed != null ? ev.routed : 0) || 0;
+    const len = Number(ev.len != null ? ev.len : (ev.copper_mm != null ? ev.copper_mm : 0)) || 0;
+    const drc = Number(ev.drc != null ? ev.drc : 0) || 0;
+    st.lastTrial = { routed:routed, len:len, drc:drc };
+    if (ev.best) { st.best = { trial:ev.idx, routed:routed, len:len, drc:drc }; st.bestCopper = len; }
+    $("trial-label").textContent = "trial " + (ev.idx != null ? ev.idx : st.trials) + (ev.best ? " · best " + fmt3(len) + " mm" : " · " + fmt3(len) + " mm");
+    updateHud(now);
+  } else if (t === "final") {
+    st.phase = "final";
+    st.trialVeins = [];
+    st.floods = new Map(); st.ghosts = []; st.flashes = []; st.fails = []; st.snapshot = null;
+    st.activeNet = null; st.floodTotal = 0; st.activeSince = 0; st.floodBatches = 0; st.floodCount = 0;
+    st.failNote = null; st.failedNets = new Map();
+    const fnf = $("fail-note"); if (fnf) { fnf.classList.remove("show"); fnf.textContent = ""; }
+    $("trial-label").textContent = "final · trial " + (ev.trial != null ? ev.trial : "");
+    updateHud(now);
+  } else if (t === "done") {
+    st.done = true; st.phase = "done"; st.endedAt = now;
+    st.metrics = (ev.metrics && typeof ev.metrics === "object") ? ev.metrics : ev;
+    st.activeNet = null;
+    const ap = $("active-pill"); if (ap) ap.classList.add("hidden");
+    updateHud(now);
+    setConn("done", "live");
+    setTimeout(waitFinal, 50);
+    const dot = $("live-dot"); if (dot) dot.classList.add("off");
+    closeStream();
+  } else if (t === "error") {
+    st.error = String(ev.message == null ? "routing failed" : ev.message);
+    setOverlay("routing error: " + st.error, false);
+    setConn("error", "err");
+  }
+}
+function updateGrowth(dt, now){
+  if (st.paused || dt <= 0) return;
+  const cutoff = now - FLOOD_LIFE * 1000;
+  for (const [net, arr] of st.floods) {
+    let k = 0;
+    for (let i = 0; i < arr.length; i++) if (arr[i].t >= cutoff) arr[k++] = arr[i];
+    arr.length = k;
+    if (k === 0) st.floods.delete(net);
+  }
+  const doneGhosts = [];
+  for (const g of st.ghosts) if ((now - g.t0) / 1000 > g.dur) doneGhosts.push(g);
+  if (doneGhosts.length) st.ghosts = st.ghosts.filter((g) => doneGhosts.indexOf(g) < 0);
+  const doneFlashes = [];
+  for (const f of st.flashes) if ((now - f.t0) / 1000 > f.dur) doneFlashes.push(f);
+  if (doneFlashes.length) st.flashes = st.flashes.filter((f) => doneFlashes.indexOf(f) < 0);
+  const doneFails = [];
+  for (const f of st.fails) if ((now - f.t) / 1000 > 1.4) doneFails.push(f);
+  if (doneFails.length) st.fails = st.fails.filter((f) => doneFails.indexOf(f) < 0);
+}
+let cw = 0, ch = 0, dpr = 1;
+function resize(){
+  const rect = canvas.getBoundingClientRect();
+  cw = Math.max(1, Math.floor(rect.width));
+  ch = Math.max(1, Math.floor(rect.height));
+  dpr = Math.min(3, window.devicePixelRatio || 1);
+  const bw = Math.max(1, Math.floor(cw * dpr)), bh = Math.max(1, Math.floor(ch * dpr));
+  if (canvas.width !== bw) canvas.width = bw;
+  if (canvas.height !== bh) canvas.height = bh;
+}
+window.addEventListener("resize", resize);
+function drawVein(c, v, progress, now, isGhost){
+  const len = v.total * Math.max(0, Math.min(1, progress));
+  if (!pathPartial(c, v, len)) return;
+  const p = pal(v.layer);
+  const w = v.width || board.track_width || 0.3;
+  c.lineCap = "round"; c.lineJoin = "round";
+  if (isGhost) {
+    const gk = Math.max(0, Math.min(1, isGhost));
+    c.strokeStyle = rgba(p.hi, 0.25 * gk); c.lineWidth = w * 1.6; c.stroke();
+    c.strokeStyle = rgba(p.mid, 0.20 * gk); c.lineWidth = w * 0.8; c.stroke();
+    return;
+  }
+  c.strokeStyle = rgba(p.hi, 0.16); c.lineWidth = w * 3.2; c.stroke();
+  c.strokeStyle = rgba(p.mid, 0.55); c.lineWidth = w * 1.75; c.stroke();
+  c.strokeStyle = rgba(p.hi, 0.95); c.lineWidth = w * 1.0; c.stroke();
+  c.strokeStyle = "rgba(255,231,238,0.55)"; c.lineWidth = Math.max(w * 0.28, 0.05); c.stroke();
+  if (progress < 1 && v.growing) {
+    const tip = veinEndPoint(v, len);
+    c.fillStyle = rgba(p.hi, 0.30); c.beginPath(); c.arc(tip[0], tip[1], w * 2.0, 0, Math.PI * 2); c.fill();
+    c.fillStyle = rgba(p.hi, 0.85); c.beginPath(); c.arc(tip[0], tip[1], w * 0.9, 0, Math.PI * 2); c.fill();
+    c.fillStyle = "rgba(255,245,250,0.95)"; c.beginPath(); c.arc(tip[0], tip[1], w * 0.42, 0, Math.PI * 2); c.fill();
+  }
+}
+function drawBoard(c, now){
+  const w = board.w, h = board.h;
+  const g = c.createLinearGradient(0, 0, w, h);
+  g.addColorStop(0, "#0f2038"); g.addColorStop(1, "#060b16");
+  c.save();
+  c.shadowColor = "rgba(0,0,0,0.55)"; c.shadowBlur = 18 * dpr; c.shadowOffsetX = 3; c.shadowOffsetY = 5;
+  rrect(c, 0, 0, w, h, 1.6); c.fillStyle = g; c.fill();
+  c.restore();
+  rrect(c, 0, 0, w, h, 1.6); c.strokeStyle = "#3b527a"; c.lineWidth = 0.18; c.stroke();
+  const an = c.createRadialGradient(w * 0.45, h * 0.4, 0, w * 0.5, h * 0.5, Math.max(w, h) * 0.6);
+  an.addColorStop(0, "rgba(74,16,40,0.32)"); an.addColorStop(1, "rgba(5,9,18,0)");
+  rrect(c, 0, 0, w, h, 1.6); c.fillStyle = an; c.fill();
+  c.lineWidth = 0.045; c.strokeStyle = "#1b2c4d";
+  c.beginPath();
+  for (let x = 2; x < w; x += 2) { if (x % 10 === 0) continue; c.moveTo(x, 0); c.lineTo(x, h); }
+  for (let y = 2; y < h; y += 2) { if (y % 10 === 0) continue; c.moveTo(0, y); c.lineTo(w, y); }
+  c.stroke();
+  c.lineWidth = 0.09; c.strokeStyle = "#2a4674";
+  c.beginPath();
+  for (let x = 10; x < w; x += 10) { c.moveTo(x, 0); c.lineTo(x, h); }
+  for (let y = 10; y < h; y += 10) { c.moveTo(0, y); c.lineTo(w, y); }
+  c.stroke();
+}
+const FB = [[],[],[],[]];
+function drawFloods(c, now){
+  if (!st.floods.size) return;
+  const cell = board.cell || 0.5;
+  const life = FLOOD_LIFE * 1000;
+  const pulse = 0.5 + 0.5 * Math.sin(now / 110);
+  const active = st.activeNet;
+  c.save();
+  c.globalCompositeOperation = "lighter";
+  for (const [net, arr] of st.floods) {
+    if (!arr.length) continue;
+    const p = { hi: NEUTRAL };
+    const isActive = net === active;
+    const base = isActive ? "#7dfcff" : p.hi;
+    const hotCol = isActive ? "#eaffff" : "#fff3f6";
+    const nB = arr.length;
+    const stride = nB > 5000 ? Math.ceil(nB / 5000) : 1;
+    FB[0].length = FB[1].length = FB[2].length = FB[3].length = 0;
+    for (let i = 0; i < nB; i += stride) {
+      const cl = arr[i];
+      const age = now - cl.t;
+      if (age < 0 || age >= life) continue;
+      const b = age < life * 0.2 ? 0 : (age < life * 0.45 ? 1 : (age < life * 0.72 ? 2 : 3));
+      FB[b].push(cl.x, cl.y);
+    }
+    const halo = [1.75, 1.45, 1.15, 0.95];
+    const core = [1.02, 0.86, 0.68, 0.52];
+    const aHalo = [0.34, 0.22, 0.12, 0.05];
+    const aCore = [1.0, 0.80, 0.52, 0.24];
+    for (let b = 0; b < 4; b++) {
+      const B = FB[b];
+      if (!B.length) continue;
+      const hs = cell * halo[b] * (b === 0 ? (0.92 + 0.18 * pulse) : 1);
+      c.fillStyle = rgba(base, aHalo[b]);
+      for (let i = 0; i < B.length; i += 2) c.fillRect(B[i] - hs/2, B[i+1] - hs/2, hs, hs);
+      const cs = cell * core[b] * (b === 0 ? (0.92 + 0.16 * pulse) : 1);
+      c.fillStyle = rgba(base, aCore[b]);
+      for (let i = 0; i < B.length; i += 2) c.fillRect(B[i] - cs/2, B[i+1] - cs/2, cs, cs);
+      if (b === 0) {
+        const ws = cell * 0.48 * (0.8 + 0.3 * pulse);
+        c.fillStyle = rgba(hotCol, 0.72 + 0.24 * pulse);
+        for (let i = 0; i < B.length; i += 2) c.fillRect(B[i] - ws/2, B[i+1] - ws/2, ws, ws);
+      }
+    }
+    // glowing frontier ring around the newest cells
+    if (FB[0].length && isActive) {
+      const rs = cell * (1.15 + 0.25 * pulse);
+      c.strokeStyle = rgba("#c9fbff", 0.55 + 0.35 * pulse);
+      c.lineWidth = Math.max(0.05, cell * 0.10);
+      for (let i = 0; i < FB[0].length; i += 2) c.strokeRect(FB[i] - rs/2, FB[i+1] - rs/2, rs, rs);
+    }
+  }
+  c.restore();
+}
+function drawGhosts(c, now){
+  for (const f of st.flashes) {
+    const age = (now - f.t0) / 1000;
+    const k = Math.max(0, 1 - age / f.dur);
+    if (k <= 0) continue;
+    if (!pathPartial(c, f, f.total)) continue;
+    c.lineCap = "round"; c.lineJoin = "round";
+    c.strokeStyle = rgba("#ff2a4d", 0.35 * k); c.lineWidth = (f.width || 0.3) * 4.0 + 0.2; c.stroke();
+    c.strokeStyle = rgba("#ff3355", 0.85 * k); c.lineWidth = (f.width || 0.3) * 1.2; c.stroke();
+  }
+  for (const g of st.ghosts) {
+    const age = (now - g.t0) / 1000;
+    const k = Math.max(0, 1 - age / g.dur);
+    if (k > 0) drawVein(c, g, 1, now, k);
+  }
+}
+function drawFails(c, now){
+  for (const f of st.fails) {
+    const age = (now - f.t) / 1000;
+    const k = Math.max(0, 1 - age / 1.4);
+    if (k <= 0) continue;
+    const rr = 0.55 + age * 1.7;
+    c.save();
+    c.strokeStyle = rgba("#ffb347", 0.22 * k); c.lineWidth = 0.32;
+    c.beginPath(); c.arc(f.x, f.y, rr, 0, Math.PI * 2); c.stroke();
+    c.strokeStyle = rgba("#ffb347", 0.9 * k); c.lineWidth = 0.13;
+    c.beginPath(); c.arc(f.x, f.y, rr, 0, Math.PI * 2); c.stroke();
+    c.fillStyle = rgba("#ffb347", 0.26 * k); c.beginPath(); c.arc(f.x, f.y, 0.6 + age * 0.5, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = rgba("#ffd08a", 0.95 * k); c.lineWidth = 0.15; c.lineCap = "round";
+    const d = 0.24;
+    c.beginPath(); c.moveTo(f.x - d, f.y - d); c.lineTo(f.x + d, f.y + d); c.moveTo(f.x + d, f.y - d); c.lineTo(f.x - d, f.y + d); c.stroke();
+    c.font = "700 0.68px ui-sans-serif,system-ui,sans-serif"; c.textAlign = "center"; c.textBaseline = "bottom";
+    const label = "✕ " + f.reason;
+    c.lineWidth = 0.24; c.strokeStyle = rgba("#080f1d", 0.92 * k); c.lineJoin = "round"; c.strokeText(label, f.x, f.y - 0.95);
+    c.fillStyle = rgba("#ffcf7a", 0.98 * k); c.fillText(label, f.x, f.y - 0.95);
+    c.restore();
+  }
+}
+function drawPads(c, now){
+  const showLabels = board.pads.length <= 40;
+  const pulse = 0.5 + 0.5 * Math.sin(now / 180);
+  for (const p of board.pads) {
+    const accent = p.side === "through" ? NEUTRAL : pal(p.side).hi;
+    const px = p.x, py = p.y, pw = p.w, ph = p.h || p.w;
+    const active = st.activeNet === p.net && !st.done;
+    if (active) {
+      const rr = Math.max(pw, ph) / 2 + 0.45 + 0.18 * pulse;
+      c.strokeStyle = rgba(accent, 0.55 + 0.25 * pulse); c.lineWidth = 0.16;
+      c.beginPath(); c.arc(px, py, rr, 0, Math.PI * 2); c.stroke();
+    }
+    if (p.side === "through") {
+      const r = pw / 2;
+      c.strokeStyle = rgba(accent, 0.35); c.lineWidth = 0.1;
+      c.beginPath(); c.arc(px, py, r + 0.22, 0, Math.PI * 2); c.stroke();
+      const gg = c.createLinearGradient(px - r, py - r, px + r, py + r);
+      gg.addColorStop(0, "#ffe08a"); gg.addColorStop(1, "#c9972b");
+      c.fillStyle = gg; c.beginPath(); c.arc(px, py, r, 0, Math.PI * 2); c.fill();
+      c.strokeStyle = "#8a6a1f"; c.lineWidth = 0.1; c.stroke();
+      const hr = (p.hole > 0 ? p.hole : pw * 0.4) / 2;
+      c.fillStyle = "#070c16"; c.beginPath(); c.arc(px, py, hr, 0, Math.PI * 2); c.fill();
+      c.strokeStyle = "#6b5216"; c.lineWidth = 0.06; c.stroke();
+      c.strokeStyle = rgba(accent, 0.55); c.lineWidth = 0.12;
+      c.beginPath(); c.arc(px, py, r + 0.28, 0, Math.PI * 2); c.stroke();
+    } else if (p.shape === "round") {
+      const r = pw / 2;
+      if (p.side === "bottom") {
+        const gg = c.createLinearGradient(px - r, py - r, px + r, py + r);
+        gg.addColorStop(0, "#5aa9ff"); gg.addColorStop(1, "#1a4fb0");
+        c.globalAlpha = 0.6; c.fillStyle = gg; c.beginPath(); c.arc(px, py, r, 0, Math.PI * 2); c.fill(); c.globalAlpha = 1;
+        c.strokeStyle = "#5aa9ff"; c.lineWidth = 0.12; c.setLineDash([0.5, 0.3]); c.stroke(); c.setLineDash([]);
+      } else {
+        const gg = c.createLinearGradient(px - r, py - r, px + r, py + r);
+        gg.addColorStop(0, "#ff6a5e"); gg.addColorStop(1, "#b9231b");
+        c.fillStyle = gg; c.beginPath(); c.arc(px, py, r, 0, Math.PI * 2); c.fill();
+        c.strokeStyle = rgba(accent, 0.6); c.lineWidth = 0.14; c.stroke();
+      }
+    } else {
+      const x = px - pw/2, y = py - ph/2;
+      if (p.side === "bottom") {
+        const gg = c.createLinearGradient(x, y, x + pw, y + ph);
+        gg.addColorStop(0, "#5aa9ff"); gg.addColorStop(1, "#1a4fb0");
+        c.globalAlpha = 0.55; rrect(c, x, y, pw, ph, 0.25); c.fillStyle = gg; c.fill(); c.globalAlpha = 1;
+        rrect(c, x, y, pw, ph, 0.25); c.strokeStyle = "#5aa9ff"; c.lineWidth = 0.12; c.setLineDash([0.5, 0.3]); c.stroke(); c.setLineDash([]);
+        rrect(c, x - 0.12, y - 0.12, pw + 0.24, ph + 0.24, 0.34); c.strokeStyle = rgba(accent, 0.45); c.lineWidth = 0.12; c.stroke();
+      } else {
+        const gg = c.createLinearGradient(x, y, x + pw, y + ph);
+        gg.addColorStop(0, "#ff6a5e"); gg.addColorStop(1, "#b9231b");
+        rrect(c, x, y, pw, ph, 0.25); c.fillStyle = gg; c.fill();
+        c.strokeStyle = rgba(accent, 0.6); c.lineWidth = 0.14; c.stroke();
+      }
+    }
+    if (showLabels && p.id) {
+      const hw = 0.30 * p.id.length + 0.18;
+      let ly = py + ph / 2 + 1.05;
+      if (ly > board.h - 0.05) ly = py - ph / 2 - 0.35;
+      c.font = "600 0.85px ui-sans-serif,system-ui,sans-serif";
+      c.textAlign = "center"; c.textBaseline = "alphabetic";
+      c.lineWidth = 0.28; c.strokeStyle = "#080f1d"; c.lineJoin = "round";
+      c.strokeText(p.id, px, ly);
+      c.fillStyle = "#a9bcdc"; c.fillText(p.id, px, ly);
+    }
+  }
+}
+function draw(now){
+  const c = ctx;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, cw, ch);
+  c.fillStyle = "#050912"; c.fillRect(0, 0, cw, ch);
+  if (!board.w || !board.h) {
+    c.fillStyle = "#5b74a0"; c.font = "600 13px ui-monospace,Menlo,monospace"; c.textAlign = "center"; c.textBaseline = "middle";
+    c.fillText("waiting for event stream…", cw / 2, ch / 2);
+    return;
+  }
+  const pad = 24;
+  const s = Math.min((cw - pad * 2) / board.w, (ch - pad * 2) / board.h);
+  const scale = Math.max(0.01, s);
+  const ox = (cw - board.w * scale) / 2;
+  const oy = (ch - board.h * scale) / 2;
+  c.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * ox, dpr * oy);
+  drawBoard(c, now);
+  // Back copper first, so the front lies on top.
+  for (const side of ["bottom", "top"])
+    for (const v of st.baseVeins.concat(st.trialVeins)) if (v.layer === side) drawVein(c, v, v.progress, now, 0);
+  drawPads(c, now);
+  drawVias(c);
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.font = "600 10px ui-monospace,SFMono-Regular,Menlo,monospace";
+  c.textAlign = "left"; c.textBaseline = "bottom";
+  c.fillStyle = "#5b74a0";
+  const cap = board.name + " · " + fmt3(board.w) + " × " + fmt3(board.h) + " mm · live";
+  c.fillText(cap, ox, Math.min(ch - 4, oy + board.h * scale + 18));
+}
+const queue = [];
+let stream = null;
+let fallbackTimer = null;
+let errorTimer = null;
+function closeStream(){
+  if (stream) { try { stream.close(); } catch (e) {} stream = null; }
+  if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null; }
+  if (errorTimer) { clearTimeout(errorTimer); errorTimer = null; }
+}
+function startFallback(reason){
+  if (fallbackTimer) return;
+  setConn("reconnecting", "err");
+  setOverlay("event stream unavailable (" + reason + ") — waiting for events…", false);
+  let tries = 0;
+  fallbackTimer = setInterval(() => {
+    tries++;
+    fetch("/final.html", { method:"GET", cache:"no-store" }).then((r) => {
+      if (r && r.ok) {
+        setOverlay("final board is ready", false);
+        showFinalLink();
+        if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null; }
+      }
+    }).catch(() => {});
+    if (tries > 240) { clearInterval(fallbackTimer); fallbackTimer = null; }
+  }, 1500);
+}
+function connect(){
+  if (!window.EventSource) { startFallback("EventSource missing"); return; }
+  try { stream = new EventSource("/events"); } catch (e) { startFallback("EventSource error"); return; }
+  stream.onopen = () => {
+    if (!st.done) setConn("live");
+    if (!st.done && st.phase === "wait") setOverlay("waiting for router…", false);
+  };
+  stream.onmessage = (m) => {
+    if (m && typeof m.data === "string" && m.data.length) {
+      st.lastEventAt = performance.now();
+      if (queue.length > 40000) queue.splice(0, queue.length - 20000);
+      queue.push(m.data);
+    }
+  };
+  stream.onerror = () => {
+    if (st.done) return;
+    setConn("reconnecting", "err");
+    if (!errorTimer) {
+      errorTimer = setTimeout(() => {
+        errorTimer = null;
+        if (st.done) return;
+        if (!stream || stream.readyState === 2) { closeStream(); setTimeout(connect, 800); }
+        else if (performance.now() - st.lastEventAt > 8000) setOverlay("event stream reconnecting — waiting for router…", false);
+      }, 1500);
+    }
+  };
+}
+let lastFrame = performance.now();
+function frame(now){
+  const dt = Math.min(0.12, Math.max(0, (now - lastFrame) / 1000));
+  lastFrame = now;
+  while (queue.length && !st.paused) {
+    if (!st.instant && now < st.holdUntil) break;
+    const line = queue.shift();
+    try {
+      const ev = JSON.parse(line);
+      if (!ev || typeof ev !== "object") continue;
+      const t = evType(ev);
+      if (t === "flood" || t === "attempt_fail" || t === "dbg" || t === "dbg2") continue;
+      handleEvent(ev);
+      const last = st.trialVeins[st.trialVeins.length - 1];
+      if (t === "vein" && last) st.holdUntil = now + last.dur * 1000 / st.speed;
+      else if (t === "ripup") st.holdUntil = now + 350 / st.speed;
+      else if (t === "rollback") st.holdUntil = now + 200 / st.speed;
+      else if (t === "final") st.holdUntil = now + 500 / st.speed;
+    } catch (e) {}
+  }
+  updateGrowth(dt * st.speed, now);
+  if (now - st.lastHud > 100 || st.done) { updateHud(now); st.lastHud = now; }
+  updateActivePill(now);
+  draw(now);
+  requestAnimationFrame(frame);
+}
+$("toggle").addEventListener("click", () => {
+  st.paused = !st.paused;
+  $("toggle").textContent = st.paused ? "PLAY" : "PAUSE";
+  updateActivePill(performance.now());
+});
+const spd = document.createElement("button");
+spd.className = $("toggle").className; spd.id = "speed"; spd.type = "button"; spd.textContent = "SPEED 1×";
+$("toggle").parentNode.insertBefore(spd, $("toggle"));
+spd.addEventListener("click", () => { st.speed = st.speed === 1 ? 3 : (st.speed === 3 ? 10 : 1); spd.textContent = "SPEED " + st.speed + "×"; });
+const finalLink = $("final-link");
+if (finalLink) finalLink.addEventListener("click", (e) => {
+  if (!finalLink.classList.contains("ready")) { e.preventDefault(); return; }
+});
+window.addEventListener("resize", resize);
+resize();
+connect();
+requestAnimationFrame(frame);
+window.__veinsLive = { board: board, state: st, handleLine: function(line){ try { const ev = JSON.parse(line); handleEvent(ev); } catch (e) {} }, evType: evType, samplePieces: samplePieces };
+})();
+</script>
+</body>
+</html>
+"##
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: veins live <events.jsonl> <port>")
+            fail std.Malformed { at: 0 }
+        }
+        let events_path = args[0]
+        let port = try {
+            std.num.parse_u16(args[1])?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("veins live: invalid port: ${args[1]}")
+                fail std.Malformed { at: 0 }
+            }
+        }
+        serve(events_path, port)?
+    }
+}

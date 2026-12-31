@@ -1,0 +1,76 @@
+namespace route
+
+/// Four straight sides of a closed square of net B, centred at (cx, cy), on one layer.
+fn blk_ring(cx: f64, cy: f64, half: f64, layer: str) -> board.Route {
+    let pieces = Vec.new<board.Piece>()
+    pieces.push(board.Piece { kind: "line", x0: cx - half, y0: cy - half, x1: cx + half, y1: cy - half })
+    pieces.push(board.Piece { kind: "line", x0: cx + half, y0: cy - half, x1: cx + half, y1: cy + half })
+    pieces.push(board.Piece { kind: "line", x0: cx + half, y0: cy + half, x1: cx - half, y1: cy + half })
+    pieces.push(board.Piece { kind: "line", x0: cx - half, y0: cy + half, x1: cx - half, y1: cy - half })
+    board.Route { net: "B", width: 0.3, pieces: pieces, layer: layer.clone() }
+}
+
+/// Net A has pads at (2, 5) and (18, 5). Net B encloses the pad at (18, 5) on both layers.
+fn blk_enclosed_board() -> board.Board {
+    let pads = Vec.new<board.Pad>()
+    pads.push(board.Pad { id: "A1", x: 2.0, y: 5.0, w: 1.0, h: 1.0, shape: "rect", side: "top", net: "A" })
+    pads.push(board.Pad { id: "A2", x: 18.0, y: 5.0, w: 1.0, h: 1.0, shape: "rect", side: "top", net: "A" })
+    let routes = Vec.new<board.Route>()
+    routes.push(blk_ring(18.0, 5.0, 1.5, "top"))
+    routes.push(blk_ring(18.0, 5.0, 1.5, "bottom"))
+    board.Board {
+        name: "blocker-enclosed",
+        width: 20.0,
+        height: 10.0,
+        track_width: 0.3,
+        clearance: 0.2,
+        pads: pads,
+        nets: ["A", "B"],
+        routes: routes,
+    }
+}
+
+fn blk_target() -> Terminal {
+    Terminal { x: 18.0, y: 5.0 }
+}
+
+test "blocker search on an open board has no blockers" {
+    let b = blk_enclosed_board()
+    b.routes = Vec.new<board.Route>()
+    let r = find_blocker_path(b, "A", [Terminal { x: 2.0, y: 5.0 }], blk_target(), 0.3, BlockerConfig {}, [])
+    assert r.found
+    assert r.blockers.is_empty()
+    assert r.vias == 0
+}
+
+test "blocker search names the one ring that encloses the pad" {
+    let b = blk_enclosed_board()
+    let r = find_blocker_path(b, "A", [Terminal { x: 2.0, y: 5.0 }], blk_target(), 0.3, BlockerConfig {}, [])
+    assert r.found
+    // One crossing is the cheapest way in: one side of one ring.
+    assert r.blockers.len() == 1
+    assert r.blockers[0].net == "B"
+    assert r.blockers[0].cells >= 1
+}
+
+test "blocker search with the cheapest ring banned takes the other layer" {
+    let b = blk_enclosed_board()
+    let first = find_blocker_path(b, "A", [Terminal { x: 2.0, y: 5.0 }], blk_target(), 0.3, BlockerConfig {}, [])
+    assert first.blockers.len() == 1
+    let top_route = first.blockers[0].route
+    let second = find_blocker_path(b, "A", [Terminal { x: 2.0, y: 5.0 }], blk_target(), 0.3, BlockerConfig {}, [top_route])
+    assert second.found
+    assert second.blockers.len() == 1
+    assert second.blockers[0].route != top_route
+    assert second.cost >= first.cost
+}
+
+test "blocker search is deterministic" {
+    let b = blk_enclosed_board()
+    let r1 = find_blocker_path(b, "A", [Terminal { x: 2.0, y: 5.0 }], blk_target(), 0.3, BlockerConfig {}, [])
+    let r2 = find_blocker_path(b, "A", [Terminal { x: 2.0, y: 5.0 }], blk_target(), 0.3, BlockerConfig {}, [])
+    assert r1.cost == r2.cost
+    assert r1.expansions == r2.expansions
+    assert r1.blockers.len() == r2.blockers.len()
+    assert r1.blockers[0].route == r2.blockers[0].route
+}

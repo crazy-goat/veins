@@ -1,0 +1,62 @@
+namespace mcp
+
+fn mu_board() -> BoardFile {
+    let text = "{\"name\":\"t\",\"parts\":[{\"ref\":\"U1\",\"type\":\"ATmega328P-P\",\"x\":10,\"y\":10},{\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"220\"},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"value\":\"10k\"},{\"ref\":\"D1\",\"type\":\"LED-5mm\",\"value\":\"green\"},{\"ref\":\"J1\",\"type\":\"PinHeader-1x3\",\"value\":\"sensor\"}],\"nets\":[{\"name\":\"+5V\",\"pins\":[\"R1.1\",\"R2.1\",\"J1.1\"]},{\"name\":\"GND\",\"pins\":[\"J1.2\"]},{\"name\":\"A\",\"pins\":[\"R1.2\",\"D1.2\"]},{\"name\":\"OUT\",\"pins\":[\"D1.1\",\"R2.2\",\"J1.3\"]}]}"
+    let got: Option<BoardFile> = try { .Some(parse(text)?) } catch { _ => .None }
+    got ?? BoardFile { name: "none", width: 0.0, height: 0.0, parts: Vec.new<Part>(), nets: Vec.new<Net>() }
+}
+
+test "the first test says the net of a light, not its pull up" {
+    let f = mu_board()
+    let lines = std.text.join(test_lines(f, "en", items_of(f)), "\n")
+    assert lines.contains("green light (D1): watch when it is on and when it is off<br>")
+    assert lines.contains("for your AI helper: OUT low") && !lines.contains("5 V")
+    assert !has_use_text(f)
+}
+
+test "each plug gets a table with the printed names" {
+    let f = mu_board()
+    let page = connect_page(f, "en", items_of(f))
+    assert page.contains("J1 sensor") && page.contains("<td>OUT</td>") && page.contains("Connect by the names on your part")
+}
+
+test "a buzzer value that does not say its kind is asked for outside the final file" {
+    let f = mu_board()
+    let items = items_of(f)
+    let x = items[0].clone()
+    x.kind = "BUZ"
+    x.p.value = "buzzer"
+    assert open_buys(f, [x.clone()].to_vec()).len() == 1
+}
+
+test "a potentiometer wired as a resistor is measured, not watched" {
+    let f = mu_board()
+    let items = items_of(f)
+    let x = items[0].clone()
+    x.p.ref = "RV1"
+    x.kind = "KNOB"
+    f.nets.push(Net { name: "TIME", pins: ["RV1.1"].to_vec() })
+    f.nets[1].pins.push("RV1.2")
+    f.nets[1].pins.push("RV1.3")
+    let line = pot_line(f, "en", items, x)
+    assert line.contains("ohms between pin 1 and pin 2") && !line.contains("voltage")
+}
+
+test "a value that names only a kind shows the library type" {
+    let p = Part { ref: "Q1", kind: "BC547", x: 0.0, y: 0.0 }
+    p.origin = "lib:BC547"
+    p.value = "NPN"
+    assert real_value(p) == "BC547 (NPN)"
+    p.value = "2N3904"
+    assert real_value(p) == "BC547 (2N3904)"
+    p.value = "BC547 lights"
+    assert real_value(p) == "BC547 lights"
+}
+
+test "a plug without a word of what goes on it gets an example line" {
+    let f = mu_board()
+    assert plug_hint(f, items_of(f)).contains("\"J1\": {\"buy\"")
+    f.manual_parts.push(ManualPart { ref: "J1", buy: "a soil sensor" })
+    assert plug_hint(f, items_of(f)).is_empty()
+    assert connect_page(f, "en", items_of(f)).contains("a soil sensor")
+}

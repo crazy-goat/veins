@@ -1,0 +1,342 @@
+namespace mcp
+
+/// The schematic of a board file as drawing data. Positions are not used.
+/// Parts without pins (mounting holes, unknown types) are left out.
+pub fn schematic_of(f: BoardFile) -> schematic.Drawing {
+    let items = Vec.new<schematic.Item>()
+    let notes = schematic_notes(f)
+    for p in f.parts {
+        let pins = Vec.new<str>()
+        let names = Vec.new<str>()
+        let roles = Vec.new<str>()
+        for info in pins_of(p) {
+            pins.push(info.number.clone())
+            names.push(info.name.clone())
+            roles.push(info.kind.clone())
+        }
+        if pins.is_empty() {
+            continue
+        }
+        let marks = Vec.new<str>()
+        for i in 0..notes.len() {
+            if notes[i].0 == p.ref {
+                marks.push("${i + 1}")
+            }
+        }
+        let own = !is_builtin(p.origin)
+        let value = if p.value.is_empty() && own { p.kind.clone() } else { p.value.clone() }
+        let device = if names.len() == 2 && p.own.is_some() && says(description_of(p), ["Schottky"].to_vec()) { "schottky" } else { device_of(p, names) }
+        items.push(schematic.Item { ref: p.ref.clone(), kind: p.kind.clone(), value: value, pins: pins, names: names.clone(), roles: roles, device: device, about: description_of(p), mark: std.text.join(marks, ",") })
+    }
+    let nets = Vec.new<schematic.Wiring>()
+    for n in f.nets {
+        nets.push(schematic.Wiring { name: n.name.clone(), pins: n.pins.clone() })
+    }
+    let blocks = Vec.new<schematic.Block>()
+    for b in f.blocks {
+        blocks.push(schematic.Block { name: b.name.clone(), parts: b.parts.clone() })
+    }
+    let notes = Vec.new<schematic.Note>()
+    for n in f.notes {
+        notes.push(schematic.Note { title: n.title.clone(), text: n.text.clone(), block: n.block.clone(), header: n.header.clone(), rows: n.rows.clone(), at: n.at.clone() })
+    }
+    schematic.draw_noted(items, nets, f.nc.clone(), blocks, notes)
+}
+
+fn says(text: str, words: Vec<str>) -> bool {
+    for w in words {
+        if text.contains(w) {
+            return true
+        }
+    }
+    false
+}
+
+fn description_of(p: Part) -> str {
+    if p.own is .Some(t) {
+        return t.description.clone()
+    }
+    ""
+}
+
+/// Which transistor a part is, from its pin names and from what its text says.
+/// "?": a transistor of which the pin names or the kind are not known.
+pub fn device_of(p: Part, names: Vec<str>) -> str {
+    if names.len() != 3 {
+        return ""
+    }
+    let bjt = has_ref(names, "E") && has_ref(names, "B") && has_ref(names, "C")
+    let mos = has_ref(names, "S") && has_ref(names, "G") && has_ref(names, "D")
+    if !bjt && !mos {
+        // A case with three other names is not a transistor, for example a
+        // sensor. Without all names, nothing is known.
+        let unnamed = has_ref(names, "")
+        return if p.kind.starts_with("TO92") && unnamed { "?" } else { "" }
+    }
+    let text = "${p.kind} ${p.value}"
+    if p.own is .Some(t) {
+        text.push(" ${t.name} ${t.description}")
+    }
+    if bjt {
+        if says(text, ["PNP", "BC327", "BC557", "BC556", "BC558", "2N3906", "S8550"].to_vec()) {
+            return "pnp"
+        }
+        if says(text, ["NPN", "BC337", "BC547", "BC546", "BC548", "2N2222", "2N3904", "S8050"].to_vec()) {
+            return "npn"
+        }
+    } else {
+        if says(text, ["P-Channel", "BS250"].to_vec()) {
+            return "pmos"
+        }
+        if says(text, ["N-Channel", "2N7000", "BS170", "IRLZ44N"].to_vec()) {
+            return "nmos"
+        }
+    }
+    "?"
+}
+
+/// The electrical warnings as the drawing numbers them: (ref, text). The ref
+/// is the part, or a part of the net, or empty.
+pub fn schematic_notes(f: BoardFile) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for x in electrical(f) {
+        let part = ""
+        if x.at.starts_with("part ") {
+            let words = x.at[5..].clone().split(" ")
+            part = words[0].clone()
+        } else if x.at.starts_with("net ") {
+            for n in f.nets {
+                if n.name == x.at[4..] && !n.pins.is_empty() {
+                    part = n.pins[0].split(".")[0].clone()
+                }
+            }
+        }
+        out.push((part, "${x.at}: ${x.what}"))
+    }
+    out
+}
+
+/// Name a block of the schematic and give its parts; no parts removes it.
+pub fn block_set(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let name = match arg_text(args, "name") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: name (the block name, for example Boiler relay)"),
+    }
+    let parts = texts(args, "parts")
+    // Without parts, only the texts of the block change.
+    let regroup = args.get_view("parts") is .Some(_)
+    let about = arg_text(args, "about")
+    let has_ask = args.get_view("ask") is .Some(_)
+    let ask = texts(args, "ask")
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    for r in parts {
+        let found = false
+        for p in f.parts {
+            found = found || p.ref == r
+        }
+        if !found {
+            return tool_error("there is no part ${r}")
+        }
+    }
+    let old_about = ""
+    let old_ask = Vec.new<str>()
+    let known = false
+    for b in f.blocks {
+        if b.name == name {
+            old_about = b.about.clone()
+            old_ask = b.ask.clone()
+            known = true
+            if !regroup {
+                parts = b.parts.clone()
+            }
+        }
+    }
+    if !regroup && !known {
+        return tool_error("there is no block ${name}: give its parts")
+    }
+    let new_about = about ?? old_about
+    let new_ask = if has_ask { ask } else { old_ask }
+    // A part is in one block: take it out of the others.
+    let out = Vec.new<SchBlock>()
+    let placed = false
+    for b in f.blocks {
+        if b.name == name {
+            if !parts.is_empty() {
+                out.push(SchBlock { name: name.clone(), parts: parts.clone(), about: new_about.clone(), ask: new_ask.clone() })
+            }
+            placed = true
+            continue
+        }
+        let keep = Vec.new<str>()
+        for r in b.parts {
+            if !has_ref(parts, r) {
+                keep.push(r.clone())
+            }
+        }
+        if !keep.is_empty() {
+            out.push(SchBlock { name: b.name.clone(), parts: keep, about: b.about.clone(), ask: b.ask.clone() })
+        }
+    }
+    let bare = new_about.is_empty() && !parts.is_empty()
+    if !placed && !parts.is_empty() {
+        out.push(SchBlock { name: name, parts: parts, about: new_about.clone(), ask: new_ask.clone() })
+    }
+    f.blocks = out
+    let done = write_and_check(path, f)
+    if bare && !done.is_error && done.text.starts_with("{") {
+        return ToolOut { text: "{\"hint\": \"the block has no about: write 1 to 3 plain sentences with block_set about, and what only the person knows in ask\", ${done.text[1..done.text.len()]}", is_error: false, image: done.image.clone() }
+    }
+    done
+}
+
+/// Add, change or remove a note or a table of the schematic, by its title.
+pub fn schematic_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let title = match arg_text(args, "title") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: title (the name of the note, for example Buttons)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let rows = Vec.new<Vec<str>>()
+    if args.get_view("rows") is .Some(all) {
+        for k in 0..all.len() {
+            if all.at_view(k) is .Some(r) {
+                let cells = Vec.new<str>()
+                for c in 0..r.len() {
+                    if r.at_view(c) is .Some(v) {
+                        cells.push(v.as_str() ?? "")
+                    }
+                }
+                rows.push(cells)
+            }
+        }
+    }
+    let text = arg_text(args, "text") ?? ""
+    let block = arg_text(args, "block") ?? ""
+    if !block.is_empty() {
+        let found = false
+        for b in f.blocks {
+            found = found || b.name == block
+        }
+        if !found {
+            return tool_error("there is no block ${block}: name it with block_set, or leave block out")
+        }
+    }
+    let at = Vec.new<f64>()
+    let x = args.get_view("x")
+    let y = args.get_view("y")
+    if x is .Some(a) {
+        if y is .Some(b) {
+            at.push(a.as_f64() ?? 0.0)
+            at.push(b.as_f64() ?? 0.0)
+        }
+    }
+    let gone = text.is_empty() && rows.is_empty()
+    let out = Vec.new<SchNote>()
+    let known = false
+    for n in f.notes {
+        if n.title != title {
+            out.push(n.clone())
+            continue
+        }
+        known = true
+        if !gone {
+            out.push(SchNote { title: title.clone(), text: text.clone(), block: block.clone(), header: texts(args, "header"), rows: rows.clone(), at: at.clone() })
+        }
+    }
+    if gone && !known {
+        return tool_error("there is no note ${title}: give text or rows")
+    }
+    if !gone && !known {
+        out.push(SchNote { title: title, text: text, block: block, header: texts(args, "header"), rows: rows, at: at })
+    }
+    f.notes = out
+    write_and_check(path, f)
+}
+
+/// Parts (not holes) without a link of a data sheet: information only.
+fn sheet_matters(kind: str) -> bool {
+    for plain in ["M3", "R-", "C-", "CP-", "D-", "LED", "PinHeader", "Terminal", "Button"] {
+        if kind.starts_with(plain) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn no_datasheet(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in f.parts {
+        let link = if !p.datasheet.is_empty() { p.datasheet.clone() } else if p.own is .Some(t) { t.datasheet.clone() } else { "" }
+        if sheet_matters(p.kind) && !link.starts_with("http") {
+            out.push(p.ref.clone())
+        }
+    }
+    out
+}
+
+/// The notes of the parts about their data sheets, for the approval.
+pub fn sheet_notes(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in f.parts {
+        if !p.note.is_empty() {
+            out.push("${p.ref}: ${p.note}")
+        }
+    }
+    out
+}
+
+/// Draw the schematic: writes <name>.schematic.svg and .png next to the file.
+pub fn schematic_show(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let theme = arg_text(args, "theme") ?? "light"
+    if theme != "light" && theme != "dark" {
+        return tool_error("theme must be light or dark")
+    }
+    let dark = theme == "dark"
+    let base = stem(path)
+    let end = if dark { "schematic-dark" } else { "schematic" }
+    let svg_path = "${base}.$end.svg"
+    let png_path = "${base}.$end.png"
+    try {
+        std.sys.Fs.write(svg_path, bytes_of(schematic.svg_themed(schematic_of(f), dark)))?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot write ${svg_path}"),
+    }
+    let why = render_png(svg_path, png_path)
+    let image = ""
+    let png_shown = ""
+    if why.is_empty() {
+        image = try {
+            png_base64(png_path)?
+        } catch {
+            std.sys.IoError { .. } => return tool_error("cannot read ${png_path}"),
+        }
+        png_shown = png_path
+    }
+    let text = "{${report_fields(f)}, ${electrical_fields(f)}, \"svg\": ${std.json.encode(svg_path)}, \"png\": ${std.json.encode(png_shown)}, \"message\": ${std.json.encode(why)}, \"estimated\": ${std.json.encode(estimated(f))}, \"no_datasheet\": ${std.json.encode(no_datasheet(f))}, \"datasheet_notes\": ${std.json.encode(sheet_notes(f))}}"
+    ToolOut { text: text, is_error: false, image: image }
+}

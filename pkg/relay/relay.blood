@@ -1,0 +1,582 @@
+namespace relay
+
+// Relay: lay one connection again at a time on a finished board.
+// Usage: blood run relay.main -- <in.routed.json> <out.routed.json>
+//
+// A connection is a set of routes of one net that are joined end to end, and
+// the vias at their joints. The connections are sorted by wasted copper (copper
+// length minus the straight distance of their free ends) plus VIA_MM per via.
+// Each one is removed and laid again by the exact search of the router: first
+// without vias, then with vias. The new copper is kept only when the router
+// score is better; otherwise the old board is kept unchanged.
+
+/// Two endpoints closer than this (mm) are joined.
+const JOIN_MM: f64 = 0.01
+/// Copper length (mm) that one via counts as in the sort key.
+pub const VIA_MM: f64 = 2.0
+/// A connection is a needless loop when its copper is this much longer than
+/// the straight way, and this many times as long.
+const LOOP_MM: f64 = 20.0
+const LOOP_TIMES: f64 = 4.0
+/// Full passes over the connections at most.
+pub const MAX_PASSES: u64 = 3
+/// Connections tried in one pass at most.
+pub const MAX_TRIES: u64 = 400
+
+/// One connection: indices of its routes and vias on the board.
+pub struct Unit {
+    pub net: str
+    pub routes: Vec<u64>
+    pub vias: Vec<u64>
+    pub key: f64
+    pub sig: str
+    /// A connection that goes a long way round: see LOOP_MM.
+    pub detour: bool = false
+}
+
+/// Result of the relay on one board.
+pub struct Outcome {
+    board: board.Board
+    passes: u64
+    tried: u64
+    accepted: u64
+}
+
+fn r_start(r: board.Route) -> geom.Pt {
+    board.piece_start(r.pieces[0])
+}
+
+fn r_end(r: board.Route) -> geom.Pt {
+    board.piece_end(r.pieces[r.pieces.len() - 1])
+}
+
+fn near(a: geom.Pt, c: geom.Pt) -> bool {
+    geom.dist(a, c) <= JOIN_MM
+}
+
+/// True when a pad of the net holds the point. Pads never join two routes.
+fn on_term(b: board.Board, net: str, p: geom.Pt) -> bool {
+    for pad in b.pads {
+        if pad.net == net && std.f64.abs(p.x - pad.x) <= pad.w / 2.0 + JOIN_MM && std.f64.abs(p.y - pad.y) <= pad.h / 2.0 + JOIN_MM {
+            return true
+        }
+    }
+    false
+}
+
+fn via_at(b: board.Board, net: str, p: geom.Pt) -> bool {
+    for v in b.vias {
+        if v.net == net && near(p, geom.Pt { x: v.x, y: v.y }) {
+            return true
+        }
+    }
+    false
+}
+
+/// Two routes join when an end of one meets an end of the other, not at a pad,
+/// on one layer or at a via.
+fn joined(b: board.Board, net: str, a: board.Route, c: board.Route) -> bool {
+    let ends_a = [r_start(a), r_end(a)]
+    let ends_c = [r_start(c), r_end(c)]
+    let layer_a = board.route_layer(b, a)
+    let layer_c = board.route_layer(b, c)
+    for p in ends_a {
+        for q in ends_c {
+            if near(p, q) && !on_term(b, net, p) && (layer_a == layer_c || via_at(b, net, p)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn uf_find(par: [u64], i: u64) -> u64 {
+    let r = i
+    while par[r] != r {
+        r = par[r]
+    }
+    r
+}
+
+fn uf_union(mut par: Vec<u64>, i: u64, j: u64) {
+    let ri = uf_find(par.view_of(), i)
+    let rj = uf_find(par.view_of(), j)
+    if ri != rj {
+        if ri < rj {
+            par[rj] = ri
+        } else {
+            par[ri] = rj
+        }
+    }
+}
+
+/// Prim's minimum spanning tree over the points. Zero for fewer than two.
+fn mst_len(pts: [geom.Pt]) -> f64 {
+    let n = pts.len()
+    if n < 2 {
+        return 0.0
+    }
+    let used = Vec.filled<bool>(n, false)
+    let best = Vec.filled<f64>(n, 1e30)
+    best[0] = 0.0
+    let total = 0.0
+    for _ in 0..n {
+        let pick: u64 = 0
+        let found = false
+        for i in 0..n {
+            if !used[i] && (!found || best[i] < best[pick]) {
+                pick = i
+                found = true
+            }
+        }
+        used[pick] = true
+        total = total + best[pick]
+        for i in 0..n {
+            let d = geom.dist(pts[pick], pts[i])
+            if !used[i] && d < best[i] {
+                best[i] = d
+            }
+        }
+    }
+    total
+}
+
+fn coord_key(p: geom.Pt) -> str {
+    "${std.f64.round(p.x * 1000.0)},${std.f64.round(p.y * 1000.0)};"
+}
+
+/// The connections of one net, in board order.
+pub fn units_of(b: board.Board, net: str) -> Vec<Unit> {
+    let idx = Vec.new<u64>()
+    for i in 0..b.routes.len() {
+        if b.routes[i].net == net && b.routes[i].kind != "lock" && !b.routes[i].pieces.is_empty() {
+            idx.push(i)
+        }
+    }
+    let n = idx.len()
+    let par = Vec.new<u64>()
+    for i in 0..n {
+        par.push(i)
+    }
+    for i in 0..n {
+        for j in 0..i {
+            if joined(b, net, b.routes[idx[i]], b.routes[idx[j]]) {
+                uf_union(mut par, i, j)
+            }
+        }
+    }
+    // Number the units by their first route.
+    let num = Vec.filled<u64>(n, 0)
+    let count: u64 = 0
+    let roots = Vec.filled<u64>(n, 0)
+    for i in 0..n {
+        let r = uf_find(par.view_of(), i)
+        roots[i] = r
+        if r == i {
+            num[i] = count
+            count = count + 1
+        }
+    }
+    let units = Vec.new<Unit>()
+    for _ in 0..count {
+        units.push(Unit { net: net.clone(), routes: Vec.new<u64>(), vias: Vec.new<u64>(), key: 0.0, sig: "" })
+    }
+    let unit_of = Vec.filled<u64>(n, 0)
+    for i in 0..n {
+        unit_of[i] = num[roots[i]]
+        units[unit_of[i]].routes.push(idx[i])
+    }
+    // A via belongs to the unit of the first route that ends on it.
+    for vi in 0..b.vias.len() {
+        let v = b.vias[vi]
+        if v.net != net || v.lock is .Some(_) { continue }
+        let c = geom.Pt { x: v.x, y: v.y }
+        for i in 0..n {
+            if near(r_start(b.routes[idx[i]]), c) || near(r_end(b.routes[idx[i]]), c) {
+                units[unit_of[i]].vias.push(vi)
+                break
+            }
+        }
+    }
+    for u in 0..units.len() {
+        let copper = 0.0
+        let ends = Vec.new<geom.Pt>()
+        let sig = "${net}|"
+        for k in 0..units[u].routes.len() {
+            let r = b.routes[units[u].routes[k]]
+            copper = copper + board.route_len(r)
+            sig = "${sig}${coord_key(r_start(r))}"
+            let e = [r_start(r), r_end(r)]
+            for p in e {
+                // A free end has no other route of the unit that ends on it.
+                let free = true
+                for k2 in 0..units[u].routes.len() {
+                    if k2 == k { continue }
+                    let r2 = b.routes[units[u].routes[k2]]
+                    if near(p, r_start(r2)) || near(p, r_end(r2)) {
+                        free = false
+                    }
+                }
+                if free {
+                    ends.push(p)
+                }
+            }
+        }
+        let straight = mst_len(ends.view_of())
+        units[u].key = copper - straight + VIA_MM * units[u].vias.len().to_f64()
+        units[u].sig = sig
+        units[u].detour = copper - straight > LOOP_MM && copper > LOOP_TIMES * straight
+    }
+    units
+}
+
+fn contains_str(xs: [str], s: str) -> bool {
+    for x in xs {
+        if x == s {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_u64(xs: [u64], v: u64) -> bool {
+    for x in xs {
+        if x == v {
+            return true
+        }
+    }
+    false
+}
+
+fn drop_str(xs: [str], s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in xs {
+        if x != s { out.push(x.clone()) }
+    }
+    out
+}
+
+/// The board without the given routes and vias. The order of the rest is kept.
+pub fn without(b: board.Board, skip_r: [u64], skip_v: [u64]) -> board.Board {
+    let routes = Vec.new<board.Route>()
+    for i in 0..b.routes.len() {
+        if !contains_u64(skip_r, i) {
+            routes.push(b.routes[i].clone())
+        }
+    }
+    let vias = Vec.new<board.Via>()
+    for i in 0..b.vias.len() {
+        if !contains_u64(skip_v, i) {
+            vias.push(b.vias[i].clone())
+        }
+    }
+    // Copy the whole board, so no field (holes, pads without a net) is lost.
+    let out = b.clone()
+    out.routes = routes
+    out.vias = vias
+    out
+}
+
+/// Lay one connection again. Without vias first; with vias only when the
+/// first try leaves the net incomplete. Some(board) only for a better score.
+fn try_unit(cur: board.Board, cur_sc: router.Score, u: Unit, w: router.Weights) -> Option<board.Board> {
+    let work = without(cur, u.routes.view_of(), u.vias.view_of())
+    let cand = router.refill_net(work, u.net, false)
+    if !router.net_complete(cand, u.net) {
+        cand = router.refill_net(work, u.net, true)
+    }
+    // A loop may go through the other side, also when that costs up to one via
+    // more. No change may make a new loop, so the loop does not come back.
+    let loops = loop_count(cur, u.net)
+    if u.detour && w.via < PRICED_MM {
+        let around = router.refill_net_around(work, u.net)
+        if loop_count(around, u.net) < loops && accepts(router.score(around, ""), cur_sc, u, w) {
+            return Option.Some(around)
+        }
+    }
+    if router.score_if_cheaper(cand, cur_sc, w) is .Some(_) && (w.via >= PRICED_MM || loop_count(cand, u.net) <= loops) {
+        return Option.Some(cand)
+    }
+    Option.None
+}
+
+fn loop_count(b: board.Board, net: str) -> u64 {
+    let n: u64 = 0
+    for u in units_of(b, net) {
+        if u.detour { n += 1 }
+    }
+    n
+}
+
+/// True when a try with the score `s` may replace the present board.
+fn accepts(s: router.Score, cur: router.Score, u: Unit, w: router.Weights) -> bool {
+    if router.better_score(s, cur, w) { return true }
+    u.detour && w.via < PRICED_MM && s.drc <= cur.drc && s.missing <= cur.missing && s.incomplete <= cur.incomplete && router.board_cost(s, w) < router.board_cost(cur, w) + w.via
+}
+
+/// Connections tried at one time. Fixed, not the core count: the result must
+/// not depend on the machine.
+const BATCH: u64 = 8
+/// A clean-up that gains less than STALL of its price in STALL_TRIES tries ends.
+const STALL_TRIES: u64 = 140
+const STALL: f64 = 0.003
+/// Above this a via price only ranks boards; such a price never stalls.
+const PRICED_MM: f64 = 1000.0
+/// Room around a connection where its new copper most often stays (mm).
+const AREA_MM: f64 = 2.0
+
+/// The area of the copper of one connection.
+fn area(b: board.Board, u: Unit) -> route.Box {
+    let x0 = 1e30
+    let y0 = 1e30
+    let x1 = -1e30
+    let y1 = -1e30
+    for i in u.routes {
+        for p in b.routes[i].pieces {
+            for q in [board.piece_start(p), board.piece_end(p)] {
+                x0 = std.f64.min(x0, q.x)
+                y0 = std.f64.min(y0, q.y)
+                x1 = std.f64.max(x1, q.x)
+                y1 = std.f64.max(y1, q.y)
+            }
+        }
+    }
+    route.Box { x0: x0 - AREA_MM, y0: y0 - AREA_MM, x1: x1 + AREA_MM, y1: y1 + AREA_MM }
+}
+
+/// The next connections to try at one time: the largest keys not tried yet in
+/// this pass with areas that do not touch.
+fn pick(b: board.Board, tried: [str]) -> Vec<Unit> {
+    let all = Vec.new<(f64, Unit)>()
+    for net in b.nets {
+        for u in units_of(b, net) {
+            if !contains_str(tried, u.sig) { all.push((u.key, u.clone())) }
+        }
+    }
+    all.sort_by { a, c => if a.0 > c.0 { Ordering.Less } else if a.0 < c.0 { Ordering.Greater } else { Ordering.Equal } }
+    let boxes = Vec.new<route.Box>()
+    for x in all {
+        boxes.push(area(b, x.1))
+    }
+    let out = Vec.new<Unit>()
+    for i in route.next_batch(boxes.view_of(), BATCH) {
+        out.push(all[i].1.clone())
+    }
+    out
+}
+
+/// What `a` has and `b` has not.
+fn extra(a: [str], b: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in a {
+        if !contains_str(b, x) { out.push(x.clone()) }
+    }
+    out
+}
+
+/// The board `cur` with the change that a try made from `base` to `cand`.
+pub fn merged(cur: board.Board, base: board.Board, cand: board.Board) -> board.Board {
+    let old = route_texts(base)
+    let new = route_texts(cand)
+    let gone = extra(old.view_of(), new.view_of())
+    let added = extra(new.view_of(), old.view_of())
+    let routes = Vec.new<board.Route>()
+    for r in cur.routes {
+        if !contains_str(gone.view_of(), std.json.encode(r)) { routes.push(r.clone()) }
+    }
+    for i in 0..cand.routes.len() {
+        if contains_str(added.view_of(), new[i]) { routes.push(cand.routes[i].clone()) }
+    }
+    let vold = via_texts(base)
+    let vnew = via_texts(cand)
+    let vgone = extra(vold.view_of(), vnew.view_of())
+    let vadded = extra(vnew.view_of(), vold.view_of())
+    let vias = Vec.new<board.Via>()
+    for v in cur.vias {
+        if !contains_str(vgone.view_of(), std.json.encode(v)) { vias.push(v.clone()) }
+    }
+    for i in 0..cand.vias.len() {
+        if contains_str(vadded.view_of(), vnew[i]) { vias.push(cand.vias[i].clone()) }
+    }
+    let out = cur.clone()
+    out.routes = routes
+    out.vias = vias
+    out
+}
+
+fn route_texts(b: board.Board) -> Vec<str> {
+    let out = Vec.new<str>()
+    for r in b.routes {
+        out.push(std.json.encode(r))
+    }
+    out
+}
+
+fn via_texts(b: board.Board) -> Vec<str> {
+    let out = Vec.new<str>()
+    for v in b.vias {
+        out.push(std.json.encode(v))
+    }
+    out
+}
+
+struct Try {
+    board: board.Board
+    unit: Unit
+}
+
+/// Relay one board: passes until a pass gives no gain or MAX_PASSES is reached.
+pub fn relay_board(b: board.Board) -> Outcome needs { std.tasks.Tasks } {
+    provide { route.Timer.Null } { relay_board_until(b, 0, 0) }
+}
+
+/// relay_board that stops at `until_ms` of the wall clock, or when nothing got
+/// better for `idle_ms` (0: no such limit). The longest detours go first, so a
+/// stop loses the least. Each kept change leaves a complete board.
+pub fn relay_board_until(b: board.Board, until_ms: u64, idle_ms: u64) -> Outcome needs { std.tasks.Tasks, route.Timer } {
+    relay_board_priced(b, until_ms, idle_ms, router.Weights {})
+}
+
+/// relay_board_until with its own price of a via.
+pub fn relay_board_priced(b: board.Board, until_ms: u64, idle_ms: u64, w: router.Weights) -> Outcome needs { std.tasks.Tasks, route.Timer } {
+    provide { route.Sink.Null } {
+        let cur = b.clone()
+        let cur_sc = router.score(cur, "")
+        let passes: u64 = 0
+        let tried_total: u64 = 0
+        let accepted: u64 = 0
+        let last_gain = route.Timer.now_ms()
+        let shown = last_gain
+        let lifted: u64 = 0
+        let landed: u64 = 0
+        let units: u64 = 0
+        if route.Timer.watching() {
+            for net in cur.nets {
+                units = units + units_of(cur, net).len()
+            }
+        }
+        if units > MAX_TRIES {
+            units = MAX_TRIES
+        }
+        // (tries, price) after each batch.
+        let past = Vec.new<(u64, f64)>()
+        let stalled = false
+        for _ in 0..MAX_PASSES {
+            let gained = false
+            let tried = Vec.new<str>()
+            let tries: u64 = 0
+            while tries < MAX_TRIES && !stalled && !stop(until_ms, idle_ms, last_gain) {
+                let batch = pick(cur, tried.view_of())
+                if batch.is_empty() { break }
+                let jobs = Vec.new<Try>()
+                for u in batch {
+                    let of: u64 = if tries < units { units } else { tries + 1 }
+                    shown = router.show_step(cur, tries, of, [], "shortens tracks", shown)
+                    tried.push(u.sig.clone())
+                    tries = tries + 1
+                    tried_total = tried_total + 1
+                    jobs.push(Try { board: cur.clone(), unit: u.clone() })
+                }
+                let said = "Try ${tried_total}: moves ${batch[0].net} to shorten it (${accepted} kept)"
+                lifted = router.show_try(cur, batch[0].routes, batch[0].vias, .None, said, lifted)
+                let sc = cur_sc
+                let results = std.tasks.par_map(jobs.view_of(), {
+                    (j: Try) -> Option<board.Board> => provide { route.Sink.Null } {
+                        try_unit(j.board, sc, j.unit, w)
+                    }
+                })
+                // Kept in the order of the batch. The first gain is a whole
+                // board; a later one brings only the copper of its net.
+                let first = true
+                let base = cur.clone()
+                for i in 0..batch.len() {
+                    if results[i] is .Some(cand) {
+                        let better = if first { cand.clone() } else { merged(cur, base, cand) }
+                        let s = router.score(better, "")
+                        if !first && !accepts(s, cur_sc, batch[i], w) {
+                            // It does not fit the gain before it: try it again.
+                            tried = drop_str(tried.view_of(), batch[i].sig)
+                            continue
+                        }
+                        first = false
+                        landed = router.show_try(cur, [], [], .Some(better.clone()), "Try ${tried_total}: ${batch[i].net} is better, kept (${accepted + 1} kept)", landed)
+                        cur = better
+                        cur_sc = s
+                        accepted = accepted + 1
+                        gained = true
+                        last_gain = route.Timer.now_ms()
+                    }
+                }
+                let price = router.board_cost(cur_sc, w)
+                stalled = w.via < PRICED_MM && stalls(past.view_of(), tried_total, price)
+                past.push((tried_total, price))
+            }
+            passes = passes + 1
+            if !gained || stalled || stop(until_ms, idle_ms, last_gain) { break }
+        }
+        Outcome { board: cur, passes: passes, tried: tried_total, accepted: accepted }
+    }
+}
+
+/// True when the last STALL_TRIES tries gained less than STALL of the price.
+fn stalls(past: [(u64, f64)], tries: u64, price: f64) -> bool {
+    let i = past.len()
+    while i > 0 {
+        i -= 1
+        if past[i].0 + STALL_TRIES <= tries { return past[i].1 - price < STALL * price }
+    }
+    false
+}
+
+pub fn stop(until_ms: u64, idle_ms: u64, last_gain: u64) -> bool needs { route.Timer } {
+    let now = route.Timer.now_ms()
+    until_ms != 0 && now >= until_ms || idle_ms != 0 && now >= last_gain + idle_ms
+}
+
+fn score_json(s: router.Score) -> str {
+    "{\"drc\":${s.drc},\"missing\":${s.missing},\"incomplete\":${s.incomplete},\"vias\":${s.vias},\"copper_mm\":${std.f64.round(s.len * 1000.0) / 1000.0}}"
+}
+
+/// Says what the tree pass did; it has no clock.
+layer TreeTimer: route.Timer needs { std.sys.Stdio } {
+    fn now_ms() -> u64 { 0 }
+    fn progress(done: u64, total: u64) { let _ = done + total }
+    fn warn(msg: str) { std.sys.Stdio.eprintln(msg) }
+    fn watching() -> bool { false }
+    fn solution(routes_vias_json: str, open: u64, phase: str) { let _ = routes_vias_json.len() + open + phase.len() }
+    fn change(record_json: str) { let _ = record_json.len() }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "tree" {
+            // Only the tree pass of the router, with one line for each net.
+            let b = board.parse(std.sys.Fs.read_text(args[1])?)?
+            let before = router.score(b, "")
+            let out = provide { TreeTimer } { router.tree_pass(b, router.Weights { via: 20.0 }, 0) }
+            std.sys.write_text(args[2], "${std.json.encode_pretty(out)}\n")?
+            std.sys.Stdio.write_out("{\"before\":${score_json(before)},\"after\":${score_json(router.score(out, ""))}}\n")?
+            return
+        }
+        if args.len() == 3 && args[0] == "priced" {
+            // The relay as a full run does it: a via costs 20 mm.
+            let b = board.parse(std.sys.Fs.read_text(args[1])?)?
+            let out = provide { std.tasks.PoolTasks, route.Timer.Null } { relay_board_priced(b, 0, 0, router.Weights { via: 20.0 }) }
+            std.sys.write_text(args[2], "${std.json.encode_pretty(out.board)}\n")?
+            std.sys.Stdio.write_out("{\"tried\":${out.tried},\"accepted\":${out.accepted},\"after\":${score_json(router.score(out.board, ""))}}\n")?
+            return
+        }
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: relay <in.routed.json> <out.routed.json> | relay tree|priced <in.routed.json> <out.routed.json>")
+            fail std.Malformed { at: 0 }
+        }
+        let text = std.sys.Fs.read_text(args[0])?
+        let b = board.parse(text)?
+        let before = router.score(b, "")
+        let out = provide { std.tasks.PoolTasks } { relay_board(b) }
+        let after = router.score(out.board, "")
+        std.sys.write_text(args[1], "${std.json.encode_pretty(out.board)}\n")?
+        std.sys.Stdio.write_out("{\"passes\":${out.passes},\"tried\":${out.tried},\"accepted\":${out.accepted},\"before\":${score_json(before)},\"after\":${score_json(after)}}\n")?
+    }
+}

@@ -1,0 +1,49 @@
+namespace fill
+
+fn pad(id: str, x: f64) -> board.Pad {
+    board.Pad { id: id.clone(), x: x, y: 5.0, w: 1.6, h: 1.6, shape: "round", side: "through", net: "GND", hole: 0.8 }
+}
+
+/// Two GND pads with a track of another net between them, on the front only.
+fn sample() -> board.Board {
+    let pads = Vec.new<board.Pad>()
+    pads.push(pad("a", 4.0))
+    pads.push(pad("b", 12.0))
+    let pieces = Vec.new<board.Piece>()
+    pieces.push(board.Piece { kind: "line", x0: 8.0, y0: 3.0, x1: 8.0, y1: 7.0 })
+    let routes = Vec.new<board.Route>()
+    routes.push(board.Route { net: "S", width: 0.3, pieces: pieces, layer: "top" })
+    board.Board { name: "f", width: 16.0, height: 10.0, pads: pads, nets: ["GND", "S"], routes: routes }
+}
+
+test "a full fill joins the pads and keeps the clearance" {
+    let b = sample()
+    assert !verify.verify_board(b).ok
+    apply(mut b, ["top"], Options { size: 1.0 })
+    assert b.fills.len() == 1
+    assert verify.verify_board(b).ok
+    let back = board.parse(std.json.encode(b))?
+    assert back.fills.len() == 1
+}
+
+test "a small fill has one patch for each pad and does not join them" {
+    let b = sample()
+    apply(mut b, ["top"], Options { size: 0.0 })
+    assert b.fills.len() == 2
+    let report = verify.verify_board(b)
+    assert report.metrics.routed_metrics.nets_unrouted == 1
+    assert report.violations.len() == 1
+}
+
+test "verify reports a fill over copper of another net" {
+    let b = sample()
+    let outline = Vec.new<geom.Pt>()
+    for p in [geom.Pt { x: 2.0, y: 2.0 }, geom.Pt { x: 14.0, y: 2.0 }, geom.Pt { x: 14.0, y: 8.0 }, geom.Pt { x: 2.0, y: 8.0 }] {
+        outline.push(p)
+    }
+    b.fills.push(board.Fill { net: "GND", side: "top", outline: outline })
+    let report = verify.verify_board(b)
+    assert !report.ok
+    assert report.violations.len() == 1
+    assert report.violations[0].rule == "clearance"
+}

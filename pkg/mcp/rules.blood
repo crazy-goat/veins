@@ -1,0 +1,631 @@
+namespace mcp
+
+// Placement rules of the field "rules": read, written, obeyed by the automatic
+// placement and checked. One rule says one thing about one part (or one row).
+
+const RULE_EDGES: [str; 4] = ["left", "right", "top", "bottom"]
+
+/// One rule. Exactly one of edge, area, not_area, near, far, free, order says
+/// what it is (free may have edge as its direction).
+pub struct Rule {
+    part: str = ""
+    parts: Vec<str> = []
+    edge: str = ""
+    /// [x0, y0, x1, y1] in mm; empty: none.
+    area: Vec<f64> = []
+    not_area: Vec<f64> = []
+    near: str = ""
+    far: str = ""
+    max: f64 = 0.0
+    min: f64 = 0.0
+    /// The part whose plug needs a free way toward `edge`.
+    free: str = ""
+    depth: f64 = 0.0
+    height: f64 = 0.0
+    order: str = ""
+    pitch: f64 = 0.0
+    hard: bool = true
+    why: str = ""
+}
+
+fn rule_area(item: std.json.Value, key: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    if item.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(v) {
+                if v.as_f64() is .Some(n) {
+                    out.push(n)
+                }
+            }
+        }
+        if out.len() != 4 {
+            // Kept as a mark: the check names it.
+            return [0.0f64].to_vec()
+        }
+        return [std.f64.min(out[0], out[2]), std.f64.min(out[1], out[3]), std.f64.max(out[0], out[2]), std.f64.max(out[1], out[3])].to_vec()
+    }
+    out
+}
+
+pub fn placement_rules_of(root: std.json.Value) -> Vec<Rule> {
+    let out = Vec.new<Rule>()
+    let .Some(list) = root.get_view("rules") else {
+        return out
+    }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            // "free": "U1" or "USB of U1".
+            let said = text_or(item, "free", "")
+            let words = said.split(" ")
+            let free: str = if said.is_empty() { "" } else { words[words.len() - 1].clone() }
+            let hard = match item.get_view("hard") {
+                .Some(v) => v.as_bool() ?? true,
+                .None => true,
+            }
+            out.push(Rule { part: text_or(item, "part", ""), parts: texts(item, "parts"), edge: text_or(item, "edge", ""), area: rule_area(item, "area"), not_area: rule_area(item, "not_area"), near: text_or(item, "near", ""), far: text_or(item, "far", ""), max: num_or(item, "max", 0.0), min: num_or(item, "min", 0.0), free: free, depth: num_or(item, "depth", 0.0), height: num_or(item, "height", 0.0), order: text_or(item, "order", ""), pitch: num_or(item, "pitch", 0.0), hard: hard, why: text_or(item, "why", "") })
+        }
+    }
+    out
+}
+
+fn rule_box_text(a: Vec<f64>) -> str {
+    let words = Vec.new<str>()
+    for v in a {
+        words.push(num(v))
+    }
+    "[${std.text.join(words, ", ")}]"
+}
+
+/// What the rule says, without the reason.
+pub fn rule_fields(r: Rule) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !r.part.is_empty() {
+        out.push("\"part\": ${std.json.encode(r.part)}")
+    }
+    if !r.parts.is_empty() {
+        out.push("\"parts\": ${text_list(r.parts)}")
+    }
+    for pair in [("free", r.free.clone()), ("near", r.near.clone()), ("far", r.far.clone()), ("order", r.order.clone()), ("edge", r.edge.clone())] {
+        if !pair.1.is_empty() {
+            out.push("\"${pair.0}\": ${std.json.encode(pair.1)}")
+        }
+    }
+    if !r.area.is_empty() {
+        out.push("\"area\": ${rule_box_text(r.area)}")
+    }
+    if !r.not_area.is_empty() {
+        out.push("\"not_area\": ${rule_box_text(r.not_area)}")
+    }
+    for pair in [("max", r.max), ("min", r.min), ("depth", r.depth), ("height", r.height), ("pitch", r.pitch)] {
+        if pair.1 != 0.0 {
+            out.push("\"${pair.0}\": ${num(pair.1)}")
+        }
+    }
+    out
+}
+
+pub fn rule_text(r: Rule) -> str {
+    let out = rule_fields(r)
+    if !r.hard {
+        out.push("\"hard\": false")
+    }
+    if !r.why.is_empty() {
+        out.push("\"why\": ${std.json.encode(r.why)}")
+    }
+    "{${std.text.join(out, ", ")}}"
+}
+
+/// The parts that the rule speaks about.
+fn rule_parts(r: Rule) -> Vec<str> {
+    if !r.parts.is_empty() {
+        return r.parts.clone()
+    }
+    let out = Vec.new<str>()
+    let one: str = if r.free.is_empty() { r.part.clone() } else { r.free.clone() }
+    if !one.is_empty() {
+        out.push(one)
+    }
+    out
+}
+
+fn rule_index(f: BoardFile, ref: str) -> Option<u64> {
+    for i in 0..f.parts.len() {
+        if f.parts[i].ref == ref {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The height that counts for a free way.
+fn tall_of(p: Part) -> f64 {
+    if p.height > 0.0 { p.height } else { height_of(p.kind) }
+}
+
+/// The file without the automatic word strips: a rule speaks of the part, not
+/// of the room for printed words.
+fn bare(f: BoardFile) -> BoardFile {
+    let out = f.clone()
+    out.bare_words = true
+    out.wide_words = false
+    out
+}
+
+/// The middle of the pads of a part turned `rotation`, from its pin 1.
+fn pads_middle(part: Part, t: PartType, rotation: f64) -> geom.Pt {
+    let one = part.clone()
+    one.x = 0.0
+    one.y = 0.0
+    one.rotation = rotation
+    let box = nothing()
+    for pad in t.pads {
+        let at = geom_place(one, pad.x, pad.y)
+        box = union(box, at.x, at.y, at.x, at.y)
+    }
+    geom.Pt { x: (box.x0 + box.x1) / 2.0, y: (box.y0 + box.y1) / 2.0 }
+}
+
+/// The box of a part where it stands, as the placement sees it.
+fn rule_rect(f: BoardFile, i: u64) -> Option<place.Rect> {
+    let p = f.parts[i].clone()
+    if !p.placed {
+        return .None
+    }
+    let .Some(t) = type_of(p) else {
+        return .None
+    }
+    let b = shape_of(bare(f), p, t, quarter(p.rotation) ?? 0, Vec.new<str>()).box
+    .Some(place.Rect { x0: b.x0 + p.x, y0: b.y0 + p.y, x1: b.x1 + p.x, y1: b.y1 + p.y })
+}
+
+/// The box of the module that sits on the part (its own module or that of its
+/// group), where it stands: the plug of a module is at the end of the module.
+fn module_rect(f: BoardFile, i: u64) -> Option<place.Rect> {
+    let p = f.parts[i].clone()
+    if !p.placed {
+        return .None
+    }
+    for g in f.groups {
+        for k in 0..g.parts.len() {
+            if g.parts[k] == p.ref && g.at.len() == g.parts.len() && group_limit(f, g) > 0.0 {
+                let q = ((quarter(p.rotation) ?? 0) + 4 - (quarter(g.at[k].rotation) ?? 0)) % 4
+                let pose = g.at[k].clone()
+                let o = turned(pose.dx, pose.dy, q)
+                let c = cover_of(f, g, q)
+                return .Some(place.Rect { x0: c.x0 + p.x - o.x, y0: c.y0 + p.y - o.y, x1: c.x1 + p.x - o.x, y1: c.y1 + p.y - o.y })
+            }
+        }
+    }
+    let .Some(t) = type_of(p) else {
+        return .None
+    }
+    if p.module.len() > 1 {
+        if module_box(p, t) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+/// True when both are in one group.
+fn with_it(f: BoardFile, a: str, b: str) -> bool {
+    for g in f.groups {
+        if has_ref(g.parts, a) && has_ref(g.parts, b) {
+            return true
+        }
+    }
+    false
+}
+
+/// The pad centre of "REF.PIN", or the middle of the part "REF".
+fn rule_point(f: BoardFile, name: str) -> Option<geom.Pt> {
+    let words = name.split(".")
+    let .Some(i) = rule_index(f, words[0]) else {
+        return .None
+    }
+    let p = f.parts[i].clone()
+    let .Some(t) = type_of(p) else {
+        return .None
+    }
+    if words.len() < 2 && p.placed {
+        let m = pads_middle(p, t, p.rotation)
+        return .Some(geom.Pt { x: p.x + m.x, y: p.y + m.y })
+    }
+    for pad in t.pads {
+        if "${p.ref}.${pad.pin}" == name && p.placed {
+            return .Some(geom_place(p, pad.x, pad.y))
+        }
+    }
+    .None
+}
+
+fn one_decimal(v: f64) -> str {
+    num(std.f64.floor(v * 10.0 + 0.5) / 10.0)
+}
+
+/// Why the rule itself cannot be read; "": it is fine.
+fn rule_fault(f: BoardFile, r: Rule) -> str {
+    let kinds: u64 = (if !r.area.is_empty() { 1 } else { 0 }) + (if !r.not_area.is_empty() { 1 } else { 0 }) + (if !r.near.is_empty() { 1 } else { 0 }) + (if !r.far.is_empty() { 1 } else { 0 }) + (if !r.free.is_empty() { 1 } else { 0 }) + (if !r.order.is_empty() { 1 } else { 0 }) + (if !r.edge.is_empty() && r.free.is_empty() { 1 } else { 0 })
+    if kinds != 1 {
+        return "one rule says one thing: give one of edge, area, not_area, near, far, free, order"
+    }
+    if r.area.len() == 1 || r.not_area.len() == 1 {
+        return "an area is four numbers [x0, y0, x1, y1] in mm"
+    }
+    if !r.edge.is_empty() && !(r.edge == "left" || r.edge == "right" || r.edge == "top" || r.edge == "bottom") {
+        return "edge is left, right, top or bottom"
+    }
+    if !r.free.is_empty() && (r.edge.is_empty() || !(r.height > 0.0)) {
+        return "free needs edge (where the plug goes) and height (the highest part allowed in the way, mm)"
+    }
+    if !r.order.is_empty() && (r.parts.len() < 2 || !(r.order == "row" || r.order == "column")) {
+        return "order needs parts (two or more) and is row or column"
+    }
+    let names = rule_parts(r)
+    if names.is_empty() {
+        return "name the part"
+    }
+    for n in names {
+        if rule_index(f, n) is .None {
+            return "there is no part ${n}"
+        }
+    }
+    for other in [r.near.clone(), r.far.clone()] {
+        if !other.is_empty() && rule_index(f, other.split(".")[0]) is .None {
+            return "there is no part ${other}"
+        }
+    }
+    if !r.far.is_empty() && !(r.min > 0.0) {
+        return "far needs min (mm)"
+    }
+    if !r.edge.is_empty() && r.free.is_empty() {
+        for n in names {
+            if rule_index(f, n) is .Some(i) {
+                let own = f.parts[i].edge_side.clone()
+                if !own.is_empty() && own != r.edge {
+                    return "part ${n} has edge ${own} and the rule says ${r.edge}: keep only the rule"
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// How the board breaks the rule; "": kept, or the parts have no place yet.
+fn rule_broken(f: BoardFile, r: Rule) -> str {
+    let names = rule_parts(r)
+    let rects = Vec.new<place.Rect>()
+    for n in names {
+        let .Some(i) = rule_index(f, n) else {
+            return ""
+        }
+        let .Some(b) = rule_rect(f, i) else {
+            return ""
+        }
+        rects.push(b)
+    }
+    let ref = names[0].clone()
+    let a = rects[0]
+    if !r.free.is_empty() {
+        let from = a
+        if rule_index(f, ref) is .Some(i) {
+            if module_rect(f, i) is .Some(m) {
+                from = m
+            }
+        }
+        let c = place.corridor(from, edge_want(r.edge), r.depth, f.width, f.height)
+        let inside = Vec.new<str>()
+        for j in 0..f.parts.len() {
+            if f.parts[j].ref == ref || with_it(f, ref, f.parts[j].ref) || !(tall_of(f.parts[j]) > r.height) {
+                continue
+            }
+            if rule_rect(f, j) is .Some(b) {
+                if std.f64.min(b.x1, c.x1) - std.f64.max(b.x0, c.x0) > 0.05 && std.f64.min(b.y1, c.y1) - std.f64.max(b.y0, c.y0) > 0.05 {
+                    inside.push("${f.parts[j].ref} (${one_decimal(tall_of(f.parts[j]))} mm high)")
+                }
+            }
+        }
+        if inside.is_empty() {
+            return ""
+        }
+        return "the way from ${ref} to the ${r.edge} edge is not free: ${std.text.join(inside, ", ")}"
+    }
+    if !r.order.is_empty() {
+        let across = r.order == "row"
+        for k in 1..rects.len() {
+            let u = rects[k - 1]
+            let v = rects[k]
+            let step = if across { (v.x0 + v.x1 - u.x0 - u.x1) / 2.0 } else { (v.y0 + v.y1 - u.y0 - u.y1) / 2.0 }
+            let off = if across { std.f64.abs(v.y0 + v.y1 - u.y0 - u.y1) / 2.0 } else { std.f64.abs(v.x0 + v.x1 - u.x0 - u.x1) / 2.0 }
+            if step <= 0.0 || off > 2.0 {
+                return "${names[k - 1]} and ${names[k]} are not in one ${r.order} in this order"
+            }
+            if r.pitch > 0.0 && std.f64.abs(step - r.pitch) > 0.3 {
+                return "${names[k - 1]} and ${names[k]} are ${one_decimal(step)} mm apart, not ${num(r.pitch)} mm"
+            }
+        }
+        return ""
+    }
+    if !r.area.is_empty() {
+        let out = std.f64.max(std.f64.max(r.area[0] - a.x0, a.x1 - r.area[2]), std.f64.max(r.area[1] - a.y0, a.y1 - r.area[3]))
+        return if out > 0.05 { "${ref} sticks ${one_decimal(out)} mm out of the area ${rule_box_text(r.area)}" } else { "" }
+    }
+    if !r.not_area.is_empty() {
+        let over = std.f64.min(std.f64.min(a.x1, r.not_area[2]) - std.f64.max(a.x0, r.not_area[0]), std.f64.min(a.y1, r.not_area[3]) - std.f64.max(a.y0, r.not_area[1]))
+        return if over > 0.05 { "${ref} is in the forbidden area ${rule_box_text(r.not_area)}" } else { "" }
+    }
+    if !r.edge.is_empty() {
+        let gap = if r.edge == "left" { a.x0 } else if r.edge == "right" { f.width - a.x1 } else if r.edge == "top" { a.y0 } else { f.height - a.y1 }
+        return if gap > place.FACE + 0.05 { "${ref} stands ${one_decimal(gap)} mm from the ${r.edge} edge" } else { "" }
+    }
+    if !r.near.is_empty() {
+        let .Some(goal) = rule_point(f, r.near) else {
+            return ""
+        }
+        let best: f64 = 1e30
+        if rule_index(f, ref) is .Some(i) {
+            let p = f.parts[i].clone()
+            if type_of(p) is .Some(t) {
+                for pad in t.pads {
+                    best = std.f64.min(best, geom.dist(geom_place(p, pad.x, pad.y), goal))
+                }
+            }
+        }
+        let max = if r.max > 0.0 { r.max } else { NEAR_MM }
+        return if best > max + 0.05 { "${ref} is ${one_decimal(best)} mm from ${r.near}, more than ${num(max)} mm" } else { "" }
+    }
+    if !r.far.is_empty() {
+        let .Some(goal) = rule_point(f, r.far) else {
+            return ""
+        }
+        let .Some(here) = rule_point(f, ref) else {
+            return ""
+        }
+        let d = geom.dist(here, goal)
+        return if d < r.min - 0.05 { "${ref} is ${one_decimal(d)} mm from ${r.far}, less than ${num(r.min)} mm" } else { "" }
+    }
+    ""
+}
+
+/// The rules that the board does not keep: (hard, the rule and what is wrong).
+pub fn rules_broken(f: BoardFile) -> Vec<(bool, str)> {
+    let out = Vec.new<(bool, str)>()
+    if f.rules.is_empty() {
+        return out
+    }
+    let now = resolved(f)
+    for r in f.rules {
+        let said = rule_broken(now, r)
+        if !said.is_empty() {
+            let why: str = if r.why.is_empty() { "" } else { " (why: ${r.why})" }
+            out.push((r.hard, "rule ${rule_text_short(r)}: ${said}${why}"))
+        }
+    }
+    out
+}
+
+/// What a run of the placement says about the hard rules that it did not keep.
+fn rules_lost(f: BoardFile, unplaced: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    if f.rules.is_empty() {
+        return out
+    }
+    for broken in rules_broken(f) {
+        if broken.0 {
+            out.push(broken.1.clone())
+        }
+    }
+    for r in f.rules {
+        for ref in rule_parts(r) {
+            if r.hard && has_ref(unplaced, ref) {
+                let why: str = if r.why.is_empty() { "" } else { " (why: ${r.why})" }
+                out.push("rule ${rule_text_short(r)}: no place for ${ref} keeps it together with the other parts${why}")
+            }
+        }
+    }
+    out
+}
+
+fn rule_text_short(r: Rule) -> str {
+    "{${std.text.join(rule_fields(r), ", ")}}"
+}
+
+fn check_rules(f: BoardFile, mut errors: Vec<Problem>, mut warnings: Vec<str>) {
+    if f.rules.is_empty() {
+        return
+    }
+    for r in f.rules {
+        let fault = rule_fault(f, r)
+        if !fault.is_empty() {
+            errors.push(Problem { location: "rule ${rule_text_short(r)}", reason: fault, hint: "See help json rules." })
+        }
+    }
+    for broken in rules_broken(f) {
+        if broken.0 {
+            errors.push(Problem { location: "rules", reason: broken.1.clone(), hint: "Run board_place with all true, move the part, or change the rule; hard false makes it a wish." })
+        } else {
+            warnings.push(broken.1.clone())
+        }
+    }
+}
+
+/// The rules as wishes and ties of the items of the placement.
+fn add_rules(f: BoardFile, now: BoardFile, mut items: Vec<place.Item>, members: Vec<Vec<(u64, Pose)>>) {
+    if f.rules.is_empty() {
+        return
+    }
+    for k in 0..members.len() {
+        let tall: f64 = 0.0
+        for member in members[k] {
+            tall = std.f64.max(tall, tall_of(now.parts[member.0]))
+        }
+        items[k].tall = tall
+    }
+    for r in f.rules {
+        if !rule_fault(f, r).is_empty() || !r.order.is_empty() {
+            continue
+        }
+        let ref = rule_parts(r)[0].clone()
+        for k in 0..members.len() {
+            for member in members[k] {
+                if now.parts[member.0].ref != ref {
+                    continue
+                }
+                let boxes = member_boxes(f, now.parts[member.0], member.1.clone())
+                // The way of a plug starts at the module, when one sits on it.
+                if !r.free.is_empty() && !items[k].shapes[0].covers.is_empty() {
+                    let covers = Vec.new<place.Rect>()
+                    for q: u64 in 0..4 {
+                        covers.push(items[k].shapes[q].covers[0])
+                    }
+                    boxes = covers
+                }
+                let kind: u64 = if !r.free.is_empty() { 4 } else if !r.area.is_empty() { 2 } else if !r.not_area.is_empty() { 3 } else if !r.edge.is_empty() { 1 } else { 0 }
+                if kind > 0 {
+                    let box = if kind == 2 { r.area.clone() } else if kind == 3 { r.not_area.clone() } else { [0.0f64, 0.0, 0.0, 0.0].to_vec() }
+                    items[k].wishes.push(place.Wish { kind: kind, side: edge_want(r.edge), area: place.Rect { x0: box[0], y0: box[1], x1: box[2], y1: box[3] }, depth: r.depth, height: r.height, boxes: boxes, hard: r.hard })
+                    // An edge rule turns a single part and its cable side as the
+                    // field edge does.
+                    if kind == 1 && r.hard && members[k].len() == 1 {
+                        items[k].edge = true
+                        items[k].want = edge_want(r.edge)
+                    }
+                    if kind == 1 {
+                        items[k].pull = false
+                        items[k].hand = false
+                    }
+                    continue
+                }
+                if members[k].len() != 1 {
+                    continue
+                }
+                let other: str = if r.near.is_empty() { r.far.clone() } else { r.near.clone() }
+                let words = other.split(".")
+                for m in 0..members.len() {
+                    if m == k {
+                        continue
+                    }
+                    for goal in members[m] {
+                        let target = now.parts[goal.0].clone()
+                        if target.ref != words[0] {
+                            continue
+                        }
+                        let at = goal_points(f, target, goal.1.clone(), if words.len() > 1 { other.clone() } else { "" })
+                        if at.len() != 4 {
+                            continue
+                        }
+                        let max = if r.max > 0.0 { r.max } else { NEAR_MM }
+                        items[k].ties.push(place.Tie { other: m, at: at, max: max, min: if r.far.is_empty() { 0.0 } else { r.min }, hard: r.hard })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The box of one member from the point of its item, for each turn of the item.
+fn member_boxes(f: BoardFile, part: Part, pose: Pose) -> Vec<place.Rect> {
+    let out = Vec.new<place.Rect>()
+    let .Some(t) = type_of(part) else {
+        return out
+    }
+    for q: u64 in 0..4 {
+        let one = shape_of(bare(f), part, t, (q + (quarter(pose.rotation) ?? 0)) % 4, Vec.new<str>()).box
+        let c = turned(pose.dx, pose.dy, q)
+        out.push(place.Rect { x0: one.x0 + c.x, y0: one.y0 + c.y, x1: one.x1 + c.x, y1: one.y1 + c.y })
+    }
+    out
+}
+
+/// The pad `pin` (empty: the middle of the part) from the point of its item,
+/// for each turn of the item.
+fn goal_points(f: BoardFile, part: Part, pose: Pose, pin: str) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    if pin.is_empty() {
+        if type_of(part) is .Some(own) {
+            for q: u64 in 0..4 {
+                let m = pads_middle(part, own, 90.0 * ((q + (quarter(pose.rotation) ?? 0)) % 4).to_f64())
+                let o = turned(pose.dx, pose.dy, q)
+                out.push(geom.Pt { x: m.x + o.x, y: m.y + o.y })
+            }
+        }
+        return out
+    }
+    let .Some(t) = type_of(part) else {
+        return out
+    }
+    for pad in t.pads {
+        if "${part.ref}.${pad.pin}" != pin {
+            continue
+        }
+        for q: u64 in 0..4 {
+            let one = part.clone()
+            one.x = 0.0
+            one.y = 0.0
+            one.rotation = 90.0 * ((q + (quarter(pose.rotation) ?? 0)) % 4).to_f64()
+            let c = geom_place(one, pad.x, pad.y)
+            let o = turned(pose.dx, pose.dy, q)
+            out.push(geom.Pt { x: c.x + o.x, y: c.y + o.y })
+        }
+        break
+    }
+    out
+}
+
+/// The rows of the order rules as groups; each member as the file turns it.
+fn order_groups(f: BoardFile, taken: Vec<str>) -> Vec<Group> {
+    let out = Vec.new<Group>()
+    for n in 0..f.rules.len() {
+        let r = f.rules[n].clone()
+        if r.order.is_empty() || !rule_fault(f, r).is_empty() {
+            continue
+        }
+        let across = r.order == "row"
+        let at = Vec.new<Pose>()
+        let cursor: f64 = 0.0
+        let last: f64 = 0.0
+        let fine = true
+        for ref in r.parts {
+            let .Some(i) = rule_index(f, ref) else {
+                fine = false
+                continue
+            }
+            let one = f.parts[i].clone()
+            let .Some(t) = type_of(one) else {
+                fine = false
+                continue
+            }
+            fine = fine && !has_ref(taken, ref) && !one.placed && !by_hand(f, ref)
+            // A part with a wanted edge looks at it.
+            let side = row_want(f, r.parts)
+            let turn: u64 = if side > 0 { (side - 1 + 4 - (mouth_side(t) ?? 0)) % 4 } else { quarter(one.rotation) ?? 0 }
+            let b = shape_of(f, one, t, turn, Vec.new<str>()).box
+            let low = if across { b.x0 } else { b.y0 }
+            let high = if across { b.x1 } else { b.y1 }
+            let mid = if across { (b.y0 + b.y1) / 2.0 } else { (b.x0 + b.x1) / 2.0 }
+            let along = cursor - low
+            if r.pitch > 0.0 && !at.is_empty() {
+                along = last + r.pitch - (low + high) / 2.0
+            }
+            last = along + (low + high) / 2.0
+            cursor = along + high + 0.5
+            at.push(Pose { dx: if across { along } else { 0.0 - mid }, dy: if across { 0.0 - mid } else { along }, rotation: 90.0 * turn.to_f64() })
+        }
+        if fine {
+            out.push(Group { name: "${ORDER_ROW}${n}", parts: r.parts.clone(), at: at })
+        }
+    }
+    out
+}
+
+/// The edge that a rule or a part of the row names; 0: none.
+fn row_want(f: BoardFile, parts: Vec<str>) -> u64 {
+    for r in f.rules {
+        if !r.edge.is_empty() && r.free.is_empty() && has_ref(parts, r.part) {
+            return edge_want(r.edge)
+        }
+    }
+    plug_want(f, parts)
+}
+
+const ORDER_ROW: str = "order rule "

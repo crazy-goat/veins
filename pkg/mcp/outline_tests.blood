@@ -1,0 +1,148 @@
+namespace mcp
+
+priv fn shaped(rest: str) -> BoardFile fails { FileError } {
+    parse("{\"name\":\"s\",${rest},\"parts\":[]}")?
+}
+
+const L_SHAPE: str = r#""outline":[[0,0],[30,0],{"arc":[40,10],"r":10},[40,20],[25,20],[25,35],[0,35]],"cutouts":[[[14,12],[22,12],[22,20],[14,20]]]"#
+
+test "an L shape with an arc and a window keeps copper on the board" {
+    try {
+        let f = shaped(L_SHAPE)?
+        assert f.outline_faults.is_empty()
+        assert f.width == 40.0 && f.height == 35.0
+        let b = to_board(f)
+        let e = b.edges.view_of()
+        assert b.edges.len() == 2
+        assert board.on_board(e, geom.Pt { x: 5.0, y: 5.0 })
+        // The notch of the L, the window and the cut corner are off the board.
+        assert !board.on_board(e, geom.Pt { x: 30.0, y: 30.0 })
+        assert !board.on_board(e, geom.Pt { x: 18.0, y: 16.0 })
+        assert !board.on_board(e, geom.Pt { x: 39.0, y: 1.0 })
+        for spot in [(30.0f64, 30.0f64), (18.0, 16.0), (13.7, 16.0), (39.0, 1.0), (24.7, 30.0)] {
+            let p = geom.Pt { x: spot.0, y: spot.1 }
+            let hit = false
+            for k in b.keepouts { hit = hit || board.point_in_poly(p, k) }
+            assert hit
+        }
+        let free = geom.Pt { x: 8.0, y: 16.0 }
+        for k in b.keepouts { assert !board.point_in_poly(free, k) }
+        // The file keeps the shape.
+        let again = parse(format(f))?
+        assert again.outline.len() == 7 && again.cutouts.len() == 1 && again.outline_faults.is_empty()
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "faults of an outline are told in plain words" {
+    try {
+        let open = shaped(r#""outline":[[0,0],[30,0]]"#)?
+        assert open.outline_faults[0].contains("not a closed path")
+        let cross = shaped(r#""outline":[[0,0],[30,20],[30,0],[0,20]]"#)?
+        assert cross.outline_faults[0].contains("crosses or touches itself")
+        let small = shaped(r#""outline":[[0,0],[3,0],[3,20],[0,20]]"#)?
+        assert small.outline_faults[0].contains("too small")
+        let arc = shaped(r#""outline":[[0,0],[30,0],{"arc":[30,20],"r":4},[0,20]]"#)?
+        assert arc.outline_faults[0].contains("needs at least 10")
+        let out = shaped(r#""width":30,"height":20,"cutouts":[[[25,5],[35,5],[35,10]]]"#)?
+        assert out.outline_faults[0].contains("not wholly inside")
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "a plug does not go over a notch of the board" {
+    try {
+        let bad = parse("{\"name\":\"s\",${L_SHAPE},\"parts\":[{\"ref\":\"J1\",\"type\":\"PinHeader-1x04\",\"x\":32,\"y\":17,\"edge\":\"bottom\"}]}")?
+        let found = geometry(bad).0
+        let told = false
+        for m in found { told = told || m.reason.contains("the plug goes over") }
+        assert told
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "an empty list takes the outline and the cutouts away" {
+    try {
+        let f = shaped(L_SHAPE)?
+        apply_outline(mut f, std.json.Value.parse("{\"outline\":[],\"cutouts\":[]}")?)
+        f.cutouts = Vec.new()
+        assert f.outline.is_empty() && f.outline_faults.is_empty()
+        assert to_board(f).edges.is_empty()
+        assert f.width == 40.0 && f.height == 35.0
+        let gone = shaped(r#""width":30,"height":20,"outline":[],"cutouts":[]"#)?
+        assert gone.outline_faults.is_empty() && !format(gone).contains("outline")
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "a round board with a cutout keeps copper in the circle and out of the hole" {
+    try {
+        let f = shaped(r#""width":30,"height":30,"shape":"round","cutouts":[[[12,12],[18,12],[18,18],[12,18]]]"#)?
+        assert f.outline_faults.is_empty()
+        let b = to_board(f)
+        assert b.edges.len() == 2
+        assert !board.on_board(b.edges.view_of(), geom.Pt { x: 15.0, y: 15.0 })
+        assert !board.on_board(b.edges.view_of(), geom.Pt { x: 2.0, y: 2.0 })
+        assert board.on_board(b.edges.view_of(), geom.Pt { x: 6.0, y: 15.0 })
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "a USB plug on a straight edge of an own shape is good, over the notch not" {
+    try {
+        let pads = [TypePad { pin: "A9", x: 0.0, y: -3.2, w: 0.8, h: 1.6, drill: 0.0, shape: "rect" }].to_vec()
+        let usb = PartType { name: "USB_C_x", pads: pads, x0: -4.5, y0: -3.4, x1: 4.5, y1: 3.4 }
+        for case in [(12.0f64, false), (32.0, true)] {
+            let f = shaped(L_SHAPE)?
+            f.parts.push(Part { ref: "J1", kind: "USB_C_x", origin: "file:parts/u.part.json", own: .Some(usb.clone()), x: case.0, y: 31.6, placed: true, edge_side: "bottom" })
+            let told = false
+            for m in geometry(f).0 { told = told || m.reason.contains("the plug goes over") }
+            assert told == case.1
+        }
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "a part name keeps off the pad names and the notch" {
+    try {
+        let at = parse("{\"name\":\"s\",${L_SHAPE},\"parts\":[{\"ref\":\"D1\",\"type\":\"LED-5mm\",\"value\":\"green\",\"x\":20,\"y\":30}],\"nets\":[{\"name\":\"A\",\"pins\":[\"D1.1\",\"D1.2\"]}]}")?
+        let names = render.pad_name_boxes(to_board(at))
+        let edges = edges_of(at)
+        let pic = part_labels(at)
+        assert pic.len() == 1
+        assert board.box_inside(at.width, at.height, (0.0, 0.0), edges.view_of(), geom.Pt { x: pic[0].area.x0, y: pic[0].area.y0 }, geom.Pt { x: pic[0].area.x1, y: pic[0].area.y1 }, 0.0)
+        assert !names.is_empty()
+        for n in names { assert !areas_meet(pic[0].area, Area { x0: n.0, y0: n.1, x1: n.2, y1: n.3 }) }
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "a plug beside a sloping edge is good, over it not" {
+    try {
+        for case in [(12.0f64, false), (7.0, true)] {
+            let f = parse("{\"name\":\"s\",\"width\":40,\"height\":40,\"outline\":[[0,40],[20,0],[40,40]],\"parts\":[{\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\",\"value\":\"light sensor\",\"x\":${case.0},\"y\":30}]}")?
+            let told = false
+            for m in geometry(f).0 { told = told || m.reason.contains("the plug goes over") }
+            assert told == case.1
+        }
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "a plug far from its edge is said in plain words" {
+    try {
+        let f = parse("{\"name\":\"s\",\"width\":40,\"height\":60,\"parts\":[{\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\",\"value\":\"light sensor\",\"x\":15,\"y\":20}]}")?
+        let notes = part_notes(f)
+        assert notes.len() == 1 && notes[0].starts_with("J1 (light sensor): the wires come out toward the bottom, but that edge is ")
+    } catch {
+        _ => assert false,
+    }
+}

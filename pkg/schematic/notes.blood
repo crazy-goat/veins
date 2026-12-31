@@ -1,0 +1,108 @@
+/// Notes and small tables on the sheet: plain words of the author. They change
+/// nothing in the circuit.
+namespace schematic
+
+/// A note: a title, a few lines and, for a table, a header and rows. `block`
+/// is the block that it explains (empty: the whole sheet). `at` is a place set
+/// by hand (x, y); empty: the layout finds one.
+pub struct Note {
+    pub title: str = ""
+    pub text: str = ""
+    pub block: str = ""
+    pub header: Vec<str> = []
+    pub rows: Vec<Vec<str>> = []
+    pub at: Vec<f64> = []
+}
+
+const NOTE_TITLE: f64 = 14.0
+const NOTE_SIZE: f64 = 10.0
+/// The most characters of one line of a note.
+const NOTE_WIDE: u64 = 44
+
+/// The text in lines of at most NOTE_WIDE characters, broken between words.
+fn wrapped(text_in: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in text_in.split("\n") {
+        let row = ""
+        for word in part.split(" ") {
+            if !row.is_empty() && row.len() + word.len() + 1 > NOTE_WIDE {
+                out.push(row.clone())
+                row = ""
+            }
+            if !row.is_empty() {
+                row.push(" ")
+            }
+            row.push(word)
+        }
+        out.push(row.clone())
+    }
+    out
+}
+
+fn words(mut d: Drawing, x: f64, y: f64, size: f64, t: str) {
+    d.texts.push(Text { x: x, y: y, size: size, text: t.clone(), anchor: 0, ink: TEXT })
+}
+
+fn note_drawing(n: Note) -> Drawing {
+    let d = Drawing {}
+    let y: f64 = 0.0
+    if !n.title.is_empty() {
+        y += NOTE_TITLE
+        words(mut d, 0.0, y, NOTE_TITLE, n.title)
+        y += 6.0
+    }
+    if !n.text.is_empty() {
+        for row in wrapped(n.text) {
+            y += NOTE_SIZE + 3.0
+            words(mut d, 0.0, y, NOTE_SIZE, row)
+        }
+        y += 6.0
+    }
+    let all = Vec.new<Vec<str>>()
+    if !n.header.is_empty() {
+        all.push(n.header.clone())
+    }
+    for r in n.rows {
+        all.push(r.clone())
+    }
+    if !all.is_empty() {
+        let widths = Vec.new<u64>()
+        for r in all {
+            for c in 0..r.len() {
+                if c == widths.len() {
+                    widths.push(0)
+                }
+                widths[c] = std.num.max(widths[c], r[c].len())
+            }
+        }
+        let wide: f64 = 0.0
+        for w in widths {
+            wide += w.to_f64() * NOTE_SIZE * CHAR_W + 12.0
+        }
+        let top = y + 2.0
+        y = top
+        for k in 0..all.len() {
+            line(mut d, 0.0, y, wide, y, FRAME)
+            let x: f64 = 0.0
+            for c in 0..all[k].len() {
+                words(mut d, x + 6.0, y + NOTE_SIZE + 2.0, NOTE_SIZE, all[k][c])
+                x += widths[c].to_f64() * NOTE_SIZE * CHAR_W + 12.0
+            }
+            y += NOTE_SIZE + 8.0
+        }
+        line(mut d, 0.0, y, wide, y, FRAME)
+        if !n.header.is_empty() {
+            line(mut d, 0.0, top + NOTE_SIZE + 6.0, wide, top + NOTE_SIZE + 6.0, FRAME)
+        }
+        let x: f64 = 0.0
+        line(mut d, x, top, x, y, FRAME)
+        for w in widths {
+            x += w.to_f64() * NOTE_SIZE * CHAR_W + 12.0
+            line(mut d, x, top, x, y, FRAME)
+        }
+    }
+    let b = bounds(d)
+    // Parts and wires keep away from it.
+    spot(mut d, "*note", b.0, b.1, b.2, b.3)
+    d
+}

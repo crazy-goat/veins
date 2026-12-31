@@ -1,0 +1,1568 @@
+namespace mcp
+
+/// One part as the board file names it. Position in mm, origin top left, y down.
+pub struct Part {
+    ref: str
+    kind: str
+    x: f64
+    y: f64
+    rotation: f64 = 0.0
+    side: str = "both"
+    /// The word on the print instead of the value: "cold", "STOP".
+    label: str = ""
+    /// Text for people, for example 4.7k. Empty: no value.
+    value: str = ""
+    /// False: the part has no x and y yet (not placed).
+    placed: bool = true
+    /// True: the automatic placement does not move the part.
+    fixed: bool = false
+    /// May board_place and the routing move the part? None: the design says it
+    /// (a given place, fixed or an edge connector stays).
+    autoplace: Option<bool> = .None
+    /// Must the part be at a board edge? None: yes for a screw terminal.
+    edge: Option<bool> = .None
+    /// The wanted edge: left, right, top or bottom; "": any.
+    edge_side: str = ""
+    /// x, y of the file are cx, cy: the centre of the body; until loaded.
+    centre: bool = false
+    /// Who solders: factory or hand; "": the factory for a part without legs.
+    solder: str = ""
+    /// Field "from": where the element comes from. Empty: built-in.
+    origin: str = ""
+    /// Link of the data sheet and LCSC number; empty: not known.
+    datasheet: str = ""
+    lcsc: str = ""
+    /// The largest voltage of its pins in volts (0: not given).
+    vmax: f64 = 0.0
+    /// What to read in the data sheet, for example "typical application, page 12".
+    note: str = ""
+    /// What the part does here, and the wrong purchase to avoid, in plain
+    /// words for the shopping list.
+    why: str = ""
+    take_care: str = ""
+    /// The type of an element that is not built in, read by attach.
+    own: Option<PartType> = .None
+    /// top-left, top-right, bottom-left or bottom-right: the part stays in
+    /// this corner, `inset` mm from both edges (0: 3.5). Empty: no corner.
+    corner: str = ""
+    inset: f64 = 0.0
+    /// The height in mm that the person measured; 0: the library.
+    height: f64 = 0.0
+    /// The body of a ready module on a header: width, height, shift x and y, mm.
+    module: Vec<f64> = []
+    /// What the part must do, in plain words, when no part is chosen yet.
+    find: str = ""
+    /// The parts that answer `find`, filled when the file is loaded.
+    choices: str = ""
+    /// A pin REF.NUMBER that the part stays near (empty: none), at most
+    /// `near_max` mm away (0: 5).
+    near: str = ""
+    near_max: f64 = 0.0
+    /// The pin order of a case type (a TO92 has no fixed one): number and
+    /// name, and where it is from.
+    pins: Vec<(str, str)> = []
+    pins_source: str = ""
+    /// Free height under the body in mm (0: not given, below 0: nothing may
+    /// be under it). Field "under": a number or false.
+    under: f64 = 0.0
+    /// Not empty: a hole that belongs to this part. (lx, ly) is its place from
+    /// pin 1 of the part at rotation 0; x and y are computed (follow).
+    of: str = ""
+    lx: f64 = 0.0
+    ly: f64 = 0.0
+}
+
+/// The place of one part in its group, from the group origin.
+pub struct Pose {
+    dx: f64
+    dy: f64
+    rotation: f64 = 0.0
+}
+
+/// Parts that move and turn as one body, for example the sockets of a module.
+/// The words that are printed beside the pins of a plug, in the order of pins.
+pub struct PinWords {
+    ref: str
+    words: Vec<str>
+}
+
+pub struct PanelGroup {
+    label: str
+    parts: Vec<str>
+    /// "top" or "bottom" (empty): the edge of the row of this group.
+    edge: str = ""
+}
+
+pub struct Group {
+    name: str
+    parts: Vec<str>
+    /// One pose for each part.
+    at: Vec<Pose>
+    /// Above 0: a module lies over the group. Only low parts may be under it,
+    /// up to this height in mm.
+    max_height: f64 = 0.0
+    /// The covered area, points from the group origin. Empty: the rectangle
+    /// around the parts of the group.
+    cover: Vec<geom.Pt> = []
+}
+
+/// A generated position of a part. It wins over the position in parts.
+pub struct Placement {
+    ref: str
+    x: f64
+    y: f64
+    rotation: f64 = 0.0
+    /// Empty: the side of the part.
+    side: str = ""
+    /// The person moved the part in the window; placing leaves it.
+    by_hand: bool = false
+}
+
+/// One net: the pins that copper must join. A pin is REF.NUMBER, for example R1.2.
+pub struct Net {
+    name: str
+    pins: Vec<str>
+    /// Track width in mm (0: the width of the board).
+    width: f64 = 0.0
+    /// The track type ("": default).
+    track: str = ""
+}
+
+/// A named block of the schematic: parts that are drawn together.
+pub struct SchBlock {
+    name: str
+    parts: Vec<str>
+    /// What the block does: 1 to 3 plain sentences of the model. Empty: none.
+    about: str = ""
+    /// What only the person can know: short statements of the model.
+    ask: Vec<str> = []
+}
+
+/// A note or a small table on the schematic.
+pub struct SchNote {
+    title: str
+    text: str = ""
+    /// The block that it explains ("": the whole sheet).
+    block: str = ""
+    header: Vec<str> = []
+    rows: Vec<Vec<str>> = []
+    /// A place set by hand (x, y), or empty.
+    at: Vec<f64> = []
+}
+
+/// A named area without copper: a closed polygon. The point list is the only
+/// shape data, so other shapes can use the same form later.
+pub struct Zone {
+    name: str
+    points: Vec<geom.Pt>
+    /// Not empty: the zone belongs to this group, and the points are from the
+    /// group origin.
+    group: str = ""
+    /// Not empty: the zone belongs to this part. `local` holds the points from
+    /// its pin 1 at rotation 0; `points` is computed from them (follow).
+    of: str = ""
+    local: Vec<geom.Pt> = []
+}
+
+/// One step of the assembly manual (field assembly).
+pub struct AsmStep {
+    title: str
+    parts: Vec<str>
+    note: str = ""
+}
+
+/// True when the names of the front parts are not shown or printed: the field
+/// says "no", or nothing and the parts are on the back (the front is a face).
+/// The print, the 3D view, the pictures and the window all ask this.
+pub fn front_names_off(f: BoardFile) -> bool {
+    f.front_names == "no" || f.front_names.is_empty() && f.parts_side == "back"
+}
+
+/// A printed text. r above 0: the words stand around a circle with the centre
+/// (x, y). x and y are as seen from the front, also for the back.
+pub struct SilkText {
+    text: str
+    x: f64
+    y: f64
+    r: f64 = 0.0
+    size: f64 = 2.0
+    side: str = "front"
+    /// Not empty: the text belongs to this part. (lx, ly) is its place from
+    /// pin 1 at rotation 0; x, y and side are computed from them (follow).
+    of: str = ""
+    lx: f64 = 0.0
+    ly: f64 = 0.0
+    written_side: str = "front"
+}
+
+pub fn silk_texts_of(v: std.json.Value, key: str) -> Vec<SilkText> {
+    let out = Vec.new<SilkText>()
+    for item in list_of(v, key) {
+        out.push(SilkText { text: text_or(item, "text", ""), x: num_or(item, "x", 0.0), y: num_or(item, "y", 0.0), r: num_or(item, "r", 0.0), size: num_or(item, "size", 2.0), side: text_or(item, "side", "front"), of: text_or(item, "of", ""), lx: num_or(item, "x", 0.0), ly: num_or(item, "y", 0.0), written_side: text_or(item, "side", "front") })
+    }
+    out
+}
+
+/// The text of the owner for one part (overrides.manual.parts).
+pub struct ManualPart {
+    ref: str
+    text: str = ""
+    own_page: bool = false
+    /// What to buy, that the footprint does not say ("16 V").
+    buy: str = ""
+}
+
+/// One thing of "also_buy": a plain text, or {"text", "qty", "for"}.
+pub struct AlsoBuy {
+    text: str
+    /// 0: not given.
+    qty: u64 = 0
+    what_for: str = ""
+}
+
+fn also_of(v: std.json.Value) -> Vec<AlsoBuy> {
+    let out = Vec.new<AlsoBuy>()
+    if v.get_view("also_buy") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                let one = item.to_owned()
+                if one.as_str() is .Some(text) {
+                    out.push(AlsoBuy { text: text.clone() })
+                } else {
+                    out.push(AlsoBuy { text: text_or(one, "text", ""), qty: num_or(one, "qty", 0.0).to_u64(), what_for: text_or(one, "for", "") })
+                }
+            }
+        }
+    }
+    out
+}
+
+fn also_json(list: Vec<AlsoBuy>) -> str {
+    let out = Vec.new<str>()
+    for x in list {
+        if x.qty == 0 && x.what_for.is_empty() {
+            out.push(std.json.encode(x.text))
+        } else {
+            let qty: str = if x.qty == 0 { "" } else { ", \"qty\": ${x.qty}" }
+            let what: str = if x.what_for.is_empty() { "" } else { ", \"for\": ${std.json.encode(x.what_for)}" }
+            out.push("{\"text\": ${std.json.encode(x.text)}${qty}${what}}")
+        }
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
+fn also_words(list: Vec<AlsoBuy>) -> str {
+    let out = Vec.new<str>()
+    for x in list {
+        out.push(x.text.clone())
+    }
+    std.text.join(out, " ")
+}
+
+/// A page of the owner (overrides.manual.pages), after a ref or a step title.
+pub struct ManualPage {
+    title: str
+    text: str = ""
+    parts: Vec<str> = []
+    after: str = ""
+}
+
+/// The board file. It is the only source of data: the server keeps no state.
+pub struct BoardFile {
+    /// The entries of "circles", as they are written back.
+    circles: Vec<str> = []
+    /// Faults of the fields of a file written by hand, for the check.
+    file_faults: Vec<str> = []
+    /// Only while placing, never in the file: parts may take the room of the
+    /// words that the program writes itself beside a screw terminal.
+    bare_words: bool = false
+    /// Only while placing: a deeper strip for words that found no room.
+    wide_words: bool = false
+    /// Faults of the field "circles", for the check.
+    circle_faults: Vec<str> = []
+    name: str
+    /// What the board does, in the words of the model. Empty: none.
+    about: str = ""
+    /// Board size in mm (0: not set yet).
+    width: f64
+    height: f64
+    /// "" (a rectangle) or "round".
+    shape: str = ""
+    /// "front" or "back": keep tracks off that side.
+    clean_side: str = ""
+    /// Radius of rounded corners of a rectangle (0: sharp).
+    corner_radius: f64 = 0.0
+    /// "outline": a board of any shape (empty: the rectangle or "round").
+    outline: Vec<Corner> = []
+    /// "cutouts": holes of any shape inside the board.
+    cutouts: Vec<Vec<Corner>> = []
+    /// Cutouts that belong to a part.
+    owned_cuts: Vec<OwnedCut> = []
+    /// What is wrong in "outline" and "cutouts", for the check.
+    outline_faults: Vec<str> = []
+    /// Track width of a net without its own width (0: not set).
+    track_width: f64 = 0.0
+    parts: Vec<Part>
+    nets: Vec<Net> = []
+    /// Pins that are connected to nothing on purpose.
+    nc: Vec<str> = []
+    /// Blocks of the schematic drawing. Copper does not depend on them.
+    blocks: Vec<SchBlock> = []
+    /// Notes and tables of the schematic drawing.
+    notes: Vec<SchNote> = []
+    zones: Vec<Zone> = []
+    /// "locked": copper that no tool moves (see lock.blood).
+    locked: Vec<board.Route> = []
+    locked_vias: Vec<board.Via> = []
+    /// overrides.placement of the file: generated data, not from the LLM.
+    overrides: Vec<Placement> = []
+    /// overrides.board: the width and height that the placement chose (0: the
+    /// size is from a person or the model, or there is none).
+    auto_w: f64 = 0.0
+    auto_h: f64 = 0.0
+    /// board_limits: the most and the shape of a proposed size (0: free).
+    max_w: f64 = 0.0
+    max_h: f64 = 0.0
+    aspect: f64 = 0.0
+    /// off (also empty), auto or prefer: may parts lie under parts.
+    place_under: str = ""
+    /// Side of a part without its own side ("front" or "back"; empty: as before).
+    parts_side: str = ""
+    /// "no": the front silkscreen has no part names (a clock face).
+    front_names: str = ""
+    /// "none": the person wants no mounting holes.
+    mounting: str = ""
+    /// Own printed texts of the silkscreen.
+    silk_texts: Vec<SilkText> = []
+    /// "silk": {"gnd": false}: no ground marks beside the GND pads.
+    no_gnd_marks: bool = false
+    /// The vias of the routed board, for the manual; not a part of the file.
+    print_vias: Vec<board.Via> = []
+    /// Lights, buttons and switches that stand together, group by group in
+    /// this order, each with its printed label.
+    panel: Vec<PanelGroup> = []
+    /// Placement rules.
+    rules: Vec<Rule> = []
+    pin_words: Vec<PinWords> = []
+    /// Pins as the file wrote them by name, with their numbers.
+    spelled: Vec<PinWords> = []
+    groups: Vec<Group> = []
+    /// Electrical warnings that were accepted.
+    accepted: Vec<Accepted> = []
+    /// Solder mask colour ("": green) and print colour ("": from the mask).
+    color: str = ""
+    silk_color: str = ""
+    /// GND as a plane on the back: "auto", "yes" or "no" (also empty).
+    ground_plane: str = ""
+    /// Own track types.
+    track_types: Vec<TrackType> = []
+    /// The steps of the assembly manual (empty: made from the blocks).
+    assembly: Vec<AsmStep> = []
+    /// overrides.manual: texts of the owner. A new generation keeps them.
+    manual_parts: Vec<ManualPart> = []
+    manual_pages: Vec<ManualPage> = []
+    /// overrides.manual: things to buy that are not on the board, the text of
+    /// the first power on and the text of the chip program.
+    manual_buy: Vec<AlsoBuy> = []
+    manual_first_power: str = ""
+    manual_program: str = ""
+}
+
+/// One accepted warning: the rule, the field where, and why it is all right.
+pub struct Accepted {
+    rule: str
+    at: str
+    reason: str
+}
+
+/// A board file that cannot be read or written. The message is for the model.
+pub struct FileError {
+    message: str
+}
+
+fn notes_of(root: std.json.Value) -> Vec<SchNote> {
+    let out = Vec.new<SchNote>()
+    if root.get_view("notes") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                let rows = Vec.new<Vec<str>>()
+                if item.get_view("rows") is .Some(all) {
+                    for k in 0..all.len() {
+                        if all.at_view(k) is .Some(r) {
+                            let cells = Vec.new<str>()
+                            for c in 0..r.len() {
+                                if r.at_view(c) is .Some(v) {
+                                    cells.push(v.as_str() ?? "")
+                                }
+                            }
+                            rows.push(cells)
+                        }
+                    }
+                }
+                let at = Vec.new<f64>()
+                if item.get_view("x") is .Some(_) {
+                    at.push(num_or(item.clone(), "x", 0.0))
+                    at.push(num_or(item.clone(), "y", 0.0))
+                }
+                out.push(SchNote { title: text_or(item, "title", ""), text: text_or(item, "text", ""), block: text_or(item, "block", ""), header: texts(item, "header"), rows: rows, at: at })
+            }
+        }
+    }
+    out
+}
+
+/// A board file with no parts.
+pub fn new_file(name: str, width: f64, height: f64) -> BoardFile {
+    BoardFile { name: name.clone(), width: width, height: height, parts: Vec.new<Part>() }
+}
+
+/// A number in mm without trailing zeros: 100.000 -> 100, 40.500 -> 40.5.
+pub fn num(v: f64) -> str {
+    let s = render.fmt3(v)
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if end > 0 && s.byte(end - 1) == '.' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Text of a key of a JSON object, or the default when the key is missing.
+pub fn text_or(v: std.json.Value, key: str, dflt: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? dflt,
+        .None => dflt,
+    }
+}
+
+/// Number of a key of a JSON object, or the default when the key is missing.
+pub fn num_or(v: std.json.Value, key: str, dflt: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_f64() ?? dflt,
+        .None => dflt,
+    }
+}
+
+fn part_from(item: std.json.Value) -> Part {
+    Part {
+        ref: text_or(item, "ref", ""),
+        of: text_or(item, "of", ""),
+        lx: num_or(item, "x", 0.0),
+        ly: num_or(item, "y", 0.0),
+        kind: text_or(item, "type", ""),
+        x: num_or(item, "x", num_or(item, "cx", 0.0)),
+        y: num_or(item, "y", num_or(item, "cy", 0.0)),
+        centre: item.get_view("cx").is_some() && item.get_view("x").is_none(),
+        rotation: num_or(item, "rotation", 0.0),
+        side: text_or(item, "side", ""),
+        value: text_or(item, "value", ""),
+        label: text_or(item, "label", ""),
+        origin: text_or(item, "from", ""),
+        datasheet: text_or(item, "datasheet", ""),
+        lcsc: text_or(item, "lcsc", ""),
+        solder: text_or(item, "solder", ""),
+        vmax: num_or(item, "vmax", 0.0),
+        note: text_or(item, "note", ""),
+        why: text_or(item, "why", ""),
+        take_care: text_or(item, "take_care", ""),
+        module: match item.get_view("module") {
+            .Some(v) => module_of(v.to_owned()),
+            .None => Vec.new<f64>(),
+        },
+        placed: (item.get_view("x").is_some() || item.get_view("cx").is_some()) && (item.get_view("y").is_some() || item.get_view("cy").is_some()),
+        fixed: flag(item, "fixed"),
+        autoplace: match item.get_view("autoplace") {
+            .Some(v) => v.as_bool(),
+            .None => .None,
+        },
+        corner: text_or(item, "corner", ""),
+        inset: num_or(item, "inset", 0.0),
+        height: num_or(item, "height", 0.0),
+        find: text_or(item, "find", ""),
+        near: near_of_item(item).0,
+        near_max: near_of_item(item).1,
+        pins: pin_order(item),
+        pins_source: text_or(item, "pins_source", ""),
+        under: match item.get_view("under") {
+            .Some(v) => v.as_f64() ?? if v.as_bool() ?? true { 0.0 } else { -1.0 },
+            .None => 0.0,
+        },
+        edge_side: text_or(item, "edge", ""),
+        edge: if !text_or(item, "edge", "").is_empty() { Option.Some(true) } else { match item.get_view("edge") {
+            .Some(v) => v.as_bool(),
+            .None => .None,
+        } },
+    }
+}
+
+fn flag(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// A number of overrides.board, or 0.
+fn generated(root: std.json.Value, key: str) -> f64 {
+    match root.get_view("overrides") {
+        .Some(o) => match o.get_view("board") {
+            .Some(b) => num_or(b.to_owned(), key, 0.0),
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+/// A number of board_limits, or 0.
+fn limit(root: std.json.Value, key: str) -> f64 {
+    match root.get_view("board_limits") {
+        .Some(b) => num_or(b.to_owned(), key, 0.0),
+        .None => 0.0,
+    }
+}
+
+fn placements(root: std.json.Value) -> Vec<Placement> {
+    let out = Vec.new<Placement>()
+    match root.get_view("overrides") {
+        .Some(o) => match o.get_view("placement") {
+            .Some(list) => {
+                for i in 0..list.len() {
+                    match list.at_view(i) {
+                        .Some(item) => out.push(Placement { ref: text_or(item, "ref", ""), x: num_or(item, "x", 0.0), y: num_or(item, "y", 0.0), rotation: num_or(item, "rotation", 0.0), side: text_or(item, "side", ""), by_hand: flag(item, "by_hand") }),
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+/// The poses of a JSON list of [dx, dy, rotation] lists.
+pub fn poses(v: std.json.Value) -> Vec<Pose> {
+    let out = Vec.new<Pose>()
+    match v.get_view("at") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(t) => {
+                        let rotation = coordinate(t, 2) ?? 0.0
+                        if coordinate(t, 0) is .Some(x) {
+                            if coordinate(t, 1) is .Some(y) {
+                                out.push(Pose { dx: x, dy: y, rotation: rotation })
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+/// The value of "silk": {"gnd": ...}, when it is there.
+pub fn gnd_marks_said(v: std.json.Value) -> Option<bool> {
+    match v.get_view("silk") {
+        .Some(silk) => match silk.get_view("gnd") {
+            .Some(x) => x.as_bool(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// "pin_labels": {"J2": ["common", "1/3", "2/3", "full"]}.
+fn pin_words_of(root: std.json.Value) -> Vec<PinWords> {
+    let out = Vec.new<PinWords>()
+    if root.get_view("pin_labels") is .Some(map) {
+        let v = map.to_owned()
+        for p in list_of(root, "parts") {
+            let ref = text_or(p, "ref", "")
+            let words = texts(v, ref)
+            if !words.is_empty() {
+                out.push(PinWords { ref: ref.clone(), words: words })
+            }
+        }
+    }
+    out
+}
+
+/// "panel": [{"label": "POT 1", "parts": ["LG1", "LR1"]}, ...].
+fn panel_of(root: std.json.Value) -> Vec<PanelGroup> {
+    let out = Vec.new<PanelGroup>()
+    if root.get_view("panel") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                out.push(PanelGroup { label: text_or(item, "label", ""), parts: texts(item, "parts"), edge: text_or(item, "edge", "") })
+            }
+        }
+    }
+    out
+}
+
+fn groups(root: std.json.Value) -> Vec<Group> {
+    let out = Vec.new<Group>()
+    match root.get_view("groups") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => out.push(Group { name: text_or(item, "name", ""), parts: texts(item, "parts"), at: poses(item.to_owned()), max_height: num_or(item, "max_height", 0.0), cover: points(item, "cover") }),
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+/// The pin and the distance of the field near.
+fn near_of_item(item: std.json.Value) -> (str, f64) {
+    match item.get_view("near") {
+        .Some(n) => {
+            let v = n.to_owned()
+            (text_or(v, "pin", ""), num_or(v, "max", 0.0))
+        }
+        .None => ("", 0.0),
+    }
+}
+
+fn accepted_of(root: std.json.Value) -> Vec<Accepted> {
+    let out = Vec.new<Accepted>()
+    if root.get_view("accepted") is .Some(list) {
+        let v = list.to_owned()
+        for i: u64 in 0..1000 {
+            let one = try {
+                v.at(i)?
+            } catch {
+                std.NotFound => break,
+            }
+            out.push(Accepted { rule: text_or(one, "rule", ""), at: text_or(one, "where", ""), reason: text_or(one, "reason", "") })
+        }
+    }
+    out
+}
+
+/// The field "pins" of a part: {"1": "E", "2": "B", "3": "C"}.
+fn pin_order(item: std.json.Value) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    if item.get_view("pins") is .Some(list) {
+        let v = list.to_owned()
+        for n: u64 in 1..9 {
+            let name = text_or(v, "${n}", "")
+            if !name.is_empty() {
+                out.push(("${n}", name))
+            }
+        }
+    }
+    out
+}
+
+/// The texts of a JSON list. Items that are not text are left out.
+pub fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match v.get_view(key) {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => match item.as_str() {
+                        .Some(s) => out.push(s),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+/// Number i of a JSON list, or None.
+fn coordinate(pair: std.json.Value, i: u64) -> Option<f64> {
+    match pair.at_view(i) {
+        .Some(n) => n.as_f64(),
+        .None => Option.None,
+    }
+}
+
+/// Points of a JSON list of [x, y] pairs. Other items are left out.
+pub fn points(v: std.json.Value, key: str) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    match v.get_view(key) {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(pair) => {
+                        if pair.len() != 2 {
+                            continue
+                        }
+                        if coordinate(pair, 0) is .Some(x) {
+                            if coordinate(pair, 1) is .Some(y) {
+                                out.push(geom.Pt { x: x, y: y })
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+/// The items of a JSON list, or nothing.
+fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                out.push(item.to_owned())
+            }
+        }
+    }
+    out
+}
+
+fn manual_root(root: std.json.Value) -> Option<std.json.Value> {
+    if root.get_view("overrides") is .Some(o) {
+        if o.get_view("manual") is .Some(m) {
+            return .Some(m.to_owned())
+        }
+    }
+    .None
+}
+
+fn assembly_of(root: std.json.Value) -> Vec<AsmStep> {
+    let out = Vec.new<AsmStep>()
+    for s in list_of(root, "assembly") {
+        out.push(AsmStep { title: text_or(s, "title", ""), parts: texts(s, "parts"), note: text_or(s, "note", "") })
+    }
+    out
+}
+
+fn manual_parts_of(root: std.json.Value) -> Vec<ManualPart> {
+    let out = Vec.new<ManualPart>()
+    let .Some(m) = manual_root(root) else {
+        return out
+    }
+    if m.get_view("parts") is .Some(map) {
+        let v = map.to_owned()
+        for p in list_of(root, "parts") {
+            let ref = text_or(p, "ref", "")
+            if v.get_view(ref) is .Some(x) {
+                let one = x.to_owned()
+                out.push(ManualPart { ref: ref.clone(), text: text_or(one, "text", ""), own_page: flag(one, "own_page"), buy: text_or(one, "buy", "") })
+            }
+        }
+    }
+    out
+}
+
+fn manual_pages_of(root: std.json.Value) -> Vec<ManualPage> {
+    let out = Vec.new<ManualPage>()
+    let .Some(m) = manual_root(root) else {
+        return out
+    }
+    for s in list_of(m, "pages") {
+        out.push(ManualPage { title: text_or(s, "title", ""), text: text_or(s, "text", ""), parts: texts(s, "parts"), after: text_or(s, "after", "") })
+    }
+    out
+}
+
+fn text_list(items: Vec<str>) -> str {
+    let out = Vec.new<str>()
+    for x in items {
+        out.push(std.json.encode(x))
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// The value of overrides.manual, or "" when there is no text of the owner.
+fn manual_json(f: BoardFile) -> str {
+    let keys = Vec.new<str>()
+    if !f.manual_parts.is_empty() {
+        let rows = Vec.new<str>()
+        for p in f.manual_parts {
+            let own = if p.own_page { ", \"own_page\": true" } else { "" }
+            let buy = if p.buy.is_empty() { "" } else { ", \"buy\": ${std.json.encode(p.buy)}" }
+            rows.push("      ${std.json.encode(p.ref)}: {\"text\": ${std.json.encode(p.text)}${own}${buy}}")
+        }
+        keys.push("\"parts\": {\n${std.text.join(rows, ",\n")}\n    }")
+    }
+    if !f.manual_pages.is_empty() {
+        let rows = Vec.new<str>()
+        for p in f.manual_pages {
+            rows.push("      {\"title\": ${std.json.encode(p.title)}, \"text\": ${std.json.encode(p.text)}, \"parts\": ${text_list(p.parts)}, \"after\": ${std.json.encode(p.after)}}")
+        }
+        keys.push("\"pages\": [\n${std.text.join(rows, ",\n")}\n    ]")
+    }
+    if !f.manual_buy.is_empty() {
+        keys.push("\"also_buy\": ${also_json(f.manual_buy)}")
+    }
+    if !f.manual_first_power.is_empty() {
+        keys.push("\"first_power\": ${std.json.encode(f.manual_first_power)}")
+    }
+    if !f.manual_program.is_empty() {
+        keys.push("\"program\": ${std.json.encode(f.manual_program)}")
+    }
+    if keys.is_empty() { "" } else { "{${std.text.join(keys, ", ")}}" }
+}
+
+/// Parse the text of a board file. Missing keys take their defaults.
+pub fn parse(text: str) -> BoardFile fails { FileError } {
+    // First: reading a very long list takes too long. Each part has one "ref".
+    let parts_named = std.text.split(text, "\"ref\":").len()
+    if parts_named > 4 * MAX_PARTS {
+        fail FileError { message: "the board file is refused: it has about ${parts_named - 1} parts; the limit is ${MAX_PARTS}" }
+    }
+    if bad_number(text) is .Some(word) {
+        fail FileError { message: "the board file: ${number_text(word)}" }
+    }
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail FileError { message: "the board file is not valid JSON" },
+    }
+    if type_fault(root.clone()) is .Some(m) {
+        fail FileError { message: "the board file is refused: ${m}" }
+    }
+    let parts = Vec.new<Part>()
+    match root.get_view("parts") {
+        .Some(list) => {
+            // Before the parts are read: reading a very long list takes too long.
+            if list.len() > MAX_PARTS {
+                fail FileError { message: "the board file is refused: the board has ${list.len()} parts; the limit is ${MAX_PARTS}" }
+            }
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let one = part_from(item)
+                        // "M1-M60" (ref or refs) is one line for many parts.
+                        let given: str = if one.ref.is_empty() { text_or(item, "refs", "") } else { one.ref.clone() }
+                        if given.contains("-") || given.contains(",") {
+                            let first_of_line = parts.len()
+                            for r in ref_list(args_of_refs(given)) {
+                                if parts.len() < MAX_PARTS {
+                                    let copy = one.clone()
+                                    copy.ref = r.clone()
+                                    copy.near = near_in_range(copy.near, parts.len() - first_of_line)
+                                    parts.push(copy)
+                                }
+                            }
+                        } else {
+                            parts.push(one)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    let nets = Vec.new<Net>()
+    match root.get_view("nets") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => nets.push(Net { name: text_or(item, "name", ""), pins: texts(item, "pins"), width: num_or(item, "width", 0.0), track: text_or(item, "track", "") }),
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    let zones = Vec.new<Zone>()
+    match root.get_view("zones") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let of = text_or(item, "of", "")
+                        let given = points(item, "points")
+                        let zone = Zone { name: text_or(item, "name", ""), points: given.clone(), group: text_or(item, "group", "") }
+                        if !of.is_empty() {
+                            zone.of = of
+                            zone.local = given
+                        }
+                        zones.push(zone)
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    let blocks = Vec.new<SchBlock>()
+    match root.get_view("blocks") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => blocks.push(SchBlock { name: text_or(item, "name", ""), parts: texts(item, "parts"), about: text_or(item, "about", ""), ask: texts(item, "ask") }),
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    for i in 0..parts.len() {
+        if parts[i].side.is_empty() {
+            let d = text_or(root, "parts_side", "")
+            parts[i].side = if d.is_empty() { "both" } else { d }
+        }
+    }
+    let held = locked_of(root, num_or(root, "track_width", 0.3))
+    let f = BoardFile {
+        name: text_or(root, "name", ""),
+        about: text_or(root, "about", ""),
+        width: num_or(root, "width", generated(root, "width")),
+        height: num_or(root, "height", generated(root, "height")),
+        auto_w: if num_or(root, "width", 0.0) > 0.0 { 0.0 } else { generated(root, "width") },
+        auto_h: if num_or(root, "height", 0.0) > 0.0 { 0.0 } else { generated(root, "height") },
+        shape: text_or(root, "shape", ""),
+        clean_side: text_or(root, "clean_side", ""),
+        corner_radius: num_or(root, "corner_radius", 0.0),
+        max_w: limit(root, "max_width"),
+        max_h: limit(root, "max_height"),
+        aspect: limit(root, "aspect"),
+        place_under: text_or(root, "place_under", ""),
+        parts_side: text_or(root, "parts_side", ""),
+        mounting: text_or(root, "mounting", ""),
+        front_names: match root.get_view("front_names") {
+            .Some(v) => if v.as_bool() is .Some(false) { "no" } else { text_or(root, "front_names", "") },
+            .None => "",
+        },
+        silk_texts: silk_texts_of(root, "texts"),
+        no_gnd_marks: gnd_marks_said(root) == .Some(false),
+        panel: panel_of(root),
+        rules: placement_rules_of(root),
+        pin_words: pin_words_of(root),
+        track_width: num_or(root, "track_width", 0.0),
+        parts: parts,
+        nets: nets,
+        nc: texts(root, "nc"),
+        blocks: blocks,
+        notes: notes_of(root),
+        zones: zones,
+        locked: held.0.clone(),
+        locked_vias: held.1.clone(),
+        overrides: placements(root),
+        groups: groups(root),
+        accepted: accepted_of(root),
+        track_types: types_of(root),
+        color: text_or(root, "color", text_or(root, "colour", "")).lower(),
+        silk_color: text_or(root, "silk_color", ""),
+        ground_plane: text_or(root, "ground_plane", ""),
+        assembly: assembly_of(root),
+        manual_parts: manual_parts_of(root),
+        manual_pages: manual_pages_of(root),
+        manual_buy: match manual_root(root) {
+            .Some(m) => also_of(m),
+            .None => Vec.new<AlsoBuy>(),
+        },
+        manual_first_power: match manual_root(root) {
+            .Some(m) => text_or(m, "first_power", ""),
+            .None => "",
+        },
+        manual_program: match manual_root(root) {
+            .Some(m) => text_or(m, "program", ""),
+            .None => "",
+        },
+    }
+    if type_with_via(root) {
+        fail FileError { message: "the board file is refused: ${NO_VIA}" }
+    }
+    if file_problem(f) is .Some(m) {
+        fail FileError { message: "the board file is refused: ${m}" }
+    }
+    file_outline(mut f, text)
+    for x in held.2 {
+        f.file_faults.push(x.clone())
+    }
+    f
+}
+
+/// Read and parse a board file.
+pub fn load(path: str) -> BoardFile needs { std.sys.Fs } fails { FileError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail FileError { message: "cannot read the board file ${path}" },
+    }
+    let f = parse(text)?
+    attach(mut f, path)
+    read_as_meant(mut f, text)
+    f
+}
+
+/// A board file as every reader means it, with the component files already
+/// read: the window uses this, the commands use `load`.
+pub fn read_text_board(text: str, components: Vec<(str, str)>) -> BoardFile fails { FileError } {
+    let f = parse(text)?
+    attach_texts(mut f, components)
+    read_as_meant(mut f, text)
+    f
+}
+
+/// What a file may write in a short way: parts of the library without a type,
+/// heights, chains, pins by name, circles and centres.
+fn read_as_meant(mut f: BoardFile, text: str) {
+    // A library part written by hand has no "type": it is the element's name.
+    for i in 0..f.parts.len() {
+        if f.parts[i].kind.is_empty() && type_of(f.parts[i]) is .Some(t) {
+            f.parts[i].kind = t.name.clone()
+        }
+    }
+    for i in 0..f.parts.len() {
+        if f.parts[i].height > 0.0 && f.parts[i].own is .Some(t) {
+            let own = t.clone()
+            own.height = f.parts[i].height
+            let notes = Vec.new<str>()
+            for n in own.notes {
+                if !n.starts_with("its height is not known") {
+                    notes.push(n.clone())
+                }
+            }
+            own.notes = notes
+            f.parts[i].own = .Some(own)
+        }
+    }
+    file_chains(mut f, text)
+    by_number(mut f)
+    file_circles(mut f, text)
+    colour_faults(mut f, text)
+    for i in 0..f.parts.len() {
+        // cx, cy of the file: the centre of the body stands there.
+        if f.parts[i].centre && type_of(f.parts[i]).is_some() {
+            let off = centre_offset(f.parts[i], f.parts[i].rotation)
+            f.parts[i].x -= off.x
+            f.parts[i].y -= off.y
+            f.parts[i].centre = false
+        }
+    }
+    follow_owners(mut f)
+    follow_faults(mut f)
+}
+
+/// The board colour has one place: "color" at the top of the file.
+fn colour_faults(mut f: BoardFile, text: str) {
+    let root: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = root else {
+        return
+    }
+    let right = "write \"color\": \"black\" at the top of the file, beside \"name\""
+    if !f.color.is_empty() && !["green", "black", "white", "blue", "red", "yellow", "purple"].to_vec().contains(f.color) {
+        f.file_faults.push("unknown board colour '${f.color}': green, black, white, blue, red, yellow or purple")
+    }
+    for key in ["board", "mask", "mask_color", "board_color", "solder_mask"] {
+        if v.get_view(key) is .Some(x) {
+            if key != "board" || x.to_owned().get_view("color").is_some() || x.to_owned().get_view("colour").is_some() {
+                f.file_faults.push("'${key}' is not the place of the board colour: ${right}")
+            }
+        }
+    }
+    if v.get_view("parts") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                let one = item.to_owned()
+                if one.get_view("color").is_some() || one.get_view("colour").is_some() {
+                    f.file_faults.push("a part has no colour field (for a light write it in \"value\"); for the board ${right}")
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn args_of_refs(text: str) -> std.json.Value {
+    let empty = std.json.Value.parse("{}") catch { _ => std.json.object().finish() }
+    try { std.json.Value.parse("{\"refs\":${std.json.encode(text)}}")? } catch { std.json.Bad { .. } => empty }
+}
+
+/// "W1-W60.VDD" for a line of parts: each part gets the pin of its own.
+fn near_in_range(near: str, index: u64) -> str {
+    let words = near.split(".")
+    if words.len() != 2 || !words[0].contains("-") {
+        return near.clone()
+    }
+    let refs = ref_list(args_of_refs(words[0].clone()))
+    if index < refs.len() { "${refs[index]}.${words[1]}" } else { near.clone() }
+}
+
+/// The field "circles" of a file. An entry places its parts when it is new or
+/// changed: "applied" keeps what it did, so a later hand move stays.
+fn file_circles(mut f: BoardFile, text: str) {
+    for c in entries_of(text, "circles") {
+        let refs = ref_list(c.clone())
+        let radius = arg_num(c.clone(), "radius") ?? 0.0
+        let cx = arg_num(c.clone(), "cx") ?? -1.0e9
+        let cy = arg_num(c.clone(), "cy") ?? -1.0e9
+        if refs.is_empty() || !(radius > 0.0) || cx < -1.0e8 || cy < -1.0e8 {
+            f.circle_faults.push("give refs, cx, cy and radius")
+            continue
+        }
+        let turn = match c.get_view("turn") {
+            .Some(v) => v.as_bool() ?? true,
+            .None => true,
+        }
+        let start = arg_num(c.clone(), "start_angle") ?? 90.0
+        let step = arg_num(c.clone(), "step_angle") ?? (-360.0 / refs.len().to_f64())
+        let list = std.text.join(refs, ",")
+        let mark = "${num(cx)} ${num(cy)} ${num(radius)} ${num(start)} ${num(step)} ${turn} ${list}"
+        if (arg_text(c.clone(), "applied") ?? "") != mark {
+            let fault = circle_apply(mut f, refs, cx, cy, radius, c.clone())
+            if !fault.is_empty() {
+                f.circle_faults.push(fault)
+                continue
+            }
+        }
+        let open = "{"
+        let close = "}"
+        f.circles.push("${open}\"refs\": ${std.json.encode(list)}, \"cx\": ${num(cx)}, \"cy\": ${num(cy)}, \"radius\": ${num(radius)}, \"start_angle\": ${num(start)}, \"step_angle\": ${num(step)}, \"turn\": ${turn}, \"applied\": ${std.json.encode(mark)}${close}")
+    }
+}
+
+/// The entries of a list at the top of the file.
+fn entries_of(text: str, key: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let root: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = root else {
+        return out
+    }
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                out.push(item.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// "chains": the nets NAME_1, NAME_2, ... from one part to the next.
+fn file_chains(mut f: BoardFile, text: str) {
+    for c in entries_of(text, "chains") {
+        let given: str = arg_text(c.clone(), "parts") ?? ""
+        let refs = if given.is_empty() { texts(c.clone(), "parts") } else { ref_list(args_of_refs(given)) }
+        let from = arg_text(c.clone(), "from") ?? "DOUT"
+        let to = arg_text(c.clone(), "to") ?? "DIN"
+        let base = arg_text(c.clone(), "name") ?? "CHAIN"
+        if refs.len() < 2 {
+            f.file_faults.push("a chain needs parts, for example M1-M60, with from and to")
+            continue
+        }
+        for i in 1..refs.len() {
+            let name = "${base}_${i}"
+            let there = false
+            for n in f.nets {
+                there = there || n.name == name
+            }
+            if !there {
+                f.nets.push(Net { name: name, pins: ["${refs[i - 1]}.${from}", "${refs[i]}.${to}"].to_vec() })
+            }
+        }
+    }
+}
+
+/// Pins written by name in the file (D1.A, M1.DIN) become numbers. A name
+/// that no pin has stays, so that the check reports it with the real names.
+fn by_number(mut f: BoardFile) {
+    let written = Vec.new<str>()
+    for n in f.nets {
+        for p in spread_pins(n.pins) {
+            written.push(p.clone())
+        }
+    }
+    for p in spread_pins(f.nc) {
+        written.push(p.clone())
+    }
+    for p in f.parts {
+        if !p.near.is_empty() {
+            written.push(p.near.clone())
+        }
+    }
+    for w in written {
+        let numbers = numbered(f, w)
+        if !numbers.is_empty() && !(numbers.len() == 1 && numbers[0] == w) {
+            f.spelled.push(PinWords { ref: w.clone(), words: numbers })
+        }
+    }
+    for i in 0..f.nets.len() {
+        let pins = Vec.new<str>()
+        for pin in spread_pins(f.nets[i].pins) {
+            for p in numbered(f, pin) {
+                if !pins.contains(p) {
+                    pins.push(p.clone())
+                }
+            }
+        }
+        f.nets[i].pins = pins
+    }
+    let nc = Vec.new<str>()
+    for pin in spread_pins(f.nc) {
+        for p in numbered(f, pin) {
+            nc.push(p.clone())
+        }
+    }
+    f.nc = nc
+    for i in 0..f.parts.len() {
+        if !f.parts[i].near.is_empty() {
+            let found = numbered(f, f.parts[i].near)
+            if !found.is_empty() {
+                f.parts[i].near = found[0].clone()
+            }
+        }
+    }
+}
+
+/// The board file as text. Keys have a fixed order, and each part,
+/// net and zone has one line,
+/// so a diff of the file stays small.
+/// The pins of a list with the names that the file wrote.
+fn as_written(f: BoardFile, pins: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let done = Vec.new<str>()
+    for p in pins {
+        if done.contains(p) {
+            continue
+        }
+        let name: str = p.clone()
+        for s in f.spelled {
+            let all = s.words.contains(p)
+            for w in s.words {
+                all = all && pins.contains(w)
+            }
+            if all {
+                name = s.ref.clone()
+                for w in s.words {
+                    done.push(w.clone())
+                }
+                break
+            }
+        }
+        out.push(std.json.encode(name))
+    }
+    out
+}
+
+pub fn format(f: BoardFile) -> str {
+    let s = ""
+    s.push("{\n")
+    s.push("  \"name\": ${std.json.encode(f.name)},\n")
+    if !f.about.is_empty() {
+        s.push("  \"about\": ${std.json.encode(f.about)},\n")
+    }
+    if f.parts.is_empty() {
+        s.push("  \"parts\": []")
+    } else {
+        s.push("  \"parts\": [\n")
+        let last = f.parts.len() - 1
+        let i: u64 = 0
+        for p in f.parts {
+            let comma = if i < last { "," } else { "" }
+            let value = if p.value.is_empty() { "" } else { "\"value\": ${std.json.encode(p.value)}, " }
+            let at = if !p.of.is_empty() { "\"of\": ${std.json.encode(p.of)}, \"x\": ${num(p.lx)}, \"y\": ${num(p.ly)}, " } else if p.placed { "\"x\": ${num(p.x)}, \"y\": ${num(p.y)}, " } else { "" }
+            let edge = if !p.edge_side.is_empty() { ", \"edge\": ${std.json.encode(p.edge_side)}" } else { match p.edge {
+                .Some(v) => if v { ", \"edge\": true" } else { ", \"edge\": false" },
+                .None => "",
+            } }
+            let from = if is_builtin(p.origin) { "" } else { "\"from\": ${std.json.encode(p.origin)}, " }
+            let under = if p.under > 0.0 { ", \"under\": ${num(p.under)}" } else if p.under < 0.0 { ", \"under\": false" } else { "" }
+            let fixed = if p.fixed { ", \"fixed\": true" } else { "" }
+            let auto = match p.autoplace {
+                .Some(v) => if v { ", \"autoplace\": true" } else { ", \"autoplace\": false" },
+                .None => "",
+            }
+            let sheet = if p.datasheet.is_empty() { "" } else { ", \"datasheet\": ${std.json.encode(p.datasheet)}" }
+            let body = if p.module.len() < 4 { "" } else { ", \"module\": {\"width\": ${num(p.module[0])}, \"height\": ${num(p.module[1])}, \"shift_x\": ${num(p.module[2])}, \"shift_y\": ${num(p.module[3])}}" }
+            let code = if p.lcsc.is_empty() { "" } else { ", \"lcsc\": ${std.json.encode(p.lcsc)}" }
+            let solder = if p.solder.is_empty() { "" } else { ", \"solder\": ${std.json.encode(p.solder)}" }
+            let note = if p.note.is_empty() { "" } else { ", \"note\": ${std.json.encode(p.note)}" }
+            let said = "${if p.why.is_empty() { "" } else { ", \"why\": ${std.json.encode(p.why)}" }}${if p.take_care.is_empty() { "" } else { ", \"take_care\": ${std.json.encode(p.take_care)}" }}"
+            let limit = if p.vmax > 0.0 { ", \"vmax\": ${num(p.vmax)}" } else { "" }
+            let inset = if p.inset == 0.0 { "" } else { ", \"inset\": ${num(p.inset)}" }
+            let max = if p.near_max == 0.0 { "" } else { ", \"max\": ${num(p.near_max)}" }
+            let near = if p.near.is_empty() { "" } else { ", \"near\": {\"pin\": ${std.json.encode(p.near)}${max}}" }
+            let order = Vec.new<str>()
+            for x in p.pins {
+                order.push("${std.json.encode(x.0)}: ${std.json.encode(x.1)}")
+            }
+            let source = if p.pins_source.is_empty() { "" } else { ", \"pins_source\": ${std.json.encode(p.pins_source)}" }
+            let pins = if order.is_empty() { "" } else { ", \"pins\": {${std.text.join(order, ", ")}}${source}" }
+            let corner = if p.corner.is_empty() { "" } else { ", \"corner\": ${std.json.encode(p.corner)}${inset}" }
+            s.push("    {\"ref\": ${std.json.encode(p.ref)}, \"type\": ${std.json.encode(p.kind)}, ${from}${value}${at}\"rotation\": ${num(p.rotation)}${if p.label.is_empty() { "" } else { ", \"label\": ${std.json.encode(p.label)}" }}, \"side\": ${std.json.encode(p.side)}${fixed}${auto}${edge}${corner}${near}${if p.height > 0.0 { ", \"height\": ${num(p.height)}" } else { "" }}${if p.find.is_empty() { "" } else { ", \"find\": ${std.json.encode(p.find)}" }}${pins}${under}${sheet}${body}${code}${note}${said}${solder}${limit}}${comma}\n")
+            i += 1
+        }
+        s.push("  ]")
+    }
+    if !f.nets.is_empty() {
+        s.push(",\n  \"nets\": [\n")
+        let last = f.nets.len() - 1
+        let i: u64 = 0
+        for n in f.nets {
+            let comma = if i < last { "," } else { "" }
+            let pins = as_written(f, n.pins)
+            let track = if n.track.is_empty() { "" } else { "\"track\": ${std.json.encode(n.track)}, " }
+            let width = if n.width == 0.0 { "" } else { "\"width\": ${num(n.width)}, " }
+            s.push("    {\"name\": ${std.json.encode(n.name)}, ${width}${track}\"pins\": [${std.text.join(pins, ", ")}]}${comma}\n")
+            i += 1
+        }
+        s.push("  ]")
+    }
+    if !f.nc.is_empty() {
+        let pins = as_written(f, f.nc)
+        s.push(",\n  \"nc\": [${std.text.join(pins, ", ")}]")
+    }
+    if !f.pin_words.is_empty() {
+        let rows = Vec.new<str>()
+        for w in f.pin_words {
+            rows.push("    ${std.json.encode(w.ref)}: ${text_list(w.words)}")
+        }
+        s.push(",\n  \"pin_labels\": {\n${std.text.join(rows, ",\n")}\n  }")
+    }
+    if !f.panel.is_empty() {
+        let rows = Vec.new<str>()
+        for g in f.panel {
+            let refs = Vec.new<str>()
+            for r in g.parts {
+                refs.push(std.json.encode(r))
+            }
+            let edge: str = if g.edge.is_empty() { "" } else { ", \"edge\": ${std.json.encode(g.edge)}" }
+            rows.push("    {\"label\": ${std.json.encode(g.label)}, \"parts\": [${std.text.join(refs, ", ")}]${edge}}")
+        }
+        s.push(",\n  \"panel\": [\n${std.text.join(rows, ",\n")}\n  ]")
+    }
+    if !f.rules.is_empty() {
+        let rows = Vec.new<str>()
+        for r in f.rules {
+            rows.push("    ${rule_text(r)}")
+        }
+        s.push(",\n  \"rules\": [\n${std.text.join(rows, ",\n")}\n  ]")
+    }
+    if !f.blocks.is_empty() {
+        let rows = Vec.new<str>()
+        for b in f.blocks {
+            let parts = Vec.new<str>()
+            for p in b.parts {
+                parts.push(std.json.encode(p))
+            }
+            let about = if b.about.is_empty() { "" } else { ", \"about\": ${std.json.encode(b.about)}" }
+            let ask = if b.ask.is_empty() { "" } else { ", \"ask\": ${std.json.encode(b.ask)}" }
+            rows.push("    {\"name\": ${std.json.encode(b.name)}, \"parts\": [${std.text.join(parts, ", ")}]${about}${ask}}")
+        }
+        s.push(",\n  \"blocks\": [\n${std.text.join(rows, ",\n")}\n  ]")
+    }
+    if !f.notes.is_empty() {
+        let out = Vec.new<str>()
+        for n in f.notes {
+            let body = if n.text.is_empty() { "" } else { ", \"text\": ${std.json.encode(n.text)}" }
+            let block = if n.block.is_empty() { "" } else { ", \"block\": ${std.json.encode(n.block)}" }
+            let header = if n.header.is_empty() { "" } else { ", \"header\": ${std.json.encode(n.header)}" }
+            let cells = Vec.new<str>()
+            for r in n.rows {
+                cells.push(std.json.encode(r))
+            }
+            let table = if cells.is_empty() { "" } else { ", \"rows\": [${std.text.join(cells, ", ")}]" }
+            let place = if n.at.len() == 2 { ", \"x\": ${num(n.at[0])}, \"y\": ${num(n.at[1])}" } else { "" }
+            out.push("    {\"title\": ${std.json.encode(n.title)}${body}${block}${header}${table}${place}}")
+        }
+        s.push(",\n  \"notes\": [\n${std.text.join(out, ",\n")}\n  ]")
+    }
+    if !f.assembly.is_empty() {
+        let rows = Vec.new<str>()
+        for a in f.assembly {
+            let note = if a.note.is_empty() { "" } else { ", \"note\": ${std.json.encode(a.note)}" }
+            rows.push("    {\"title\": ${std.json.encode(a.title)}, \"parts\": ${text_list(a.parts)}${note}}")
+        }
+        s.push(",\n  \"assembly\": [\n${std.text.join(rows, ",\n")}\n  ]")
+    }
+    if f.width != 0.0 && f.width != f.auto_w {
+        s.push(",\n  \"width\": ${num(f.width)}")
+    }
+    if f.height != 0.0 && f.height != f.auto_h {
+        s.push(",\n  \"height\": ${num(f.height)}")
+    }
+    if f.track_width != 0.0 {
+        s.push(",\n  \"track_width\": ${num(f.track_width)}")
+    }
+    if !f.color.is_empty() {
+        s.push(",\n  \"color\": ${std.json.encode(f.color)}")
+    }
+    if !f.circles.is_empty() {
+        s.push(",\n  \"circles\": [${std.text.join(f.circles, ", ")}]")
+    }
+    if !f.clean_side.is_empty() {
+        s.push(",\n  \"clean_side\": ${std.json.encode(f.clean_side)}")
+    }
+    if !f.shape.is_empty() {
+        s.push(",\n  \"shape\": ${std.json.encode(f.shape)}")
+    }
+    if f.corner_radius > 0.0 {
+        s.push(",\n  \"corner_radius\": ${num(f.corner_radius)}")
+    }
+    if !f.outline.is_empty() {
+        s.push(",\n  \"outline\": ${path_text(f.outline.view_of())}")
+    }
+    if !f.cutouts.is_empty() {
+        let all = Vec.new<str>()
+        for i in 0..f.cutouts.len() { all.push(cut_text(f, i)) }
+        s.push(",\n  \"cutouts\": [${std.text.join(all, ", ")}]")
+    }
+    if f.no_gnd_marks {
+        s.push(",\n  \"silk\": {\"gnd\": false}")
+    }
+    if !f.silk_color.is_empty() {
+        s.push(",\n  \"silk_color\": ${std.json.encode(f.silk_color)}")
+    }
+    if !f.ground_plane.is_empty() {
+        s.push(",\n  \"ground_plane\": ${std.json.encode(f.ground_plane)}")
+    }
+    if !f.parts_side.is_empty() {
+        s.push(",\n  \"parts_side\": ${std.json.encode(f.parts_side)}")
+    }
+    if !f.mounting.is_empty() {
+        s.push(",\n  \"mounting\": ${std.json.encode(f.mounting)}")
+    }
+    if !f.front_names.is_empty() {
+        s.push(",\n  \"front_names\": ${std.json.encode(f.front_names)}")
+    }
+    if !f.silk_texts.is_empty() {
+        let rows = Vec.new<str>()
+        for t in f.silk_texts {
+            let owned = !t.of.is_empty()
+            let of = if owned { "\"of\": ${std.json.encode(t.of)}, " } else { "" }
+            rows.push("    {\"text\": ${std.json.encode(t.text)}, ${of}\"x\": ${num(if owned { t.lx } else { t.x })}, \"y\": ${num(if owned { t.ly } else { t.y })}, \"r\": ${num(t.r)}, \"size\": ${num(t.size)}, \"side\": ${std.json.encode(if owned { t.written_side.clone() } else { t.side.clone() })}}")
+        }
+        s.push(",\n  \"texts\": [\n${std.text.join(rows, ",\n")}\n  ]")
+    }
+    if !f.track_types.is_empty() {
+        s.push(",\n  \"track_types\": ${types_text(f.track_types)}")
+    }
+    if !f.zones.is_empty() {
+        s.push(",\n  \"zones\": [\n")
+        let last = f.zones.len() - 1
+        let i: u64 = 0
+        for z in f.zones {
+            let comma = if i < last { "," } else { "" }
+            let pts = Vec.new<str>()
+            let shape = if z.of.is_empty() { z.points.clone() } else { z.local.clone() }
+            for p in shape {
+                pts.push("[${num(p.x)}, ${num(p.y)}]")
+            }
+            let group = if z.group.is_empty() { "" } else { "\"group\": ${std.json.encode(z.group)}, " }
+            s.push("    {\"name\": ${std.json.encode(z.name)}, ${group}${if z.of.is_empty() { "" } else { "\"of\": ${std.json.encode(z.of)}, " }}\"points\": [${std.text.join(pts, ", ")}]}${comma}\n")
+            i += 1
+        }
+        s.push("  ]")
+    }
+    s.push(locked_text(f))
+    if !f.groups.is_empty() {
+        s.push(",\n  \"groups\": [\n")
+        let last = f.groups.len() - 1
+        let i: u64 = 0
+        for g in f.groups {
+            let comma = if i < last { "," } else { "" }
+            let names = Vec.new<str>()
+            for p in g.parts {
+                names.push(std.json.encode(p))
+            }
+            let at = Vec.new<str>()
+            for p in g.at {
+                at.push("[${num(p.dx)}, ${num(p.dy)}, ${num(p.rotation)}]")
+            }
+            let cover = ""
+            if g.max_height > 0.0 {
+                cover.push(", \"max_height\": ${num(g.max_height)}")
+            }
+            if !g.cover.is_empty() {
+                let pts = Vec.new<str>()
+                for p in g.cover {
+                    pts.push("[${num(p.x)}, ${num(p.y)}]")
+                }
+                cover.push(", \"cover\": [${std.text.join(pts, ", ")}]")
+            }
+            s.push("    {\"name\": ${std.json.encode(g.name)}, \"parts\": [${std.text.join(names, ", ")}], \"at\": [${std.text.join(at, ", ")}]${cover}}${comma}\n")
+            i += 1
+        }
+        s.push("  ]")
+    }
+    if !f.place_under.is_empty() {
+        s.push(",\n  \"place_under\": ${std.json.encode(f.place_under)}")
+    }
+    let limits = Vec.new<str>()
+    for l in [("max_width", f.max_w), ("max_height", f.max_h), ("aspect", f.aspect)] {
+        if l.1 > 0.0 { limits.push("\"${l.0}\": ${num(l.1)}") }
+    }
+    if !limits.is_empty() {
+        s.push(",\n  \"board_limits\": {${std.text.join(limits, ", ")}}")
+    }
+    if !f.accepted.is_empty() {
+        let rows = Vec.new<str>()
+        for a in f.accepted {
+            rows.push("    {\"rule\": ${std.json.encode(a.rule)}, \"where\": ${std.json.encode(a.at)}, \"reason\": ${std.json.encode(a.reason)}}")
+        }
+        s.push(",\n  \"accepted\": [\n${std.text.join(rows, ",\n")}\n  ]")
+    }
+    let size = Vec.new<str>()
+    if f.auto_w > 0.0 && f.width == f.auto_w { size.push("\"width\": ${num(f.auto_w)}") }
+    if f.auto_h > 0.0 && f.height == f.auto_h { size.push("\"height\": ${num(f.auto_h)}") }
+    let manual = manual_json(f)
+    if !f.overrides.is_empty() || !size.is_empty() || !manual.is_empty() {
+        let keys = Vec.new<str>()
+        if !size.is_empty() { keys.push("\"board\": {${std.text.join(size, ", ")}}") }
+        s.push(",\n  \"overrides\": {${std.text.join(keys, ", ")}")
+        if !manual.is_empty() {
+            if !keys.is_empty() { s.push(", ") }
+            keys.push("\"manual\": ${manual}")
+            s.push("\"manual\": ${manual}")
+        }
+        if !f.overrides.is_empty() {
+            if !keys.is_empty() { s.push(", ") }
+            s.push("\"placement\": [\n")
+            let last = f.overrides.len() - 1
+            let i: u64 = 0
+            for o in f.overrides {
+                let comma = if i < last { "," } else { "" }
+                let side = if o.side.is_empty() { "" } else { ", \"side\": ${std.json.encode(o.side)}" }
+                let hand = if o.by_hand { ", \"by_hand\": true" } else { "" }
+                s.push("    {\"ref\": ${std.json.encode(o.ref)}, \"x\": ${num(o.x)}, \"y\": ${num(o.y)}, \"rotation\": ${num(o.rotation)}${side}${hand}}${comma}\n")
+                i += 1
+            }
+            s.push("  ]")
+        }
+        s.push("}")
+    }
+    s.push("\n}\n")
+    s
+}
+
+/// Bytes of a text, for a file write.
+pub fn bytes_of(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+/// Write the board file. The text goes to a temporary file in the same
+/// directory first, and that file is renamed over the board file.
+pub fn save(path: str, f: BoardFile) needs { std.sys.Fs, std.sys.Process } fails { FileError } {
+    if file_problem(f) is .Some(m) {
+        fail FileError { message: "not written: ${m}" }
+    }
+    let tmp = "${path}.tmp-${std.sys.Process.pid()}"
+    try {
+        std.sys.Fs.write(tmp, bytes_of(format(f)))?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        _ => fail FileError { message: "cannot write the board file ${path}" },
+    }
+}

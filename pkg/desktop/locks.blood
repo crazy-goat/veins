@@ -1,0 +1,96 @@
+namespace desktop
+
+// The locked stages in the window. The rules are mcp.gates; the window says
+// what the routing lacks from its own check.
+
+/// Why the stage of this level is locked, "" when it is open.
+pub fn locked(s: Viewer, level: u64) -> str {
+    let .Some(m) = s.good else {
+        return ""
+    }
+    let tracks: str = if !m.routed {
+        "there are no tracks yet"
+    } else if steps_done(s.lit, s.made)[2] {
+        ""
+    } else {
+        "the tracks are not complete yet"
+    }
+    mcp.locked_words(mcp.gates_from(m.schematic_missing.clone(), m.placement_missing.clone(), tracks), level)
+}
+
+/// The level of a tab: "board", "3d" or "manual"; the others are always open.
+pub fn tab_level(tab: str) -> u64 {
+    if tab == "board" { mcp.PLACEMENT } else if tab == "3d" || tab == "manual" { mcp.OUTPUTS } else { mcp.SCHEMATIC }
+}
+
+/// True when the person may go there; else the line with the reason is set.
+pub fn may_go(mut s: Viewer, level: u64) -> bool {
+    s.locked_line = locked(s, level)
+    s.locked_line.is_empty()
+}
+
+/// The first stage that is not complete: there the person can go on.
+pub fn go_unlock(mut s: Viewer) needs { std.sys.Fs, std.sys.Env } {
+    let schematic = if s.good is .Some(m) { !m.schematic_missing.is_empty() } else { true }
+    s.locked_line = ""
+    s.panel = ""
+    open_tab(mut s, if schematic { "schematic" } else { "board" })
+}
+
+/// A later change locks the later stages again: the view leaves them. The
+/// routing is not asked here, its check may still run.
+pub fn leave_locked(mut s: Viewer) {
+    let .Some(m) = s.good else {
+        return
+    }
+    let schematic = !m.schematic_missing.is_empty()
+    let placement = !schematic && !m.placement_missing.is_empty()
+    let after = s.three.open || s.manual_tab
+    if schematic && !s.show_code && (after || !s.schematic) || placement && after {
+        s.three.open = false
+        s.manual_tab = false
+        choose_tab(mut s, schematic)
+    }
+}
+
+/// Stop a run and take the tracks away. The history keeps them.
+pub fn clear_all(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.run.running {
+        let _ = press_button(.Stop, s.file)
+    }
+    let done = mcp.clear_tracks(s.file)
+    if !done.why.is_empty() {
+        s.notice = done.why.clone()
+        return
+    }
+    if done.back == 0 {
+        return
+    }
+    let _ = mcp.history_record(s.file, "person", "Cleared the tracks")
+    s.cleared = done.back
+    s.gnd_back = 0
+    s.opt.state = .None
+    s.opt.back = 0
+    s.notice = "Removed ${done.segments} track pieces and ${done.vias} vias."
+    s.live = Live {}
+    s.seen_valid = false
+    look(mut s)
+}
+
+/// The tracks from before "Clear tracks".
+pub fn clear_back(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.cleared == 0 {
+        return
+    }
+    if s.run.running {
+        let _ = press_button(.Stop, s.file)
+    }
+    let why = mcp.history_back(s.file, s.cleared, "person")
+    s.notice = if why.is_empty() { "back to the previous tracks" } else { why.clone() }
+    if why.is_empty() {
+        s.cleared = 0
+    }
+    s.live = Live {}
+    s.seen_valid = false
+    look(mut s)
+}

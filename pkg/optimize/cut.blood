@@ -1,0 +1,261 @@
+namespace optimize
+
+// Needless loops: two far points of one track, joined by a direct line or by a
+// line around one pad. Points where other copper of the net joins the track are
+// kept, so a cut never takes a branch away.
+
+/// Line pieces are cut at points this far apart (mm).
+const CUT_STEP: f64 = 2.0
+/// A cut must save this much copper (mm).
+const MIN_SAVE: f64 = 0.4
+/// Pads this near (mm) to the direct line may be walked around.
+const PAD_NEAR: f64 = 2.5
+/// Extra room (mm) beside a pad that a line walks around.
+const ROOM: f64 = 0.05
+
+/// A point where a track may be cut: piece `piece` at parameter `t` (lines only).
+@derive(Copy)
+struct Spot {
+    piece: u64
+    t: f64
+    x: f64
+    y: f64
+    s: f64
+}
+
+/// Two spots of one route that may be joined.
+@derive(Copy)
+struct Span {
+    route: u64
+    a: Spot
+    c: Spot
+    save: f64
+}
+
+fn pt(s: Spot) -> geom.Pt {
+    geom.Pt { x: s.x, y: s.y }
+}
+
+fn spots_of(r: board.Route) -> Vec<Spot> {
+    let out = Vec.new<Spot>()
+    let s = 0.0
+    for i in 0..r.pieces.len() {
+        let p = r.pieces[i]
+        let len = board.piece_len(p)
+        let a = board.piece_start(p)
+        out.push(Spot { piece: i, t: 0.0, x: a.x, y: a.y, s: s })
+        if p.kind == "line" && len > CUT_STEP {
+            let n = std.f64.floor(len / CUT_STEP).to_u64()
+            for k in 1..(n + 1) {
+                let t = k.to_f64() / (n + 1).to_f64()
+                out.push(Spot { piece: i, t: t, x: p.x0 + (p.x1 - p.x0) * t, y: p.y0 + (p.y1 - p.y0) * t, s: s + len * t })
+            }
+        }
+        s = s + len
+    }
+    if !r.pieces.is_empty() {
+        let z = board.piece_end(r.pieces[r.pieces.len() - 1])
+        out.push(Spot { piece: r.pieces.len() - 1, t: 1.0, x: z.x, y: z.y, s: s })
+    }
+    out
+}
+
+/// Where other copper of the net joins the route: distances along it.
+fn anchors(b: board.Board, ri: u64) -> Vec<f64> {
+    let r = b.routes[ri]
+    let joins = Vec.new<(geom.Pt, f64)>()
+    for i in 0..b.routes.len() {
+        let o = b.routes[i]
+        if i == ri || o.net != r.net || o.pieces.is_empty() { continue }
+        joins.push((board.piece_start(o.pieces[0]), o.width / 2.0))
+        joins.push((board.piece_end(o.pieces[o.pieces.len() - 1]), o.width / 2.0))
+    }
+    for v in b.vias {
+        if v.net == r.net { joins.push((geom.Pt { x: v.x, y: v.y }, v.d / 2.0)) }
+    }
+    for p in b.pads {
+        if p.net == r.net { joins.push((geom.Pt { x: p.x, y: p.y }, std.f64.min(p.w, p.h) / 2.0)) }
+    }
+    // Copper at an end of the route stays joined by that end: a cut keeps both.
+    let first = board.piece_start(r.pieces[0])
+    let last = board.piece_end(r.pieces[r.pieces.len() - 1])
+    let inner = Vec.new<(geom.Pt, f64)>()
+    for j in joins {
+        if geom.dist(first, j.0) > j.1 + 0.05 && geom.dist(last, j.0) > j.1 + 0.05 {
+            inner.push(j)
+        }
+    }
+    let out = Vec.new<f64>()
+    let s = 0.0
+    for p in r.pieces {
+        let len = board.piece_len(p)
+        let n = std.f64.floor(len / 0.2).to_u64() + 1
+        for k in 0..(n + 1) {
+            let t = k.to_f64() / n.to_f64()
+            let q = if p.kind == "line" {
+                geom.Pt { x: p.x0 + (p.x1 - p.x0) * t, y: p.y0 + (p.y1 - p.y0) * t }
+            } else if p.kind == "arc" {
+                geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * t)
+            } else if t < 0.5 {
+                board.piece_start(p)
+            } else {
+                board.piece_end(p)
+            }
+            for j in inner {
+                if geom.dist(q, j.0) <= j.1 + 0.05 { out.push(s + len * t) }
+            }
+        }
+        s = s + len
+    }
+    out
+}
+
+/// The cuts of one route that could save copper.
+fn add_spans(mut out: Vec<Span>, b: board.Board, ri: u64) {
+    let spots = spots_of(b.routes[ri])
+    if spots.len() < 3 { return }
+    let held = anchors(b, ri)
+    for i in 0..spots.len() {
+        // The first anchor after spot i ends the reach of a cut from it.
+        let limit = 1.0e30
+        for h in held {
+            if h > spots[i].s + 0.3 && h < limit { limit = h }
+        }
+        for j in (i + 1)..spots.len() {
+            if spots[j].s > limit + 0.3 { break }
+            let save = spots[j].s - spots[i].s - geom.dist(pt(spots[i]), pt(spots[j]))
+            if save >= MIN_SAVE {
+                out.push(Span { route: ri, a: spots[i], c: spots[j], save: save })
+            }
+        }
+    }
+}
+
+fn longest_first(mut xs: Vec<Span>) {
+    xs.sort_by { x, y => if x.save > y.save { Ordering.Less } else if x.save < y.save { Ordering.Greater } else { Ordering.Equal } }
+}
+
+/// All cuts of the board, the longest saving first.
+fn spans(b: board.Board) -> Vec<Span> {
+    let out = Vec.new<Span>()
+    for ri in 0..b.routes.len() {
+        add_spans(mut out, b, ri)
+    }
+    longest_first(mut out)
+    out
+}
+
+/// The cuts left of `old` after route ri changed: the other routes keep theirs.
+fn spans_after(b: board.Board, old: [Span], from: u64, ri: u64) -> Vec<Span> {
+    let out = Vec.new<Span>()
+    for i in from..old.len() {
+        if old[i].route != ri { out.push(old[i]) }
+    }
+    add_spans(mut out, b, ri)
+    longest_first(mut out)
+    out
+}
+
+fn line(a: geom.Pt, c: geom.Pt) -> board.Piece {
+    board.Piece { kind: "line", x0: a.x, y0: a.y, x1: c.x, y1: c.y }
+}
+
+fn lines(pts: [geom.Pt]) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    for i in 1..pts.len() {
+        if geom.dist(pts[i - 1], pts[i]) > 0.001 { out.push(line(pts[i - 1], pts[i])) }
+    }
+    out
+}
+
+fn path_len(pts: [geom.Pt]) -> f64 {
+    let s = 0.0
+    for i in 1..pts.len() {
+        s += geom.dist(pts[i - 1], pts[i])
+    }
+    s
+}
+
+/// The route with the part between the spots replaced by the path.
+fn spliced(r: board.Route, sp: Span, path: [geom.Pt]) -> board.Route {
+    let pieces = Vec.new<board.Piece>()
+    for i in 0..sp.a.piece {
+        pieces.push(r.pieces[i].clone())
+    }
+    let first = r.pieces[sp.a.piece]
+    if sp.a.t > 0.0 {
+        if sp.a.t >= 1.0 {
+            pieces.push(first.clone())
+        } else {
+            pieces.push(line(board.piece_start(first), pt(sp.a)))
+        }
+    }
+    for p in lines(path) {
+        pieces.push(p.clone())
+    }
+    let last = r.pieces[sp.c.piece]
+    if sp.c.t < 1.0 {
+        if sp.c.t <= 0.0 {
+            pieces.push(last.clone())
+        } else {
+            pieces.push(line(pt(sp.c), board.piece_end(last)))
+        }
+    }
+    for i in (sp.c.piece + 1)..r.pieces.len() {
+        pieces.push(r.pieces[i].clone())
+    }
+    let out = r.clone()
+    out.pieces = pieces
+    out
+}
+
+/// The first clear and shorter path for the cut: direct, or around one pad.
+fn way(b: board.Board, c: verify.Checker, sp: Span) -> Option<board.Route> {
+    let r = b.routes[sp.route]
+    let a = pt(sp.a)
+    let z = pt(sp.c)
+    let most = sp.c.s - sp.a.s - MIN_SAVE
+    let layer = board.route_layer(b, r)
+    let probe: board.Route = r.clone()
+    probe.pieces = lines([a, z])
+    if !probe.pieces.is_empty() && verify.fits(b, c, probe) {
+        return Option.Some(spliced(r, sp, [a, z]))
+    }
+    let grow = r.width / 2.0 + board.net_clearance(b, r.net) + ROOM
+    let paths = Vec.new<(f64, Vec<geom.Pt>)>()
+    let pads = b.pads.clone()
+    for p in b.nonet_pads {
+        pads.push(p.clone())
+    }
+    for p in pads {
+        if p.net == r.net || !board.pad_on(p.side, layer) { continue }
+        let q = geom.Pt { x: p.x, y: p.y }
+        if geom.dist(a, q) + geom.dist(q, z) > most + PAD_NEAR { continue }
+        let hw = p.w / 2.0 + grow
+        let hh = if p.shape == "round" { p.w / 2.0 + grow } else { p.h / 2.0 + grow }
+        let corners = [geom.Pt { x: p.x - hw, y: p.y - hh }, geom.Pt { x: p.x + hw, y: p.y - hh }, geom.Pt { x: p.x + hw, y: p.y + hh }, geom.Pt { x: p.x - hw, y: p.y + hh }]
+        for i in 0..4 {
+            let one = [a, corners[i], z].to_vec()
+            let l1 = path_len(one.view_of())
+            if l1 <= most { paths.push((l1, one)) }
+            let j = (i + 1) % 4
+            let two = [a, corners[i], corners[j], z].to_vec()
+            let l2 = path_len(two.view_of())
+            if l2 <= most { paths.push((l2, two)) }
+            let back = [a, corners[j], corners[i], z].to_vec()
+            let l3 = path_len(back.view_of())
+            if l3 <= most { paths.push((l3, back)) }
+        }
+    }
+    paths.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } }
+    let tried: u64 = 0
+    for w in paths {
+        if tried >= 24 { break }
+        tried += 1
+        probe.pieces = lines(w.1.view_of())
+        if verify.fits(b, c, probe) {
+            return Option.Some(spliced(r, sp, w.1.view_of()))
+        }
+    }
+    Option.None
+}

@@ -1,0 +1,1363 @@
+namespace desktop
+
+test "the newest name wins; the first wins a tie" {
+    let names = Vec.new<str>()
+    names.push("a.board.json")
+    names.push("b.board.json")
+    names.push("c.board.json")
+    let times = Vec.new<i64>()
+    times.push(5)
+    times.push(9)
+    times.push(9)
+    assert pick_newest(names, times) == "b.board.json"
+    assert pick_newest(Vec.new<str>(), Vec.new<i64>()) == ""
+}
+
+test "same stamp means no change; a new size or time is a change" {
+    let a = Stamp { mtime_ns: 10, len: 3 }
+    assert same_stamp(a, Stamp { mtime_ns: 10, len: 3 })
+    assert !same_stamp(a, Stamp { mtime_ns: 11, len: 3 })
+    assert !same_stamp(a, Stamp { mtime_ns: 10, len: 4 })
+}
+
+test "clock text in HH:MM:SS with the zone offset" {
+    assert clock_text(0, 0) == "00:00:00"
+    assert clock_text(3723000000000, 0) == "01:02:03"
+    assert clock_text(3723000000000, 3600) == "02:02:03"
+}
+
+test "fit centres the board and keeps the aspect" {
+    let f = fit(100.0, 50.0, 300.0, 300.0, 0.0)
+    assert f.scale == 3.0
+    assert px_x(f, 0.0) == 0.0
+    assert px_y(f, 0.0) == 75.0
+    assert px_x(f, 100.0) == 300.0
+}
+
+/// The model of a text, or None when the text is not a board.
+priv fn model_of(text: str) -> Option<Model> {
+    try {
+        .Some(from_text("k.board.json", text, 1)?)
+    } catch {
+        LoadError { .. } => .None,
+    }
+}
+
+test "a routed file is read by the key pads" {
+    let text = "{\"name\":\"t\",\"width\":10,\"height\":10,\"pads\":[],\"routes\":[],\"nets\":[]}"
+    match model_of(text) {
+        .Some(m) => {
+            assert m.board.width == 10.0
+            assert m.board.routes.is_empty()
+        }
+        .None => assert false,
+    }
+}
+
+test "an MCP file has the holes and no error" {
+    let text = "{\"name\":\"k\",\"width\":100,\"height\":61,\"parts\":[{\"ref\":\"H1\",\"type\":\"M3\",\"x\":40,\"y\":4}]}"
+    match model_of(text) {
+        .Some(m) => {
+            assert m.parts == 1
+            assert m.errors.is_empty()
+            assert m.board.holes.len() == 1
+        }
+        .None => assert false,
+    }
+}
+
+test "a half written file is not a board" {
+    assert model_of("{\"name\": \"k") is .None
+}
+
+test "zoom keeps the point under the mouse; the zoom has limits" {
+    let c = Camera {}
+    let base = Fit { scale: 2.0, ox: 10.0, oy: 20.0 }
+    let before = px_x(view_fit(base, c), 5.0)
+    zoom_at(mut c, before, 20.0, 3.0)
+    assert view_fit(base, c).scale == 6.0
+    assert px_x(view_fit(base, c), 5.0) == before
+    zoom_at(mut c, 0.0, 0.0, 1000.0)
+    assert c.zoom == MAX_ZOOM
+}
+
+test "a drag moves the board; a move without a press does not" {
+    let c = Camera {}
+    drag_to(mut c, 50.0, 50.0)
+    assert c.px == 0.0
+    press(mut c, 10.0, 10.0)
+    drag_to(mut c, 15.0, 7.0)
+    assert c.px == 5.0
+    assert c.py == -3.0
+}
+
+test "a ref moves off a pad and is dropped when there is no place" {
+    let taken = Vec.new<Area>()
+    taken.push(Area { x0: -5.0, y0: -5.0, x1: 5.0, y1: 5.0 })
+    match place_label(0.0, 0.0, 10.0, 10.0, taken) {
+        .Some(a) => assert !overlap(a, taken[0])
+        .None => assert false,
+    }
+    taken.push(Area { x0: -500.0, y0: -500.0, x1: 500.0, y1: 500.0 })
+    assert place_label(0.0, 0.0, 10.0, 10.0, taken) is .None
+}
+
+test "a filled shape has hard inner edges only" {
+    let b = board.Board { name: "t", width: 10.0, height: 10.0, pads: [], routes: [], nets: [] }
+    let ps = build(b)
+    assert ps[0].edges == EDGE_CA
+    assert ps[1].edges == EDGE_AB
+}
+
+test "an MCP file gives one ref for each part" {
+    let text = "{\"name\":\"k\",\"width\":100,\"height\":61,\"parts\":[{\"ref\":\"H1\",\"type\":\"M3\",\"x\":40,\"y\":4}]}"
+    match model_of(text) {
+        .Some(m) => {
+            assert m.labels.len() == 1
+            assert m.labels[0].text == "H1"
+            assert m.labels[0].x == 40.0
+        }
+        .None => assert false,
+    }
+}
+
+priv fn test_draw(s: Viewer, mut v: ui.View<Msg>) {
+    draw(ui.app.Main {}, s, mut v)
+}
+
+priv fn test_on(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on_mouse(mut s, move msg)
+    cmds
+}
+
+test "the wheel over the board zooms and a drag pans" {
+    let text = "{\"name\":\"k\",\"width\":100,\"height\":61,\"parts\":[{\"ref\":\"H1\",\"type\":\"M3\",\"x\":40,\"y\":4}]}"
+    let s = Viewer {
+        target: "",
+        dir_mode: false,
+        file: "k.board.json",
+        seen: Stamp { mtime_ns: 0, len: 0 },
+        seen_routed: Stamp { mtime_ns: 0, len: 0 },
+        seen_status: Stamp { mtime_ns: 0, len: 0 },
+        seen_valid: false,
+        good: model_of(text),
+        changed: "",
+        message: "",
+        camera: Camera {},
+        code: Code {},
+        editor: Editor {},
+        selecting: false,
+        gen: 0,
+        clip: .None,
+        want_paste: false,
+    }
+    let host = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(256u64, 900.0, 400.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, host, test_draw)
+    w.input_with(mut s, .Wheel { x: 640.0, y: 200.0, dy: -40.0, precise: true }, test_draw, test_on)
+    assert s.camera.zoom > 1.0
+    let before = s.camera.px
+    let _ = w.step_with(s, mut sh, host, test_draw)
+    w.input_with(mut s, .Down { x: 640.0, y: 200.0 }, test_draw, test_on)
+    let _ = w.step_with(s, mut sh, host, test_draw)
+    w.input_with(mut s, .Move { x: 680.0, y: 200.0 }, test_draw, test_on)
+    let _ = w.step_with(s, mut sh, host, test_draw)
+    w.input_with(mut s, .Up { x: 680.0, y: 200.0 }, test_draw, test_on)
+    assert s.camera.px == before + 40.0
+    assert !s.camera.dragging
+}
+
+test "the routing files of a board have its base name" {
+    assert routed_path("d/a.board.json") == "d/a.routed.json"
+    assert status_path("d/a.board.json") == "d/a.route-status.json"
+}
+
+test "a routed board counts only with the hash of the present board" {
+    let text = "{\"input_hash\":\"h1\",\"name\":\"t\",\"width\":10,\"height\":10,\"pads\":[],\"routes\":[],\"nets\":[]}"
+    assert routed_board(text, "h1") is .Some(_)
+    assert routed_board(text, "h2") is .None
+    assert routed_board("{", "h1") is .None
+}
+
+test "the status file gives the stage" {
+}
+
+test "only the connections without copper stay as wires" {
+    let pads = Vec.new<board.Pad>()
+    pads.push(board.Pad { id: "a", x: 1.0, y: 1.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "n" })
+    pads.push(board.Pad { id: "b", x: 4.0, y: 1.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "n" })
+    pads.push(board.Pad { id: "c", x: 9.0, y: 1.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "n" })
+    let nets = Vec.new<str>()
+    nets.push("n")
+    let pieces = Vec.new<board.Piece>()
+    pieces.push(board.Piece { kind: "line", x0: 1.0, y0: 1.0, x1: 4.0, y1: 1.0 })
+    let routes = Vec.new<board.Route>()
+    routes.push(board.Route { net: "n", width: 0.3, pieces: pieces, layer: "top" })
+    let b = board.Board { name: "t", width: 10.0, height: 10.0, pads: pads, routes: routes, nets: nets }
+    let wires = missing_wires(b, verify.pad_groups(b))
+    assert wires.len() == 1
+    assert wires[0].0.x == 4.0
+    assert wires[0].1.x == 9.0
+}
+
+test "an error marks the lines of its parts and nets" {
+    let lines = Vec.new<str>()
+    lines.push("{\"ref\": \"R1\", \"x\": 1},")
+    lines.push("{\"ref\": \"R10\", \"x\": 2},")
+    lines.push("{\"name\": \"GND\", \"pins\": []},")
+    lines.push("{\"ref\": \"J1\"}")
+    let errors = Vec.new<str>()
+    errors.push("pins R1.2 and J1.3: the pads are too near. Move part R10.")
+    errors.push("net GND: pin R10.9 does not exist. Use REF.NUMBER.")
+    let m = error_marks(lines, errors)
+    assert m[0] && !m[1] && m[2] && m[3]
+}
+
+test "the line of a JSON parse error" {
+    assert bad_line("{\"a\": 1}") is .None
+    assert (bad_line("{\n\"a\": 1,\n}") ?? 99) == 2
+}
+
+test "typing, delete, lines and history edit the text" {
+    let e = Editor {}
+    load(mut e, "ab\ncd")
+    assert !dirty(e)
+    select_to(mut e, 1, false)
+    replace(mut e, "x", true)
+    replace(mut e, "y", true)
+    assert e.text == "axyb\ncd"
+    key_edit(mut e, .Down, ui.Mods {})
+    assert e.caret == 7
+    key_edit(mut e, .Home, ui.Mods {})
+    key_edit(mut e, .Backspace, ui.Mods {})
+    assert e.text == "axybcd"
+    key_edit(mut e, .Right, ui.Mods { shift: true })
+    assert selected(e) == "c"
+    key_edit(mut e, .Enter, ui.Mods {})
+    assert e.text == "axyb\nd"
+    history(mut e, false)
+    history(mut e, false)
+    history(mut e, false)
+    assert e.text == "ab\ncd" && !dirty(e)
+    history(mut e, true)
+    assert e.text == "axyb\ncd"
+}
+
+test "the live check keeps the last good board and marks the parse error" {
+    let s = Viewer {
+        target: "",
+        dir_mode: false,
+        file: "k.board.json",
+        seen: Stamp { mtime_ns: 0, len: 0 },
+        seen_routed: Stamp { mtime_ns: 0, len: 0 },
+        seen_status: Stamp { mtime_ns: 0, len: 0 },
+        seen_valid: false,
+        good: .None,
+        changed: "",
+        message: "",
+        camera: Camera {},
+        code: Code {},
+        editor: Editor {},
+        selecting: false,
+        gen: 0,
+        clip: .None,
+        want_paste: false,
+    }
+    load(mut s.editor, "{\"name\":\"k\",\"width\":100,\"height\":61,\"parts\":[]}")
+    check_text(mut s, Routing { routed: "", status: "" })
+    assert s.good is .Some(_) && s.message.is_empty()
+    load(mut s.editor, "{\n\"name\": k\n}")
+    check_text(mut s, Routing { routed: "", status: "" })
+    assert s.good is .Some(_)
+    assert std.text.starts_with(s.message, "line 2: ")
+    assert s.code.marks[1]
+}
+
+test "a save writes only unsaved text" {
+    let e = Editor {}
+    load(mut e, "a")
+    assert !may_save(mut e, .Some("a"))
+    replace(mut e, "b", true)
+    assert dirty(e) && may_save(mut e, .Some("a"))
+    saved(mut e)
+    assert !dirty(e) && e.disk == "ba"
+}
+
+test "a change on disk never loses the unsaved text" {
+    let e = Editor {}
+    load(mut e, "a")
+    assert disk_changed(mut e, "file 1") && e.text == "file 1"
+    replace(mut e, "x", true)
+    // A save that comes before the next look at the file does not write.
+    assert !may_save(mut e, .Some("file 2")) && e.conflict
+    assert !disk_changed(mut e, "file 2") && e.text == "xfile 1"
+    assert may_save(mut e, .Some("file 2"))
+    take_file(mut e, "file 2")
+    assert e.text == "file 2" && !dirty(e)
+    history(mut e, false)
+    assert e.text == "xfile 1" && dirty(e)
+}
+
+priv fn blank_viewer() -> Viewer {
+    Viewer {
+        target: "",
+        dir_mode: false,
+        file: "k.board.json",
+        seen: Stamp { mtime_ns: 0, len: 0 },
+        seen_routed: Stamp { mtime_ns: 0, len: 0 },
+        seen_status: Stamp { mtime_ns: 0, len: 0 },
+        seen_valid: false,
+        good: .None,
+        changed: "",
+        message: "",
+        camera: Camera {},
+        code: Code {},
+        editor: Editor {},
+        selecting: false,
+        gen: 0,
+        clip: .None,
+        want_paste: false,
+    }
+}
+
+test "the first close of unsaved text waits, the second one quits" {
+    let s = blank_viewer()
+    replace(mut s.editor, "x", true)
+    let cmds = ui.Cmds.new<Msg>()
+    close(mut s, mut cmds)
+    assert s.close_armed && cmds.len() == 1
+    assert cmds.pop() is .Some(.After { .. })
+    close(mut s, mut cmds)
+    assert cmds.pop() is .Some(.Quit)
+}
+
+test "a Polish letter is one letter; a broken text has no error list" {
+    let e = Editor {}
+    load(mut e, "")
+    for c in ["ż", "Ó", "ł", "Ę"] {
+        replace(mut e, c.clone(), cells(c, 0, c.len()) == 1)
+    }
+    key_edit(mut e, .Left, ui.Mods {})
+    key_edit(mut e, .Backspace, ui.Mods {})
+    assert e.text == "żÓĘ" && row_col(e.text, e.caret) == (0, 2)
+    let s = blank_viewer()
+    load(mut s.editor, "{\"name\":\"k\",\"width\":100,\"height\":61,\"parts\":[]}")
+    check_text(mut s, Routing { routed: "", status: "" })
+    let shown = error_count(s)
+    load(mut s.editor, "{")
+    check_text(mut s, Routing { routed: "", status: "" })
+    assert shown == 0 && s.broken && error_count(s) == 1
+}
+
+test "a button is active only in its state, and says why not" {
+    let idle = RunView {}
+    let done = RunView { routed: true }
+    let run = RunView { running: true }
+    assert blocked(.Route, idle, false, false, 0, 0) == "" && blocked(.Bend, done, false, false, 0, 0) == ""
+    assert blocked(.Bend, idle, false, false, 0, 0) == "route the board first"
+    assert blocked(.Stop, idle, false, false, 0, 0) == "no run is active" && blocked(.Stop, run, true, true, 3, 0) == ""
+    assert blocked(.Route, run, false, false, 0, 0) == "a run is active"
+    assert blocked(.Route, idle, true, false, 0, 0) == "save the text first"
+    assert blocked(.Bend, done, false, false, 2, 0) == "fix 2 errors first"
+    assert blocked(.Place, idle, false, false, 2, 2) == "" && blocked(.Place, idle, false, false, 0, 0) == "all parts have a position"
+}
+
+test "the progress text of a running, a finished and a stopped run" {
+    let one = "{\"stage\":\"route\",\"seconds\":20.4,\"vias\":9,\"copper_mm\":1413.2,\"missing\":[],\"verify_errors\":[]}"
+    let two = "\"stages\":[\"route\",\"devia\"],\"finished\":[${one}]"
+    let now = run_view("{\"state\":\"running\",\"stage\":\"devia\",\"stage_seconds\":12,${two}}")
+    assert now.running && !now.routed && now.progress == "route 9 vias 1413 mm > devia 12 s"
+    let end = run_view("{\"state\":\"done\",\"stages\":[\"route\"],\"finished\":[${one}]}")
+    assert end.routed && end.progress == "route 9 vias 1413 mm: done in 20 s, 0 missing, 0 verify errors"
+    let stopped = run_view("{\"state\":\"failed\",\"reason\":\"stopped\",${two}}")
+    assert !stopped.routed && stopped.progress == "route 9 vias 1413 mm > devia: failed: stopped"
+}
+
+test "an agent takes the file: the unsaved text is kept and the window follows" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-desktop/tests/lock"
+        if std.sys.Fs.exists(dir)? {
+            std.sys.Fs.remove_tree(dir)?
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        let s = blank_viewer()
+        s.file = "${dir}/k.board.json"
+        std.sys.Fs.write_atomic(s.file, std.bytes.of_str("agent").view_of())?
+        load(mut s.editor, "old")
+        replace(mut s.editor, "mine ", true)
+        lock(mut s)
+        assert s.agent == "" && dirty(s.editor)
+        let mark = "{\"pid\":${std.sys.Process.pid()},\"client\":\"test\",\"file\":\"k\",\"since\":1}"
+        std.sys.Fs.write_atomic("${dir}/${mcp.AGENT_MARK}", std.bytes.of_str(mark).view_of())?
+        lock(mut s)
+        assert s.agent == "test" && s.editor.text == "agent" && !dirty(s.editor)
+        assert std.sys.Fs.read_text(s.kept)? == "mine old"
+        assert reads_only(.Left, ui.Mods {}) && !reads_only(.Backspace, ui.Mods {})
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a click on an error selects the line of its part" {
+    let s = blank_viewer()
+    load(mut s.editor, "{\"name\":\"k\",\"width\":50,\"height\":50,\"parts\":[\n{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":200,\"y\":10}\n]}")
+    check_text(mut s, Routing { routed: "", status: "" })
+    assert error_count(s) >= 1 && drawer_lines(s, 40).is_empty()
+    s.drawer = true
+    go_error(mut s, 0)
+    assert drawer_lines(s, 40).len() >= 2 && selected(s.editor) == "{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":200,\"y\":10}"
+}
+
+test "the fill switch goes round and a fill lies under the tracks as strips" {
+    assert next_fill("off") == "patches" && next_fill("patches") == "full" && next_fill("full") == "off"
+    assert fill_size("off") == 0.0 && fill_size("full") == 1.0
+    let out = Vec.new<Prim>()
+    let square = rect_pts(5.0, 5.0, 10.0, 1.0)
+    add_area(mut out, square, [rect_pts(5.0, 5.0, 2.0, 1.0)], SEE_THROUGH)
+    // Four strips, each with a part on both sides of the hole.
+    assert out.len() == 16
+    assert wrap("aa bb cc\ndd", 5) == ["aa bb", "   cc", "dd"]
+}
+
+test "each dot shows its own state; open pins make the schematic yellow" {
+    let none = dots(Facts {})
+    assert none.len() == 7 && none[0] == GREY && none[6] == GREY
+    for d in dots(Facts { stage: "tracks", sized: true, wired: true, connected: true, clean: true, factory: true }) {
+        assert d == GREEN
+    }
+    let open = dots(Facts { stage: "schematic", sized: true, wired: true, open: 3, connected: true, clean: true, factory: true })
+    assert open[1] == YELLOW && open[4] == GREEN && open[6] == GREEN
+}
+
+test "the schematic of a board without a size is a sheet with its tab open" {
+    let s = blank_viewer()
+    load(mut s.editor, "{\"name\":\"n\",\"width\":0,\"height\":0,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\"}]}")
+    check_text(mut s, Routing { routed: "", status: "" })
+    assert on_sheet(s) && s.good is .Some(_)
+    if s.good is .Some(m) {
+        assert m.sheet.width > 0.0 && !m.sheet.notes.is_empty() && !m.sheet.prims.is_empty()
+    }
+    assert rgb_of("#1450a0") == 0x1450a0u32
+}
+
+test "the theme choice goes round; System follows the system" {
+    assert next_theme("system") == "light" && next_theme("light") == "dark" && next_theme("dark") == "system"
+    assert is_light("system", false) && !is_light("system", true) && is_light("light", true) && !is_light("dark", false)
+    assert board_rgb(BOARD_RGB, false) == BOARD_RGB && board_rgb(BOARD_RGB, true) != BOARD_RGB
+}
+
+test "while the parts are placed the other buttons wait" {
+    let s = blank_viewer()
+    s.placing = 7
+    assert reason(s, .Route) == "the parts are being placed" && reason(s, .Place) == "the parts are being placed"
+    assert reason(s, .Stop) == "no run is active"
+    assert place_result_path("a/k.board.json") == "a/k.place-result"
+}
+
+test "a double click shows a block of the sheet, a second one the whole sheet" {
+    let blocks = [Area { x0: 0.0, y0: 0.0, x1: 50.0, y1: 50.0 }].to_vec()
+    let base = fit(200.0, 200.0, 200.0, 200.0, 0.0)
+    let near = zoom_block(blocks, base, Camera {}, 10.0, 10.0, 200.0, 200.0)
+    let f = view_fit(base, near)
+    assert near.zoom > 3.7 && std.f64.abs(px_x(f, 25.0) - 100.0) < 0.01
+    assert zoom_block(blocks, base, near, 10.0, 10.0, 200.0, 200.0).zoom == 1.0
+}
+
+test "the approval button keeps the approval; a shown schematic means the agent waits" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-desktop/tests/sign"
+        if std.sys.Fs.exists(dir)? {
+            std.sys.Fs.remove_tree(dir)?
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/s.board.json"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"name\":\"s\",\"width\":20,\"height\":20,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\"},{\"ref\":\"R2\",\"type\":\"R-7.62\"}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]},{\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}]}").view_of())?
+        std.sys.Fs.write_atomic("${dir}/s.board.schematic.svg", std.bytes.of_str("<svg/>").view_of())?
+        let before = look_sign(path, "claude", Sign {})
+        assert before.state == "none" && before.waiting
+        assert sign(path) == ""
+        let after = look_sign(path, "claude", before)
+        assert after.state == "current" && !after.waiting
+    }
+}
+
+test "sizes and checks of the library dialog" {
+    assert size_text(12) == "12 bytes" && size_text(34500) == "34 kB" && size_text(1234567) == "1.2 MB"
+    let l = Libs { rows: [LibRow { name: "a", description: "", kind: "symbols", licence: "X", licence_url: "", fetched: "", asked: false, reason: "", picked: false }].to_vec() }
+    pick_lib(mut l, "a")
+    assert l.rows[0].picked
+}
+
+test "a click finds the part and its line; a side can be hidden" {
+    let lines = ["{", "  {\"ref\": \"R1\", \"type\": \"R-7.62\"},", "  {\"ref\":\"R10\"}"].to_vec()
+    assert part_line(lines, "R1").unwrap_or(99) == 1 && part_line(lines, "R10").unwrap_or(99) == 2
+    assert part_line(lines, "C1") is .None
+    let prims = Vec.new<Prim>()
+    add_line(mut prims, geom.Pt { x: 0.0, y: 0.0 }, geom.Pt { x: 1.0, y: 1.0 }, 0.2, 1.0, FRONT_RGB)
+    add_line(mut prims, geom.Pt { x: 0.0, y: 0.0 }, geom.Pt { x: 1.0, y: 1.0 }, 0.2, 1.0, BACK_RGB)
+    let back = sides_of(prims, false, true)
+    assert back.len() == 2 && back[0].rgb != FRONT_RGB && back[1].rgb == BACK_RGB && sides_of(prims, true, true).len() == 2
+}
+
+test "while the agent is there only Stop runs" {
+    let s = blank_viewer()
+    s.agent = "claude"
+    assert reason(s, .Place) == reason(s, .Route) && reason(s, .Bend).starts_with("the agent works here")
+    assert reason(s, .Stop) == "no run is active"
+}
+
+test "a drag turns the 3D view and the wheel zooms it" {
+    let v = turned(view3d.preset("top-left"), 100.0, 500.0)
+    assert v.around == 348.0 && v.height == 90.0
+    assert zoomed(v, -40.0, true).zoom > 1.0
+}
+
+test "the library list has two check boxes, groups that open and a filter" {
+    let one = LibRow { name: "Sensor_A", description: "heat", kind: "symbols", licence: "X", licence_url: "", fetched: "", asked: false, reason: "", picked: false, group: "Sensor", recommended: true }
+    let l = Libs { rows: [one].to_vec() }
+    assert lib_lines(l).len() == 3
+    toggle_group(mut l, 2)
+    assert lib_lines(l).len() == 4
+    pick_many(mut l, false)
+    assert l.rows[0].picked && lib_lines(l)[0].on
+    l.filter = "HEAT"
+    assert lib_lines(l).len() == 1
+    l.filter = "nothing"
+    assert lib_lines(l).is_empty()
+}
+
+test "the cache of the copper counts only with its key; the sign says ready" {
+    let key = copper_key("{}", "off")
+    assert key != copper_key("{}", "full") && key != copper_key("{ }", "off")
+    assert read_copper("${key} 1 1 0\n", key) is .Some(_)
+    assert read_copper("other 1 1 0\n", key) is .None
+    let w = Work {}
+    show_work(mut w, "Calculating GND fill", 1000000000)
+    show_work(mut w, "Calculating GND fill", 5000000000)
+    assert w.sign.ends_with("Calculating GND fill... 4 s")
+    show_work(mut w, "", 7000000000)
+    assert w.sign == "GND fill ready (6 s)"
+    show_work(mut w, "", 11000000000)
+    assert w.sign == ""
+}
+
+test "the four steps say which one is now; a click near a pad finds its net" {
+    let lit = [GREEN, GREEN, GREEN, GREEN, GREY, GREY, GREY].to_vec()
+    assert step_now(steps_done(lit, false)) == 2
+    // Open pins: the schematic is not done, whatever follows.
+    assert step_now(steps_done([GREEN, YELLOW, GREEN, GREEN, GREEN, GREEN, GREEN].to_vec(), false)) == 0
+    let all = [GREEN, GREEN, GREEN, GREEN, GREEN, GREEN, GREEN].to_vec()
+    assert step_now(steps_done(all, false)) == 3
+    assert step_now(steps_done(all, true)) == 4
+    let text = "{\"name\":\"t\",\"width\":30,\"height\":30,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":8,\"y\":8},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":8,\"y\":20}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]}]}"
+    if model_of(text) is .Some(m) {
+        let pad = m.board.pads[0].clone()
+        assert net_at_point(m.board, pad.x + 0.1, pad.y) is .Some(_)
+        assert net_at_point(m.board, 28.0, 28.0) is .None
+        assert m.nets.len() == 1 && net_lines(m, "A")[0] == "Net A"
+    } else {
+        assert false
+    }
+    assert names_word("net A: too narrow", "A") && !names_word("net AB", "A")
+}
+
+test "the copper of all nets is the total; drops do not count" {
+    let text = "{\"name\":\"k\",\"width\":30,\"height\":30,\"parts\":[{\"ref\":\"H1\",\"type\":\"M3\",\"x\":4,\"y\":4}]}"
+    if model_of(text) is .Some(m) {
+        let b = m.board.clone()
+        let pieces = [board.Piece { kind: "line", x0: 0.0, y0: 0.0, x1: 3.0, y1: 4.0 }].to_vec()
+        b.routes.push(board.Route { net: "A", pieces: pieces.clone() })
+        b.routes.push(board.Route { net: "B", pieces: pieces.clone() })
+        b.routes.push(board.Route { net: "A", pieces: pieces, kind: "drop" })
+        assert net_copper(b, "A") + net_copper(b, "B") == 10.0
+    } else {
+        assert false
+    }
+}
+
+test "a note or a text of the manual starts no new picture; a moved part does" {
+    let f = mcp.new_file("t", 30.0, 20.0)
+    f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 5.0, y: 5.0, value: "1k" })
+    let before = shape_of(f)
+    f.about = "what it does"
+    f.manual_first_power = "look first"
+    assert shape_of(f) == before
+    f.parts[0].x = 6.0
+    assert shape_of(f) != before
+}
+
+test "a text of the manual leaves the key of the check as it is" {
+    let f = mcp.new_file("t", 30.0, 20.0)
+    provide { std.sys.Host } {
+        let s = viewer("t.board.json")
+        s.editor.text = mcp.format(f)
+        let before = check_key(s)
+        f.manual_first_power = "look first"
+        s.editor.text = mcp.format(f)
+        assert check_key(s) == before
+        f.width = 31.0
+        s.editor.text = mcp.format(f)
+        assert check_key(s) != before
+    }
+}
+
+test "the live count takes the ground plane for connected GND pins" {
+    let text = "{\"name\":\"k\",\"width\":30,\"height\":20,\"pads\":[{\"id\":\"a\",\"x\":5,\"y\":5,\"w\":1,\"h\":1,\"shape\":\"round\",\"side\":\"through\",\"net\":\"GND\",\"hole\":0.5},{\"id\":\"b\",\"x\":20,\"y\":5,\"w\":1,\"h\":1,\"shape\":\"round\",\"side\":\"through\",\"net\":\"GND\",\"hole\":0.5}],\"nets\":[\"GND\"],\"routes\":[]}"
+    try {
+        let b = board.parse(text)?
+        let bare = Live {}
+        init_nets(mut bare, b)
+        assert bare.all == 1 && bare.nets.len() == 1
+        let filled = Live { plane: true }
+        init_nets(mut filled, b)
+        assert filled.all == 1 && filled.nets.is_empty()
+    } catch {
+        std.json.Bad { .. } => assert false,
+    }
+}
+
+test "the text view stops at the end of the text and its bars follow" {
+    // 100 lines in a view of 30.
+    assert scroll_limit(101.0, 30.0) == 71.0
+    assert clamped(5000.0, 101.0, 30.0) == 71.0 && clamped(-3.0, 101.0, 30.0) == 0.0
+    // A shorter text or a larger view needs no scroll.
+    assert scroll_limit(20.0, 30.0) == 0.0 && clamped(71.0, 20.0, 30.0) == 0.0
+    // The thumb goes from the start to the end of the track.
+    assert thumb(0.0, 101.0, 30.0, 300.0).0 == 0.0
+    let last = thumb(71.0, 101.0, 30.0, 300.0)
+    assert std.f64.abs(last.0 + last.1 - 300.0) < 0.001
+    // A click at the end of the track goes to the end.
+    assert thumb_to(300.0, 101.0, 30.0, 300.0) == 71.0 && thumb_to(0.0, 101.0, 30.0, 300.0) == 0.0
+}
+
+test "a locked stage gives its reason and opens when the schematic is complete" {
+    let f = mcp.new_file("t", 30.0, 20.0)
+    f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 10.0 })
+    provide { std.sys.Host } {
+        let s = viewer("t.board.json")
+        s.editor.text = mcp.format(f)
+        check_text(mut s, Routing { routed: "", status: "" })
+        assert !may_go(mut s, mcp.PLACEMENT)
+        assert s.locked_line.starts_with("First finish the schematic: 2 pins")
+        assert !locked(s, mcp.OUTPUTS).is_empty() && locked(s, mcp.SCHEMATIC).is_empty()
+        f.nc = ["R1.1", "R1.2"].to_vec()
+        s.editor.text = mcp.format(f)
+        check_text(mut s, Routing { routed: "", status: "" })
+        assert may_go(mut s, mcp.PLACEMENT) && may_go(mut s, mcp.TRACKS)
+        assert locked(s, mcp.OUTPUTS).starts_with("First draw the tracks")
+    }
+}
+
+priv fn pose_of(f: mcp.BoardFile) -> mcp.HandPose {
+    match mcp.movable_pose(f, "R1") {
+        .Ok(p) => p.clone(),
+        .Err(_) => mcp.HandPose { x: 0.0 - 1.0, y: 0.0 - 1.0, rotation: 0.0 - 1.0 },
+    }
+}
+
+test "Edit moves a part, refuses a bad place, turns and goes back" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/edit-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/e.board.json"
+        let f = mcp.new_file("e", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+        f.parts.push(mcp.Part { ref: "R2", kind: "R-7.62", x: 10.0, y: 24.0 })
+        f.nc = ["R1.1", "R2.1"].to_vec()
+        f.nets.push(mcp.Net { name: "A", pins: ["R1.2", "R2.2"].to_vec() })
+        mcp.save(path, f)?
+        let s = viewer(path)
+        look(mut s)
+        edit_switch(mut s)
+        assert s.edit.on
+        let at = pose_of(mcp.load(path)?)
+        // Move: 3 mm to the right.
+        let grab = at.x + 0.0
+        assert edit_press(mut s, grab, at.y, 0.0, 0.0, 10.0)
+        edit_move(mut s, grab + 3.0, at.y, 30.0, 0.0, 10.0, false, true)
+        edit_drop(mut s)
+        assert std.sys.Fs.read_text(path)?.contains("\"by_hand\": true")
+        let moved = pose_of(mcp.load(path)?)
+        assert std.f64.abs(moved.x - at.x - 3.0) < 0.01
+        // Onto R2: not taken.
+        assert edit_press(mut s, moved.x, moved.y, 0.0, 0.0, 10.0)
+        edit_move(mut s, moved.x, moved.y + 8.0, 0.0, 80.0, 10.0, false, true)
+        edit_drop(mut s)
+        let kept = pose_of(mcp.load(path)?)
+        assert kept.y == moved.y && !s.notice.is_empty()
+        // Turn, undo, undo.
+        s.edit.sel = "R1"
+        edit_turn(mut s)
+        assert (pose_of(mcp.load(path)?)).rotation == 90.0
+        edit_undo(mut s, false)
+        edit_undo(mut s, false)
+        let back = pose_of(mcp.load(path)?)
+        assert back.x == at.x && back.rotation == 0.0
+        edit_back(mut s)
+        assert !std.sys.Fs.read_text(path)?.contains("by_hand")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn gnd_pad(ref: str, x: f64) -> str {
+    "{\"id\":\"${ref}.1\",\"x\":${x},\"y\":5,\"w\":1,\"h\":1,\"shape\":\"rect\",\"side\":\"through\",\"net\":\"GND\"}"
+}
+
+priv fn gnd_line(a: f64, b: f64) -> str {
+    let zero = "\"cx\":0,\"cy\":0,\"r\":0,\"a0\":0,\"sweep\":0,\"p1x\":0,\"p1y\":0,\"p2x\":0,\"p2y\":0"
+    "{\"net\":\"GND\",\"width\":0.3,\"layer\":\"top\",\"pieces\":[{\"kind\":\"line\",\"x0\":${a},\"y0\":5,\"x1\":${b},\"y1\":5,${zero}}]}"
+}
+
+test "a part lights only the piece of a supply net that goes to it" {
+    let text = "{\"name\":\"s\",\"width\":40,\"height\":10,\"pads\":[${gnd_pad("A", 5.0)},${gnd_pad("B", 10.0)},${gnd_pad("C", 20.0)}],\"nets\":[\"GND\"],\"routes\":[${gnd_line(5.0, 8.0)},${gnd_line(8.0, 10.0)},${gnd_line(10.0, 20.0)}]}"
+    let b = board.parse(text)?
+    assert near_part(b, "A").routes.len() == 2
+    assert near_part(b, "A").pads.len() == 2
+    assert near_part(b, "B").routes.len() == 3
+    assert near_part(b, "C").routes.len() == 1
+}
+
+priv fn act(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let c = cmds
+    on_msg(mut s, move msg, mut c)
+    c
+}
+
+priv fn paint(s: Viewer, mut v: ui.View<Msg>) {
+    draw(ui.app.MAIN, s, mut v)
+}
+
+test "a part with a set place is chosen, and after the unlock it moves" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/unlock-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/u.board.json"
+        let f = mcp.new_file("u", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0, fixed: true })
+        f.nc = ["R1.1", "R1.2"].to_vec()
+        mcp.save(path, f)?
+        let s = viewer(path)
+        look(mut s)
+        edit_switch(mut s)
+        assert edit_press(mut s, 10.0, 16.0, 0.0, 0.0, 10.0)
+        assert s.edit.sel == "R1" && s.edit.drag is .None
+        assert s.good is .Some(m) && set_place(m, "R1") is .Some(_)
+        set_part_place(mut s, false)
+        assert edit_press(mut s, 10.0, 16.0, 0.0, 0.0, 10.0)
+        assert s.edit.drag is .Some(_)
+        edit_escape(mut s)
+        edit_undo(mut s, false)
+        assert s.good is .Some(m2) && set_place(m2, "R1") is .Some(_)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// The board view, whatever view the person of this computer had last.
+priv fn on_board(mut s: Viewer) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.show_code = false
+    s.manual_tab = false
+    s.three.open = false
+    choose_tab(mut s, false)
+}
+
+// Only the switch acts, so a scan over the column starts nothing else.
+priv fn act_switch(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let c = cmds
+    if msg is .EditSwitch {
+        on_msg(mut s, move msg, mut c)
+    }
+    c
+}
+
+test "a real press and drag moves the part, not the view" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/mouse-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/e.board.json"
+        let f = mcp.new_file("e", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+        f.parts.push(mcp.Part { ref: "R2", kind: "R-7.62", x: 10.0, y: 30.0 })
+        f.parts.push(mcp.Part { ref: "R3", kind: "R-7.62", x: 30.0, y: 8.0, fixed: true })
+        f.nc = ["R1.1", "R2.1", "R3.1", "R3.2"].to_vec()
+        f.nets.push(mcp.Net { name: "A", pins: ["R1.2", "R2.2"].to_vec() })
+        mcp.save(path, f)?
+        let s = viewer(path)
+        s.width = 1400.0
+        look(mut s)
+        on_board(mut s)
+        // An agent is connected, as on the desk of the person.
+        s.agent = "claude"
+        let w = ui.Scene.new<Msg>(1400.0, 900.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        // A click on "Move parts" above the board.
+        for iy in 0..12u64 {
+            for ix in 0..16u64 {
+                if !s.edit.on {
+                    let x = 1100.0 + 18.0 * ix.to_f32()
+                    let y = 36.0 + 5.0 * iy.to_f32()
+                    let _ = w.input_with(mut s, ui.Input.Down { x: x, y: y }, paint, act_switch)
+                    let _ = w.input_with(mut s, ui.Input.Up { x: x, y: y }, paint, act_switch)
+                }
+            }
+        }
+        assert s.edit.on
+        // Raw events as the window gets them: down on R1, moves, up.
+        let at = pose_of(mcp.load(path)?)
+        // Find R1 on the screen with presses, as a person does.
+        let hit_x = 0.0f32
+        let hit_y = 0.0f32
+        for iy in 0..30u64 {
+            for ix in 0..30u64 {
+                if hit_x == 0.0 {
+                    let x = 400.0 + 25.0 * ix.to_f32()
+                    let y = 150.0 + 25.0 * iy.to_f32()
+                    let _ = w.input_with(mut s, ui.Input.Down { x: x, y: y }, paint, act)
+                    if s.edit.sel == "R1" && s.edit.drag is .Some(_) && !s.camera.dragging {
+                        hit_x = x
+                        hit_y = y
+                    } else {
+                        let _ = w.input_with(mut s, ui.Input.Up { x: x, y: y }, paint, act)
+                    }
+                }
+            }
+        }
+        assert hit_x > 0.0
+        let _ = w.input_with(mut s, ui.Input.Move { x: hit_x + 30.0, y: hit_y }, paint, act)
+        let _ = w.input_with(mut s, ui.Input.Move { x: hit_x + 70.0, y: hit_y }, paint, act)
+        let _ = w.input_with(mut s, ui.Input.Up { x: hit_x + 70.0, y: hit_y }, paint, act)
+        assert s.camera.px == 0.0
+        assert pose_of(mcp.load(path)?).x > at.x + 1.0
+        // Empty board: the press moves the view.
+        let _ = w.input_with(mut s, ui.Input.Down { x: hit_x - 180.0, y: hit_y - 100.0 }, paint, act)
+        assert s.camera.dragging && s.edit.drag is .None
+        // A locked part: with its hint at the pointer the press still reaches
+        // the board, chooses the part and does not move the view.
+        let _ = w.input_with(mut s, ui.Input.Up { x: hit_x - 180.0, y: hit_y - 100.0 }, paint, act)
+        let found = false
+        for iy in 0..30u64 {
+            for ix in 0..30u64 {
+                if !found {
+                    let x = 400.0 + 25.0 * ix.to_f32()
+                    let y = 100.0 + 25.0 * iy.to_f32()
+                    let _ = w.input_with(mut s, ui.Input.Move { x: x, y: y }, paint, act)
+                    if s.edit.hover == "R3" {
+                        let _ = w.input_with(mut s, ui.Input.Down { x: x, y: y }, paint, act)
+                        assert s.edit.sel == "R3" && s.edit.drag is .None && !s.camera.dragging
+                        found = true
+                    }
+                }
+            }
+        }
+        assert found
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a real click on a wire of the sheet lights the whole net" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/sheet-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/w.board.json"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"name\":\"w\",\"width\":0,\"height\":0,\"parts\":[{\"ref\":\"J1\",\"type\":\"PinHeader-1x4\"},{\"ref\":\"R1\",\"type\":\"R-7.62\"}],\"nets\":[{\"name\":\"SIG\",\"pins\":[\"J1.1\",\"R1.1\"]},{\"name\":\"GND\",\"pins\":[\"J1.2\",\"R1.2\"]}]}").view_of())?
+        let s = viewer(path)
+        s.width = 1400.0
+        look(mut s)
+        assert on_sheet(s)
+        let w = ui.Scene.new<Msg>(1400.0, 900.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        // Down and up at places of the window, as the window sends them.
+        for iy in 0..160u64 {
+            for ix in 0..90u64 {
+                if s.panel != "net:SIG" {
+                    let x = 320.0 + 12.0 * ix.to_f32()
+                    let y = 90.0 + 5.0 * iy.to_f32()
+                    let _ = w.input_with(mut s, ui.Input.Down { x: x, y: y }, paint, act)
+                    let _ = w.input_with(mut s, ui.Input.Up { x: x, y: y }, paint, act)
+                }
+            }
+        }
+        assert s.panel == "net:SIG"
+        if s.good is .Some(m) {
+            let lit = lit_sheet(m.sheet, m.board, s.picked, s.panel)
+            let wide: u64 = 0
+            for p in lit.prims {
+                if p.width_mm == 2.4 {
+                    wide += 1
+                }
+            }
+            assert wide > 0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// Opens the item and only takes ticks away, so a scan starts nothing else.
+priv fn act_untick(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let c = cmds
+    let pass = match msg {
+        .OptOpen => !s.opt.ask,
+        .OptMove { at } => at == 0 && s.opt.vias || at == 1 && s.opt.length || at == 2 && s.opt.parts,
+        _ => false,
+    }
+    if pass {
+        on_msg(mut s, move msg, mut c)
+    }
+    c
+}
+
+test "real clicks untick the boxes of Optimize, and the next click takes the frames away" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/optboxes-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/o.board.json"
+        let f = mcp.new_file("o", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+        f.parts.push(mcp.Part { ref: "R2", kind: "R-7.62", x: 10.0, y: 30.0 })
+        f.nc = ["R1.1", "R2.1"].to_vec()
+        f.nets.push(mcp.Net { name: "A", pins: ["R1.2", "R2.2"].to_vec() })
+        mcp.save(path, f)?
+        let line = Vec.new<board.Piece>()
+        line.push(board.Piece { kind: "line", x0: 17.62, y0: 16.0, x1: 17.62, y1: 30.0 })
+        let done = mcp.with_copper(f, board.parse("{\"name\":\"o\",\"width\":40,\"height\":40,\"pads\":[],\"routes\":[],\"nets\":[]}")?)
+        done.routes.push(board.Route { net: "A", pieces: line, layer: "top" })
+        std.sys.Fs.write_atomic("${run_base(path)}.routed.json", std.bytes.of_str(mcp.routed_text(done, mcp.input_hash(f))).view_of())?
+        let s = viewer(path)
+        s.width = 1400.0
+        s.quiet = true
+        look(mut s)
+        on_board(mut s)
+        // The check of the tracks runs in the background: here it has passed.
+        s.lit = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8].to_vec()
+        s.track_opts = true
+        assert can_offer(s)
+        let w = ui.Scene.new<Msg>(1400.0, 1400.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        for _ in 0..2 {
+            for iy in 0..250u64 {
+                for x in [10.0f32, 25.0, 40.0, 60.0, 90.0, 120.0, 150.0, 200.0] {
+                    let y = 100.0 + 5.0 * iy.to_f32()
+                    let _ = w.input_with(mut s, ui.Input.Down { x: x, y: y }, paint, act_untick)
+                    let _ = w.input_with(mut s, ui.Input.Up { x: x, y: y }, paint, act_untick)
+                    // The item grows when it opens: lay it out again.
+                    let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+                }
+            }
+        }
+        assert s.opt.ask
+        assert ticked(s).is_empty()
+        tick_move(mut s, 2)
+        assert choice_words(s) == "parts 2"
+        take_choice(mut s, "vias,length 15")
+        assert ticked(s).len() == 2 && s.opt.minutes == 15
+        s.opt.ask = false
+        s.opt.pid = 7
+        s.opt.state = .Some(mcp.OptState { goal: "both", percent: 20, start_vias: 0, vias: 0, target_vias: 0, start_mm: 14.0, mm: 14.0, target_mm: 11.0, seconds_left: 0, gains: 1, ended: "done", moved: ["R2"].to_vec() })
+        assert moved_parts(s).len() == 1
+        // A real click on the board.
+        let _ = w.input_with(mut s, ui.Input.Down { x: 900.0, y: 700.0 }, paint, act)
+        let _ = w.input_with(mut s, ui.Input.Up { x: 900.0, y: 700.0 }, paint, act)
+        assert moved_parts(s).is_empty()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a move keeps the drawing of the schematic, a new net does not" {
+    let f = mcp.new_file("k", 40.0, 40.0)
+    f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+    f.parts.push(mcp.Part { ref: "R2", kind: "R-7.62", x: 10.0, y: 30.0 })
+    let was = sheet_key(f, false)
+    f.parts[0].x = 20.0
+    f.parts[0].rotation = 90.0
+    assert sheet_key(f, false) == was
+    assert sheet_key(f, true) != was
+    f.nets.push(mcp.Net { name: "A", pins: ["R1.2", "R2.2"].to_vec() })
+    assert sheet_key(f, false) != was
+}
+
+test "the label of a locked part stands beside it and inside the view" {
+    let f = Fit { ox: 100.0, oy: 20.0, scale: 10.0 }
+    let near = tip_at(f, mcp.OutlineBox { ref: "M1", x0: 5.0, y0: 5.0, x1: 7.0, y1: 7.0 }, 800.0, 600.0)
+    assert near.0 == 180.0 && near.1 == 65.0
+    let edge = tip_at(f, mcp.OutlineBox { ref: "M2", x0: 66.0, y0: 0.0, x1: 68.0, y1: 1.0 }, 800.0, 600.0)
+    assert edge.0 == 530.0 && edge.1 == 10.0
+}
+
+test "F puts the chosen part on the other side, and Cmd+Z takes it back" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/flip-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/f.board.json"
+        let f = mcp.new_file("f", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "C1", kind: "C-0805", x: 10.0, y: 16.0, side: "front" })
+        f.nc = ["C1.1", "C1.2"].to_vec()
+        mcp.save(path, f)?
+        let s = viewer(path)
+        look(mut s)
+        edit_switch(mut s)
+        s.edit.sel = "C1"
+        edit_flip(mut s)
+        assert s.notice == ""
+        assert mcp.load(path)?.parts[0].side == "back"
+        edit_undo(mut s, false)
+        assert mcp.load(path)?.parts[0].side == "front"
+        edit_undo(mut s, true)
+        assert mcp.load(path)?.parts[0].side == "back"
+        set_part_place(mut s, true)
+        edit_flip(mut s)
+        assert s.notice.contains("set place")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "in the Back view the board is mirrored and a part follows the pointer" {
+    let f = Fit { scale: 10.0, ox: 100.0, oy: 0.0, back: true, width: 40.0 }
+    assert px_x(f, 10.0) == 400.0 && mm_x(f, 400.0) == 10.0
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/back-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/b.board.json"
+        let file = mcp.new_file("b", 40.0, 40.0)
+        file.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 8.0, y: 16.0 })
+        file.nc = ["R1.1", "R1.2"].to_vec()
+        mcp.save(path, file)?
+        let s = viewer(path)
+        s.width = 1400.0
+        look(mut s)
+        s.front = false
+        s.back = true
+        edit_switch(mut s)
+        let w = ui.Scene.new<Msg>(1400.0, 900.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        let at = pose_of(mcp.load(path)?)
+        let hit_x = 0.0f32
+        let hit_y = 0.0f32
+        for iy in 0..30u64 {
+            for ix in 0..36u64 {
+                if hit_x == 0.0 {
+                    let x = 400.0 + 25.0 * ix.to_f32()
+                    let y = 150.0 + 25.0 * iy.to_f32()
+                    let _ = w.input_with(mut s, ui.Input.Down { x: x, y: y }, paint, act)
+                    if s.edit.sel == "R1" && s.edit.drag is .Some(_) {
+                        hit_x = x
+                        hit_y = y
+                    } else {
+                        let _ = w.input_with(mut s, ui.Input.Up { x: x, y: y }, paint, act)
+                    }
+                }
+            }
+        }
+        assert hit_x > 0.0
+        // At x = 8 of 40 mm the part is seen right of the middle.
+        assert hit_x > 800.0
+        let _ = w.input_with(mut s, ui.Input.Move { x: hit_x - 60.0, y: hit_y }, paint, act)
+        let _ = w.input_with(mut s, ui.Input.Up { x: hit_x - 60.0, y: hit_y }, paint, act)
+        // The pointer went left, so the part went right on the board.
+        assert pose_of(mcp.load(path)?).x > at.x + 1.0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the fields show the chosen part and Move there puts it at the typed place" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/fields-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/x.board.json"
+        let f = mcp.new_file("x", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+        f.nc = ["R1.1", "R1.2"].to_vec()
+        mcp.save(path, f)?
+        let s = viewer(path)
+        look(mut s)
+        edit_switch(mut s)
+        assert edit_press(mut s, 10.0, 16.0, 0.0, 0.0, 10.0)
+        s.edit.drag = .None
+        assert s.edit.fx.value == "10.0" && s.edit.fy.value == "16.0"
+        ui.TextField.set(mut s.edit.fx, "20,5")
+        place_at(mut s)
+        assert pose_of(mcp.load(path)?).x == 20.5
+        assert s.edit.fx.value == "20.5"
+        edit_undo(mut s, false)
+        assert pose_of(mcp.load(path)?).x == 10.0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// Only the fields act, so a scan over the column starts nothing else.
+priv fn act_field(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let c = cmds
+    if msg is .Field { .. } {
+        on_msg(mut s, move msg, mut c)
+    }
+    c
+}
+
+test "a click in a field takes the keys from the board" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/focus-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/k.board.json"
+        let f = mcp.new_file("k", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+        f.nc = ["R1.1", "R1.2"].to_vec()
+        mcp.save(path, f)?
+        let s = viewer(path)
+        s.width = 1400.0
+        look(mut s)
+        edit_switch(mut s)
+        s.edit.sel = "R1"
+        fill_fields(mut s)
+        let w = ui.Scene.new<Msg>(1400.0, 1400.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+        // A digit goes to no view while a part is chosen.
+        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '1' } }, paint, act)
+        assert !s.show_code
+        for iy in 0..230u64 {
+            if !s.edit.typing {
+                let y = 100.0 + 5.0 * iy.to_f32()
+                let _ = w.input_with(mut s, ui.Input.Down { x: 40.0, y: y }, paint, act_field)
+                let _ = w.input_with(mut s, ui.Input.Up { x: 40.0, y: y }, paint, act_field)
+                let _ = w.input_with(mut s, ui.Input.Commit { text: "7" }, paint, act_field)
+                let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+            }
+        }
+        assert s.edit.typing
+        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '1' } }, paint, act)
+        assert !s.show_code
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a try of new places is shown while a run goes on, then the saved board" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/ghost-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let ghost = "${dir}/g.live.board.json"
+        let text = "{\"name\":\"g\",\"width\":30,\"height\":20,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":10,\"y\":10}]}"
+        std.sys.Fs.write_atomic(ghost, std.bytes.of_str(text).view_of())?
+        let s = viewer("${dir}/g.board.json")
+        s.file = "${dir}/g.board.json"
+        s.run.running = true
+        s.live.on = true
+        assert look_ghost(mut s, 1000)
+        assert s.live.ghost && s.good is .Some(m) && m.parts == 1
+        std.sys.Fs.remove(ghost)?
+        assert !look_ghost(mut s, 2000)
+        assert !s.live.ghost
+    }
+}
+
+test "a part moved by hand past the round outline is marked as outside" {
+    let b = board.Board { name: "r", width: 40.0, height: 40.0, pads: [board.Pad { id: "R1.1", x: 20.0, y: 20.0, w: 2.0, h: 2.0, shape: "round", side: "through", net: "A", hole: 1.0 }].to_vec(), nets: Vec.new<str>(), routes: Vec.new<board.Route>(), shape: "round" }
+    let d = Drag { ref: "R1", from: mcp.HandPose { x: 20.0, y: 20.0, rotation: 0.0 }, at_x: 0.0, at_y: 0.0, px: 0.0, py: 0.0, dx: -14.0, dy: -14.0 }
+    assert bad_place(b, d) == "outside the board"
+    d.dx = -5.0
+    d.dy = -5.0
+    assert bad_place(b, d) == ""
+}
+
+// One table: the state of the tracks against the step line, the head and the
+// button. They must never disagree.
+
+priv fn routed_viewer() -> Viewer {
+    let s = blank_viewer()
+    let text = "{\"name\":\"t\",\"width\":30,\"height\":30,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":8,\"y\":8},{\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":8,\"y\":20}],\"nets\":[{\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]},{\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}]}"
+    s.good = model_of(text)
+    s.lit = [GREEN, GREEN, GREEN, GREEN, GREEN, GREEN, GREEN].to_vec()
+    s
+}
+
+test "nothing routed, route only, bent, moved after bend, export, run, skipped: one answer" {
+    let run = ["route", "devia", "relay", "move"].to_vec()
+    assert mcp.chain_done(run.clone(), "", true, true) == 0
+    assert mcp.chain_done(run.clone(), "straight", true, true) == 3
+    assert mcp.chain_done(["route"].to_vec(), "straight", true, true) == 1
+    assert mcp.chain_done(["route"].to_vec(), "skipped", true, true) == 1
+    assert mcp.chain_done(run.clone(), "skipped", true, true) == 6
+    assert mcp.chain_done(run.clone(), "round", true, true) == 6
+    assert mcp.chain_done(run.clone(), "round", true, false) == 5
+    assert mcp.chain_done(run.clone(), "round", false, true) == 0
+    assert mcp.chain_done(["optimize"].to_vec(), "straight", true, true) == 3
+    // (rounding, made, running, the agent, head, button, tracks done)
+    for (rounding, made, running, busy, head, button, tracks) in [
+        ("straight", false, false, "", "All pins are connected. The finish steps are still possible.", "Finish the tracks", false),
+        ("round", false, false, "", "Your board is ready.", "Make the factory files", true),
+        ("skipped", false, false, "", "Your board is ready.", "Make the factory files", true),
+        ("round", true, false, "", "The factory files are ready.", "Show the files in Finder", true),
+        ("straight", false, true, "", "It draws the tracks.", "", false),
+        ("round", false, false, "tries other places", "It tries other places.", "", true)] {
+        let s = routed_viewer()
+        if s.good is .Some(m) {
+            let done = m.clone()
+            done.routed = true
+            s.good = .Some(done)
+        }
+        s.rounding = rounding.clone()
+        s.made = made
+        s.run.running = running
+        s.busy = busy.clone()
+        let got = status_of(s)
+        assert got.head == head || got.sub.starts_with(head)
+        assert got.next == button
+        assert done_of(s)[2] == tracks
+    }
+    // Before the first track.
+    let none = routed_viewer()
+    none.lit = [GREEN, GREEN, GREEN, GREEN, GREY, GREY, GREY].to_vec()
+    assert status_of(none).next == "Draw the tracks" && !done_of(none)[2]
+    // A part moved after the bend: the tracks are old.
+    let moved = routed_viewer()
+    moved.lit = [GREEN, GREEN, GREEN, GREEN, GREY, GREY, GREY].to_vec()
+    if moved.good is .Some(m) {
+        let old = m.clone()
+        old.routing = "out of date"
+        moved.good = .Some(old)
+    }
+    assert status_of(moved).head == "The tracks are old."
+}
+
+test "Parts off hides the outlines and keeps the copper" {
+    let text = "{\"name\":\"t\",\"width\":30,\"height\":30,\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":8,\"y\":8}]}"
+    if model_of(text) is .Some(m) {
+        let bare = copper_only(m.prims)
+        assert bare.len() < m.prims.len()
+        for p in bare {
+            assert p.rgb != BODY_RGB
+        }
+    } else {
+        assert false
+    }
+}
+
+test "no order of actions breaks the chain of the steps" {
+    // A fixed pseudo random walk over all that can change the line.
+    let seed: u64 = 7
+    let marks = ["", "straight", "skipped", "round"]
+    for _ in 0..600 {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        let ran = Vec.new<str>()
+        if seed / 7 % 2 == 0 { ran.push("devia") }
+        if seed / 11 % 2 == 0 { ran.push("relay") }
+        if seed / 13 % 5 == 0 { ran.push("optimize") }
+        let done = mcp.chain_done(ran, marks[seed / 17 % 4].clone(), seed / 19 % 3 != 0, seed / 23 % 3 != 0)
+        let running = seed / 29 % 3 == 0
+        let step = seed / 31 % 5
+        let status = run_of(["route", "devia", "relay"].to_vec(), if running { "relay" } else { "" }, [done_stage("route", 9, 90.0), done_stage("devia", 5, 80.0)].to_vec())
+        let base = circles(status, true, running, step, (1u64, 4u64), "")
+        let line = states(chain_line(base, if running { step } else { done }, if running { Option<u64>.Some(step) } else { .None }, seed % 2 == 0, seed / 37 % 3))
+        let at = 0u64
+        while at < 6 && line.byte(at) == 'x' { at += 1 }
+        if at < 6 && line.byte(at) == 'o' { at += 1 }
+        while at < 6 && line.byte(at) == '.' { at += 1 }
+        assert at == 6
+        assert running || !line.contains("o")
+    }
+}
+
+test "the files tell if the tracks are rounded" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-desktop/tests/round-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        for old in ["b.routed.json", "b.straight.routed.json", "b.leave-straight"] {
+            let _ = try std.sys.Fs.remove("$dir/$old")
+        }
+        let board = "$dir/b.board.json"
+        assert mcp.rounding(board) == ""
+        std.sys.Fs.write("$dir/b.routed.json", std.bytes.of_str("a"))?
+        assert mcp.rounding(board) == "round"
+        std.sys.Fs.write("$dir/b.straight.routed.json", std.bytes.of_str("a"))?
+        assert mcp.rounding(board) == "straight"
+        assert mcp.leave_straight(board)
+        assert mcp.rounding(board) == "skipped"
+        std.sys.Fs.write("$dir/b.routed.json", std.bytes.of_str("bent"))?
+        assert mcp.rounding(board) == "round"
+    }
+}
+
+test "zoom buttons and keys in the board, the schematic and 3D, with their limits" {
+    provide { std.sys.Host } {
+        for view in ["board", "schematic", "3d"] {
+            let s = routed_viewer()
+            s.schematic = view == "schematic"
+            s.three.open = view == "3d"
+            s.three.view = view3d.View { around: 30.0, height: 40.0 }
+            s.width = 1400.0
+            let w = ui.Scene.new<Msg>(1400.0, 900.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
+            let three = view == "3d"
+            let keys: Vec<u32> = ['+', '=', '-']
+            for key in keys {
+                let before = (if three { s.three.view.zoom } else { s.camera.zoom })
+                let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: key } }, paint, act)
+                let now = (if three { s.three.view.zoom } else { s.camera.zoom })
+                assert if key == '-' { now < before } else { now > before }
+            }
+            let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '0' } }, paint, act)
+            assert (if three { s.three.view.zoom } else { s.camera.zoom }) == 1.0
+            // The angle of 3D stays.
+            assert s.three.view.around == 30.0 && s.three.view.height == 40.0
+            // Each button up to its limit: there it is grey.
+            for into in [true, false] {
+                for _ in 0..30u64 {
+                    let (closer, farther, _) = zoom_msgs(s, 100.0, 100.0)
+                    if (if into { closer } else { farther }) is .Some(m) {
+                        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: if into { '+' } else { '-' } } }, paint, act)
+                    }
+                }
+                let (closer, farther, _) = zoom_msgs(s, 100.0, 100.0)
+                assert if into { closer.is_none() && farther.is_some() } else { farther.is_none() && closer.is_some() }
+                assert (if three { s.three.view.zoom } else { s.camera.zoom }) == if into { if view == "3d" { 8.0 } else { MAX_ZOOM } } else { 0.5 }
+            }
+        }
+    }
+}
+
+test "a stopped Optimize keeps the board done" {
+    let st = mcp.RunStatus { state: "failed", pid: 1, stages: ["optimize"].to_vec(), stage: "optimize", stage_started: 0, hash: "", reason: "", results: Vec.new<mcp.StageResult>() }
+    st.earlier.push(mcp.StageResult { stage: "drops", seconds: 1.0, vias: 2, copper_mm: 10.0, missing: Vec.new(), verify_errors: Vec.new() })
+    let all = circles(.Some(st), true, false, 0, (0, 0), "")
+    assert all[5].state == 2
+}
+
+test "a dead process or a copied board never says that an agent works" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/lives-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let board = "${dir}/t.board.json"
+        let _ = try std.sys.Fs.write_atomic(board, std.bytes.of_str("{}").view_of())
+        let me = std.sys.Process.pid().to_u64()
+        for (pid, of, lives) in [(me, board.clone(), true), (999999999u64, board.clone(), false), (me, "${dir}/other.board.json", false)] {
+            let text = "{\"time\":1,\"state\":\"running\",\"who\":\"agent\",\"kind\":\"code\",\"text\":\"adds R1\",\"parts\":[],\"session_done\":false,\"pid\":${pid},\"board\":\"${of}\"}"
+            let _ = try std.sys.Fs.write_atomic("${dir}/t.activity.json", std.bytes.of_str(text).view_of())
+            assert agent_lives(board) == lives
+        }
+    }
+}
+
+test "between commands the window says the age of the last change" {
+    // An agent that works by commands: no living process between two calls.
+    assert still_words(false, true, 12, "09:30:00") == .Some("Last change 12 s ago")
+    assert still_words(false, true, 125, "09:30:00") == .Some("Last change 2 min ago")
+    // The agent said it, or its server closed the board.
+    assert still_words(true, true, 125, "09:30:00") == .Some("Agent finished, 09:30")
+    // A living writer: the other words of the line.
+    assert still_words(false, false, 125, "09:30:00") is .None
+}
+
+test "the words of a refused action go with the next action" {
+    provide { std.sys.Host } {
+        let s = viewer("")
+        s.locked_line = "First place the parts: x"
+        let cmds = ui.Cmds.new<Msg>()
+        on_msg(mut s, .Tick, mut cmds)
+        assert !s.locked_line.is_empty()
+        on_msg(mut s, .ToggleCode, mut cmds)
+        assert s.locked_line.is_empty()
+    }
+}

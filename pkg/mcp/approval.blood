@@ -1,0 +1,270 @@
+namespace mcp
+
+// A person can look at the schematic and approve it. It is an offer: no tool
+// and no command waits for it. `<name>.approved.json` beside the board is the
+// mark "a person looked at this version".
+
+/// What the approval file holds. `lines` is the approved schematic, one text
+/// for each part, net and pin in nc.
+@derive(std.Json) struct Approved {
+    hash: str
+    /// Seconds since 1970.
+    time: u64
+    /// window or chat.
+    by: str
+    /// The words of the person, for an approval in the chat.
+    said: str
+    lines: Vec<str>
+    /// The width of each net at the approval ("name\twidth"), only to report
+    /// a later change.
+    widths: Vec<str> = []
+}
+
+fn width_lines(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for n in f.nets {
+        out.push("${n.name}\t${num(net_width_of(f, n))}")
+    }
+    out
+}
+
+/// The net widths that changed after the approval.
+fn width_changes(f: BoardFile, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let .Some(text) = read_maybe("${run_base(path)}.approved.json") else {
+        return out
+    }
+    let old: Option<Approved> = try { .Some(std.json.decode<Approved>(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(a) = old else {
+        return out
+    }
+    let now = width_lines(f)
+    for line in a.widths {
+        let was = line.split("\t")
+        for l in now {
+            let is_now = l.split("\t")
+            if is_now.len() == 2 && was.len() == 2 && is_now[0] == was[0] && is_now[1] != was[1] {
+                out.push("net ${was[0]}: width ${was[1]} mm at the approval, ${is_now[1]} mm now (0: the board width)")
+            }
+        }
+    }
+    out
+}
+
+/// The state of the approval of a schematic.
+pub struct Approval {
+    /// none, current or outdated.
+    state: str
+    /// What changed since the approval, for an outdated one.
+    changes: Vec<str>
+}
+
+/// A line "net NAME width W: PINS" without " width W".
+fn without_width(line: str) -> str {
+    if !line.starts_with("net ") {
+        return line.clone()
+    }
+    let head = line.split(": ")[0].clone()
+    let words = head.split(" ")
+    let n = words.len()
+    if n < 4 || words[n - 2] != "width" || value_of(words[n - 1]) is .None {
+        return line.clone()
+    }
+    let keep = head.len() - words[n - 1].len() - " width ".len()
+    "${line[0..keep]}${line[head.len()..line.len()]}"
+}
+
+/// The schematic as texts: parts (ref, type, value, from), nets and nc.
+/// Positions, blocks, the board size and zones are not a part of it.
+fn schematic_lines(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in f.parts {
+        // A mounting hole is not electronic.
+        if p.kind != "M3" {
+            out.push("part ${p.ref} ${p.kind} value '${p.value}' from '${p.origin}'")
+        }
+    }
+    for n in f.nets {
+        let pins = n.pins.clone()
+        pins.sort()
+        // A width is not a part of the circuit: it needs no new approval.
+        out.push("net ${n.name}: ${std.text.join(pins, " ")}")
+    }
+    for p in f.nc {
+        out.push("nc ${p}")
+    }
+    for a in f.accepted {
+        out.push("accepted ${a.rule} at ${a.at}: ${a.reason}")
+    }
+    out.sort()
+    out
+}
+
+@overflow(wrap)
+fn lines_hash(lines: Vec<str>) -> str {
+    let text = std.json.encode(lines)
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211
+    }
+    "h${h}"
+}
+
+/// Is the schematic of the board file `path` approved as it is now?
+pub fn approval(f: BoardFile, path: str) -> Approval needs { std.sys.Fs } {
+    let none = Approval { state: "none", changes: Vec.new<str>() }
+    let .Some(text) = read_maybe("${run_base(path)}.approved.json") else {
+        return none
+    }
+    let old = try {
+        std.json.decode<Approved>(text)?
+    } catch {
+        std.json.Bad { .. } => return none,
+    }
+    let now = schematic_lines(f)
+    // An approval from before holds the net widths: they are not compared.
+    let before = Vec.new<str>()
+    for l in old.lines {
+        before.push(without_width(l))
+    }
+    before.sort()
+    if std.json.encode(now) == std.json.encode(before) {
+        return Approval { state: "current", changes: Vec.new<str>() }
+    }
+    let changes = Vec.new<str>()
+    for l in before {
+        if !has_ref(now, l) {
+            changes.push("before: ${l}")
+        }
+    }
+    for l in now {
+        if !has_ref(before, l) {
+            changes.push("now: ${l}")
+        }
+    }
+    Approval { state: "outdated", changes: changes }
+}
+
+/// Why the schematic is not complete, or "".
+fn unfinished(f: BoardFile) -> str {
+    let r = resolved(f)
+    if r.nets.is_empty() {
+        return "it has no nets"
+    }
+    let open = Vec.new<str>()
+    for o in open_pins(r) {
+        open.push(std.text.join(o.1, ", "))
+    }
+    if open.is_empty() { "" } else { "open pins ${std.text.join(open, ", ")}" }
+}
+
+/// True for blank words and for words that say no.
+fn refused_words(said: str) -> bool {
+    let t = fold_case("${said.trim()}")
+    let first = t.split(" ")[0].clone()
+    let no = first == "no" || first == "no," || first == "no." || first == "no!" || first == "nie" || first == "nie," || first == "nie."
+    t.is_empty() || no || t.contains("do not") || t.contains("don't") || t.contains("not approve") || t.contains("did not answer")
+}
+
+/// Keep the approval of the present schematic. `by` is window or chat.
+/// False when the file cannot be written.
+pub fn approve(f: BoardFile, path: str, by: str, said: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !incomplete(f).is_empty() || !unfinished(f).is_empty() || refused_words(said) && by == "chat" {
+        return false
+    }
+    // An electrical error blocks the approval.
+    if !electrical_errors(f).is_empty() {
+        return false
+    }
+    let lines = schematic_lines(f)
+    let record = Approved { hash: lines_hash(lines), time: now_s(), by: by.clone(), said: said.clone(), lines: lines, widths: width_lines(f) }
+    write_whole("${run_base(path)}.approved.json", std.json.encode(record))
+}
+
+/// The hint line while no person has looked at the present schematic.
+pub const UNCHECKED: str = "No person has checked the schematic yet."
+
+/// UNCHECKED, or "" when the approval fits the schematic.
+pub fn unchecked_hint(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
+    // A review of these nets is enough; no approval is asked for.
+    if f.nets.is_empty() || approval(f, path).state == "current" || !review_due(path) {
+        return ""
+    }
+    "${UNCHECKED} Run veins review ${path} (no approval is needed)."
+}
+
+/// Why placing, routing, bending and the factory files cannot run: one text
+/// for each reason, empty when they may run. Each gate of this kind is added
+/// here, and here only. A missing approval is no reason.
+pub fn may_continue(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in incomplete(f) {
+        out.push("incomplete component: part ${x.0}: ${x.1}. ${COMPLETE_HINT}")
+    }
+    let open = unfinished(f)
+    if !open.is_empty() {
+        out.push("the schematic is not complete: ${open}. Put each pin in a net (net_add) or mark it (pin_nc).")
+    }
+    for e in electrical_errors(f) {
+        out.push(e.clone())
+    }
+    out
+}
+
+/// The answer of a tool that needs may_continue, or None when it may run.
+fn refusal(args: std.json.Value, level: u64) -> Option<ToolOut> needs { std.sys.Fs } {
+    let path = arg_path(args)
+    let f = try {
+        load(path)?
+    } catch {
+        // The tool itself says what is wrong with the file.
+        FileError { .. } => return .None,
+    }
+    let reasons = may_continue(f)
+    if !reasons.is_empty() {
+        return .Some(tool_error("not done: ${std.text.join(reasons, " Also: ")}"))
+    }
+    // The routing is measured only for the tools that need it complete.
+    let tracks: str = if level == OUTPUTS { tracks_missing(f, path) } else { "" }
+    let why = locked_words(gates(f, tracks), level)
+    if why.is_empty() {
+        return .None
+    }
+    .Some(tool_error("not done, this stage is locked. ${why}."))
+}
+
+/// Keep the approval that the person gave in the chat.
+pub fn schematic_approve(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let said = arg_text(args, "person_said") ?? ""
+    if refused_words(said) {
+        return tool_error("person_said is missing, blank or says no: give the words of the person from the chat. Never approve on your own.")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if !incomplete(f).is_empty() {
+        let refs = Vec.new<str>()
+        for x in incomplete(f) {
+            refs.push("${x.0}: ${x.1}")
+        }
+        return tool_error("not approved: incomplete components (${std.text.join(refs, " | ")}). ${COMPLETE_HINT}")
+    }
+    let open = unfinished(f)
+    if !open.is_empty() {
+        return tool_error("not approved: the schematic is not complete: ${open}. Finish it first.")
+    }
+    let errors = electrical_errors(f)
+    if !errors.is_empty() {
+        return tool_error("not approved: the schematic has electrical errors. Fix them first. ${std.text.join(errors, " Also: ")}")
+    }
+    if !approve(f, path, "chat", said) {
+        return tool_error("cannot write ${run_base(path)}.approved.json")
+    }
+    ToolOut { text: "{\"approved\": true, \"by\": \"chat\"}", is_error: false, image: "" }
+}

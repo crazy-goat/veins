@@ -1,0 +1,379 @@
+namespace mcp
+
+// The block at the end of each answer: the stage, the problems and the one
+// next call. All of it comes from the files as they are now; nothing about the
+// stage is stored. A change thus sends the design back by itself. The window
+// reads the same function: guide.
+
+/// One problem and the call that repairs it.
+pub struct GuideProblem {
+    text: str
+    tool: str
+    /// The arguments of the call, a JSON object.
+    args: str
+}
+
+pub struct Guide {
+    /// 1 parts, 2 schematic, 3 board, 4 tracks, 5 factory files.
+    stage: u64
+    /// True: stage 5 is complete, nothing is left to do.
+    complete: bool
+    problems: Vec<GuideProblem>
+    /// The one next call. Empty when complete.
+    tool: str
+    args: str
+    /// True: the tracks, or the factory files, fit the board as it is now.
+    tracks_ok: bool
+    files_ok: bool
+    /// What is missing when there is no problem to name.
+    missing: str = ""
+}
+
+pub fn stage_name(stage: u64) -> str {
+    if stage == 1 { "parts" } else if stage == 2 { "schematic" } else if stage == 3 { "board" } else if stage == 4 { "tracks" } else { "factory files" }
+}
+
+/// A hash of all that the factory files come from.
+fn files_hash(path: str, manual: bool) -> str needs { std.sys.Fs } {
+    let base = run_base(path)
+    let board_text = read_maybe(path) ?? ""
+    // The texts of the manual change only the manual.
+    if !manual {
+        try {
+            let f = load(path)?
+            f.assembly = Vec.new<AsmStep>()
+            f.manual_pages = Vec.new<ManualPage>()
+            f.manual_parts = Vec.new<ManualPart>()
+            f.manual_buy = Vec.new<AlsoBuy>()
+            f.manual_first_power = ""
+            f.manual_program = ""
+            f.blocks = Vec.new<SchBlock>()
+            board_text = format(f)
+        } catch {
+            FileError { .. } => (),
+        }
+    }
+    let tracks = read_maybe("${base}.routed.json") ?? ""
+    let fill = read_maybe("${base}.fill") ?? ""
+    text_hash("${text_hash(board_text)} ${text_hash(tracks)} ${fill}")
+}
+
+/// Keep for which files a factory check, the factory files or the manual were
+/// made. `errors` counts for the check.
+fn stamp(path: str, kind: str, errors: u64) needs { std.sys.Fs, std.sys.Process } {
+    let _ = write_whole("${run_base(path)}.${kind}.stamp", "${files_hash(path, kind == "manual")} ${errors}")
+}
+
+/// (the hash, the errors) of a stamp; ("", 0) when there is none.
+fn read_stamp(path: str, kind: str) -> (str, u64) needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${run_base(path)}.${kind}.stamp") else {
+        return ("", 0u64)
+    }
+    let words = text.split(" ")
+    if words.len() != 2 {
+        return ("", 0u64)
+    }
+    (words[0].clone(), std.num.parse_u64(words[1]) ?? 0u64)
+}
+
+/// At most 12 words.
+fn short(text: str) -> str {
+    let words = text.split(" ")
+    if words.len() <= 12 {
+        return text.clone()
+    }
+    let kept = Vec.new<str>()
+    for i in 0..12 {
+        kept.push(words[i].clone())
+    }
+    "${std.text.join(kept, " ")} ..."
+}
+
+/// The call that makes the board wider and higher by a quarter.
+fn bigger(f: BoardFile, file: str) -> (str, str) {
+    let w = if f.width > 0.0 { std.f64.floor(f.width * 1.25 + 0.999) } else { 60.0 }
+    let h = if f.height > 0.0 { std.f64.floor(f.height * 1.25 + 0.999) } else { 40.0 }
+    ("board_set", "{${file},\"width\":${num(w)},\"height\":${num(h)}}")
+}
+
+/// Where the design stands. `after` is the tool that has just run, or "": a
+/// call that did not help is not proposed again.
+pub fn guide(path: str, after: str) -> Guide needs { std.sys.Fs } {
+    let file = "\"file\":${std.json.encode(path)}"
+    let only = "{${file}}"
+    let g = Guide { stage: 1, complete: false, problems: Vec.new<GuideProblem>(), tool: "board_check", args: only.clone(), tracks_ok: false, files_ok: false }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => {
+            g.problems.push(GuideProblem { text: short(message), tool: "board_new", args: "{${file},\"name\":\"board\",\"width\":60,\"height\":40}" })
+            g.tool = "board_new"
+            g.args = g.problems[0].args.clone()
+            return g
+        }
+    }
+    let base = run_base(path)
+    let routed_exists: bool = read_maybe("${base}.routed.json").is_some()
+    let status = read_status(base)
+    let fresh = false
+    let open: u64 = 0
+    if routed_exists && status is .Some(s) {
+        fresh = s.hash == input_hash(f)
+        if !s.results.is_empty() {
+            let last = s.results[s.results.len() - 1].clone()
+            open = last.verify_errors.len()
+            for m in last.missing {
+                open += m.missing
+            }
+        }
+    }
+    let now = files_hash(path, false)
+    g.tracks_ok = fresh
+    g.files_ok = read_stamp(path, "exported").0 == now
+
+    // 1: parts.
+    for x in incomplete(f) {
+        let words = Vec.new<str>()
+        for p in f.parts {
+            if p.ref == x.0 {
+                words.push(p.kind.clone())
+            }
+        }
+        g.problems.push(GuideProblem { text: "${x.0} has no complete component", tool: "part_search", args: "{\"words\":${std.json.encode(std.text.join(words, " "))}}" })
+    }
+    let seen = Vec.new<str>()
+    for p in f.parts {
+        if has_ref(seen, p.ref) {
+            g.problems.push(GuideProblem { text: "two parts are called ${p.ref}", tool: "part_remove", args: "{${file},\"ref\":${std.json.encode(p.ref)}}" })
+        }
+        seen.push(p.ref.clone())
+    }
+    for p in f.parts {
+        if thin_ring(p) is .Some(_) {
+            let other = other_footprint(p)
+            let words = if other.is_empty() { "part_search finds another footprint" } else if is_builtin(p.origin) { "then add it as ${other}" } else { "then add it again with footprint ${other}" }
+            g.problems.push(GuideProblem { text: "${p.ref} has a too thin copper ring for the factory, ${words}", tool: "part_remove", args: "{${file},\"ref\":${std.json.encode(p.ref)}}" })
+        }
+    }
+    if f.parts.is_empty() {
+        g.problems.push(GuideProblem { text: "the board has no parts", tool: "", args: "add the parts of YOUR circuit with part_add, one call for each part, for example part_add {${file},\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"1k\"}" })
+    }
+    if !g.problems.is_empty() {
+        return with_first(g)
+    }
+    // 2: schematic.
+    g.stage = 2
+    if f.nets.is_empty() {
+        g.problems.push(GuideProblem { text: "the board has no nets", tool: "", args: "connect YOUR parts with net_add, one call for each net, for example net_add {${file},\"name\":\"GND\",\"pins\":[\"${f.parts[0].ref}.1\"]}" })
+    }
+    for o in open_pins(resolved(f)) {
+        for pin in o.1 {
+            let words = pin.split(" ")
+            g.problems.push(GuideProblem { text: "${pin} has no net", tool: "", args: "connect ${words[0]} with net_add; only if it must stay free, call pin_nc {${file},\"pins\":[${std.json.encode(words[0])}]}" })
+        }
+    }
+    let geometry_errors = Vec.new<Problem>()
+    for e in errors_of(f) {
+        if e.reason.starts_with("thin copper ring") {
+            continue
+        }
+        if rule_of(e.reason) == "nets" {
+            g.problems.push(GuideProblem { text: short("${e.location}: ${e.reason}"), tool: "schematic_list", args: only.clone() })
+        } else {
+            geometry_errors.push(e.clone())
+        }
+    }
+    for e in electrical_errors(f) {
+        g.problems.push(GuideProblem { text: short(e), tool: "schematic_show", args: only.clone() })
+    }
+    if !g.problems.is_empty() {
+        return with_first(g)
+    }
+    // 3: board and places.
+    g.stage = 3
+    let unplaced: u64 = 0
+    for p in resolved(f).parts {
+        if !p.placed {
+            unplaced += 1
+        }
+    }
+    let again = after == "board_place"
+    for e in geometry_errors {
+        let fix = if again { bigger(f, file) } else { ("board_place", "{${file},\"all\":true}") }
+        // board_place keeps a part that was moved by hand: free it first.
+        for p in f.parts {
+            if p.fixed && !p.kind.starts_with("M3") && (e.location == "part ${p.ref}" || e.location.contains("${p.ref}.")) {
+                fix = ("part_set", "{${file},\"ref\":${std.json.encode(p.ref)},\"fixed\":false}")
+            }
+        }
+        g.problems.push(GuideProblem { text: short("${e.location}: ${e.reason}"), tool: fix.0.clone(), args: fix.1.clone() })
+    }
+    if !g.problems.is_empty() {
+        return with_first(g)
+    }
+    if unplaced > 0 {
+        let fix = if again { bigger(f, file) } else { ("board_place", only.clone()) }
+        g.tool = fix.0.clone()
+        g.args = fix.1.clone()
+        g.missing = "${unplaced} parts have no place"
+        return g
+    }
+    // 4: tracks.
+    g.stage = 4
+    if run_active(base) {
+        g.tool = "route_status"
+        return g
+    }
+    if !fresh {
+        g.tool = "board_route"
+        g.missing = "no tracks for the board as it is now"
+        return g
+    }
+    if open > 0 {
+        let fix = bigger(f, file)
+        let way_out = gnd_way_out(path, f, gnd_open(path))
+        g.problems.push(GuideProblem { text: "${open} connections are open or break a rule${if way_out.is_empty() { "" } else { ". ${way_out}" }}", tool: fix.0.clone(), args: fix.1.clone() })
+        return with_first(g)
+    }
+    let bent = rounding(file) != "straight"
+    if !bent && read_stamp(path, "checked").0 != now && places_first(path, f) {
+        g.tool = if after == "places_look" { "places_try" } else { "places_look" }
+        if after == "places_look" { g.args = "{${file},\"moves\":[{\"ref\":\"R1\",\"dx\":-5,\"dy\":2}]}" }
+        g.missing = "better places are not tried yet (or go on with board_factory)"
+        return g
+    }
+    // 5: factory files.
+    g.stage = 5
+    let checked = read_stamp(path, "checked")
+    if checked.0 != now {
+        g.tool = "board_factory"
+        g.missing = "the factory check"
+    } else if checked.1 > 0 {
+        g.problems.push(GuideProblem { text: "the factory check has ${checked.1} errors", tool: "", args: "no call is sure to help. Read the errors of board_factory, then choose: a wider track type (net_set), a bigger board (board_set) or another footprint; then board_route" })
+        return with_first(g)
+    } else if !g.files_ok {
+        g.tool = "board_export"
+        g.missing = "the factory files"
+    } else if !read_stamp(path, "manual").0.is_empty() && read_stamp(path, "manual").0 != files_hash(path, true) {
+        g.tool = "board_manual"
+        g.missing = "the manual is old"
+    } else {
+        g.complete = true
+        g.tool = ""
+        g.args = ""
+        return g
+    }
+    if !g.files_ok && !read_stamp(path, "exported").0.is_empty() {
+        g.problems.push(GuideProblem { text: "the factory files are OLD: the board changed after them", tool: g.tool.clone(), args: only.clone() })
+    }
+    g
+}
+
+/// The next call is the repair of the first problem.
+fn with_first(found: Guide) -> Guide {
+    let g = found.clone()
+    g.tool = g.problems[0].tool.clone()
+    g.args = g.problems[0].args.clone()
+    g
+}
+
+/// The block for the answer of `tool`. `before` is the guide from before the
+/// call, when the tool can change the files.
+fn guide_block(path: str, tool: str, before: Option<Guide>, then: str) -> str needs { std.sys.Fs } {
+    let g = guide(path, tool)
+    let lines = Vec.new<str>()
+    let level = 0u64
+    if before is .Some(b) {
+        level = b.stage
+        let old = Vec.new<str>()
+        if b.tracks_ok && !g.tracks_ok {
+            old.push("tracks")
+        }
+        if b.files_ok && !g.files_ok {
+            old.push("factory files")
+        }
+        if !old.is_empty() {
+            let again: str = if old.contains("tracks") { " Tracks near the change are laid again (board_route); finish again at the end (board_finish)." } else { "" }
+            lines.push("This change made old: ${std.text.join(old, ", ")}.${again}")
+        }
+    }
+    if g.tracks_ok && rounding(path) == "straight" {
+        lines.push("tracks: connected (finish not done). Optional, when you are content: board_finish")
+    }
+    if g.complete {
+        lines.push("stage: 5 of 5, factory files - COMPLETE")
+        lines.push("next: ALL DONE: the factory files are in ${run_base(path)}-gerber. Tell the person; they can check the schematic with: veins open ${path}")
+        return std.text.join(lines, "\n")
+    }
+    let left = "The work is not finished. ${6 - g.stage} stages are left."
+    let adding = false
+    for t in ["board_new", "part_add", "part_set", "net_add", "pin_nc", "block_set"] {
+        adding = adding || t == tool
+    }
+    for p in g.problems {
+        adding = adding && (p.text.ends_with(" has no net") || p.text == "the board has no nets")
+    }
+    if level > g.stage {
+        lines.push("stage: went back to ${g.stage} of 5, ${stage_name(g.stage)} - NOT COMPLETE. ${left}")
+    } else if level > 0 && level < g.stage {
+        lines.push("stage: ${g.stage - 1} of 5, ${stage_name(g.stage - 1)} - COMPLETE. ${left}")
+    } else if adding && g.stage <= 2 {
+        lines.push("stage: ${g.stage} of 5, ${stage_name(g.stage)} - NOT COMPLETE, go on: add the parts and nets that are missing, then call board_check. ${left}")
+        lines.push("next: call board_check {\"file\":${std.json.encode(path)}}")
+        return std.text.join(lines, "\n")
+    } else {
+        lines.push("stage: ${g.stage} of 5, ${stage_name(g.stage)} - NOT COMPLETE. ${left}")
+    }
+    let next_tool = g.tool.clone()
+    let next_args = g.args.clone()
+    let n = g.problems.len()
+    if n > 0 {
+        let first = Vec.new<str>()
+        for i in 0..(if n < 3 { n } else { 3u64 }) {
+            first.push(g.problems[i].text.clone())
+        }
+        let more = if n > 3 { " and ${n - 3} more" } else { "" }
+        lines.push("problems: ${n} (${std.text.join(first, "; ")})${more}. Repair them before the next stage.")
+        // board_check shows each problem with its repair.
+        if tool != "board_check" && tool != "schematic_list" && tool != "schematic_show" && g.stage <= 3 && g.stage > 1 {
+            next_tool = "board_check"
+            next_args = "{\"file\":${std.json.encode(path)}}"
+        }
+    }
+    if !then.is_empty() {
+        lines.push("next: ${then}")
+        return std.text.join(lines, "\n")
+    }
+    if n == 0 && !g.missing.is_empty() {
+        lines.push("missing: ${g.missing}")
+    }
+    if next_tool == "board_place" && tool != "review" && review_due(path) {
+        lines.push("Read the circuit in words and answer its questions, then board_place.")
+        lines.push("next: call review {\"file\":${std.json.encode(path)}}")
+        return std.text.join(lines, "\n")
+    }
+    lines.push(if next_tool.is_empty() { "next: ${next_args}" } else { "next: call ${next_tool} ${next_args}" })
+    std.text.join(lines, "\n")
+}
+
+/// The calls that repair the problems, as a JSON list for board_check.
+fn repairs_json(path: str) -> str needs { std.sys.Fs } {
+    let rows = Vec.new<str>()
+    for p in guide(path, "").problems {
+        let how = if p.tool.is_empty() { p.args.clone() } else { "call ${p.tool} ${p.args}" }
+        rows.push("{\"problem\": ${std.json.encode(p.text)}, \"repair\": ${std.json.encode(how)}}")
+    }
+    "[${std.text.join(rows, ", ")}]"
+}
+
+/// The answer of a tool without the words of a finished design.
+fn unfinished_words(o: ToolOut) -> ToolOut {
+    let text = std.text.replace(o.text, "\"ok\": true, \"error_count\": 0, \"errors\": [], ", "\"complete\": false, \"error_count\": 0, ")
+    ToolOut { text: std.text.replace(text, "\"ok\": true", "\"complete\": false"), is_error: o.is_error, image: o.image.clone() }
+}
+
+/// Put the block after all other content of a tool result.
+fn add_block(result: str, block: str) -> str {
+    let end = if result.ends_with("true}") { "],\"isError\":true}" } else { "],\"isError\":false}" }
+    "${result[0..result.len() - end.len()]},{\"type\":\"text\",\"text\":${std.json.encode(block)}}${end}"
+}

@@ -1,0 +1,456 @@
+namespace mcp
+
+/// The present stage of a design: parts, schematic, board, placement or tracks.
+pub struct Stage {
+    name: str
+    /// What is missing to leave this stage, as texts for people.
+    missing: Vec<str>
+}
+
+/// True for a part with pins. A mounting hole is not electronic. A part of an
+/// unknown type counts, because nothing is known about it.
+fn electronic(p: Part) -> bool {
+    match type_of(p) {
+        .Some(t) => !t.pads.is_empty(),
+        .None => true,
+    }
+}
+
+/// True when the board has a width and a height.
+pub fn has_size(f: BoardFile) -> bool {
+    f.width > 0.0 && f.height > 0.0
+}
+
+/// The pins of each part that are in no net and not in nc, as (ref, pins).
+/// Parts without open pins are left out.
+pub fn open_pins(f: BoardFile) -> Vec<(str, Vec<str>)> {
+    let out = Vec.new<(str, Vec<str>)>()
+    for p in f.parts {
+        let open = Vec.new<str>()
+        for q in pads_of([p.clone()].to_vec()) {
+            if net_of(f, q.pin).is_empty() && !has_ref(f.nc, q.pin) && !has_ref(open, q.pin) {
+                open.push(q.pin.clone())
+            }
+        }
+        if !open.is_empty() {
+            out.push((p.ref.clone(), open))
+        }
+    }
+    out
+}
+
+/// The remarks about parts that `veins check` warns of, in plain words.
+pub fn part_notes(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for text in geometry(resolved(f)).1 {
+        if text.starts_with("part ") {
+            out.push(text["part ".len()..].clone())
+        }
+    }
+    out
+}
+
+/// Open pins as warnings, one for each part. They do not stop board_route.
+pub fn warnings(f: BoardFile) -> Vec<Problem> {
+    let out = Vec.new<Problem>()
+    for o in open_pins(f) {
+        out.push(Problem { location: "part ${o.0}", reason: "open pins: ${std.text.join(o.1, ", ")}; they are in no net and not marked as not connected", hint: "Put each pin in a net with net_add, or mark it with pin_nc." })
+    }
+    out
+}
+
+/// The present stage of the design, with what is missing in it.
+pub fn stage_of(source: BoardFile) -> Stage {
+    let f = resolved(source)
+    let parts: u64 = 0
+    let holes = Vec.new<str>()
+    let waiting = Vec.new<str>()
+    for p in f.parts {
+        if electronic(p) {
+            parts += 1
+            if !p.placed {
+                waiting.push(p.ref.clone())
+            }
+        } else if !p.placed {
+            holes.push(p.ref.clone())
+        }
+    }
+    let missing = Vec.new<str>()
+    let bad = incomplete(f)
+    if !bad.is_empty() {
+        for x in bad {
+            missing.push("incomplete part ${x.0}: ${x.1}")
+        }
+        return Stage { name: "parts", missing: missing }
+    }
+    if parts == 0 {
+        missing.push("no electronic part yet: add parts with part_add")
+        return Stage { name: "parts", missing: missing }
+    }
+    let wiring = Vec.new<Problem>()
+    check_nets(f, pads_of(f.parts), mut wiring)
+    check_nc(f, pads_of(f.parts), mut wiring)
+    for p in wiring {
+        missing.push("${p.location}: ${p.reason}")
+    }
+    for o in open_pins(f) {
+        missing.push("open pins: ${std.text.join(o.1, ", ")}")
+    }
+    if !missing.is_empty() {
+        return Stage { name: "schematic", missing: missing }
+    }
+    if !has_size(f) {
+        missing.push("the board has no width and height: give them with board_set")
+    }
+    if !holes.is_empty() {
+        missing.push("holes without position: ${std.text.join(holes, ", ")}")
+    }
+    if !missing.is_empty() {
+        return Stage { name: "board", missing: missing }
+    }
+    if !waiting.is_empty() {
+        missing.push("parts without position: ${std.text.join(waiting, ", ")}")
+    }
+    let errors = check(f).len()
+    if errors > 0 {
+        missing.push("board_check has ${errors} errors")
+    }
+    let name = if missing.is_empty() { "tracks" } else { "placement" }
+    Stage { name: name, missing: missing }
+}
+
+/// The errors of the board. A part that is not placed yet is work to do, not
+/// an error of the file.
+pub fn errors_of(f: BoardFile) -> Vec<Problem> {
+    let out = Vec.new<Problem>()
+    for p in check(f) {
+        if !p.reason.starts_with("not placed") && !p.reason.starts_with("incomplete part") {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// What is left to do, as short counts. It does not grow with each part.
+pub fn todo_of(f: BoardFile) -> Vec<str> {
+    let r = resolved(f)
+    let out = Vec.new<str>()
+    let bad = incomplete(r)
+    if !bad.is_empty() {
+        let refs = Vec.new<str>()
+        for x in bad {
+            refs.push(x.0.clone())
+        }
+        out.push("${bad.len()} incomplete parts: ${std.text.join(refs, ", ")} (part_search, library_request, component_create)")
+    }
+    let waiting = Vec.new<str>()
+    for p in r.parts {
+        if !p.placed {
+            waiting.push(p.ref.clone())
+        }
+    }
+    if !waiting.is_empty() {
+        let shown: str = if waiting.len() > 8 { "${std.text.join(waiting.slice(0, 8), ", ")} and ${waiting.len() - 8} more" } else { std.text.join(waiting, ", ") }
+        out.push("${waiting.len()} parts not placed: ${shown} (board_place)")
+    }
+    let pins: u64 = 0
+    let parts: u64 = 0
+    for o in open_pins(f) {
+        pins += o.1.len()
+        parts += 1
+    }
+    if pins > 0 {
+        out.push("${pins} open pins on ${parts} parts (net_add or pin_nc; board_check lists them)")
+    }
+    if !has_size(f) {
+        out.push("no board width and height (board_set)")
+    }
+    out
+}
+
+/// The short result of an edit: errors, stage and counts of work to do.
+pub fn report_fields(f: BoardFile) -> str {
+    "${problems_fields(errors_of(f))}, \"stage\": ${std.json.encode(stage_of(f).name)}, \"todo\": ${std.json.encode(todo_of(f))}"
+}
+
+/// The result of board_check: the short result with the full lists.
+pub fn full_report_fields(f: BoardFile) -> str {
+    let s = report_fields(f)
+    let warns = warnings(f)
+    for w in antenna_warnings(f) {
+        warns.push(w.clone())
+    }
+    for x in electrical(f) {
+        if x.severity == "warning" {
+            warns.push(Problem { location: x.at.clone(), reason: "${x.rule}: ${x.what}", hint: x.fix.clone() })
+        }
+    }
+    for x in footprint_warnings(resolved(f)) {
+        // Nothing to do about an unknown height: it is not a warning.
+        if !x.1.contains("height is not known") {
+            warns.push(Problem { location: "part ${x.0}", reason: x.1.clone(), hint: "Compare the footprint with the data sheet of the part." })
+        }
+    }
+    for x in dimension_warnings(resolved(f)) {
+        warns.push(Problem { location: x.0.clone(), reason: x.1.clone(), hint: "Compare the sizes with the data sheet, or move the part." })
+    }
+    for text in geometry(resolved(f)).1 {
+        warns.push(Problem { location: "board", reason: text.clone(), hint: "Do this before board_route." })
+    }
+    for text in estimated(f) {
+        warns.push(Problem { location: "board", reason: text.clone(), hint: "Compare with the data sheet, or ask the person to measure." })
+    }
+    if !warns.is_empty() {
+        let items = Vec.new<str>()
+        for p in warns {
+            items.push("  {\"location\": ${std.json.encode(p.location)}, \"reason\": ${std.json.encode(p.reason)}, \"hint\": ${std.json.encode(p.hint)}}")
+        }
+        s.push(", \"warnings\": [\n${std.text.join(items, ",\n")}]")
+    }
+    s.push(", \"missing\": ${std.json.encode(stage_of(f).missing)}")
+    s
+}
+
+/// Mark pins as connected to nothing on purpose, or take the mark away.
+pub fn pin_nc(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let pins = spread_pins(texts(args, "pins"))
+    let rest = flag(args, "rest")
+    let remove = flag(args, "remove")
+    if pins.is_empty() && !rest {
+        return tool_error("give pins (a list of texts, for example [\"U2.6\"]) or rest: true")
+    }
+    if rest && remove {
+        return tool_error("rest: true cannot be used with remove")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let marked = Vec.new<str>()
+    if remove {
+        for p in pins {
+            if !has_ref(f.nc, p) {
+                return tool_error("pin ${p} is not marked as not connected")
+            }
+        }
+        let keep = Vec.new<str>()
+        for p in f.nc {
+            if !has_ref(pins, p) {
+                keep.push(p.clone())
+            }
+        }
+        f.nc = keep
+    } else {
+        let part = arg_text(args, "ref") ?? ""
+        for one in pins {
+            let given = if one.contains(".") || part.is_empty() { one.clone() } else { "${part}.${one}" }
+            for p in numbered(f, given) {
+                if !pin_exists(f, p) {
+                    return tool_error("not done, nothing was written: ${missing_pin(f, p)}. A pin is REF.NUMBER, for example {\"pins\":[\"U1.21\"]}")
+                }
+            }
+            for p in numbered(f, given) {
+                if !has_ref(f.nc, p) {
+                    f.nc.push(p.clone())
+                }
+            }
+        }
+        if rest {
+            // Only connectors and modules may have unused pins without a word.
+            for o in open_pins(f) {
+                for q in f.parts {
+                    if q.ref == o.0 && (is_connector(q.kind) || !is_builtin(q.origin)) {
+                        for p in o.1 {
+                            f.nc.push(p.clone())
+                            marked.push(p.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let answer = with_pin_names(path, pins.clone(), move write_and_check(path, f))
+    if rest && !answer.is_error && answer.text.ends_with("}") {
+        let names = Vec.new<str>()
+        for p in marked {
+            names.push(std.json.encode(p))
+        }
+        return ToolOut { text: "${answer.text[..answer.text.len() - 1]}, \"marked\": [${std.text.join(names, ", ")}]}", is_error: false, image: "" }
+    }
+    answer
+}
+
+fn pin_exists(f: BoardFile, pin: str) -> bool {
+    let words = pin.split(".")
+    if words.len() != 2 {
+        return false
+    }
+    for p in f.parts {
+        if p.ref != words[0] {
+            continue
+        }
+        let pins = pins_of(p)
+        // A part of an unknown type has no pin list; other checks name it.
+        if pins.is_empty() {
+            return true
+        }
+        for info in pins {
+            if info.number == words[1] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// The locks: the stages of a design open in order. One rule set for the tools
+// and the window. They follow from the files only, so a later change locks the
+// later stages again, and the kept files come back into use.
+
+/// The places in the list of gates.
+pub const SCHEMATIC: u64 = 0
+pub const PLACEMENT: u64 = 1
+pub const TRACKS: u64 = 2
+/// The 3D view, the manual and the factory files.
+pub const OUTPUTS: u64 = 3
+
+/// One stage: may it be used, is it complete, and what is missing in it.
+pub struct Gate {
+    open: bool
+    done: bool
+    /// Plain words, "" when done.
+    missing: str
+}
+
+/// The first few of a list, "U1.4, U1.5 and 3 more".
+fn some_of(all: Vec<str>) -> str {
+    if all.len() <= 3 {
+        return std.text.join(all, ", ")
+    }
+    "${all[0]}, ${all[1]}, ${all[2]} and ${all.len() - 3} more"
+}
+
+/// What the schematic lacks: each part complete, each pin on a net or marked
+/// as not connected, no net with one pin. "" when complete.
+pub fn schematic_missing(source: BoardFile) -> str {
+    let f = resolved(source)
+    let bad = incomplete(f)
+    if !bad.is_empty() {
+        let refs = Vec.new<str>()
+        for x in bad {
+            refs.push(x.0.clone())
+        }
+        return "${some_of(refs)} ${if refs.len() == 1 { "has" } else { "have" }} no complete symbol and footprint"
+    }
+    let parts = false
+    for p in f.parts {
+        parts = parts || electronic(p)
+    }
+    if !parts {
+        return "there are no parts yet"
+    }
+    let pins = Vec.new<str>()
+    for o in open_pins(f) {
+        for p in o.1 {
+            pins.push(std.text.split(p, " ")[0].clone())
+        }
+    }
+    if !pins.is_empty() {
+        return "${pins.len()} ${if pins.len() == 1 { "pin has" } else { "pins have" }} no connection yet: ${some_of(pins)}"
+    }
+    let wiring = Vec.new<Problem>()
+    check_nets(f, pads_of(f.parts), mut wiring)
+    check_nc(f, pads_of(f.parts), mut wiring)
+    if !wiring.is_empty() {
+        return "${wiring[0].location}: ${wiring[0].reason}"
+    }
+    ""
+}
+
+/// What the placement lacks: a size, a place for each part, no overlap and
+/// nothing outside the outline. "" when complete.
+pub fn placement_missing(source: BoardFile) -> str {
+    let f = resolved(source)
+    if !has_size(f) {
+        return "the board has no width and height"
+    }
+    let waiting = Vec.new<str>()
+    for p in f.parts {
+        if !p.placed {
+            waiting.push(p.ref.clone())
+        }
+    }
+    if !waiting.is_empty() {
+        return "${waiting.len()} ${if waiting.len() == 1 { "part has" } else { "parts have" }} no place: ${some_of(waiting)}"
+    }
+    let errors = check(source)
+    if !errors.is_empty() {
+        return "${errors[0].location}: ${errors[0].reason}"
+    }
+    ""
+}
+
+/// The four gates. `tracks` is what the routing lacks, "" when it is complete.
+pub fn gates(f: BoardFile, tracks: str) -> Vec<Gate> {
+    let schematic = schematic_missing(f)
+    let placement: str = if schematic.is_empty() { placement_missing(f) } else { "" }
+    gates_from(schematic, placement, tracks)
+}
+
+/// The same from what is missing, for a caller that has it already.
+pub fn gates_from(schematic: str, found: str, tracks: str) -> Vec<Gate> {
+    let placement: str = if schematic.is_empty() { found.clone() } else { "the schematic comes first" }
+    let routing: str = if schematic.is_empty() && placement.is_empty() { tracks.clone() } else { "the places come first" }
+    let out = Vec.new<Gate>()
+    out.push(Gate { open: true, done: schematic.is_empty(), missing: schematic.clone() })
+    out.push(Gate { open: schematic.is_empty(), done: schematic.is_empty() && placement.is_empty(), missing: placement.clone() })
+    let placed = schematic.is_empty() && placement.is_empty()
+    out.push(Gate { open: placed, done: placed && tracks.is_empty(), missing: routing })
+    let routed = placed && tracks.is_empty()
+    out.push(Gate { open: routed, done: routed, missing: "" })
+    out
+}
+
+/// Why this stage is locked, "" when it is open: the first stage before it
+/// that is not complete.
+pub fn locked_words(all: Vec<Gate>, level: u64) -> str {
+    let names = ["First finish the schematic", "First place the parts", "First draw the tracks"]
+    for i in 0..level {
+        if !all[i].done {
+            return "${names[i]}: ${all[i].missing}"
+        }
+    }
+    ""
+}
+
+/// What the routing of a board file lacks, from the files beside it. "" when
+/// it connects all and breaks no rule.
+pub fn tracks_missing(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
+    let base = run_base(path)
+    if run_active(base) {
+        return "a run draws them now"
+    }
+    let .Some(r) = read_routed("${base}.routed.json") else {
+        return "there are no tracks yet"
+    }
+    if r.1 != input_hash(f) {
+        return "the tracks are old: the board changed after them"
+    }
+    let m = measure("", 0.0, with_copper(f, r.0))
+    let open: u64 = 0
+    for x in m.missing {
+        open += x.missing
+    }
+    if open > 0 {
+        return "${open} ${if open == 1 { "connection is" } else { "connections are" }} open"
+    }
+    if !m.verify_errors.is_empty() {
+        return "the tracks break ${m.verify_errors.len()} rules"
+    }
+    ""
+}

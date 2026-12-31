@@ -1,0 +1,41 @@
+namespace mcp
+
+test "place needs no approval; a new value makes an approval outdated, a move does not" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-mcp/tests/approval-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/t.board.json"
+        let f = new_file("t", 30.0, 20.0)
+        f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 4.0, y: 6.0 })
+        f.nets.push(Net { name: "A", pins: ["R1.1", "R1.2"].to_vec() })
+        let _ = try std.sys.Fs.remove("${dir}/t.approved.json")
+        try save(path, f)
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board_place\",\"arguments\":{\"file\":${std.json.encode(path)}}}}"
+        assert !handle_line(call).contains("\"isError\":true")
+        assert approve(f, path, "chat", "yes")
+        assert !handle_line(call).contains("\"isError\":true")
+        f.parts[0].x = 9.0
+        assert approval(f, path).state == "current"
+        f.parts[0].value = "1k"
+        assert approval(f, path).state == "outdated"
+        assert approval(f, path).changes.len() == 2
+    }
+    }
+}
+
+test "an old approval with widths stays valid; a changed pin does not" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/old-approval-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/a.board.json"
+        std.sys.Fs.write("${dir}/a.approved.json", bytes_of("{\"hash\":\"x\",\"time\":1,\"by\":\"chat\",\"said\":\"yes\",\"lines\":[\"net A width 2: R1.1 R2.1\"]}"))?
+        let f = new_file("a", 10.0, 10.0)
+        f.nets.push(Net { name: "A", pins: ["R1.1", "R2.1"].to_vec(), width: 0.5 })
+        assert approval(f, path).state == "current"
+        f.nets[0].pins.push("R3.1")
+        assert approval(f, path).state == "outdated"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: '0.0.25'
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: macos_arm64, runner: macos-15, mains: "veins mcp desktop" }
+          - { name: linux_amd64, runner: ubuntu-24.04, mains: "veins mcp" }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" pkg fetch
+      - name: Build
+        env:
+          NAME: ${{ matrix.name }}
+          MAINS: ${{ matrix.mains }}
+        run: |
+          set -euo pipefail
+          root="veins_$NAME"
+          mkdir -p "$root/bin" dist
+          for m in $MAINS; do
+            out="veins-$m"; [ "$m" = veins ] && out=veins
+            blood build --release "$m.main" -o "$root/bin/$out"
+          done
+          cp -R rules skills LICENSE NOTICE.md README.md "$root/"
+          tar czf "dist/$root.tar.gz" "$root"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: veins_${{ matrix.name }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            /^## \[/ { found = (index($0, "[" v "]") > 0); next }
+            found
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no non-empty section for ${version}"
+            exit 1
+          fi
+          head -c 119000 release-notes.md > notes.md
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: veins_*
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum veins_* > checksums.txt)
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag "${flags[@]}" dist/veins_* dist/checksums.txt

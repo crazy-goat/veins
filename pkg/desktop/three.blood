@@ -1,0 +1,753 @@
+namespace desktop
+
+// The tab 3D: the picture of pkg/view3d. A drag turns the view, the wheel
+// zooms, the buttons give the four fixed views.
+
+/// Width of the full picture, and of the fast one while the mouse turns or
+/// zooms, in pixels. The full one is drawn by a second process.
+const PICTURE_W: u64 = 1100
+const DRAG_W: u64 = 370
+/// The argument that starts this program as the painter of a full 3D picture.
+pub const THREE_ARG: str = "three-worker"
+/// The canvas colour of each theme, behind the board.
+const PAPER_DARK: u32 = 0x0d1413u32
+const PAPER_LIGHT: u32 = 0xe9eeeau32
+/// The turntable: one turn of TURN_PICTURES pictures, one each PICTURE_NS,
+/// seen from TILT degrees.
+const TURN_PICTURES: u64 = 400
+/// The fast turn that plays while the sharp one is drawn.
+const FAST_PICTURES: u64 = 40
+const PICTURE_NS: u64 = 50000000
+const TILT: f64 = 35.0
+/// Degrees of turn for one point of drag.
+const TURN: f64 = 0.4
+
+pub struct Three {
+    open: bool = false
+    view: view3d.View = view3d.View { around: 28.0, height: 48.0 }
+    dragging: bool = false
+    last_x: f64 = 0.0
+    last_y: f64 = 0.0
+    /// The triangles of the board, and the board and side they were made from.
+    scene: view3d.Scene = view3d.Scene {}
+    scene_key: str = ""
+    /// The scene with the selection lit and the rest dim, and what it was made for.
+    lit: view3d.Scene = view3d.Scene {}
+    lit_key: str = ""
+    /// The scene of the fast picture (no silkscreen, plain fill), and its key.
+    fast: view3d.Scene = view3d.Scene {}
+    fast_key: str = ""
+    /// The full picture that the second process draws now, the one that is
+    /// shown ("" none), and the process.
+    pending: str = ""
+    done: str = ""
+    child: u64 = 0
+    /// The turntable is wanted: it plays when the board is finished.
+    spin: bool = true
+    /// The pictures of one turn (the file of the painter), where each starts,
+    /// their size, what they were made for and the process that draws them.
+    turn: Vec<u8> = []
+    turn_at: Vec<u64> = []
+    turn_w: u64 = 0
+    turn_h: u64 = 0
+    turn_key: str = ""
+    turn_child: u64 = 0
+    /// The time of the first picture, and the view at the start of the play.
+    turn_start: u64 = 0
+    turn_view: view3d.View = view3d.View { around: 0.0, height: 0.0 }
+    /// The scene and the view of the shown picture.
+    seen: str = ""
+    image: ui.ImageId = ui.ImageId.none()
+    width: u64 = 0
+    height: u64 = 0
+}
+
+/// A drag by (dx, dy) points turns the view. The height stops at straight up
+/// and straight down.
+pub fn turned(view: view3d.View, dx: f64, dy: f64) -> view3d.View {
+    let around = view.around - dx * TURN
+    let height = std.f64.max(-90.0, std.f64.min(90.0, view.height + dy * TURN))
+    view3d.View { around: around - std.f64.floor(around / 360.0) * 360.0, height: height, zoom: view.zoom }
+}
+
+/// The wheel zooms, between half and eight times.
+pub fn zoomed(view: view3d.View, dy: f64, precise: bool) -> view3d.View {
+    view3d.View { around: view.around, height: view.height, zoom: std.f64.max(0.5, std.f64.min(8.0, view.zoom * wheel_factor(dy, precise))) }
+}
+
+priv fn scene_key(s: Viewer) -> str {
+    "${s.file} ${s.shape} ${s.seen_routed.mtime_ns} ${s.fill} ${s.three.view.height < 0.0}"
+}
+
+/// The selected part ("" none) and the selected net ("" none).
+priv fn chosen_of(s: Viewer) -> (str, str) {
+    let part = if !s.picked.is_empty() { s.picked.clone() } else if s.panel.starts_with("part:") { s.panel[5..].clone() } else { "" }
+    let net = if part.is_empty() && s.panel.starts_with("net:") { s.panel[4..].clone() } else { "" }
+    (part, net)
+}
+
+/// The colour mixed a part of the way to the background of the dark theme.
+priv fn faded(c: u64) -> u64 {
+    let r = ((c >> 16u32 & 0xffu64) * 6u64 + 0x10u64 * 4u64) / 10u64
+    let g = ((c >> 8u32 & 0xffu64) * 6u64 + 0x18u64 * 4u64) / 10u64
+    let b = ((c & 0xffu64) * 6u64 + 0x16u64 * 4u64) / 10u64
+    r << 16u32 | g << 8u32 | b
+}
+
+/// A flat rectangle on the line a-b with half width `w`, as the scene sees it.
+priv fn strip(mut s: view3d.Scene, a: geom.Pt, b: geom.Pt, w: f64, z: f64, colour: u64) {
+    let len = geom.dist(a, b)
+    if len < 1e-6 {
+        return
+    }
+    let nx = (b.y - a.y) / len * w
+    let ny = (a.x - b.x) / len * w
+    view3d.slab(mut s, [(a.x + nx, -a.y - ny), (b.x + nx, -b.y - ny), (b.x - nx, -b.y + ny), (a.x - nx, -a.y + ny)].to_vec(), z, z + 0.05, colour)
+}
+
+/// A corner of a body that lies flat: just over the silk, the pads and the lead tips, so that
+/// nothing shows through it (lead tips end at 0.1), and under the lit copper.
+priv fn flat(p: view3d.V3) -> view3d.V3 {
+    view3d.v3(p.x, p.y, 0.102 + std.f64.max(0.0, std.f64.min(p.z, 25.0)) * 0.0002)
+}
+
+/// The scene with the selection. The rest is a little dim and lies flat. The nets of the
+/// selection lie on the face in view, each in the colour of its side, also
+/// when they are on the other side. The picked part keeps its colours and has
+/// a white flag.
+priv fn lit_scene(scene: view3d.Scene, m: Model, part: str, net: str, under: bool) -> view3d.Scene {
+    let nets = if part.is_empty() { [net.clone()].to_vec() } else { signal_nets(m.board, part) }
+    let body: Option<Label> = .None
+    for l in m.labels {
+        if l.text == part {
+            body = .Some(l.clone())
+        }
+    }
+    let out = view3d.Scene {}
+    let top = 0.0
+    for t in scene.tris {
+        let x = (t.a.x + t.b.x + t.c.x) / 3.0
+        let y = -(t.a.y + t.b.y + t.c.y) / 3.0
+        let high = std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z))
+        let colour = faded(t.colour)
+        if body is .Some(l) && high > 0.1 && std.f64.abs(x - l.x) <= l.half_w && std.f64.abs(y - l.y) <= l.half_h {
+            colour = t.colour
+            top = std.f64.max(top, high)
+            out.tris.push(view3d.Tri { a: t.a, b: t.b, c: t.c, colour: colour })
+        } else if high > 0.1 {
+            out.tris.push(view3d.Tri { a: flat(t.a), b: flat(t.b), c: flat(t.c), colour: colour })
+        } else {
+            out.tris.push(view3d.Tri { a: t.a, b: t.b, c: t.c, colour: colour })
+        }
+    }
+    let z = if under { -1.75 } else { 0.1 }
+    let pad = paint_rgb(THROUGH_RGB, false).to_u64()
+    for r in m.board.routes {
+        if in_list(nets, r.net) {
+            let side = paint_rgb(if board.route_layer(m.board, r) == "top" { FRONT_RGB } else { BACK_RGB }, false).to_u64()
+            for p in r.pieces {
+                let pts = piece_pts(p)
+                for i in 1..pts.len() {
+                    strip(mut out, pts[i - 1], pts[i], r.width / 2.0, z, side)
+                    view3d.slab(mut out, view3d.circle(pts[i].x, -pts[i].y, r.width / 2.0, 12), z, z + 0.05, side)
+                }
+            }
+        }
+    }
+    for p in m.board.pads {
+        if in_list(nets, p.net) {
+            view3d.slab(mut out, view3d.circle(p.x, -p.y, std.f64.min(p.w, p.h) / 2.0, 16), z + 0.06, z + 0.1, pad)
+            view3d.slab(mut out, view3d.circle(p.x, -p.y, p.hole / 2.0, 12), z + 0.11, z + 0.13, 0x0d1413u64)
+        }
+    }
+    if body is .Some(l) && !under {
+        let white = paint_rgb(SEL_RGB, false).to_u64()
+        view3d.slab(mut out, view3d.circle(l.x, -l.y, 0.5, 10), top, top + 9.0, white)
+        view3d.slab(mut out, view3d.circle(l.x, -l.y, 1.8, 16), top + 9.0, top + 10.0, white)
+    }
+    out
+}
+
+/// All that the full picture depends on.
+priv fn full_key(s: Viewer) -> str {
+    let v = s.three.view
+    let (part, net) = chosen_of(s)
+    "${scene_key(s)} ${v.around} ${v.height} ${v.zoom} ${s.light} $part $net"
+}
+
+priv fn full_path(s: Viewer) -> str {
+    cache_path(s.cache_dir, s.file, "3d")
+}
+
+/// The turntable plays only for a finished board with no selection.
+priv fn finished(s: Viewer) -> bool {
+    let (part, net) = chosen_of(s)
+    s.three.spin && part.is_empty() && net.is_empty() && s.good is .Some(m) && m.routed && m.errors.is_empty()
+}
+
+priv fn turn_want(s: Viewer) -> str {
+    "${s.file} ${s.shape} ${s.seen_routed.mtime_ns} ${s.fill} ${s.light}"
+}
+
+priv fn turn_path(s: Viewer) -> str {
+    cache_path(s.cache_dir, s.file, "turn")
+}
+
+/// The pictures are loaded and play now. The window asks for a new one each
+/// PICTURE_NS while this is true and the tab 3D is shown.
+pub fn turning(s: Viewer) -> bool {
+    s.three.open && finished(s) && !s.three.turn_at.is_empty() && s.three.turn_key == turn_want(s)
+}
+
+priv fn turn_number(s: Viewer) -> u64 {
+    (std.perf.now_ns() - s.three.turn_start) / PICTURE_NS % TURN_PICTURES
+}
+
+/// Start the turntable, or stop it where it is.
+pub fn turntable(mut s: Viewer, on: bool) {
+    if !on && turning(s) {
+        s.three.view = view3d.View { around: turn_number(s).to_f64() * 360.0 / TURN_PICTURES.to_f64(), height: TILT, zoom: s.three.view.zoom }
+        s.three.done = ""
+    }
+    s.three.spin = on
+    s.three.turn_start = 0
+}
+
+/// What the picture must show now: the window draws again when this changes,
+/// also when the second process has written the full picture.
+pub fn three_key(s: Viewer) -> str needs { std.sys.Fs } {
+    let ready = !s.three.pending.is_empty() && stamp_of(full_path(s)) is .Some(_)
+    let made = finished(s) && s.three.turn_at.is_empty() && (stamp_of(turn_path(s)) is .Some(_) || stamp_of("${turn_path(s)}.fast") is .Some(_))
+    let n = if turning(s) { turn_number(s) } else { 0u64 }
+    let shapes = s.three.open && s.three.scene_key != scene_key(s) && stamp_of(scene_path(s)) is .Some(_)
+    "${full_key(s)} $shapes ${s.three.dragging} $ready $made ${s.three.spin} ${finished(s)} $n"
+}
+
+priv fn scene_path(s: Viewer) -> str {
+    cache_path(s.cache_dir, s.file, "scene")
+}
+
+/// A number of the scene file: fixed point, shifted so that it is not negative.
+const FINE: f64 = 100000.0
+const SHIFT: f64 = 2147483648.0
+
+priv fn put_u32(mut out: Vec<u8>, v: u64) {
+    for i: u64 in 0..4 {
+        out.push((v >> (i * 8).to_u32() & 0xffu64).to_u8())
+    }
+}
+
+priv fn get_u32(b: Vec<u8>, at: u64) -> u64 {
+    b[at].to_u64() | b[at + 1].to_u64() << 8u32 | b[at + 2].to_u64() << 16u32 | b[at + 3].to_u64() << 24u32
+}
+
+/// The painter leaves the triangles for the window: "key\n", then ten numbers
+/// for each triangle. Their making takes too long for the window.
+priv fn write_scene(s: Viewer) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str("${s.three.scene_key}\n")
+    for t in s.three.scene.tris {
+        for v in [t.a.x, t.a.y, t.a.z, t.b.x, t.b.y, t.b.z, t.c.x, t.c.y, t.c.z] {
+            put_u32(mut bytes, std.f64.round(v * FINE + SHIFT).to_u64())
+        }
+        put_u32(mut bytes, t.colour)
+    }
+    let out = scene_path(s)
+    try {
+        std.sys.Fs.write("$out.part", bytes)?
+        std.sys.Fs.rename("$out.part", out)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// True when the file of the triangles is the one of `key`.
+priv fn scene_made(path: str, key: str) -> bool needs { std.sys.Fs } {
+    let head: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bytes) = head else { return false }
+    starts_as(bytes, "$key\n")
+}
+
+priv fn starts_as(bytes: Vec<u8>, want: str) -> bool {
+    if bytes.len() < want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if bytes[i] != want.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_scene(path: str, key: str) -> Option<view3d.Scene> needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bytes) = data else { return .None }
+    let want = "$key\n"
+    if !starts_as(bytes, want) {
+        return .None
+    }
+    let out = view3d.Scene {}
+    let at = want.len()
+    while at + 40 <= bytes.len() {
+        let n = [0.0f64; 9]
+        for i: u64 in 0..9 {
+            n[i] = (get_u32(bytes, at + i * 4).to_f64() - SHIFT) / FINE
+        }
+        out.tris.push(view3d.Tri { a: view3d.v3(n[0], n[1], n[2]), b: view3d.v3(n[3], n[4], n[5]), c: view3d.v3(n[6], n[7], n[8]), colour: get_u32(bytes, at + 36) })
+        at += 40
+    }
+    .Some(out)
+}
+
+/// Make the triangles again for a new board, side or selection. False when the
+/// file is not a board.
+priv fn make_scene(mut s: Viewer) -> bool needs { std.sys.Fs } {
+    let key = scene_key(s)
+    if s.three.scene_key != key && read_scene(scene_path(s), key) is .Some(scene) {
+        s.three.scene = scene
+        s.three.scene_key = key.clone()
+    }
+    if s.three.scene_key != key {
+        let f = try {
+            mcp.load(s.file)?
+        } catch {
+            mcp.FileError { .. } => return false,
+        }
+        s.three.scene = mcp.scene_3d(f, s.file, s.three.view.height < 0.0)
+        s.three.scene_key = key.clone()
+    }
+    let (part, net) = chosen_of(s)
+    let picked = !part.is_empty() || !net.is_empty()
+    if picked && s.good is .Some(m) {
+        let want = "$key $part $net"
+        if s.three.lit_key != want {
+            s.three.lit = lit_scene(s.three.scene, m, part, net, s.three.view.height < 0.0)
+            s.three.lit_key = want
+        }
+    } else {
+        s.three.lit_key = ""
+    }
+    true
+}
+
+priv fn level(t: view3d.Tri, low: f64, high: f64) -> bool {
+    t.a.z >= low && t.a.z <= high && t.b.z >= low && t.b.z <= high && t.c.z >= low && t.c.z <= high
+}
+
+/// A light colour, as the silkscreen has.
+priv fn light_ink(c: u64) -> bool {
+    c >> 16u32 & 0xffu64 > 0x90u64 && c >> 8u32 & 0xffu64 > 0x90u64 && c & 0xffu64 > 0x90u64
+}
+
+/// The scene without the silkscreen and the strips of the fill: a board with a
+/// fill gets the colour of the fill as its face.
+priv fn plain_scene(scene: view3d.Scene, under: bool) -> view3d.Scene {
+    let fill = if under { -1.62 } else { 0.02 }
+    let paint: Option<u64> = .None
+    for t in scene.tris {
+        if level(t, fill - 0.001, fill + 0.001) {
+            paint = .Some(t.colour)
+            break
+        }
+    }
+    let plate = if scene.tris.is_empty() { 0u64 } else { scene.tris[0].colour }
+    let out = view3d.Scene {}
+    for t in scene.tris {
+        if level(t, fill - 0.001, fill + 0.001) || level(t, 0.045, 0.091) || level(t, 0.035, 0.091) && light_ink(t.colour) {
+            continue
+        }
+        // Of the flat copper only the face that is seen: no sides, no back.
+        let high = std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z))
+        let low = std.f64.min(t.a.z, std.f64.min(t.b.z, t.c.z))
+        let thin = if under { low >= -1.75 && high <= -1.55 && t.colour != plate } else { low >= -0.001 && high <= 0.075 && t.colour != plate }
+        if thin && !level(t, if under { -1.66 } else { 0.035 }, if under { -1.63 } else { 0.075 }) {
+            continue
+        }
+        let colour = if paint is .Some(c) && t.colour == plate { c } else { t.colour }
+        out.tris.push(view3d.Tri { a: t.a, b: t.b, c: t.c, colour: colour })
+    }
+    out
+}
+
+priv fn rgba(img: view3d.Image) -> (Vec<u8>, u64, u64) {
+    let out = Vec.with_capacity<u8>(img.width * img.height * 4)
+    for i in 0..img.width * img.height {
+        out.push(img.rgb[i * 3])
+        out.push(img.rgb[i * 3 + 1])
+        out.push(img.rgb[i * 3 + 2])
+        out.push(255u8)
+    }
+    (out, img.width, img.height)
+}
+
+priv fn back_of(s: Viewer) -> u32 {
+    if s.light { PAPER_LIGHT } else { PAPER_DARK }
+}
+
+/// Runs of equal pixels: a count (1..255), then red, green, blue.
+priv fn pack(img: view3d.Image, mut out: Vec<u8>) {
+    let n = img.width * img.height
+    let i = 0u64
+    while i < n {
+        let r = img.rgb[i * 3]
+        let g = img.rgb[i * 3 + 1]
+        let b = img.rgb[i * 3 + 2]
+        let run = 1u64
+        while run < 255 && i + run < n && img.rgb[(i + run) * 3] == r && img.rgb[(i + run) * 3 + 1] == g && img.rgb[(i + run) * 3 + 2] == b {
+            run += 1
+        }
+        out.push(run.to_u8())
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        i += run
+    }
+}
+
+/// The turn: "key\n width height\n", then each picture as packed runs, each
+/// after its length in four bytes.
+priv fn write_turn(s: Viewer, scene: view3d.Scene, count: u64, wide: u64, samples: u64, out: str, key: str) -> u8 needs { std.sys.Fs } {
+    let fit = view3d.turn_fit(scene, TILT, wide, wide * 68 / 90)
+    let bytes = std.bytes.of_str("$key\n${fit.0} ${fit.1}\n")
+    for k in 0..count {
+        let view = view3d.View { around: k.to_f64() * 360.0 / count.to_f64(), height: TILT }
+        let one = Vec.new<u8>()
+        pack(view3d.render_turned(scene, view, fit, samples, back_of(s)), mut one)
+        let len = one.len()
+        for shift: u64 in 0..4 {
+            bytes.push((len >> (shift * 8).to_u32() & 0xffu64).to_u8())
+        }
+        bytes.push_bytes(one.view_of())
+    }
+    let part = "$out.part"
+    try {
+        std.sys.Fs.write(part, bytes)?
+        std.sys.Fs.rename(part, out)?
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}
+
+/// Read the file of a turn into the state, when it is the wanted one.
+priv fn load_turn(mut s: Viewer) -> bool needs { std.sys.Fs } {
+    load_from(mut s, turn_path(s), TURN_PICTURES) || s.three.turn_at.is_empty() && load_from(mut s, "${turn_path(s)}.fast", FAST_PICTURES)
+}
+
+priv fn load_from(mut s: Viewer, path: str, count: u64) -> bool needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bytes) = data else {
+        return false
+    }
+    let want = "${s.three.turn_key}\n"
+    if bytes.len() < want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if bytes[i] != want.byte(i) {
+            return false
+        }
+    }
+    let i = want.len()
+    let w = 0u64
+    let h = 0u64
+    let v = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if c >= '0' && c <= '9' {
+            v = v * 10 + (c - '0').to_u64()
+        } else if c == ' ' {
+            w = v
+            v = 0
+        } else {
+            h = v
+            break
+        }
+    }
+    let at = Vec.new<u64>()
+    while i + 4 <= bytes.len() {
+        let len = bytes[i].to_u64() | bytes[i + 1].to_u64() << 8u32 | bytes[i + 2].to_u64() << 16u32 | bytes[i + 3].to_u64() << 24u32
+        if i + 4 + len > bytes.len() {
+            break
+        }
+        at.push(i)
+        i += 4 + len
+    }
+    if at.len() != count {
+        return false
+    }
+    s.three.turn = bytes.clone()
+    s.three.turn_at = at
+    s.three.turn_w = w
+    s.three.turn_h = h
+    true
+}
+
+/// Picture k of the loaded turn.
+priv fn turn_picture(s: Viewer, k: u64) -> (Vec<u8>, u64, u64) {
+    let size = s.three.turn_w * s.three.turn_h * 4
+    let out = Vec.with_capacity<u8>(size)
+    let i = s.three.turn_at[k * s.three.turn_at.len() / TURN_PICTURES]
+    let len = s.three.turn[i].to_u64() | s.three.turn[i + 1].to_u64() << 8u32 | s.three.turn[i + 2].to_u64() << 16u32 | s.three.turn[i + 3].to_u64() << 24u32
+    let end = i + 4 + len
+    i += 4
+    while i < end && out.len() < size {
+        for _ in 0..s.three.turn[i].to_u64() {
+            out.push(s.three.turn[i + 1])
+            out.push(s.three.turn[i + 2])
+            out.push(s.three.turn[i + 3])
+            out.push(255u8)
+        }
+        i += 4
+    }
+    (out, s.three.turn_w, s.three.turn_h)
+}
+
+/// The next picture of the turntable, or None when it does not play. It starts
+/// the painter of the turn and loads its file.
+priv fn spin_pixels(mut s: Viewer) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Fs, std.sys.Process } {
+    if !finished(s) {
+        return .None
+    }
+    // A touch of the picture stops the turn where it is.
+    if s.three.turn_start != 0 && (s.three.dragging || s.three.view.around != s.three.turn_view.around || s.three.view.height != s.three.turn_view.height || s.three.view.zoom != s.three.turn_view.zoom) {
+        turntable(mut s, false)
+        return .None
+    }
+    if s.three.dragging {
+        return .None
+    }
+    let want = turn_want(s)
+    if s.three.turn_key != want {
+        end_process(s.three.turn_child)
+        s.three.turn = []
+        s.three.turn_at = []
+        s.three.turn_start = 0
+        s.three.turn_key = want.clone()
+        // The pictures of an earlier run are good while nothing changed.
+        if load_turn(mut s) {
+            return .None
+        }
+        let out = turn_path(s)
+        let _ = try std.sys.Fs.remove(out)
+        let _ = try std.sys.Fs.remove("$out.fast")
+        s.three.turn_child = start_self([THREE_ARG, s.file.clone(), "turn ${s.light} ${s.fill}", "", "", out, want.clone()].to_vec().view_of())
+        return .None
+    }
+    // Look for the sharp pictures while the fast ones play.
+    if s.three.turn_at.len() != TURN_PICTURES {
+        let _ = load_turn(mut s)
+    }
+    if s.three.turn_at.is_empty() {
+        return .None
+    }
+    if s.three.turn_start == 0 {
+        // Start at the angle of the still picture.
+        let around = s.three.view.around - std.f64.floor(s.three.view.around / 360.0) * 360.0
+        s.three.turn_start = std.perf.now_ns() - (around / 360.0 * TURN_PICTURES.to_f64()).to_u64() * PICTURE_NS
+        s.three.turn_view = s.three.view
+    }
+    s.three.done = ""
+    s.three.pending = ""
+    .Some(turn_picture(s, turn_number(s)))
+}
+
+/// The painter process: draw the full picture of one view, or the pictures of a
+/// turn, into `out`.
+pub fn run_three(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = viewer(args[1])
+    s.quiet = true
+    s.helper = true
+    look(mut s)
+    let n = std.text.split(args[2], " ")
+    if n[0] != "turn" {
+        s.three.view = view3d.View { around: std.num.parse_f64(n[0]) ?? 0.0, height: std.num.parse_f64(n[1]) ?? 0.0, zoom: std.num.parse_f64(n[2]) ?? 1.0 }
+    }
+    if n[0] == "turn" {
+        s.light = n[1] == "true"
+        s.fill = n[2].clone()
+        s.three.view = view3d.View { around: 0.0, height: TILT }
+        if !make_scene(mut s) {
+            return 1u8
+        }
+        write_scene(s)
+        let _ = write_turn(s, plain_scene(s.three.scene.clone(), false), FAST_PICTURES, 450, 1, "${args[5]}.fast", args[6])
+        return write_turn(s, s.three.scene.clone(), TURN_PICTURES, 900, 2, args[5], args[6])
+    }
+    s.light = n[3] == "true"
+    s.fill = n[4].clone()
+    s.picked = args[3].clone()
+    s.panel = if args[4].is_empty() { "" } else { "net:${args[4]}" }
+    if !make_scene(mut s) {
+        return 1u8
+    }
+    write_scene(s)
+    let scene = if s.three.lit_key.is_empty() { s.three.scene.clone() } else { s.three.lit.clone() }
+    let pic = rgba(view3d.render_fit(scene, s.three.view, PICTURE_W, PICTURE_W * 3 / 4, 2, back_of(s)))
+    let bytes = std.bytes.of_str("${args[6]}\n${pic.1} ${pic.2}\n")
+    bytes.push_bytes(pic.0.view_of())
+    let part = "${args[5]}.part"
+    try {
+        std.sys.Fs.write(part, bytes)?
+        std.sys.Fs.rename(part, args[5])?
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}
+
+/// The picture of the file of the painter, when it is the one of `key`.
+priv fn read_full(path: str, key: str) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bytes) = data else {
+        return .None
+    }
+    let ends = Vec.new<u64>()
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            ends.push(i)
+            if ends.len() == 2 {
+                break
+            }
+        }
+    }
+    let want = "$key\n"
+    if ends.len() < 2 || ends[0] + 1 != want.len() {
+        return .None
+    }
+    for i in 0..want.len() {
+        if bytes[i] != want.byte(i) {
+            return .None
+        }
+    }
+    let size = Vec.new<u64>()
+    let v = 0u64
+    for i in ends[0] + 1..ends[1] + 1 {
+        if bytes[i] >= '0' && bytes[i] <= '9' {
+            v = v * 10 + (bytes[i] - '0').to_u64()
+        } else {
+            size.push(v)
+            v = 0
+        }
+    }
+    if size.len() != 2 || bytes.len() != ends[1] + 1 + size[0] * size[1] * 4 {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(size[0] * size[1] * 4)
+    for i in ends[1] + 1..bytes.len() {
+        out.push(bytes[i])
+    }
+    .Some((out, size[0], size[1]))
+}
+
+/// Start the painter of the full picture of this view.
+priv fn paint_beside(mut s: Viewer, key: str) needs { std.sys.Fs, std.sys.Process } {
+    let out = full_path(s)
+    let _ = try std.sys.Fs.remove(out)
+    let v = s.three.view
+    let (part, net) = chosen_of(s)
+    end_process(s.three.child)
+    s.three.child = start_self([THREE_ARG, s.file.clone(), "${v.around} ${v.height} ${v.zoom} ${s.light} ${s.fill}", part, net, out, key.clone()].to_vec().view_of())
+    s.three.pending = key.clone()
+}
+
+/// The picture to show now as RGBA bytes with its size; None when the shown one
+/// stays. It never draws the full picture: a fast one first, then the full one
+/// from the second process.
+pub fn three_pixels(mut s: Viewer) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Fs, std.sys.Process } {
+    if spin_pixels(mut s) is .Some(pic) {
+        return .Some(pic)
+    }
+    let key = full_key(s)
+    if !s.three.dragging {
+        if s.three.done == key {
+            return .None
+        }
+        if s.three.pending == key {
+            let full = read_full(full_path(s), key)
+            if full is .Some(_) {
+                s.three.done = key
+                s.three.pending = ""
+            }
+            return full
+        }
+    }
+    // The first picture of a board takes long to make: the second process
+    // draws it and the window says that it loads.
+    if !s.three.dragging && s.three.scene_key != scene_key(s) {
+        paint_beside(mut s, key)
+        return .None
+    }
+    // A drag does not make the triangles either: it waits for the painter.
+    if s.three.scene_key != scene_key(s) && !scene_made(scene_path(s), scene_key(s)) {
+        if s.three.pending.is_empty() {
+            paint_beside(mut s, key)
+        }
+        return .None
+    }
+    if !make_scene(mut s) {
+        return .None
+    }
+    let under = s.three.view.height < 0.0
+    let want = "${s.three.scene_key} ${s.three.lit_key}"
+    if s.three.fast_key != want {
+        let scene = if s.three.lit_key.is_empty() { s.three.scene.clone() } else { s.three.lit.clone() }
+        s.three.fast = plain_scene(scene, under)
+        s.three.fast_key = want
+    }
+    end_process(s.three.child)
+    s.three.child = 0
+    s.three.pending = ""
+    s.three.done = ""
+    if !s.three.dragging {
+        paint_beside(mut s, key)
+    }
+    .Some(rgba(view3d.render_fit(s.three.fast, s.three.view, DRAG_W, DRAG_W * 3 / 4, 1, back_of(s))))
+}
+
+/// The panel: the angle buttons and the picture.
+pub fn draw_three(mut v: ui.View<Msg>, t: Three, cw: f64, ch: f64, active: ui.StyleId, plain: ui.StyleId, chosen: str) {
+    v.col("three", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+        v.row("angles", ui.Box { h: ui.Sizing.fixed(BAR_H.to_f32()), gap: 8.0 }) { mut v =>
+            let names = view3d.angles()
+            for i in 0..names.len() {
+                v.button_styled("a${i}", names[i].clone(), if t.view.around == view3d.preset(names[i]).around && t.view.height == view3d.preset(names[i]).height { active } else { plain }, Msg.Angle { at: i })
+            }
+            v.button_styled("turn", "Turn", if t.spin { active } else { plain }, Msg.Turntable { on: true })
+            let colours = view3d.mask_names()
+            for i in 0..colours.len() {
+                // A square of the colour; the chosen one has a mark in it.
+                let rgb = view3d.mask_rgb(colours[i]).0.to_u32()
+                let mine = colours[i] == chosen || chosen.is_empty() && colours[i] == "green"
+                let ink: u32 = if colours[i] == "white" || colours[i] == "yellow" { 0x000000u32 } else { 0xffffffu32 }
+                let square = v.style(ui.Style.plain().with_pad_xy(6.0, 3.0).with_radius(3.0).with_bg(ui.Color.from_rgb(rgb, 1.0)).with_color(ui.Color.from_rgb(ink, 1.0)))
+                v.button_styled("c${i}", if mine { "▣" } else { "  " }, square, Msg.Colour { at: i })
+            }
+        }
+        if t.image.is_none() {
+            v.text("loading", "Loading the 3D picture…", plain)
+        }
+        if !t.image.is_none() && t.width > 0 {
+            let k = std.f64.min(cw / t.width.to_f64(), (ch - BAR_H) / t.height.to_f64())
+            // The picture is in the middle of the free area.
+            let pad = ui.Insets { left: ((cw - t.width.to_f64() * k) / 2.0).to_f32(), top: ((ch - BAR_H - t.height.to_f64() * k) / 2.0).to_f32() }
+            v.col("pic", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed((ch - BAR_H).to_f32()), pad: pad }) { mut v =>
+                v.image("img", ui.Size { w: (t.width.to_f64() * k).to_f32(), h: (t.height.to_f64() * k).to_f32() }, t.image)
+            }
+            let dragging = t.dragging
+            v.on_input({ move e =>
+                let x = e.x.to_f64()
+                let y = e.y.to_f64()
+                match e.kind {
+                    .Down { .. } => ui.Reply.Send(Msg.TurnFrom { x: x, y: y }),
+                    .Move => if dragging { ui.Reply.Send(Msg.Turn { x: x, y: y }) } else { ui.Reply.Pass },
+                    .Up { .. } => ui.Reply.Send(Msg.TurnEnd),
+                    .Cancel => ui.Reply.Send(Msg.TurnEnd),
+                    .Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Zoom3 { dy: dy.to_f64(), precise: precise }),
+                    _ => ui.Reply.Pass,
+                }
+            })
+        }
+    }
+}

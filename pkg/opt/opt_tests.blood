@@ -1,0 +1,115 @@
+namespace opt
+
+fn board_of(j: str) -> board.Board fails { std.json.Bad } {
+    board.parse(j)?
+}
+
+fn sig_of(b: board.Board) -> str {
+    std.json.encode(b)
+}
+
+fn four() -> str {
+    r#"{
+        "name":"four","width":24.0,"height":14.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A","B","C","D"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":2.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"A2","x":22.0,"y":2.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"B1","x":2.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"B","hole":1.0},
+            {"id":"B2","x":22.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"B","hole":1.0},
+            {"id":"C1","x":2.0,"y":8.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"C","hole":1.0},
+            {"id":"C2","x":22.0,"y":8.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"C","hole":1.0},
+            {"id":"D1","x":2.0,"y":11.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"D","hole":1.0},
+            {"id":"D2","x":22.0,"y":11.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"D","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+}
+
+fn one() -> str {
+    r#"{
+        "name":"one","width":24.0,"height":10.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"A2","x":22.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+}
+
+fn is_no_worse(cand: board.Board, base: board.Board, only_net: str) -> bool {
+    let cu = unrouted_count(cand, only_net)
+    let bu = unrouted_count(base, only_net)
+    if cu != bu {
+        return cu < bu
+    }
+    let cl = board.total_len(cand)
+    let bl = board.total_len(base)
+    if std.f64.abs(cl - bl) > EPS {
+        return cl < bl
+    }
+    board.piece_count(cand) <= board.piece_count(base)
+}
+
+test "optimize is deterministic across repeated runs and seeds" {
+    let b = board_of(four())?
+    let r1 = provide { std.tasks.PoolTasks } { optimize(b, "", 6, 42) }
+    let r2 = provide { std.tasks.PoolTasks } { optimize(b, "", 6, 42) }
+    let r3 = provide { std.tasks.Tasks.Deterministic } { optimize(b, "", 6, 42) }
+    let r4 = optimize_seq(b, "", 6, 42)
+    assert sig_of(r1) == sig_of(r2)
+    assert sig_of(r1) == sig_of(r3)
+    assert sig_of(r1) == sig_of(r4)
+    assert board.validate(r1).is_empty()
+    assert board.drc(r1).len() == 0
+}
+
+test "parallel optimize matches sequential optimize across batches" {
+    let b = board_of(four())?
+    let r1 = provide { std.tasks.PoolTasks } { optimize(b, "", 20, 123) }
+    let r2 = optimize_seq(b, "", 20, 123)
+    assert sig_of(r1) == sig_of(r2)
+    assert board.validate(r1).is_empty()
+    assert board.drc(r1).len() == 0
+}
+
+test "different seeds are allowed to differ and stay valid" {
+    let b = board_of(four())?
+    let r1 = provide { std.tasks.PoolTasks } { optimize(b, "", 6, 7) }
+    let r2 = provide { std.tasks.PoolTasks } { optimize(b, "", 6, 99) }
+    assert board.validate(r1).is_empty()
+    assert board.validate(r2).is_empty()
+    assert board.drc(r1).len() == 0
+    assert board.drc(r2).len() == 0
+    assert unrouted_count(r1, "") == 0
+    assert unrouted_count(r2, "") == 0
+}
+
+test "optimize is never worse than natural order on a 4-net board" {
+    let b = board_of(four())?
+    let natural = router.route_with_order(b, ["A", "B", "C", "D"])
+    let best = provide { std.tasks.PoolTasks } { optimize(b, "", 8, 123) }
+    assert is_no_worse(best, natural, "")
+    assert unrouted_count(best, "") == 0
+    assert board.drc(best).len() == 0
+}
+
+test "single-net board is unaffected by optimization" {
+    let b = board_of(one())?
+    let natural = router.route_with_order(b, ["A"])
+    let best = provide { std.tasks.PoolTasks } { optimize(b, "", 8, 5) }
+    assert sig_of(best) == sig_of(natural)
+    assert board.validate(best).is_empty()
+    assert board.drc(best).len() == 0
+}
+
+test "only_net leaves other nets unrouted" {
+    let b = board_of(four())?
+    let best = provide { std.tasks.PoolTasks } { optimize(b, "B", 5, 11) }
+    assert router.already_routed(best, "B")
+    assert !router.already_routed(best, "A")
+    assert !router.already_routed(best, "C")
+    assert board.validate(best).is_empty()
+    assert board.drc(best).len() == 0
+}

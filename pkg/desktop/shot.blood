@@ -1,0 +1,264 @@
+namespace desktop
+
+// A picture of the window without a window on the screen, for tests by eye:
+// veins-desktop shot <board> <out.png> <width> [step ...]. A step is fill,
+// wait=<ms>, or a click: see docs/window.md. Prints the time of each step.
+// Warning: the step manual opens the browser of the person.
+
+pub const SHOT_ARG: str = "shot"
+
+pub fn run_shot(args: Vec<str>) -> u8 needs { ObjcData, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let s = viewer(args[1])
+    s.quiet = true
+    s.width = (std.num.parse_f64(args[3]) ?? 960.0).to_f32()
+    let start = std.perf.now_ns()
+    look(mut s)
+    start_page(mut s)
+    std.sys.Stdio.eprintln("open ${(std.perf.now_ns() - start) / 1000000} ms; icon ${set_icon()}")
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer r.close()
+    let a = app_of(move s, false)
+    std.sys.Stdio.eprintln("first frames, slowest ${turns(mut r, mut a, 1000)} ms")
+    for i in 4..args.len() {
+        let step = args[i].clone()
+        let msg: Option<Msg> = if step == "fill" {
+            .Some(Msg.Gnd { at: (gnd_at(a.views[a.active].fill) + 1) % 4 })
+        } else if step == "three" {
+            .Some(Msg.ShowThree)
+        } else if step == "turn" {
+            // One step of a drag in 3D; "release" ends the drag.
+            if !a.views[a.active].three.dragging {
+                let _ = r.send(mut a, ui.app.MAIN, Msg.TurnFrom { x: 0.0, y: 0.0 }, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
+            }
+            .Some(Msg.Turn { x: a.views[a.active].three.last_x + 24.0, y: a.views[a.active].three.last_y })
+        } else if step == "release" {
+            .Some(Msg.TurnEnd)
+        } else if step == "zoom" {
+            .Some(Msg.Zoom3 { dy: -1.0, precise: false })
+        } else if step == "gerber" {
+            .Some(Msg.Gerber)
+        } else if step == "schematic" {
+            .Some(Msg.Tab { schematic: true })
+        } else if step == "board" {
+            .Some(Msg.Tab { schematic: false })
+        } else if step == "route" {
+            .Some(Msg.Clicked { button: .Route })
+        } else if step == "bend" {
+            .Some(Msg.Clicked { button: .Bend })
+        } else if step == "halt" {
+            .Some(Msg.StopWork)
+        } else if step == "stop" {
+            .Some(Msg.Clicked { button: .Stop })
+        } else if step == "place" {
+            .Some(Msg.Clicked { button: .Place })
+        } else if step.starts_with("menu=") {
+            .Some(Msg.Menu { what: step[5..].clone() })
+        } else if step == "optimize" {
+            .Some(Msg.OptOpen)
+        } else if step.starts_with("tick=") {
+            .Some(Msg.OptMove { at: if step[5..] == "0" { 0u64 } else if step[5..] == "1" { 1u64 } else { 2u64 } })
+        } else if step == "libs" {
+            .Some(Msg.Libraries)
+        } else if step == "backview" {
+            .Some(Msg.Side { at: 2 })
+        } else if step == "front" {
+            .Some(Msg.Side { at: 1 })
+        } else if step == "errors" {
+            .Some(Msg.Panel { what: "errors" })
+        } else if step.starts_with("panel=") {
+            .Some(Msg.Panel { what: step[6..].clone() })
+        } else if step == "code" {
+            .Some(Msg.ToggleCode)
+        } else if step == "follow" {
+            .Some(Msg.Follow)
+        } else if step == "walk" {
+            .Some(Msg.Walk { on: true })
+        } else if step == "next" {
+            .Some(Msg.NextBlock)
+        } else if step == "wrong" {
+            .Some(Msg.Remark { on: true })
+        } else if step == "send" {
+            .Some(Msg.AskText)
+        } else if step == "yes" {
+            .Some(Msg.Approve)
+        } else if step == "step3" {
+            .Some(Msg.Step { at: 2 })
+        } else if step.starts_with("change=") {
+            .Some(Msg.Change { id: (std.num.parse_f64(step[7..]) ?? 0.0).to_u64() })
+        } else if step.starts_with("gnd=") {
+            .Some(Msg.Gnd { at: (std.num.parse_f64(step[4..]) ?? 0.0).to_u64() })
+        } else if step == "scrollend" {
+            .Some(Msg.ScrollTo { top: 1.0e9, left: 1.0e9, drag: 0 })
+        } else if step == "optstart" {
+            .Some(Msg.OptStart)
+        } else if step == "optstop" {
+            .Some(Msg.OptStop)
+        } else if step == "optback" {
+            .Some(Msg.OptBack)
+        } else if step == "gndback" {
+            .Some(Msg.GndBack)
+        } else if step == "edit" {
+            .Some(Msg.EditSwitch)
+        } else if step.starts_with("take=") || step.starts_with("to=") {
+            // take=x,y and to=x,y in mm on the board; drop writes.
+            let xy = std.text.split(if step.starts_with("take=") { step[5..].clone() } else { step[3..].clone() }, ",")
+            let mx = std.num.parse_f64(xy[0]) ?? 0.0
+            let my = std.num.parse_f64(xy[1]) ?? 0.0
+            if step.starts_with("take=") {
+                .Some(Msg.EditPress { x: mx * 9.0, y: my * 9.0, mx: mx, my: my, scale: 9.0 })
+            } else {
+                .Some(Msg.EditMove { x: mx * 9.0, y: my * 9.0, mx: mx, my: my, scale: 9.0, shift: false, alt: false })
+            }
+        } else if step == "again" {
+            .Some(Msg.DrawAgain)
+        } else if step == "there" {
+            .Some(Msg.PlaceAt)
+        } else if step == "flip" {
+            .Some(Msg.FlipPart)
+        } else if step == "drop" {
+            .Some(Msg.EditRelease)
+        } else if step == "clear" {
+            .Some(Msg.ClearTracks)
+        } else if step == "clearback" {
+            .Some(Msg.ClearBack)
+        } else if step == "goback" {
+            .Some(Msg.GoBack)
+        } else if step == "manualtab" {
+            .Some(Msg.ManualTab)
+        } else if step == "manual" {
+            .Some(Msg.Manual)
+        } else if step == "zoomboard" {
+            .Some(Msg.Wheel { x: 300.0, y: 300.0, dy: 1.0, precise: false })
+        } else if step == "drag" {
+            let _ = r.send(mut a, ui.app.MAIN, Msg.Press { x: 300.0, y: 300.0 }, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
+            .Some(Msg.Drag { x: 340.0, y: 320.0 })
+        } else if step == "pick" {
+            let _ = r.send(mut a, ui.app.MAIN, Msg.PressBoard { x: 300.0, y: 300.0, mx: 55.0, my: 55.0 }, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
+            .Some(Msg.Release)
+        } else if step == "touch" {
+            // A change of the board file from outside.
+            let text = text_of_file(a.views[a.active].file) ?? ""
+            let _ = try std.sys.Fs.write_atomic(a.views[a.active].file, std.bytes.of_str("${text}\n").view_of())
+            .Some(Msg.Tick)
+        } else if step.starts_with("act=") {
+            // A button of the column, by the name of its action.
+            .Some(act_msg(step[4..].clone()))
+        } else if step.starts_with("angle=") {
+            .Some(Msg.Angle { at: (std.num.parse_f64(step[6..]) ?? 0.0).to_u64() })
+        } else if step.starts_with("colour=") {
+            .Some(Msg.Colour { at: (std.num.parse_f64(step[7..]) ?? 0.0).to_u64() })
+        } else if step == "copycommand" {
+            .Some(Msg.CopyCommand)
+        } else if step.starts_with("page=") {
+            .Some(Msg.Page { act: step[5..].clone() })
+        } else if step.starts_with("boxscroll=") {
+            .Some(Msg.PageScroll { letter: false, px: std.num.parse_f64(step[10..]) ?? 0.0 })
+        } else if step.starts_with("letterscroll=") {
+            .Some(Msg.PageScroll { letter: true, px: std.num.parse_f64(step[13..]) ?? 0.0 })
+        } else if step.starts_with("type=") {
+            // All of the text box.
+            replace_all_text(mut a.views[a.active].page, step[5..].clone())
+            .None
+        } else if step.starts_with("name=") {
+            ui.TextField.set(mut a.views[a.active].page.name, step[5..].clone())
+            free_name(mut a.views[a.active].page)
+            .None
+        } else if step == "restore" {
+            // The tabs of the file, as at the start of a window.
+            let began = std.perf.now_ns()
+            a = restore(blank_view(a.views[a.active].width))
+            std.sys.Stdio.eprintln("restore ${a.views.len()} tabs ${(std.perf.now_ns() - began) / 1000000} ms")
+            .None
+        } else if step == "keep" {
+            a.keeps = true
+            .None
+        } else if step.starts_with("open=") {
+            let began = std.perf.now_ns()
+            open_board(mut a, step[5..].clone())
+            std.sys.Stdio.eprintln("open board ${(std.perf.now_ns() - began) / 1000000} ms")
+            .None
+        } else if step == "quiet" {
+            add_quiet(mut a)
+            .None
+        } else if step == "newtab" {
+            .Some(Msg.TabNew)
+        } else if step.starts_with("closetab=") {
+            .Some(Msg.TabClose { at: (std.num.parse_f64(step[9..]) ?? 0.0).to_u64() })
+        } else if step.starts_with("gotab=") {
+            .Some(Msg.TabGo { at: (std.num.parse_f64(step[6..]) ?? 0.0).to_u64() })
+        } else if step.starts_with("hover=") {
+            .Some(Msg.TabHover { at: (std.num.parse_f64(step[6..]) ?? 0.0).to_u64() })
+        } else if step == "copynote" {
+            .Some(Msg.CopyNote)
+        } else if step == "turntable" {
+            .Some(Msg.Turntable { on: true })
+        } else if step == "zoomin" || step == "zoomout" || step == "showall" {
+            let (closer, farther, all) = zoom_msgs(a.views[a.active], 300.0, 300.0)
+            if step == "zoomin" { closer } else if step == "zoomout" { farther } else { .Some(all) }
+        } else if step == "zoomtip" {
+            .Some(Msg.ZoomTip { at: 1 })
+        } else if step == "parts" {
+            .Some(Msg.ShowParts)
+        } else if step == "labels" {
+            .Some(Msg.ShowNames)
+        } else if step == "straight" {
+            .Some(Msg.LeaveStraight)
+        } else if step == "theme" {
+            .Some(Msg.Theme { at: 1 })
+        } else {
+            .None
+        }
+        let t = std.perf.now_ns()
+        if step.starts_with("turn=") {
+            // Picture N of the turntable, when its pictures are loaded.
+            let n = (std.num.parse_f64(step[5..]) ?? 0.0).to_u64()
+            if turning(a.views[a.active]) {
+                a.views[a.active].three.turn_start = std.perf.now_ns() - n * 50000000 - 1000000
+                show_three(mut r, mut a)
+                let _ = turns(mut r, mut a, 300)
+            }
+            std.sys.Stdio.eprintln("${step} ${(std.perf.now_ns() - t) / 1000000} ms; turning ${turning(a.views[a.active])}")
+        }
+        if move msg is .Some(m) {
+            let _ = r.send(mut a, ui.app.MAIN, m, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
+            if a.views[a.active].three.open && a.views[a.active].three.seen != three_key(a.views[a.active]) {
+                show_three(mut r, mut a)
+            }
+            std.sys.Stdio.eprintln("${step} ${(std.perf.now_ns() - t) / 1000000} ms; sign '${a.views[a.active].work.sign}'; notice '${a.views[a.active].notice}'; run ${a.views[a.active].run.running}; edit ${a.views[a.active].edit.on}")
+            if a.views[a.active].clip is .Some(text) { std.sys.Stdio.eprintln("  clipboard '$text'") }
+            if !a.views[a.active].opened.is_empty() { std.sys.Stdio.eprintln("  opens '${a.views[a.active].opened}'") }
+            std.sys.Stdio.eprintln("  follow ${a.views[a.active].follow}; 3d ${std.f64.round(a.views[a.active].three.view.around)}/${std.f64.round(a.views[a.active].three.view.height)} spin ${a.views[a.active].three.spin}; ticked '${choice_words(a.views[a.active])}'")
+            a.views[a.active].clip = .None
+            a.views[a.active].opened = ""
+            std.sys.Stdio.eprintln("  slowest frame ${turns(mut r, mut a, 600)} ms")
+        } else if step.starts_with("wait=") {
+            std.sys.Stdio.eprintln("  slowest frame ${turns(mut r, mut a, (std.num.parse_f64(step[5..]) ?? 0.0).to_u64())} ms")
+            std.sys.Stdio.eprintln("status '${status_of(a.views[a.active]).head}' run ${a.views[a.active].run.running} notice '${a.views[a.active].notice}'")
+            std.sys.Stdio.eprintln("after ${step}: sign '${a.views[a.active].work.sign}' dots ${a.views[a.active].lit.len()}")
+        }
+    }
+    std.sys.Stdio.eprintln("window '${window_name(a.views[a.active])}' file '${a.views[a.active].file}'")
+    let out = args[2].clone()
+    let done = false
+    let _ = r.with_window(ui.app.MAIN, { win => done = ui.Window.screenshot(win, out) })
+    if done { 0u8 } else { 1u8 }
+}
+
+/// Run the window for `ms` milliseconds; the time of the slowest turn.
+priv fn turns(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App, ms: u64) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let slowest: u64 = 0
+    let end = std.perf.now_ns() + ms * 1000000
+    loop {
+        let began = std.perf.now_ns()
+        let _ = r.next(mut a, app_shell, app_draw, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
+        if a.views[a.active].three.open && a.views[a.active].three.seen != three_key(a.views[a.active]) {
+            show_three(mut r, mut a)
+        }
+        slowest = std.num.max(slowest, (std.perf.now_ns() - began) / 1000000)
+        if std.perf.now_ns() >= end {
+            break
+        }
+        continue
+    }
+    slowest
+}

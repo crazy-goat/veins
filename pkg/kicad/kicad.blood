@@ -1,0 +1,1677 @@
+namespace kicad
+
+/// One S-expression node. Atoms and quoted strings are both plain text.
+pub struct Node {
+    items: Vec<Node>
+    atom: str
+    is_list: bool
+}
+
+/// One entry of the board net table.
+priv struct NetEntry {
+    code: str
+    name: str
+}
+
+/// Import statistics for the command line summary.
+pub struct Stats {
+    footprints: u64 = 0
+    pads_total: u64 = 0
+    kept: u64 = 0
+    skipped_npth: u64 = 0
+    skipped_empty_net: u64 = 0
+    skipped_unsupported: u64 = 0
+    duplicate_ids: u64 = 0
+    nets: u64 = 0
+    keepouts: u64 = 0
+    board_width: f64 = 0.0
+    board_height: f64 = 0.0
+    origin_x: f64 = 0.0
+    origin_y: f64 = 0.0
+    by_type: Vec<(str, u64)> = []
+    by_shape: Vec<(str, u64)> = []
+    by_side: Vec<(str, u64)> = []
+    warnings: Vec<str> = []
+    hole_info: Vec<str> = []
+}
+
+priv fn atom_node(s: str) -> Node {
+    Node { items: [], atom: s.clone(), is_list: false }
+}
+
+priv fn skip_ws(text: str, mut pos: u64) {
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_atom(text: str, mut pos: u64) -> str {
+    let start = pos
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(' || c == ')' || c == '"' {
+            break
+        }
+        pos += 1
+    }
+    text[start..pos].clone()
+}
+
+priv fn parse_quoted(text: str, mut pos: u64) -> str fails { std.Malformed } {
+    pos += 1
+    let buf = Vec.new<u8>()
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c == '\\' {
+            if pos + 1 < text.len() {
+                buf.push_byte(text.byte(pos + 1))
+                pos += 2
+            } else {
+                pos += 1
+            }
+        } else if c == '"' {
+            pos += 1
+            return std.text.from_utf8(buf)?
+        } else {
+            buf.push_byte(c)
+            pos += 1
+        }
+    }
+    fail std.Malformed { at: pos }
+}
+
+priv fn parse_list(text: str, mut pos: u64) -> Node fails { std.Malformed } {
+    pos += 1
+    let items = Vec.new<Node>()
+    loop {
+        skip_ws(text, mut pos)
+        if pos >= text.len() {
+            fail std.Malformed { at: pos }
+        }
+        let c = text.byte(pos)
+        if c == ')' {
+            pos += 1
+            break Node { items: move items, atom: "", is_list: true }
+        } else if c == '(' {
+            let k = parse_list(text, mut pos)?
+            items.push(move k)
+        } else if c == '"' {
+            let s = parse_quoted(text, mut pos)?
+            items.push(atom_node(s))
+        } else {
+            let s = parse_atom(text, mut pos)
+            items.push(atom_node(s))
+        }
+    }
+}
+
+/// Parse one top-level S-expression into a tree of lists and atoms.
+pub fn parse(text: str) -> Node fails { std.Malformed } {
+    let pos = 0
+    skip_ws(text, mut pos)
+    if pos >= text.len() {
+        fail std.Malformed { at: pos }
+    }
+    if text.byte(pos) != '(' {
+        fail std.Malformed { at: pos }
+    }
+    let root = parse_list(text, mut pos)?
+    skip_ws(text, mut pos)
+    if pos != text.len() {
+        fail std.Malformed { at: pos }
+    }
+    root
+}
+
+priv fn child_idx(n: Node, name: str) -> Option<u64> {
+    for i in 0..n.items.len() {
+        let it = n.items[i]
+        if it.is_list && !it.items.is_empty() && it.items[0].atom == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn child_atom(n: Node, name: str) -> str {
+    if child_idx(n, name) is .Some(i) {
+        let c = n.items[i]
+        if c.items.len() >= 2 {
+            return c.items[1].atom.clone()
+        }
+    }
+    ""
+}
+
+priv fn child_f64(n: Node, name: str, arg: u64, default: f64) -> f64 {
+    if child_idx(n, name) is .Some(i) {
+        let c = n.items[i]
+        if c.items.len() > arg {
+            let s = c.items[arg].atom
+            return (std.num.parse_f64(s) ?? default)
+        }
+    }
+    default
+}
+
+/// Rotate a local offset by deg degrees; KiCad y grows down.
+pub fn rotate_xy(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
+    if deg == 0.0 {
+        return (dx, dy)
+    }
+    let sc = std.f64.sin_cos(deg * std.f64.PI / 180.0)
+    let s = sc.0
+    let c = sc.1
+    (dx * c + dy * s, -dx * s + dy * c)
+}
+
+/// Normalize an angle to the range [0, 360).
+pub fn norm_angle(deg: f64) -> f64 {
+    let a = deg
+    while a < 0.0 {
+        a += 360.0
+    }
+    while a >= 360.0 {
+        a -= 360.0
+    }
+    if std.f64.abs(a - 360.0) < 1e-9 { 0.0 } else { a }
+}
+
+/// True when deg is an odd multiple of 90 degrees.
+pub fn is_quarter_turn(deg: f64) -> bool {
+    let a = norm_angle(deg)
+    std.f64.abs(a - 90.0) < 1e-6 || std.f64.abs(a - 270.0) < 1e-6
+}
+
+/// Round to 4 decimals (0.1 um) and drop negative zero.
+pub fn r4(v: f64) -> f64 {
+    let x = std.f64.round(v * 10000.0) / 10000.0
+    if x == 0.0 { 0.0 } else { x }
+}
+
+/// Map a KiCad pad shape to a Veins pad shape; "" means unsupported.
+pub fn pad_shape(kicad_shape: str) -> str {
+    if kicad_shape == "circle" {
+        "round"
+    } else if kicad_shape == "oval" {
+        "oval"
+    } else if kicad_shape == "rect" || kicad_shape == "roundrect" {
+        "rect"
+    } else {
+        ""
+    }
+}
+
+priv fn bump(mut pairs: Vec<(str, u64)>, key: str) {
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if p.0 == key {
+            let old = p.1
+            pairs[i] = (key.clone(), old + 1)
+            return
+        }
+    }
+    pairs.push((key.clone(), 1))
+}
+
+priv fn pairs_text(pairs: Vec<(str, u64)>) -> str {
+    let s = "{"
+    let first = true
+    for p in pairs {
+        if !first {
+            s.push(", ")
+        }
+        s.push("'")
+        s.push(p.0)
+        s.push("': ")
+        std.text.push_u64(mut s, p.1)
+        first = false
+    }
+    s.push("}")
+    s
+}
+
+priv fn outline_bbox(root: Node) -> (f64, f64, f64, f64) fails { std.Malformed } {
+    let xs = Vec.new<f64>()
+    let ys = Vec.new<f64>()
+    let kinds = ["gr_line", "gr_arc", "gr_rect", "gr_poly", "gr_circle"]
+    for i in 0..root.items.len() {
+        let g = root.items[i]
+        if !g.is_list || g.items.is_empty() {
+            continue
+        }
+        let kind = g.items[0].atom
+        let known = false
+        for k in kinds {
+            if k == kind {
+                known = true
+            }
+        }
+        if !known {
+            continue
+        }
+        if child_atom(g, "layer") != "Edge.Cuts" {
+            continue
+        }
+        if kind == "gr_line" || kind == "gr_rect" {
+            for key in ["start", "end"] {
+                if child_idx(g, key) is .Some(ci) {
+                    let p = g.items[ci]
+                    if p.items.len() >= 3 {
+                        xs.push(std.num.parse_f64(p.items[1].atom) ?? 0.0)
+                        ys.push(std.num.parse_f64(p.items[2].atom) ?? 0.0)
+                    }
+                }
+            }
+        } else if kind == "gr_arc" {
+            for key in ["start", "mid", "end"] {
+                if child_idx(g, key) is .Some(ci) {
+                    let p = g.items[ci]
+                    if p.items.len() >= 3 {
+                        xs.push(std.num.parse_f64(p.items[1].atom) ?? 0.0)
+                        ys.push(std.num.parse_f64(p.items[2].atom) ?? 0.0)
+                    }
+                }
+            }
+        } else if kind == "gr_poly" {
+            if child_idx(g, "pts") is .Some(pi) {
+                let pts = g.items[pi]
+                for j in 0..pts.items.len() {
+                    let p = pts.items[j]
+                    if p.is_list && !p.items.is_empty() && p.items[0].atom == "xy" && p.items.len() >= 3 {
+                        xs.push(std.num.parse_f64(p.items[1].atom) ?? 0.0)
+                        ys.push(std.num.parse_f64(p.items[2].atom) ?? 0.0)
+                    }
+                }
+            }
+        } else if kind == "gr_circle" {
+            if child_idx(g, "center") is .Some(ci) && child_idx(g, "end") is .Some(ei) {
+                let c = g.items[ci]
+                let e = g.items[ei]
+                if c.items.len() >= 3 && e.items.len() >= 3 {
+                    let cx = std.num.parse_f64(c.items[1].atom) ?? 0.0
+                    let cy = std.num.parse_f64(c.items[2].atom) ?? 0.0
+                    let ex = std.num.parse_f64(e.items[1].atom) ?? 0.0
+                    let ey = std.num.parse_f64(e.items[2].atom) ?? 0.0
+                    let rad = std.f64.hypot(ex - cx, ey - cy)
+                    xs.push(cx - rad)
+                    ys.push(cy - rad)
+                    xs.push(cx + rad)
+                    ys.push(cy + rad)
+                }
+            }
+        }
+    }
+    if xs.is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+    let min_x = xs[0]
+    let max_x = xs[0]
+    let min_y = ys[0]
+    let max_y = ys[0]
+    for x in xs {
+        min_x = std.f64.min(min_x, x)
+        max_x = std.f64.max(max_x, x)
+    }
+    for y in ys {
+        min_y = std.f64.min(min_y, y)
+        max_y = std.f64.max(max_y, y)
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+priv fn read_net_table(root: Node) -> Vec<NetEntry> {
+    let table = Vec.new<NetEntry>()
+    for i in 0..root.items.len() {
+        let n = root.items[i]
+        if n.is_list && !n.items.is_empty() && n.items[0].atom == "net" && n.items.len() >= 3 {
+            let code = n.items[1].atom
+            let name = n.items[2].atom
+            if code != "0" && !name.is_empty() {
+                table.push(NetEntry { code: code.clone(), name: name.clone() })
+            }
+        }
+    }
+    table
+}
+
+priv fn net_code_num(code: str) -> u64 {
+    std.num.parse_u64(code) ?? 0
+}
+
+priv fn read_pad_net(pad: Node, table: Vec<NetEntry>) -> str {
+    if child_idx(pad, "net") is .Some(ni) {
+        let n = pad.items[ni]
+        if n.items.len() >= 3 {
+            let code = n.items[1].atom
+            let pname = n.items[2].atom
+            if code == "0" {
+                return ""
+            }
+            if pname.is_empty() {
+                for t in table {
+                    if t.code == code {
+                        return t.name.clone()
+                    }
+                }
+                return ""
+            }
+            return pname.clone()
+        } else if n.items.len() == 2 {
+            return n.items[1].atom.clone()
+        } else {
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn read_drill(pad: Node) -> f64 {
+    if child_idx(pad, "drill") is .Some(di) {
+        let d = pad.items[di]
+        for j in 1..d.items.len() {
+            let tok = d.items[j].atom
+            if tok != "oval" {
+                let v = std.num.parse_f64(tok) ?? -1.0
+                if v >= 0.0 {
+                    return v
+                }
+            }
+        }
+    }
+    0.0
+}
+
+priv fn covers_copper(n: Node) -> bool {
+    for key in ["layer", "layers"] {
+        if child_idx(n, key) is .Some(li) {
+            let ls = n.items[li]
+            for k in 1..ls.items.len() {
+                let l = ls.items[k].atom
+                if l == "F.Cu" || l == "B.Cu" || l == "*.Cu" || l == "F&B.Cu" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_layer(pad: Node, name: str) -> bool {
+    if child_idx(pad, "layers") is .Some(li) {
+        let ls = pad.items[li]
+        for k in 1..ls.items.len() {
+            if ls.items[k].atom == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Radius of the F.CrtYd circle of a footprint, 0 when it has none.
+priv fn courtyard_radius(fp: Node) -> f64 {
+    let r = 0.0
+    for i in 0..fp.items.len() {
+        let ft = fp.items[i]
+        if ft.is_list && !ft.items.is_empty() && ft.items[0].atom == "fp_circle" && child_atom(ft, "layer") == "F.CrtYd" {
+            let dx = child_f64(ft, "end", 1, 0.0) - child_f64(ft, "center", 1, 0.0)
+            let dy = child_f64(ft, "end", 2, 0.0) - child_f64(ft, "center", 2, 0.0)
+            let rr = std.f64.sqrt(dx * dx + dy * dy)
+            if rr > r { r = rr }
+        }
+    }
+    r
+}
+
+/// Round up to the next 0.5 mm.
+priv fn ceil_half(v: f64) -> f64 {
+    (v * 2.0).ceil() / 2.0
+}
+
+/// Outline of a copper-free circle, circumscribed so that it covers the circle.
+priv fn circle_keepout(cx: f64, cy: f64, r: f64) -> Vec<geom.Pt> {
+    let sides = 48u64
+    let rr = r / std.f64.cos(std.f64.PI / sides.to_f64())
+    let pts = Vec.new<geom.Pt>()
+    for k in 0..sides {
+        let ang = 2.0 * std.f64.PI * k.to_f64() / sides.to_f64()
+        pts.push(geom.Pt { x: r4(cx + rr * std.f64.cos(ang)), y: r4(cy + rr * std.f64.sin(ang)) })
+    }
+    pts
+}
+
+/// Keepout outline of a pad without a net, grown by the board clearance.
+priv fn pad_keepout(pad: Node, shape: str, cx: f64, cy: f64, clearance: f64) -> Vec<geom.Pt> {
+    let prot = child_f64(pad, "at", 3, 0.0)
+    let w = child_f64(pad, "size", 1, 0.0)
+    let h = child_f64(pad, "size", 2, w)
+    let drill = read_drill(pad)
+    let pts = Vec.new<geom.Pt>()
+    if (shape == "circle" || shape == "oval") && std.f64.abs(w - h) < 1e-6 {
+        let sides = 16u64
+        let r = std.f64.max(w, drill) / 2.0 + clearance
+        // Circumscribed polygon: it covers the whole inflated circle.
+        let rr = r / std.f64.cos(std.f64.PI / sides.to_f64())
+        for k in 0..sides {
+            let ang = 2.0 * std.f64.PI * k.to_f64() / sides.to_f64()
+            pts.push(geom.Pt { x: r4(cx + rr * std.f64.cos(ang)), y: r4(cy + rr * std.f64.sin(ang)) })
+        }
+    } else {
+        let hw = w / 2.0 + clearance
+        let hh = h / 2.0 + clearance
+        for c in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] {
+            let (ox, oy) = rotate_xy(c.0, c.1, prot)
+            pts.push(geom.Pt { x: r4(cx + ox), y: r4(cy + oy) })
+        }
+    }
+    pts
+}
+
+/// Add the outlines of a zone that does not allow tracks on a copper layer.
+/// A keepout applies to both layers, so a one-sided zone blocks both.
+priv fn zone_keepouts(zone: Node, min_x: f64, min_y: f64, mut out: Vec<Vec<geom.Pt>>) {
+    let ko = child_idx(zone, "keepout") ?? { return }
+    if child_atom(zone.items[ko], "tracks") != "not_allowed" || !covers_copper(zone) {
+        return
+    }
+    for i in 0..zone.items.len() {
+        let poly = zone.items[i]
+        if !poly.is_list || poly.items.is_empty() || poly.items[0].atom != "polygon" {
+            continue
+        }
+        let pi = child_idx(poly, "pts") ?? { continue }
+        let list = poly.items[pi]
+        let pts = Vec.new<geom.Pt>()
+        for j in 1..list.items.len() {
+            let p = list.items[j]
+            if !p.is_list || p.items.is_empty() {
+                continue
+            }
+            if p.items[0].atom == "xy" && p.items.len() >= 3 {
+                let x = std.num.parse_f64(p.items[1].atom) ?? 0.0
+                let y = std.num.parse_f64(p.items[2].atom) ?? 0.0
+                pts.push(geom.Pt { x: r4(x - min_x), y: r4(y - min_y) })
+            } else if p.items[0].atom == "arc" {
+                for key in ["start", "mid", "end"] {
+                    let x = child_f64(p, key, 1, 0.0)
+                    let y = child_f64(p, key, 2, 0.0)
+                    pts.push(geom.Pt { x: r4(x - min_x), y: r4(y - min_y) })
+                }
+            }
+        }
+        if pts.len() >= 3 {
+            out.push(pts)
+        }
+    }
+}
+
+/// Extract pads, nets and outline from a parsed board S-expression.
+pub fn extract(root: Node, name: str, track_width: f64, clearance: f64) -> (board.Board, Stats) fails { std.Malformed } {
+    extract_opt(root, name, track_width, clearance, -1.0)?
+}
+
+/// extract with the copper-free radius of the mounting holes. hole_zone < 0:
+/// derived from the F.CrtYd circle, rounded up to 0.5 mm. 0: no zone. > 0: this radius.
+pub fn extract_opt(root: Node, name: str, track_width: f64, clearance: f64, hole_zone: f64) -> (board.Board, Stats) fails { std.Malformed } {
+    let net_table = read_net_table(root)
+    let (min_x, min_y, max_x, max_y) = outline_bbox(root)?
+    let width = max_x - min_x
+    let height = max_y - min_y
+
+    let pads = Vec.new<board.Pad>()
+    let nets_used = Vec.new<str>()
+    let nets_seen = Set.new<str>()
+    let stats = Stats { }
+    let used_ids = Map.new<str, u64>()
+    let keepouts = Vec.new<Vec<geom.Pt>>()
+    let holes = Vec.new<board.Hole>()
+    let nonet_pads = Vec.new<board.Pad>()
+
+    for i in 0..root.items.len() {
+        let fp = root.items[i]
+        if !fp.is_list || fp.items.is_empty() {
+            continue
+        }
+        let kind = fp.items[0].atom
+        if kind == "zone" {
+            zone_keepouts(fp, min_x, min_y, mut keepouts)
+        }
+        if kind != "footprint" && kind != "module" {
+            continue
+        }
+        stats.footprints += 1
+        let fx = child_f64(fp, "at", 1, 0.0)
+        let fy = child_f64(fp, "at", 2, 0.0)
+        let frot = child_f64(fp, "at", 3, 0.0)
+        let fp_layer = child_atom(fp, "layer")
+        let lib = if fp.items.len() > 1 { fp.items[1].atom.clone() } else { "" }
+        let mount = lib.starts_with("MountingHole")
+        let crt = courtyard_radius(fp)
+
+        let ref = ""
+        for j in 0..fp.items.len() {
+            let prop = fp.items[j]
+            if prop.is_list && prop.items.len() >= 3 && prop.items[0].atom == "property" && prop.items[1].atom == "Reference" {
+                ref = prop.items[2].atom.clone()
+                break
+            }
+        }
+        if ref.is_empty() {
+            for j in 0..fp.items.len() {
+                let ft = fp.items[j]
+                if ft.is_list && ft.items.len() >= 3 && ft.items[0].atom == "fp_text" && ft.items[1].atom == "reference" {
+                    ref = ft.items[2].atom.clone()
+                    break
+                }
+            }
+        }
+        if ref.is_empty() {
+            ref = "FP${stats.footprints}"
+        }
+
+        for j in 0..fp.items.len() {
+            let pad = fp.items[j]
+            if pad.is_list && !pad.items.is_empty() && pad.items[0].atom == "zone" {
+                zone_keepouts(pad, min_x, min_y, mut keepouts)
+            }
+            if !pad.is_list || pad.items.is_empty() || pad.items[0].atom != "pad" {
+                continue
+            }
+            stats.pads_total += 1
+            let pad_num = if pad.items.len() > 1 { pad.items[1].atom.clone() } else { "" }
+            let ptype = if pad.items.len() > 2 { pad.items[2].atom.clone() } else { "" }
+            let pshape = if pad.items.len() > 3 { pad.items[3].atom.clone() } else { "" }
+            bump(mut stats.by_type, ptype)
+
+            let net = if ptype == "np_thru_hole" { "" } else { read_pad_net(pad, net_table) }
+            if net.is_empty() {
+                if ptype == "np_thru_hole" {
+                    stats.skipped_npth += 1
+                } else {
+                    stats.skipped_empty_net += 1
+                }
+                if ptype == "np_thru_hole" && mount {
+                    let (mx, my) = rotate_xy(child_f64(pad, "at", 1, 0.0), child_f64(pad, "at", 2, 0.0), frot)
+                    let hx = r4(fx + mx - min_x)
+                    let hy = r4(fy + my - min_y)
+                    let zone = if hole_zone >= 0.0 { hole_zone } else { ceil_half(crt) }
+                    if zone > 0.0 {
+                        keepouts.push(circle_keepout(hx, hy, zone))
+                    } else {
+                        keepouts.push(pad_keepout(pad, pshape, hx, hy, clearance))
+                        if hole_zone < 0.0 {
+                            stats.warnings.push("${ref}: MountingHole has no F.CrtYd circle; only the normal hole clearance is used")
+                        }
+                    }
+                    let drill = read_drill(pad)
+                    holes.push(board.Hole { x: hx, y: hy, drill: r4(drill), keepout: r4(zone), ref: ref.clone() })
+                    stats.hole_info.push("${ref}: drill ${fmt_num(drill)} mm, copper-free radius ${fmt_num(zone)} mm")
+                    continue
+                }
+                if ptype == "np_thru_hole" || ptype == "thru_hole" || covers_copper(pad) {
+                    let (kx, ky) = rotate_xy(child_f64(pad, "at", 1, 0.0), child_f64(pad, "at", 2, 0.0), frot)
+                    keepouts.push(pad_keepout(pad, pshape, fx + kx - min_x, fy + ky - min_y, clearance))
+                    // The keepout stays the protection. The pad is kept only to be drawn.
+                    let vshape = pad_shape(pshape)
+                    let drill = read_drill(pad)
+                    if ptype == "thru_hole" && !vshape.is_empty() && drill > 0.0 {
+                        let pw = child_f64(pad, "size", 1, 0.0)
+                        let ph = child_f64(pad, "size", 2, pw)
+                        let quarter = is_quarter_turn(child_f64(pad, "at", 3, 0.0))
+                        let dw = if quarter { ph } else { pw }
+                        let dh = if quarter { pw } else { ph }
+                        nonet_pads.push(board.Pad {
+                            id: "${ref}.${pad_num}",
+                            x: r4(fx + kx - min_x),
+                            y: r4(fy + ky - min_y),
+                            w: r4(dw),
+                            h: r4(dh),
+                            shape: vshape.clone(),
+                            side: "through",
+                            net: "",
+                            hole: r4(drill),
+                        })
+                    }
+                }
+                continue
+            }
+
+            let vshape = pad_shape(pshape)
+            if vshape.is_empty() {
+                stats.skipped_unsupported += 1
+                stats.warnings.push("${ref}.${pad_num}: unsupported pad shape '${pshape}', skipped")
+                continue
+            }
+
+            let side = ""
+            let hole = 0.0
+            if ptype == "thru_hole" {
+                // The copper layers come from the file; "*.Cu" joins both.
+                let front = has_layer(pad, "F.Cu")
+                let back = has_layer(pad, "B.Cu")
+                side = if front && !back { "top" } else if back && !front { "bottom" } else { "through" }
+                if side != "through" {
+                    stats.warnings.push("${ref}.${pad_num}: through-hole pad has copper on the ${side} side only")
+                }
+                hole = read_drill(pad)
+                if hole <= 0.0 {
+                    stats.skipped_unsupported += 1
+                    stats.warnings.push("${ref}.${pad_num}: thru_hole pad has no drill, skipped")
+                    continue
+                }
+            } else if ptype == "smd" {
+                hole = 0.0
+                let has_b = false
+                let has_f = false
+                if child_idx(pad, "layers") is .Some(li) {
+                    let ls = pad.items[li]
+                    for k in 1..ls.items.len() {
+                        let l = ls.items[k].atom
+                        if l == "B.Cu" {
+                            has_b = true
+                        } else if l == "F.Cu" {
+                            has_f = true
+                        }
+                    }
+                }
+                if has_b && !has_f {
+                    side = "bottom"
+                } else if has_b && has_f {
+                    side = "through"
+                } else if has_f {
+                    side = "top"
+                } else if fp_layer == "B.Cu" {
+                    side = "bottom"
+                } else {
+                    side = "top"
+                }
+            } else {
+                stats.skipped_unsupported += 1
+                continue
+            }
+
+            let dx = child_f64(pad, "at", 1, 0.0)
+            let dy = child_f64(pad, "at", 2, 0.0)
+            let prot = child_f64(pad, "at", 3, 0.0)
+
+            let (ox, oy) = rotate_xy(dx, dy, frot)
+            let px = fx + ox - min_x
+            let py = fy + oy - min_y
+
+            let w0 = child_f64(pad, "size", 1, 0.0)
+            let w = w0
+            let h = child_f64(pad, "size", 2, w0)
+            if is_quarter_turn(prot) {
+                let t = w
+                w = h
+                h = t
+            } else {
+                let na = norm_angle(prot)
+                if std.f64.abs(na) > 1e-6 && std.f64.abs(na - 180.0) > 1e-6 {
+                    stats.warnings.push("${ref}.${pad_num}: pad angle ${prot} is not a multiple of 90; size not rotated")
+                }
+            }
+
+            let base_id = if !pad_num.is_empty() { "${ref}.${pad_num}" } else { ref.clone() }
+            let prev = used_ids.lookup(base_id) ?? 0
+            let cnt = prev + 1
+            used_ids.insert(base_id.clone(), cnt)
+            let pid = if cnt == 1 { base_id.clone() } else { "${base_id}#${cnt}" }
+            if cnt > 1 {
+                stats.duplicate_ids += 1
+            }
+
+            pads.push(board.Pad {
+                id: pid,
+                x: r4(px),
+                y: r4(py),
+                w: r4(w),
+                h: r4(h),
+                shape: vshape.clone(),
+                side: side.clone(),
+                net: net.clone(),
+                hole: r4(hole),
+            })
+
+            bump(mut stats.by_shape, vshape)
+            bump(mut stats.by_side, side)
+            if !nets_seen.contains(net) {
+                nets_seen.insert(net.clone())
+                nets_used.push(net)
+            }
+        }
+    }
+
+    let sorted = net_table
+    sorted.sort_by { a, b => net_code_num(a.code).cmp(net_code_num(b.code)) }
+    let nets = Vec.new<str>()
+    for t in sorted {
+        if nets_seen.contains(t.name) {
+            nets.push(t.name.clone())
+        }
+    }
+    for n in nets_used {
+        if !nets.contains(n) {
+            nets.push(n.clone())
+        }
+    }
+
+    stats.kept = pads.len()
+    stats.nets = nets.len()
+    stats.keepouts = keepouts.len()
+    stats.board_width = r4(width)
+    stats.board_height = r4(height)
+    stats.origin_x = r4(min_x)
+    stats.origin_y = r4(min_y)
+
+    let b = board.Board {
+        name: name.clone(),
+        width: r4(width),
+        height: r4(height),
+        track_width: r4(track_width),
+        clearance: r4(clearance),
+        pads: move pads,
+        nets: move nets,
+        routes: [],
+        keepouts: move keepouts,
+        holes: move holes,
+        nonet_pads: move nonet_pads,
+    }
+    (b, stats)
+}
+
+priv fn json_escape(s: str) -> str {
+    let t = std.text.replace(s, "\\", "\\\\")
+    let t = std.text.replace(t, "\"", "\\\"")
+    let t = std.text.replace(t, "\n", "\\n")
+    let t = std.text.replace(t, "\r", "\\r")
+    let t = std.text.replace(t, "\t", "\\t")
+    t
+}
+
+/// Format a number with up to 4 decimals, always with a decimal point.
+pub fn fmt_num(v: f64) -> str {
+    let n = (r4(v) * 10000.0).round().to_i64()
+    let neg = n < 0
+    let a = if neg { -n } else { n }
+    let whole = a / 10000
+    let frac = a % 10000
+    let s = ""
+    if neg && a != 0 { s.push("-") }
+    std.text.push_i64(mut s, whole)
+    s.push(".")
+    let digits = ""
+    std.text.push_i64(mut digits, frac)
+    let pad = 4 - digits.len()
+    for _ in 0..pad {
+        s.push("0")
+    }
+    s.push(digits)
+    while s.len() > 0 && s.byte(s.len() - 1) == '0' && s.byte(s.len() - 2) != '.' {
+        s = s[..s.len() - 1].clone()
+    }
+    s
+}
+
+priv fn json_str(s: str) -> str {
+    let t = "\""
+    t.push(json_escape(s))
+    t.push("\"")
+    t
+}
+
+/// One JSON list of pads named `key`, in the layout of the board file.
+priv fn pad_list_json(key: str, pads: [board.Pad]) -> str {
+    let s = ""
+    if pads.is_empty() {
+        s.push("  \"${key}\": [],\n")
+        return s
+    }
+    s.push("  \"${key}\": [\n")
+    for i in 0..pads.len() {
+        let p = pads[i]
+        s.push("    {\n")
+        s.push("      \"id\": ${json_str(p.id)},\n")
+        s.push("      \"x\": ${fmt_num(p.x)},\n")
+        s.push("      \"y\": ${fmt_num(p.y)},\n")
+        s.push("      \"w\": ${fmt_num(p.w)},\n")
+        s.push("      \"h\": ${fmt_num(p.h)},\n")
+        s.push("      \"shape\": ${json_str(p.shape)},\n")
+        s.push("      \"side\": ${json_str(p.side)},\n")
+        s.push("      \"net\": ${json_str(p.net)}")
+        if p.side == "through" || p.hole > 0.0 {
+            s.push(",\n      \"hole\": ${fmt_num(p.hole)}\n")
+        } else {
+            s.push("\n")
+        }
+        let comma = if i + 1 < pads.len() { "," } else { "" }
+        s.push("    }${comma}\n")
+    }
+    s.push("  ],\n")
+    s
+}
+
+/// Encode a board with the same field layout as the Python importer.
+pub fn board_json(b: board.Board) -> str {
+    let s = "{\n"
+    s.push("  \"name\": ${json_str(b.name)},\n")
+    s.push("  \"width\": ${fmt_num(b.width)},\n")
+    s.push("  \"height\": ${fmt_num(b.height)},\n")
+    s.push("  \"track_width\": ${fmt_num(b.track_width)},\n")
+    s.push("  \"clearance\": ${fmt_num(b.clearance)},\n")
+    s.push("  \"edge_clearance\": ${fmt_num(b.edge_clearance)},\n")
+    s.push("  \"via_d\": ${fmt_num(b.via_d)},\n")
+    s.push("  \"via_drill\": ${fmt_num(b.via_drill)},\n")
+    if b.nets.is_empty() {
+        s.push("  \"nets\": [],\n")
+    } else {
+        s.push("  \"nets\": [\n")
+        for i in 0..b.nets.len() {
+            let comma = if i + 1 < b.nets.len() { "," } else { "" }
+            s.push("    ${json_str(b.nets[i])}${comma}\n")
+        }
+        s.push("  ],\n")
+    }
+    s.push(pad_list_json("pads", b.pads.view_of()))
+    if !b.nonet_pads.is_empty() {
+        s.push(pad_list_json("nonet_pads", b.nonet_pads.view_of()))
+    }
+    if !b.keepouts.is_empty() {
+        s.push("  \"keepouts\": [\n")
+        for i in 0..b.keepouts.len() {
+            let k = b.keepouts[i]
+            s.push("    [")
+            for j in 0..k.len() {
+                if j > 0 {
+                    s.push(", ")
+                }
+                s.push("{\"x\": ${fmt_num(k[j].x)}, \"y\": ${fmt_num(k[j].y)}}")
+            }
+            let comma = if i + 1 < b.keepouts.len() { "," } else { "" }
+            s.push("]${comma}\n")
+        }
+        s.push("  ],\n")
+    }
+    if !b.holes.is_empty() {
+        s.push("  \"holes\": [\n")
+        for i in 0..b.holes.len() {
+            let h = b.holes[i]
+            let comma = if i + 1 < b.holes.len() { "," } else { "" }
+            s.push("    {\"x\": ${fmt_num(h.x)}, \"y\": ${fmt_num(h.y)}, \"drill\": ${fmt_num(h.drill)}, \"keepout\": ${fmt_num(h.keepout)}, \"ref\": ${json_str(h.ref)}}${comma}\n")
+        }
+        s.push("  ],\n")
+    }
+    if !b.net_rules.is_empty() {
+        s.push("  \"net_rules\": [\n")
+        for i in 0..b.net_rules.len() {
+            let n = b.net_rules[i]
+            let comma = if i + 1 < b.net_rules.len() { "," } else { "" }
+            s.push("    {\"net\": ${json_str(n.net)}, \"width\": ${fmt_num(n.width)}, \"clearance\": ${fmt_num(n.clearance)}}${comma}\n")
+        }
+        s.push("  ],\n")
+    }
+    if !b.vias.is_empty() {
+        s.push(via_list_json(b.vias.view_of()))
+    }
+    s.push(route_list_json(b.routes.view_of()))
+    s.push("}")
+    s
+}
+
+/// The "vias" list of a board: one line per via. Not the last key of the board.
+priv fn via_list_json(vias: [board.Via]) -> str {
+    let s = "  \"vias\": [\n"
+    for i in 0..vias.len() {
+        let v = vias[i]
+        let comma = if i + 1 < vias.len() { "," } else { "" }
+        s.push("    {\"net\": ${json_str(v.net)}, \"x\": ${fmt_num(v.x)}, \"y\": ${fmt_num(v.y)}, \"d\": ${fmt_num(v.d)}, \"drill\": ${fmt_num(v.drill)}}${comma}\n")
+    }
+    s.push("  ],\n")
+    s
+}
+
+/// The "routes" list of a board. Empty: the one-line form. Last key of the board.
+priv fn route_list_json(routes: [board.Route]) -> str {
+    if routes.is_empty() {
+        return "  \"routes\": []\n"
+    }
+    let s = "  \"routes\": [\n"
+    for i in 0..routes.len() {
+        let r = routes[i]
+        s.push("    {\n")
+        s.push("      \"net\": ${json_str(r.net)},\n")
+        s.push("      \"width\": ${fmt_num(r.width)},\n")
+        s.push("      \"layer\": ${json_str(r.layer)},\n")
+        s.push("      \"pieces\": [\n")
+        for k in 0..r.pieces.len() {
+            let p = r.pieces[k]
+            let comma = if k + 1 < r.pieces.len() { "," } else { "" }
+            if p.kind == "arc" {
+                s.push("        {\"kind\": \"arc\", \"cx\": ${fmt_num(p.cx)}, \"cy\": ${fmt_num(p.cy)}, \"r\": ${fmt_num(p.r)}, \"a0\": ${fmt_num(p.a0)}, \"sweep\": ${fmt_num(p.sweep)}}${comma}\n")
+            } else {
+                s.push("        {\"kind\": \"line\", \"x0\": ${fmt_num(p.x0)}, \"y0\": ${fmt_num(p.y0)}, \"x1\": ${fmt_num(p.x1)}, \"y1\": ${fmt_num(p.y1)}}${comma}\n")
+            }
+        }
+        s.push("      ]\n")
+        let comma = if i + 1 < routes.len() { "," } else { "" }
+        s.push("    }${comma}\n")
+    }
+    s.push("  ]\n")
+    s
+}
+
+priv fn file_stem(path: str) -> str {
+    let base = path.clone()
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            base = path[i + 1..].clone()
+        }
+    }
+    let stem = base.clone()
+    if base.ends_with(".json") {
+        stem = base[..base.len() - 5].clone()
+    }
+    if stem.ends_with(".board") {
+        stem = stem[..stem.len() - 6].clone()
+    }
+    stem.clone()
+}
+
+@derive(std.Json) priv struct ProClass {
+    name: str
+    via_diameter: f64 = 0.0
+    via_drill: f64 = 0.0
+}
+
+@derive(std.Json) priv struct ProNets {
+    classes: Vec<ProClass>
+}
+
+@derive(std.Json) priv struct Pro {
+    net_settings: ProNets
+}
+
+@derive(std.Json, Copy) priv struct ProRules {
+    min_copper_edge_clearance: f64 = -1.0
+}
+
+@derive(std.Json, Copy) priv struct ProDesign {
+    rules: ProRules
+}
+
+@derive(std.Json, Copy) priv struct ProBoard {
+    design_settings: ProDesign
+}
+
+@derive(std.Json, Copy) priv struct ProEdge {
+    board: ProBoard
+}
+
+/// Copper to board edge distance of a .kicad_pro text (board.design_settings.rules).
+/// None when the file has no value: the caller keeps the default of 0.5 mm.
+pub fn project_edge(text: str) -> Option<f64> {
+    let pro = try {
+        std.json.decode<ProEdge>(text)?
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    let v = pro.board.design_settings.rules.min_copper_edge_clearance
+    if v >= 0.0 { .Some(v) } else { .None }
+}
+
+/// Via size of the "Default" net class of a .kicad_pro text: (diameter, drill).
+pub fn project_via(text: str) -> Option<(f64, f64)> {
+    let pro = try {
+        std.json.decode<Pro>(text)?
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    for c in pro.net_settings.classes {
+        if c.name == "Default" && c.via_drill > 0.0 && c.via_diameter > c.via_drill {
+            return .Some((c.via_diameter, c.via_drill))
+        }
+    }
+    .None
+}
+
+/// Clearance of the "Default" net class of a .kicad_pro text. None when the
+/// file has no value.
+pub fn project_clearance(text: str) -> Option<f64> {
+    try {
+        let (classes, _) = read_classes(text, [])?
+        for c in classes {
+            if c.name == "Default" && c.clearance >= 0.0 {
+                return .Some(r4(c.clearance))
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+}
+
+/// One net class of a .kicad_pro file.
+priv struct Class {
+    name: str
+    width: f64
+    clearance: f64
+}
+
+/// Match a KiCad net class pattern: `*` is any text, `?` is any one byte.
+fn pattern_match(pat: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star = pat.len()
+    let mark: u64 = 0
+    while n < name.len() {
+        if p < pat.len() && pat.byte(p) == '*' {
+            star = p
+            mark = n
+            p += 1
+        } else if p < pat.len() && (pat.byte(p) == '?' || pat.byte(p) == name.byte(n)) {
+            p += 1
+            n += 1
+        } else if star < pat.len() {
+            p = star + 1
+            mark += 1
+            n = mark
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat.byte(p) == '*' {
+        p += 1
+    }
+    p == pat.len()
+}
+
+/// Read the classes and the explicit (assignment first, then pattern) class of
+/// each net from a .kicad_pro text.
+priv fn read_classes(text: str, nets: [str]) -> (Vec<Class>, Map<str, str>) fails { std.json.Bad } {
+    let classes = Vec.new<Class>()
+    let of = Map.new<str, str>()
+    let settings = std.json.Cursor.new(std.bytes.of_str(text).view_of()).field("net_settings")?
+    let list = settings.field("classes")?
+    while list.next_elem()? is .Some(c) {
+        classes.push(Class {
+            name: c.str_or("name", "")?,
+            width: c.f64_or("track_width", 0.0)?,
+            clearance: c.f64_or("clearance", -1.0)?,
+        })
+    }
+    if settings.get_field("netclass_assignments")? is .Some(found) {
+        let a = found
+        if a.kind()? is .Object {
+            while a.next_field()? is .Some(f) {
+                let value = f.value
+                if value.kind()? is .Array {
+                    if value.next_elem()? is .Some(first) {
+                        of.insert(f.key_str()?, first.as_str()?)
+                    }
+                } else if value.kind()? is .Str {
+                    of.insert(f.key_str()?, value.as_str()?)
+                }
+            }
+        }
+    }
+    if settings.get_field("netclass_patterns")? is .Some(found) {
+        let ps = found
+        if ps.kind()? is .Array {
+            while ps.next_elem()? is .Some(e) {
+                let pat = e.str_or("pattern", "")?
+                let class = e.str_or("netclass", "")?
+                for net in nets {
+                    if !of.contains(net) && pattern_match(pat, net) {
+                        of.insert(net.clone(), class.clone())
+                    }
+                }
+            }
+        }
+    }
+    (classes, of)
+}
+
+/// Widest track that the board already has, per net name.
+priv fn track_widths(root: Node) -> Map<str, f64> {
+    let table = read_net_table(root)
+    let out = Map.new<str, f64>()
+    for i in 0..root.items.len() {
+        let n = root.items[i]
+        if !n.is_list || n.items.is_empty() || (n.items[0].atom != "segment" && n.items[0].atom != "arc") {
+            continue
+        }
+        let code = child_atom(n, "net")
+        let name = code.clone()
+        for t in table {
+            if t.code == code {
+                name = t.name.clone()
+                break
+            }
+        }
+        let w = child_f64(n, "width", 1, 0.0)
+        if w > (out.get(name) ?? 0.0) {
+            out.insert(name, w)
+        }
+    }
+    out
+}
+
+/// Give each net its width and clearance. Width: the net class that names the
+/// net, else the widest existing track of the net, else the Default class.
+/// `width` and `clearance` above zero replace the Default class values.
+pub fn apply_rules(mut b: board.Board, root: Node, pro: str, width: f64, clearance: f64) {
+    let classes = Vec.new<Class>()
+    let of = Map.new<str, str>()
+    if !pro.is_empty() {
+        try {
+            let (c, o) = read_classes(pro, b.nets.view_of())?
+            classes = c
+            of = o
+        } catch {
+            std.json.Bad { .. } => {}
+        }
+    }
+    for c in classes {
+        if c.name == "Default" {
+            if c.width > 0.0 { b.track_width = r4(c.width) }
+            if c.clearance >= 0.0 { b.clearance = r4(c.clearance) }
+        }
+    }
+    if width > 0.0 { b.track_width = r4(width) }
+    if clearance >= 0.0 { b.clearance = r4(clearance) }
+    let tracks = track_widths(root)
+    b.net_rules = Vec.new<board.NetRule>()
+    for net in b.nets {
+        let w = b.track_width
+        let c = b.clearance
+        let named = of.get(net) ?? "Default"
+        let found = false
+        if named != "Default" {
+            for class in classes {
+                if class.name == named {
+                    if class.width > 0.0 { w = r4(class.width) }
+                    if class.clearance >= 0.0 { c = r4(class.clearance) }
+                    found = true
+                }
+            }
+        }
+        if !found {
+            let widest = tracks.get(net) ?? 0.0
+            if widest > 0.0 { w = r4(widest) }
+        }
+        if w != b.track_width || c != b.clearance {
+            b.net_rules.push(board.NetRule { net: net.clone(), width: w, clearance: c })
+        }
+    }
+}
+/// One track segment or arc of the file, before it is joined into a route.
+/// An arc runs from (ax, ay) through (mx, my) to (bx, by).
+priv struct TrackItem {
+    net: str
+    layer: str
+    width: f64
+    is_arc: bool
+    ax: f64
+    ay: f64
+    mx: f64
+    my: f64
+    bx: f64
+    by: f64
+}
+
+/// Counts of the track import, for the command line summary.
+@derive(Copy)
+pub struct TrackStats {
+    segments: u64 = 0
+    arcs: u64 = 0
+    vias: u64 = 0
+    routes: u64 = 0
+    pieces: u64 = 0
+    skipped: u64 = 0
+}
+
+/// Two track ends closer than this (mm) are one point.
+const TRACK_EPS: f64 = 0.001
+
+priv fn same_pt(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    std.f64.abs(ax - bx) < TRACK_EPS && std.f64.abs(ay - by) < TRACK_EPS
+}
+
+/// Net name of a net code of the file; "" for code 0 or an unknown code.
+priv fn net_name_of(table: Vec<NetEntry>, code: str) -> str {
+    if code == "0" || code.is_empty() {
+        return ""
+    }
+    for i in 0..table.len() {
+        if table[i].code == code {
+            return table[i].name.clone()
+        }
+    }
+    ""
+}
+
+/// Veins layer of a KiCad copper layer; "" for any other layer.
+priv fn track_layer(name: str) -> str {
+    if name == "F.Cu" {
+        "top"
+    } else if name == "B.Cu" {
+        "bottom"
+    } else {
+        ""
+    }
+}
+
+/// Segments, arcs and through vias of the file, shifted by the board origin.
+/// Items without a net or on another copper layer are skipped and counted.
+priv fn collect_tracks(root: Node, table: Vec<NetEntry>, min_x: f64, min_y: f64) -> (Vec<TrackItem>, Vec<board.Via>, TrackStats) {
+    let items = Vec.new<TrackItem>()
+    let vias = Vec.new<board.Via>()
+    let st = TrackStats { }
+    for i in 0..root.items.len() {
+        let it = root.items[i]
+        if !it.is_list || it.items.is_empty() {
+            continue
+        }
+        let kind = it.items[0].atom
+        if kind == "via" {
+            let net = net_name_of(table, child_atom(it, "net"))
+            let d = child_f64(it, "size", 1, 0.0)
+            let drill = child_f64(it, "drill", 1, 0.0)
+            if net.is_empty() || d <= 0.0 || drill <= 0.0 || !(has_layer(it, "F.Cu") && has_layer(it, "B.Cu")) {
+                st.skipped += 1
+                continue
+            }
+            vias.push(board.Via {
+                net: net.clone(),
+                x: r4(child_f64(it, "at", 1, 0.0) - min_x),
+                y: r4(child_f64(it, "at", 2, 0.0) - min_y),
+                d: r4(d),
+                drill: r4(drill),
+            })
+            st.vias += 1
+        } else if kind == "segment" || kind == "arc" {
+            let layer = track_layer(child_atom(it, "layer"))
+            let net = net_name_of(table, child_atom(it, "net"))
+            if layer.is_empty() || net.is_empty() {
+                st.skipped += 1
+                continue
+            }
+            let is_arc = kind == "arc"
+            items.push(TrackItem {
+                net: net.clone(),
+                layer: layer.clone(),
+                width: r4(child_f64(it, "width", 1, 0.0)),
+                is_arc: is_arc,
+                ax: r4(child_f64(it, "start", 1, 0.0) - min_x),
+                ay: r4(child_f64(it, "start", 2, 0.0) - min_y),
+                mx: r4(child_f64(it, "mid", 1, 0.0) - min_x),
+                my: r4(child_f64(it, "mid", 2, 0.0) - min_y),
+                bx: r4(child_f64(it, "end", 1, 0.0) - min_x),
+                by: r4(child_f64(it, "end", 2, 0.0) - min_y),
+            })
+            if is_arc {
+                st.arcs += 1
+            } else {
+                st.segments += 1
+            }
+        }
+    }
+    (items, vias, st)
+}
+
+/// Number of track ends at (px, py) and the other item that ends there (len when none).
+priv fn ends_info(items: Vec<TrackItem>, px: f64, py: f64, me: u64) -> (u64, u64) {
+    let count = 0u64
+    let partner = items.len()
+    for j in 0..items.len() {
+        let n = 0u64
+        if same_pt(items[j].ax, items[j].ay, px, py) {
+            n += 1
+        }
+        if same_pt(items[j].bx, items[j].by, px, py) {
+            n += 1
+        }
+        count += n
+        if j != me && n > 0 {
+            partner = j
+        }
+    }
+    (count, partner)
+}
+
+/// True when a chain must end at (px, py): a pad or via is there, or the point
+/// is not a plain joint of exactly two items of one net, layer and width.
+priv fn is_break(items: Vec<TrackItem>, anchors: Vec<geom.Pt>, px: f64, py: f64, me: u64) -> bool {
+    for k in 0..anchors.len() {
+        if same_pt(anchors[k].x, anchors[k].y, px, py) {
+            return true
+        }
+    }
+    let (count, partner) = ends_info(items, px, py, me)
+    if count != 2 || partner >= items.len() {
+        return true
+    }
+    items[partner].net != items[me].net || items[partner].layer != items[me].layer || items[partner].width != items[me].width
+}
+
+/// Straight piece from (x0, y0) to (x1, y1).
+priv fn line_piece(x0: f64, y0: f64, x1: f64, y1: f64) -> board.Piece {
+    board.Piece { kind: "line", x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+/// Arc piece through three points, from (sx, sy) via (mx, my) to (ex, ey).
+/// A straight piece when the points are on one line.
+priv fn arc_piece(sx: f64, sy: f64, mx: f64, my: f64, ex: f64, ey: f64) -> board.Piece {
+    let d = 2.0 * (sx * (my - ey) + mx * (ey - sy) + ex * (sy - my))
+    if std.f64.abs(d) < 1e-9 {
+        return line_piece(sx, sy, ex, ey)
+    }
+    let s2 = sx * sx + sy * sy
+    let m2 = mx * mx + my * my
+    let e2 = ex * ex + ey * ey
+    let cx = (s2 * (my - ey) + m2 * (ey - sy) + e2 * (sy - my)) / d
+    let cy = (s2 * (ex - mx) + m2 * (sx - ex) + e2 * (mx - sx)) / d
+    let r = std.f64.hypot(sx - cx, sy - cy)
+    if r < 1e-6 {
+        return line_piece(sx, sy, ex, ey)
+    }
+    let a0 = norm_angle(std.f64.atan2(sy - cy, sx - cx) * 180.0 / std.f64.PI)
+    let am = norm_angle(std.f64.atan2(my - cy, mx - cx) * 180.0 / std.f64.PI)
+    let ae = norm_angle(std.f64.atan2(ey - cy, ex - cx) * 180.0 / std.f64.PI)
+    let dm = norm_angle(am - a0)
+    let de = norm_angle(ae - a0)
+    // The mid point lies on the positive sweep when it comes before the end.
+    let sweep = if dm < de { de } else { de - 360.0 }
+    board.Piece { kind: "arc", cx: r4(cx), cy: r4(cy), r: r4(r), a0: r4(a0), sweep: r4(sweep) }
+}
+
+/// Add the copper of the file to b as routes and vias. Segments and arcs that
+/// follow each other on one net, layer and width form one route. A route
+/// ends at a pad, a via, a point with other than two ends, or a change of net,
+/// layer or width. Vias are the through vias of the file.
+pub fn fill_tracks(root: Node, mut b: board.Board) -> TrackStats fails { std.Malformed } {
+    let (min_x, min_y, _, _) = outline_bbox(root)?
+    let (items, vias, st) = collect_tracks(root, read_net_table(root), min_x, min_y)
+    let anchors = Vec.new<geom.Pt>()
+    for i in 0..b.pads.len() {
+        anchors.push(geom.Pt { x: b.pads[i].x, y: b.pads[i].y })
+    }
+    for i in 0..b.nonet_pads.len() {
+        anchors.push(geom.Pt { x: b.nonet_pads[i].x, y: b.nonet_pads[i].y })
+    }
+    for i in 0..vias.len() {
+        anchors.push(geom.Pt { x: vias[i].x, y: vias[i].y })
+    }
+    let n = items.len()
+    let used = Vec.new<bool>()
+    for _ in 0..n {
+        used.push(false)
+    }
+    let routes = Vec.new<board.Route>()
+    for i in 0..n {
+        if used[i] {
+            continue
+        }
+        used[i] = true
+        // Walk forward from the end of item i. A step keeps the orientation of the new item.
+        let fwd = Vec.new<u64>()
+        let fwd_rev = Vec.new<bool>()
+        let cur = i
+        let cur_rev = false
+        loop {
+            let px = if cur_rev { items[cur].ax } else { items[cur].bx }
+            let py = if cur_rev { items[cur].ay } else { items[cur].by }
+            if is_break(items, anchors, px, py, cur) {
+                break
+            }
+            let (_, partner) = ends_info(items, px, py, cur)
+            if used[partner] {
+                break
+            }
+            used[partner] = true
+            let rev_j = !same_pt(items[partner].ax, items[partner].ay, px, py)
+            fwd.push(partner)
+            fwd_rev.push(rev_j)
+            cur = partner
+            cur_rev = rev_j
+        }
+        // Walk backward from the start of item i. A step keeps the orientation that ends at the joint.
+        let bwd = Vec.new<u64>()
+        let bwd_rev = Vec.new<bool>()
+        cur = i
+        cur_rev = false
+        loop {
+            let px = if cur_rev { items[cur].bx } else { items[cur].ax }
+            let py = if cur_rev { items[cur].by } else { items[cur].ay }
+            if is_break(items, anchors, px, py, cur) {
+                break
+            }
+            let (_, partner) = ends_info(items, px, py, cur)
+            if used[partner] {
+                break
+            }
+            used[partner] = true
+            let rev_j = same_pt(items[partner].ax, items[partner].ay, px, py)
+            bwd.push(partner)
+            bwd_rev.push(rev_j)
+            cur = partner
+            cur_rev = rev_j
+        }
+        let order = Vec.new<u64>()
+        let ords = Vec.new<bool>()
+        for k in 0..bwd.len() {
+            let q = bwd.len() - 1 - k
+            order.push(bwd[q])
+            ords.push(bwd_rev[q])
+        }
+        order.push(i)
+        ords.push(false)
+        for k in 0..fwd.len() {
+            order.push(fwd[k])
+            ords.push(fwd_rev[k])
+        }
+        let pieces = Vec.new<board.Piece>()
+        for k in 0..order.len() {
+            let t = order[k]
+            let r = ords[k]
+            let sx = if r { items[t].bx } else { items[t].ax }
+            let sy = if r { items[t].by } else { items[t].ay }
+            let ex = if r { items[t].ax } else { items[t].bx }
+            let ey = if r { items[t].ay } else { items[t].by }
+            if items[t].is_arc {
+                pieces.push(arc_piece(sx, sy, items[t].mx, items[t].my, ex, ey))
+            } else {
+                pieces.push(line_piece(sx, sy, ex, ey))
+            }
+        }
+        st.pieces += pieces.len()
+        st.routes += 1
+        routes.push(board.Route {
+            net: items[i].net.clone(),
+            width: items[i].width,
+            pieces: move pieces,
+            layer: items[i].layer.clone(),
+        })
+    }
+    b.routes = move routes
+    b.vias = move vias
+    st
+}
+
+/// Command line entry. Import one .kicad_pcb file to Veins board JSON.
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let input = ""
+        let output = ""
+        let name_opt = ""
+        let track_width = 0.0
+        let clearance = -1.0
+        let widths = Vec.new<(str, f64)>()
+        let via_size = 0.0
+        let via_hole = 0.0
+        let hole_zone = -1.0
+        let want_tracks = false
+        let pos = 0
+        let i = 0
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--name" {
+                if i + 1 >= args.len() {
+                    fail std.Malformed { at: i }
+                }
+                name_opt = args[i + 1]
+                i += 2
+            } else if a == "--track-width" {
+                if i + 1 >= args.len() {
+                    fail std.Malformed { at: i }
+                }
+                track_width = std.num.parse_f64(args[i + 1])?
+                i += 2
+            } else if a == "--width" {
+                if i + 1 >= args.len() {
+                    fail std.Malformed { at: i }
+                }
+                if board.parse_width(args[i + 1]) is .Some(w) {
+                    widths.push(w)
+                } else {
+                    std.sys.Stdio.eprintln("kicad: --width needs NET=MM, got ${args[i + 1]}")
+                    fail std.Malformed { at: i }
+                }
+                i += 2
+            } else if a == "--clearance" {
+                if i + 1 >= args.len() {
+                    fail std.Malformed { at: i }
+                }
+                clearance = std.num.parse_f64(args[i + 1])?
+                i += 2
+            } else if a == "--tracks" {
+                want_tracks = true
+                i += 1
+            } else if a == "--hole-keepout" {
+                if i + 1 >= args.len() {
+                    fail std.Malformed { at: i }
+                }
+                hole_zone = std.num.parse_f64(args[i + 1])?
+                i += 2
+            } else if a == "--via-size" || a == "--via-drill" {
+                if i + 1 >= args.len() {
+                    fail std.Malformed { at: i }
+                }
+                let v = std.num.parse_f64(args[i + 1])?
+                if a == "--via-size" { via_size = v } else { via_hole = v }
+                i += 2
+            } else if a.starts_with("--") {
+                std.sys.Stdio.eprintln("kicad: unknown option ${a}")
+                fail std.Malformed { at: i }
+            } else if pos == 0u64 {
+                input = a
+                pos += 1
+                i += 1
+            } else if pos == 1u64 {
+                output = a
+                pos += 1
+                i += 1
+            } else {
+                fail std.Malformed { at: i }
+            }
+        }
+        if input.is_empty() || output.is_empty() {
+            std.sys.Stdio.eprintln("usage: kicad.main -- <input.kicad_pcb> <output.board.json> [--name NAME] [--track-width MM] [--clearance MM] [--width NET=MM]... [--via-size MM] [--via-drill MM] [--hole-keepout MM] [--tracks]")
+            fail std.Malformed { at: 0 }
+        }
+        let text = std.sys.Fs.read_text(input)?
+        let root = parse(text)?
+        if !root.is_list || root.items.is_empty() || root.items[0].atom != "kicad_pcb" {
+            std.sys.Stdio.eprintln("${input}: not a kicad_pcb S-expression")
+            fail std.Malformed { at: 0 }
+        }
+        let name = if !name_opt.is_empty() { name_opt } else { file_stem(output) }
+        // The project file comes first: the keepouts of pads without a net use
+        // the board clearance.
+        let pro_text = ""
+        if input.ends_with(".kicad_pcb") {
+            let pro_path = "${input[..input.len() - 10]}.kicad_pro"
+            let pro = try {
+                std.sys.Fs.read_text(pro_path)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("kicad: no readable ${pro_path}; using the default via size")
+                    ""
+                }
+                std.Malformed {} => {
+                    std.sys.Stdio.eprintln("kicad: ${pro_path} is not UTF-8 text; using the default via size")
+                    ""
+                }
+            }
+            pro_text = pro.clone()
+        }
+        let ko_clearance = if clearance >= 0.0 { clearance } else { project_clearance(pro_text) ?? 0.2 }
+        let (b, stats) = extract_opt(root, name, if track_width > 0.0 { track_width } else { 0.3 }, ko_clearance, hole_zone)?
+        // Via size: command line first, then the KiCad project, then the default.
+        if !pro_text.is_empty() {
+            if project_edge(pro_text) is .Some(e) {
+                b.edge_clearance = r4(e)
+            }
+            if project_via(pro_text) is .Some(v) {
+                b.via_d = v.0
+                b.via_drill = v.1
+            }
+        }
+        apply_rules(mut b, root, pro_text, track_width, clearance)
+        let tstats = TrackStats { }
+        if want_tracks {
+            tstats = fill_tracks(root, mut b)?
+        }
+        for w in widths {
+            if !b.nets.contains(w.0) {
+                std.sys.Stdio.eprintln("kicad: --width: no net ${w.0}")
+                fail std.Malformed { at: 0 }
+            }
+            board.set_width(mut b, w.0, w.1)
+        }
+        if via_size > 0.0 { b.via_d = via_size }
+        if via_hole > 0.0 { b.via_drill = via_hole }
+        let json = board_json(b)
+        json.push("\n")
+        let parent = std.path.parent(output) ?? ""
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.write_text(output, json)?
+        for w in stats.warnings {
+            std.sys.Stdio.eprintln("warning: ${w}")
+        }
+        stdout("kicad_import: ${input} -> ${output}\n")?
+        stdout("  footprints:            ${stats.footprints}\n")?
+        stdout("  pads total:            ${stats.pads_total}\n")?
+        stdout("  pads kept:             ${stats.kept}\n")?
+        stdout("  skipped np_thru_hole:  ${stats.skipped_npth}\n")?
+        stdout("  skipped empty net:     ${stats.skipped_empty_net}\n")?
+        stdout("  skipped unsupported:   ${stats.skipped_unsupported}\n")?
+        stdout("  duplicate pad ids:     ${stats.duplicate_ids}\n")?
+        stdout("  by type:               ${pairs_text(stats.by_type)}\n")?
+        stdout("  by shape:              ${pairs_text(stats.by_shape)}\n")?
+        stdout("  by side:               ${pairs_text(stats.by_side)}\n")?
+        stdout("  nets:                  ${stats.nets}\n")?
+        stdout("  keepouts:              ${stats.keepouts}\n")?
+        if want_tracks {
+            stdout("  tracks:                ${tstats.segments} segments, ${tstats.arcs} arcs, ${tstats.routes} routes, ${tstats.pieces} pieces\n")?
+            stdout("  vias:                  ${tstats.vias}, skipped tracks and vias: ${tstats.skipped}\n")?
+        }
+        for h in stats.hole_info {
+            stdout("  hole ${h}\n")?
+        }
+        stdout("  board size:            ${fmt_num(stats.board_width)} x ${fmt_num(stats.board_height)} mm (origin ${fmt_num(stats.origin_x)}, ${fmt_num(stats.origin_y)})\n")?
+    }
+}
+
+priv fn stdout(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}

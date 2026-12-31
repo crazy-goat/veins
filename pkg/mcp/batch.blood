@@ -1,0 +1,267 @@
+namespace mcp
+
+// Many changes in one call: lists in the small tools and the whole design.
+// Good entries are kept and the bad ones are listed, so one short answer
+// replaces a hundred long ones.
+
+/// An argument object from JSON text, empty when the text is not JSON.
+fn json_value(text: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => std.json.object().finish(),
+    }
+}
+
+/// The values of `base` and of `over`; `over` wins. `drop` keys are left out.
+fn merged(base: std.json.Value, over: std.json.Value, drop: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    let seen = Vec.new<str>()
+    for source in [over.clone(), base.clone()] {
+        if source is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                // `drop` is about the call, not about the entry.
+                let from_base = over.get_view(key).is_none()
+                if !seen.contains(key) && !(from_base && drop.contains(key)) {
+                    out.push(key.clone(), values[i].clone())
+                    seen.push(key)
+                }
+            }
+        }
+    }
+    out.finish()
+}
+
+/// "M1-M60.VDD" is that pin of each part; other words stay.
+fn spread_pins(pins: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for pin in pins {
+        let words = pin.split(".")
+        if words.len() == 2 && words[0].contains("-") {
+            let wanted = json_value("{\"refs\":${std.json.encode(words[0].clone())}}")
+            for r in ref_list(wanted) {
+                out.push("${r}.${words[1]}")
+            }
+        } else {
+            out.push(pin.clone())
+        }
+    }
+    out
+}
+
+fn name_list(names: Vec<str>) -> str {
+    "[${std.text.join(names.map(|n: str| std.json.encode(n)), ",")}]"
+}
+
+/// The entries of one call, or none when the call has no list.
+fn entries(name: str, args: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if name == "net_add" || name == "net_set" {
+        if args.get_view("nets").is_some() {
+            return .Some(list_of(args, "nets"))
+        }
+        if name == "net_add" && arg_text(args, "chain") is .Some(chain) {
+            let from = arg_text(args, "from") ?? "DOUT"
+            let to = arg_text(args, "to") ?? "DIN"
+            let base = arg_text(args, "name") ?? "CHAIN"
+            let refs = ref_list(json_value("{\"refs\":${std.json.encode(chain)}}"))
+            let out = Vec.new<std.json.Value>()
+            for i in 1..refs.len() {
+                out.push(json_value("{\"name\":${std.json.encode("${base}_${i}")},\"pins\":${name_list(["${refs[i - 1]}.${from}", "${refs[i]}.${to}"].to_vec())}}"))
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if name != "part_add" && name != "part_set" && name != "part_move" && name != "part_remove" {
+        return .None
+    }
+    // A circle of part_move and the factory or hand of part_set take refs
+    // themselves.
+    if name == "part_move" && args.get_view("radius").is_some() || name == "part_set" && args.get_view("solder").is_some() && args.get_view("parts").is_none() {
+        return .None
+    }
+    if args.get_view("parts") is .Some(list) {
+        let out = Vec.new<std.json.Value>()
+        for one in list_of(args, "parts") {
+            if one.as_str() is .Some(r) {
+                out.push(json_value("{\"ref\":${std.json.encode(r)}}"))
+            } else {
+                out.push(one.clone())
+            }
+        }
+        return .Some(out)
+    }
+    if args.get_view("refs").is_some() {
+        return .Some(ref_list(args).map(|r: str| json_value("{\"ref\":${std.json.encode(r)}}")))
+    }
+    .None
+}
+
+/// Run a call that has a list. None: an ordinary call.
+fn batch(name: str, args: std.json.Value) -> Option<ToolOut> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let .Some(list) = entries(name, args) else {
+        return .None
+    }
+    let path = arg_path(args)
+    if path.is_empty() {
+        return .Some(tool_error("missing argument: file (the path of the board file)"))
+    }
+    let before = found_now(path)
+    let drop = ["parts", "refs", "nets", "chain", "from", "to", "name", "radius", "cx", "cy", "start_angle", "step_angle", "turn", "group"].to_vec()
+    // "from" of part_add is the library element of each part.
+    if name == "part_add" {
+        drop = ["parts", "refs", "radius", "cx", "cy", "start_angle", "step_angle", "turn", "group"].to_vec()
+    }
+    let failed = Vec.new<str>()
+    let good: u64 = 0
+    for entry in list {
+        let one = merged(args, entry, drop.clone())
+        let label: str = arg_text(one, "ref") ?? arg_text(one, "name") ?? "?"
+        match run_tool(name, one) {
+            .Some(o) => if o.is_error {
+                failed.push("${label}: ${o.text}")
+            } else {
+                good += 1
+            },
+            .None => (),
+        }
+    }
+    if name == "part_add" && args.get_view("radius").is_some() {
+        if run_tool("part_move", merged(args, json_value("{}"), ["parts"].to_vec())) is .Some(o) && o.is_error {
+            failed.push("circle: ${o.text}")
+        }
+    }
+    .Some(summary(path, "${good} of ${list.len()} done (${name})", failed, before))
+}
+
+/// The errors of the file as "where: what".
+fn found_now(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return Vec.new<str>(),
+    }
+    errors_of(f).map(|p: Problem| "${p.location}: ${p.reason}")
+}
+
+/// The short answer of a call with many changes: only the new faults.
+fn summary(path: str, done: str, failed: Vec<str>, before: Vec<str>) -> ToolOut needs { std.sys.Fs } {
+    let now = found_now(path)
+    let fresh = Vec.new<str>()
+    for e in now {
+        // A pin without a net is the work that is left, not a new fault.
+        if !before.contains(e) && !e.ends_with("has no net") {
+            fresh.push(e.clone())
+        }
+    }
+    let shown: Vec<str> = if fresh.len() > 8 { fresh[0..8].to_vec() } else { fresh.clone() }
+    let wrong: Vec<str> = if failed.len() > 8 { failed[0..8].to_vec() } else { failed.clone() }
+    let more = if failed.len() > 8 { ", \"more_failed\": ${failed.len() - 8}" } else { "" }
+    let text = "{\"result\": ${std.json.encode(done)}, \"failed\": ${name_list(wrong)}${more}, \"new_errors\": ${fresh.len()}, \"errors\": ${name_list(shown)}, \"error_count\": ${now.len()}}"
+    ToolOut { text: text, is_error: false, image: "" }
+}
+
+/// MCP tool board_design: the whole design, or a piece of it, in one call.
+pub fn board_design(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let file = "{\"file\":${std.json.encode(path)}}"
+    let head = json_value(file)
+    let before = found_now(path)
+    let failed = Vec.new<str>()
+    let said = Vec.new<str>()
+    if read_maybe(path) is .None {
+        let made = board_new(merged(args, head, ["parts", "nets", "nc", "chains", "circles", "blocks", "panel", "rules"].to_vec()))
+        if made.is_error {
+            return made
+        }
+        said.push("board made")
+    }
+    let calls = Vec.new<(str, str, std.json.Value)>()
+    for p in list_of(args, "parts") {
+        // {"refs": "R1-R12", ...} is one entry for many equal parts.
+        let label: str = arg_text(p, "ref") ?? arg_text(p, "refs") ?? "?"
+        calls.push(("part_add", label, merged(head, p, Vec.new<str>())))
+    }
+    for c in list_of(args, "circles") {
+        calls.push(("part_move", "circle", merged(head, c, Vec.new<str>())))
+    }
+    for c in list_of(args, "chains") {
+        let chain: str = arg_text(c, "parts") ?? ""
+        calls.push(("net_add", "chain ${chain}", merged(merged(head, c, ["parts"].to_vec()), json_value("{\"chain\":${std.json.encode(chain)}}"), Vec.new<str>())))
+    }
+    let tracks = Vec.new<std.json.Value>()
+    for n in list_of(args, "nets") {
+        let label: str = arg_text(n, "name") ?? "?"
+        calls.push(("net_add", label, merged(head, n, ["track"].to_vec())))
+        if arg_text(n, "track").is_some() {
+            tracks.push(n.clone())
+        }
+    }
+    for n in tracks {
+        let label: str = arg_text(n, "name") ?? "?"
+        calls.push(("net_set", label, merged(head, n, ["pins"].to_vec())))
+    }
+    let nc = texts(args, "nc")
+    if !nc.is_empty() {
+        calls.push(("pin_nc", "nc", merged(head, json_value("{\"pins\":${name_list(nc)}}"), Vec.new<str>())))
+    }
+    for b in list_of(args, "blocks") {
+        let label: str = arg_text(b, "name") ?? "?"
+        calls.push(("block_set", label, merged(head, b, Vec.new<str>())))
+    }
+    if args.get_view("panel") is .Some(_) {
+        match try load(path) {
+            .Ok(got) => {
+                let board_file = got.clone()
+                board_file.panel = panel_of(args)
+                try {
+                    save(path, board_file)?
+                    said.push("panel set")
+                } catch {
+                    FileError { message } => failed.push("panel: ${message}"),
+                }
+            },
+            .Err(_) => failed.push("panel: the board cannot be read"),
+        }
+    }
+    if args.get_view("rules") is .Some(_) {
+        match try load(path) {
+            .Ok(got) => {
+                let board_file = got.clone()
+                board_file.rules = placement_rules_of(args)
+                try {
+                    save(path, board_file)?
+                    said.push("rules set")
+                } catch {
+                    FileError { message } => failed.push("rules: ${message}"),
+                }
+            },
+            .Err(_) => failed.push("rules: the board cannot be read"),
+        }
+    }
+    let good: u64 = 0
+    for call in calls {
+        let out = match batch(call.0, call.2.clone()) {
+            .Some(o) => Option.Some(o),
+            .None => run_tool(call.0, call.2.clone()),
+        }
+        if out is .Some(o) {
+            // A list reports its own bad entries.
+            let inner = list_of(json_value(o.text), "failed")
+            for x in inner {
+                failed.push(x.as_str() ?? "?")
+            }
+            if o.is_error {
+                failed.push("${call.1}: ${o.text}")
+            } else if inner.is_empty() {
+                good += 1
+            }
+        }
+    }
+    said.push("${good} of ${calls.len()} entries done")
+    summary(path, std.text.join(said, ", "), failed, before)
+}

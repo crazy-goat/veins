@@ -1,0 +1,465 @@
+namespace elastic
+
+/// Parameters for rubber-band relaxation.
+@derive(Copy) pub struct Config {
+    samples: u64 = 12
+    iterations: u64 = 160
+    alpha: f64 = 1.0
+    beta: f64 = 0.7
+    repulsion: f64 = 3.0
+    step: f64 = 0.2
+    safety: f64 = 0.05
+    tension: f64 = 0.9
+}
+
+/// Default configuration for relax.
+pub fn default_config() -> Config {
+    Config {
+        samples: 12,
+        iterations: 160,
+        alpha: 1.0,
+        beta: 0.7,
+        repulsion: 3.0,
+        step: 0.2,
+        safety: 0.05,
+        tension: 0.9,
+    }
+}
+
+struct PadObs {
+    x: f64
+    y: f64
+    hw: f64
+    hh: f64
+    round: bool
+    inflate: f64
+    /// Outside this box the pad is farther than INFLUENCE.
+    lx: f64
+    ly: f64
+    hx: f64
+    hy: f64
+}
+
+/// Range of the repulsion force (mm).
+const INFLUENCE: f64 = 0.4
+
+struct SegObs {
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+    rad: f64
+    lx: f64
+    ly: f64
+    hx: f64
+    hy: f64
+}
+
+struct Obs {
+    pads: Vec<PadObs>
+    segs: Vec<SegObs>
+}
+
+@derive(Copy) struct Near {
+    d: f64
+    nx: f64
+    ny: f64
+}
+
+fn push_seg(mut segs: Vec<SegObs>, a: geom.Pt, b: geom.Pt, rad: f64) {
+    let e = rad + INFLUENCE + 1e-9
+    segs.push(SegObs {
+        ax: a.x, ay: a.y, bx: b.x, by: b.y, rad: rad,
+        lx: std.f64.min(a.x, b.x) - e, ly: std.f64.min(a.y, b.y) - e,
+        hx: std.f64.max(a.x, b.x) + e, hy: std.f64.max(a.y, b.y) + e,
+    })
+}
+
+fn add_piece_obs(mut segs: Vec<SegObs>, r: board.Route, p: board.Piece, rad: f64) {
+    if p.kind == "line" {
+        push_seg(mut segs, geom.Pt { x: p.x0, y: p.y0 }, geom.Pt { x: p.x1, y: p.y1 }, rad)
+    } else if p.kind == "arc" {
+        let nf = std.f64.ceil(std.f64.abs(p.sweep) * 12.0 / 360.0)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        let prev = geom.arc_pt(p.cx, p.cy, p.r, p.a0)
+        for i in 1..=n {
+            let ang = p.a0 + p.sweep * i.to_f64() / n.to_f64()
+            let q = geom.arc_pt(p.cx, p.cy, p.r, ang)
+            push_seg(mut segs, prev, q, rad)
+            prev = q
+        }
+    } else if p.kind == "bezier" {
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        let steps = 16u64
+        let prev = p0
+        for i in 1..=steps {
+            let t = i.to_f64() / steps.to_f64()
+            let q = geom.bez_pt(p0, p1, p2, p3, t)
+            push_seg(mut segs, prev, q, rad)
+            prev = q
+        }
+    }
+}
+
+fn build_obs(b: board.Board, net: str, width: f64, safety: f64) -> Obs {
+    let own = board.net_clearance(b, net)
+    let m = own + width / 2.0 + safety
+    let pads = Vec.new<PadObs>()
+    for p in b.pads {
+        if p.net != net {
+            let round = p.shape == "round"
+            let extra = std.f64.max(0.0, board.net_clearance(b, p.net) - own)
+            let hw = p.w / 2.0 + extra
+            let hh = if round { hw } else { p.h / 2.0 + extra }
+            let ex = hw + m + INFLUENCE + 1e-9
+            let ey = hh + m + INFLUENCE + 1e-9
+            pads.push(PadObs { x: p.x, y: p.y, hw: hw, hh: hh, round: round, inflate: m, lx: p.x - ex, ly: p.y - ey, hx: p.x + ex, hy: p.y + ey })
+        }
+    }
+    let segs = Vec.new<SegObs>()
+    for r in b.routes {
+        if r.net != net {
+            let rad = r.width / 2.0 + m + std.f64.max(0.0, board.net_clearance(b, r.net) - own)
+            for p in r.pieces {
+                add_piece_obs(mut segs, r, p, rad)
+            }
+        }
+    }
+    Obs { pads: pads, segs: segs }
+}
+
+fn pad_near(p: geom.Pt, pad: PadObs) -> Near {
+    if pad.round {
+        let dx = p.x - pad.x
+        let dy = p.y - pad.y
+        let len = std.f64.hypot(dx, dy)
+        if len <= 1e-9 {
+            return Near { d: -pad.hw - pad.inflate, nx: 1.0, ny: 0.0 }
+        }
+        return Near { d: len - pad.hw - pad.inflate, nx: dx / len, ny: dy / len }
+    }
+    let x0 = pad.x - pad.hw
+    let x1 = pad.x + pad.hw
+    let y0 = pad.y - pad.hh
+    let y1 = pad.y + pad.hh
+    let qx = std.f64.clamp(p.x, x0, x1)
+    let qy = std.f64.clamp(p.y, y0, y1)
+    let dx = p.x - qx
+    let dy = p.y - qy
+    let len = std.f64.hypot(dx, dy)
+    if len > 1e-9 {
+        return Near { d: len - pad.inflate, nx: dx / len, ny: dy / len }
+    }
+    let dl = p.x - x0
+    let dr = x1 - p.x
+    let dt = p.y - y0
+    let db = y1 - p.y
+    let mn = std.f64.min(std.f64.min(dl, dr), std.f64.min(dt, db))
+    if mn == dl {
+        return Near { d: -dl - pad.inflate, nx: -1.0, ny: 0.0 }
+    }
+    if mn == dr {
+        return Near { d: -dr - pad.inflate, nx: 1.0, ny: 0.0 }
+    }
+    if mn == dt {
+        return Near { d: -dt - pad.inflate, nx: 0.0, ny: -1.0 }
+    }
+    Near { d: -db - pad.inflate, nx: 0.0, ny: 1.0 }
+}
+
+fn seg_near(p: geom.Pt, s: SegObs) -> Near {
+    let dx = s.bx - s.ax
+    let dy = s.by - s.ay
+    let l2 = dx * dx + dy * dy
+    let t = if l2 <= 1e-18 {
+        0.0
+    } else {
+        std.f64.clamp(((p.x - s.ax) * dx + (p.y - s.ay) * dy) / l2, 0.0, 1.0)
+    }
+    let qx = s.ax + dx * t
+    let qy = s.ay + dy * t
+    let vx = p.x - qx
+    let vy = p.y - qy
+    let len = std.f64.hypot(vx, vy)
+    if len > 1e-9 {
+        return Near { d: len - s.rad, nx: vx / len, ny: vy / len }
+    }
+    let ln = std.f64.sqrt(l2)
+    if ln <= 1e-9 {
+        return Near { d: -s.rad, nx: 1.0, ny: 0.0 }
+    }
+    Near { d: -s.rad, nx: -dy / ln, ny: dx / ln }
+}
+
+fn clamp_pt(p: geom.Pt, b: board.Board, edge: f64) -> geom.Pt {
+    let lox = edge
+    let hix = b.width - edge
+    let loy = edge
+    let hiy = b.height - edge
+    let cx = if lox <= hix { std.f64.clamp(p.x, lox, hix) } else { b.width / 2.0 }
+    let cy = if loy <= hiy { std.f64.clamp(p.y, loy, hiy) } else { b.height / 2.0 }
+    geom.Pt { x: cx, y: cy }
+}
+
+fn resample(pts: [geom.Pt], k: u64) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    let clean = Vec.new<geom.Pt>()
+    clean.push(pts[0])
+    for i in 1..pts.len() {
+        let p = pts[i]
+        let last = clean[clean.len() - 1]
+        if geom.dist(last, p) > 1e-9 {
+            clean.push(p)
+        }
+    }
+    let n = clean.len()
+    if n < 2 || k < 2 {
+        out.push(pts[0])
+        return out
+    }
+    let cum = Vec.new<f64>()
+    cum.push(0.0)
+    for i in 1..n {
+        cum.push(cum[i - 1] + geom.dist(clean[i - 1], clean[i]))
+    }
+    let total = cum[n - 1]
+    let last_exact = pts[pts.len() - 1]
+    for j in 0..k {
+        if j == 0 {
+            out.push(pts[0])
+        } else if j + 1 == k {
+            out.push(last_exact)
+        } else {
+            let s = total * j.to_f64() / (k - 1).to_f64()
+            let seg = 0u64
+            for i in 0..(n - 1) {
+                if cum[i + 1] >= s {
+                    seg = i
+                    break
+                }
+            }
+            let span = cum[seg + 1] - cum[seg]
+            let t = if span > 1e-12 { (s - cum[seg]) / span } else { 0.0 }
+            let a = clean[seg]
+            let c = clean[seg + 1]
+            out.push(geom.Pt { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t })
+        }
+    }
+    out
+}
+
+fn relax_points(mut ctrl: Vec<geom.Pt>, b: board.Board, obs: Obs, config: Config, edge: f64) -> Vec<geom.Pt> {
+    let n = ctrl.len()
+    if n < 3 || config.iterations == 0 {
+        return ctrl.clone()
+    }
+    let influence = INFLUENCE
+    let max_move = 0.25
+    for it in 0..config.iterations {
+        for i in 1..(n - 1) {
+            let prev = ctrl[i - 1]
+            let p0 = ctrl[i]
+            let next = ctrl[i + 1]
+            let l1 = geom.dist(prev, p0)
+            let l2 = geom.dist(p0, next)
+            let fx = 0.0
+            let fy = 0.0
+            if l1 > 1e-9 {
+                fx = fx - config.alpha * (p0.x - prev.x) / l1
+                fy = fy - config.alpha * (p0.y - prev.y) / l1
+            }
+            if l2 > 1e-9 {
+                fx = fx - config.alpha * (p0.x - next.x) / l2
+                fy = fy - config.alpha * (p0.y - next.y) / l2
+            }
+            fx = fx + config.beta * (prev.x + next.x - 2.0 * p0.x)
+            fy = fy + config.beta * (prev.y + next.y - 2.0 * p0.y)
+
+            for pad in obs.pads.view_of() {
+                if p0.x < pad.lx || p0.x > pad.hx || p0.y < pad.ly || p0.y > pad.hy { continue }
+                let nr = pad_near(p0, pad)
+                if nr.d > 0.0 && nr.d < influence {
+                    let t = (influence - nr.d) / influence
+                    let f = config.repulsion * t * t
+                    fx = fx + nr.nx * f
+                    fy = fy + nr.ny * f
+                }
+            }
+            for sg in obs.segs.view_of() {
+                if p0.x < sg.lx || p0.x > sg.hx || p0.y < sg.ly || p0.y > sg.hy { continue }
+                let nr = seg_near(p0, sg)
+                if nr.d > 0.0 && nr.d < influence {
+                    let t = (influence - nr.d) / influence
+                    let f = config.repulsion * t * t
+                    fx = fx + nr.nx * f
+                    fy = fy + nr.ny * f
+                }
+            }
+
+            let mvx = config.step * fx
+            let mvy = config.step * fy
+            let ml = std.f64.hypot(mvx, mvy)
+            let sc = if ml > max_move { max_move / ml } else { 1.0 }
+            let p1 = geom.Pt { x: p0.x + mvx * sc, y: p0.y + mvy * sc }
+            let p2 = clamp_pt(p1, b, edge)
+
+            // Hard projection out of every inflated obstacle.
+            let p3 = project_out(p2, obs)
+            ctrl[i] = clamp_pt(p3, b, edge)
+        }
+    }
+    ctrl.clone()
+}
+
+fn project_out(p0: geom.Pt, obs: Obs) -> geom.Pt {
+    let p = p0
+    let pass = 0u64
+    while pass < 2 {
+        for pad in obs.pads.view_of() {
+            if p.x < pad.lx || p.x > pad.hx || p.y < pad.ly || p.y > pad.hy { continue }
+            let nr = pad_near(p, pad)
+            if nr.d < 0.0 {
+                let push = -nr.d + 0.002
+                p.x = p.x + nr.nx * push
+                p.y = p.y + nr.ny * push
+            }
+        }
+        for sg in obs.segs.view_of() {
+            if p.x < sg.lx || p.x > sg.hx || p.y < sg.ly || p.y > sg.hy { continue }
+            let nr = seg_near(p, sg)
+            if nr.d < 0.0 {
+                let push = -nr.d + 0.002
+                p.x = p.x + nr.nx * push
+                p.y = p.y + nr.ny * push
+            }
+        }
+        pass = pass + 1
+    }
+    p
+}
+
+fn is_collinear(ctrl: Vec<geom.Pt>) -> bool {
+    let n = ctrl.len()
+    if n <= 2 {
+        return true
+    }
+    let a = ctrl[0]
+    let b = ctrl[n - 1]
+    if geom.dist(a, b) <= 1e-9 {
+        return false
+    }
+    for i in 1..(n - 1) {
+        if geom.pt_seg_dist(ctrl[i], a, b) > 1e-6 {
+            return false
+        }
+    }
+    true
+}
+
+fn chain_pieces(ctrl: Vec<geom.Pt>, tension: f64) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    let n = ctrl.len()
+    if n < 2 {
+        return out
+    }
+    if is_collinear(ctrl) {
+        let a = ctrl[0]
+        let b = ctrl[n - 1]
+        if geom.dist(a, b) > 1e-9 {
+            out.push(board.Piece { kind: "line", x0: a.x, y0: a.y, x1: b.x, y1: b.y })
+        }
+        return out
+    }
+    smooth.spline_bezier(ctrl.view_of(), tension)
+}
+
+fn attempt(b: board.Board, net: str, pts: [geom.Pt], width: f64, config: Config, extra_safety: f64, tension: f64) -> Option<Vec<board.Piece>> {
+    let obs = build_obs(b, net, width, config.safety + extra_safety)
+    let kf = std.f64.round(total_length(pts) / 1.5) + 1.0
+    let kmax = if config.samples < 2 { 2u64 } else { config.samples }
+    let kf2 = std.f64.clamp(kf, 4.0, kmax.to_f64())
+    let ctrl = resample(pts, kf2.to_u64())
+    if ctrl.len() < 2 {
+        return .None
+    }
+    let edge = b.edge_clearance + width / 2.0
+    let relaxed = relax_points(mut ctrl, b, obs, config, edge)
+    let pieces = chain_pieces(relaxed, tension)
+    if smooth.sane(pts, pieces) && board.route_ok(b, net, width, pieces) {
+        return .Some(pieces)
+    }
+    .None
+}
+
+fn total_length(pts: [geom.Pt]) -> f64 {
+    let total = 0.0
+    for i in 1..pts.len() {
+        total = total + geom.dist(pts[i - 1], pts[i])
+    }
+    total
+}
+
+fn polyline_pieces(pts: [geom.Pt]) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let c = pts[i]
+        if geom.dist(a, c) > 1e-9 {
+            out.push(board.Piece { kind: "line", x0: a.x, y0: a.y, x1: c.x, y1: c.y })
+        }
+    }
+    out
+}
+
+/// Rubber-band relaxation of a polyline into a smooth organic chain of pieces.
+/// The curve stays on the board and clear of pads and tracks of other nets.
+pub fn relax(b: board.Board, net: str, pts: [geom.Pt], width: f64) -> Vec<board.Piece> {
+    relax_with(b, net, pts, width, default_config())
+}
+
+/// Same as relax with an explicit configuration.
+pub fn relax_with(b: board.Board, net: str, pts: [geom.Pt], width: f64, config: Config) -> Vec<board.Piece> {
+    if pts.len() < 2 {
+        return Vec.new<board.Piece>()
+    }
+    if total_length(pts) <= 1e-9 {
+        return Vec.new<board.Piece>()
+    }
+    let clean = smooth.deloop(pts)
+    let path = clean.view_of()
+    let w = if width > 0.0 { width } else { board.net_width(b, net) }
+    let tries = [
+        Attempt { extra: 0.0, tension: config.tension },
+        Attempt { extra: 0.12, tension: config.tension },
+        Attempt { extra: 0.25, tension: 0.75 },
+    ]
+    for a in tries {
+        let maybe = attempt(b, net, path, w, config, a.extra, a.tension)
+        if maybe is .Some(pieces) {
+            return pieces
+        }
+    }
+    // Fallback to the original polyline's curves when relaxation is not clean.
+    // Every candidate below is loop-free: smooth guards its own output.
+    let organic = smooth.organic(path, 0.5, 0.85)
+    if board.route_ok(b, net, w, organic) {
+        return organic
+    }
+    let spline = smooth.spline_bezier(path, 0.75)
+    if board.route_ok(b, net, w, spline) {
+        return spline
+    }
+    let fil = smooth.fillet(path, w * 3.0, 0.0)
+    if board.route_ok(b, net, w, fil) {
+        return fil
+    }
+    polyline_pieces(path)
+}
+
+@derive(Copy) struct Attempt {
+    extra: f64
+    tension: f64
+}

@@ -1,0 +1,215 @@
+namespace router
+
+// Net tree: lay one net of three or more pads again as one tree.
+//
+// The first routing splits a net into pad pairs and lays the pairs of all nets
+// shortest first. A short thin signal that is laid early can stand in the
+// straight way of a wide net, and no later step looks at the net as a whole.
+// This step takes all copper of one net away and lays it again pair by pair,
+// nearest groups first, each new branch from any point of the tree. The search
+// may cross tracks of nets that are not wider, at a price. The crossed tracks
+// go away, the net is laid, then the crossed nets are laid again. The result
+// is kept only when the board is cheaper and nothing is open or against the rules.
+
+/// A net is tried when its copper is this much longer than the straight tree
+/// of its pads (mm), and this many times as long.
+const TREE_WASTE_MM: f64 = 5.0
+const TREE_WASTE_TIMES: f64 = 1.1
+/// What the crossing of one foreign track costs in the search (mm of way round).
+const TREE_CROSS_MM: f64 = 8.0
+/// Grid of the search that finds the tracks in the way (mm). The usual grid of
+/// a large board is too coarse: a wide net then finds no way between pads.
+const TREE_CELL: f64 = 0.25
+/// What a side change costs in the search (mm).
+const TREE_VIA_MM: f64 = 20.0
+
+/// The copper of one net that may be laid again (mm).
+fn loose_len(b: board.Board, net: str) -> f64 {
+    let sum = 0.0
+    for r in b.routes {
+        if r.net == net && !locked(b, r) { sum = sum + board.route_len(r) }
+    }
+    sum
+}
+
+/// Copper of the net above the straight tree of its pads (mm).
+pub fn tree_waste(b: board.Board, net: str) -> f64 {
+    let sum = 0.0
+    for r in b.routes {
+        if r.net == net { sum = sum + board.route_len(r) }
+    }
+    sum - net_mst(b, net)
+}
+
+/// The nets worth a try: the widest first, then the most wasted copper.
+pub fn tree_nets(b: board.Board) -> Vec<str> {
+    let all = Vec.new<(f64, f64, str)>()
+    for net in b.nets {
+        if net == "GND#plane" || net_terms(b, net).len() < 3 || !has_unlocked(b, net) || !net_complete(b, net) { continue }
+        let waste = tree_waste(b, net)
+        let least = net_mst(b, net)
+        if waste < TREE_WASTE_MM || waste + least < TREE_WASTE_TIMES * least { continue }
+        all.push((board.net_width(b, net), waste, net.clone()))
+    }
+    all.sort_by { a, c => if a.0 > c.0 + EPS { Ordering.Less } else if a.0 < c.0 - EPS { Ordering.Greater } else if a.1 > c.1 { Ordering.Less } else if a.1 < c.1 { Ordering.Greater } else { Ordering.Equal } }
+    let out = Vec.new<str>()
+    for x in all {
+        out.push(x.2.clone())
+    }
+    out
+}
+
+/// The board with the loose copper of the given nets pruned: a track of these
+/// nets with a free end and a via that joins one side go. Other nets stay.
+fn prune_nets(b: board.Board, names: [str]) -> board.Board {
+    let mine = Vec.new<board.Route>()
+    let rest = Vec.new<board.Route>()
+    for r in b.routes {
+        if contains(names, r.net) && r.kind != "neck" { mine.push(r.clone()) } else { rest.push(r.clone()) }
+    }
+    let mine_v = Vec.new<board.Via>()
+    let rest_v = Vec.new<board.Via>()
+    for v in b.vias {
+        if contains(names, v.net) { mine_v.push(v.clone()) } else { rest_v.push(v.clone()) }
+    }
+    let pruned = prune_dangling(with_copper(b, move mine, move mine_v))
+    for r in pruned.routes {
+        rest.push(r.clone())
+    }
+    for v in pruned.vias {
+        rest_v.push(v.clone())
+    }
+    with_copper(b, move rest, move rest_v)
+}
+
+/// The board with `net` laid again as one tree, and the nets that lost a track
+/// to it. The lost nets are not laid again here.
+fn tree_net(base: board.Board, net: str) -> (board.Board, Vec<str>) needs { route.Sink, route.Timer } {
+    let work = rip(base, [net.clone()])
+    let lost = Vec.new<str>()
+    let terms = net_terms(work, net)
+    let width = board.net_width(work, net)
+    let cell = TREE_CELL
+    let config = route.BlockerConfig { cell: cell, cross_cost: TREE_CROSS_MM / cell, via_cost: TREE_VIA_MM / cell }
+    let clk = route.unlimited()
+    let failed_a = Vec.new<u64>()
+    let failed_c = Vec.new<u64>()
+    loop {
+        let labels = net_labels(work, net)
+        let bi: u64 = 0
+        let bj: u64 = 0
+        let bd = INF
+        for i in 0..terms.len() {
+            for j in 0..terms.len() {
+                let li = labels.terms[i]
+                let lj = labels.terms[j]
+                if li == lj { continue }
+                let d = geom.dist(terms[i].pt, terms[j].pt)
+                if d >= bd - EPS { continue }
+                let skip = false
+                for k in 0..failed_a.len() {
+                    let x = labels.terms[failed_a[k]]
+                    let y = labels.terms[failed_c[k]]
+                    if (x == li && y == lj) || (x == lj && y == li) { skip = true }
+                }
+                if skip { continue }
+                bd = d
+                bi = i
+                bj = j
+            }
+        }
+        if bd >= INF { break }
+        let la = labels.terms[bi]
+        let joined = Vec.new<Term>()
+        for i in 0..terms.len() {
+            if labels.terms[i] == la { joined.push(Term { id: terms[i].id.clone(), pt: terms[i].pt, hw: terms[i].hw, hh: terms[i].hh, side: terms[i].side.clone(), oval: terms[i].oval }) }
+        }
+        let chains = Vec.new<board.Route>()
+        for r in 0..work.routes.len() {
+            if labels.routes[r] == la { chains.push(work.routes[r].clone()) }
+        }
+        let vias = Vec.new<board.Via>()
+        for v in 0..work.vias.len() {
+            if labels.vias[v] == la { vias.push(work.vias[v].clone()) }
+        }
+        let sources = tree_sources(work, joined.view_of(), chains.view_of(), vias.view_of())
+        let target = route.Terminal { x: terms[bj].pt.x, y: terms[bj].pt.y, layer: side_layer(terms[bj].side) }
+        // A wider net, a neck and the copper of a plane never give way.
+        let banned = Vec.new<u64>()
+        for i in 0..work.routes.len() {
+            let r = work.routes[i]
+            if r.kind == "neck" || r.net == "GND#plane" || r.width > width + EPS || locked(work, r) { banned.push(i) }
+        }
+        let cand = clone_board(work)
+        let bp = route.find_blocker_path(work, net, sources.view_of(), target, width, config, banned.view_of())
+        let gone = Vec.new<str>()
+        if bp.found && !bp.blockers.is_empty() {
+            let drop = Vec.new<u64>()
+            for bl in bp.blockers {
+                drop.push(bl.route)
+                if !contains(gone.view_of(), bl.net) { gone.push(bl.net.clone()) }
+            }
+            cand = prune_nets(without_routes(work, drop), gone.view_of())
+        }
+        let ok = false
+        if route_connection(cand, net, sources.view_of(), target, Mode { vias: true, policy: POLICY_DIRECTION }, mut clk, STAGE2_WORK, false) is .Some(link) {
+            let grown = append_link(cand, link)
+            let after = net_labels(grown, net)
+            ok = after.terms[bi] == after.terms[bj]
+            if ok {
+                work = grown
+                for n in gone {
+                    if !contains(lost.view_of(), n) { lost.push(n.clone()) }
+                }
+            }
+        }
+        if !ok {
+            failed_a.push(bi)
+            failed_c.push(bj)
+        }
+    }
+    (work, lost)
+}
+
+/// One try for one net: the net as one tree, then the nets that it pushed away
+/// laid again. A board only when it is cheaper, with nothing open and no new
+/// rule error; and one line that says what the try gave.
+pub fn tree_try(cur: board.Board, cur_sc: Score, net: str, w: Weights) -> (Option<board.Board>, str) {
+    provide { route.Sink.Null, route.Timer.Null } {
+        let (cand, lost) = tree_net(cur, net)
+        if !net_complete(cand, net) { return (Option.None, "the tree stays open, pushed ${json_str_list(lost.view_of())}") }
+        let clk = route.unlimited()
+        for vias in [false, true] {
+            for n in lost {
+                if !net_complete(cand, n) { fill_net(mut cand, n, Mode { vias: vias, policy: POLICY_DIRECTION }, mut clk, false) }
+            }
+        }
+        cand = prune_nets(cand, lost.view_of())
+        let s = score_without_drc(cand, "")
+        let said = "pushed ${json_str_list(lost.view_of())}: ${cur_sc.vias} to ${s.vias} vias, ${std.f64.round(cur_sc.len)} to ${std.f64.round(s.len)} mm, open ${s.missing}, net ${std.f64.round(loose_len(cur, net))} to ${std.f64.round(loose_len(cand, net))} mm"
+        // The gain must come from the tree: a net that gets longer is no tree gain.
+        if loose_len(cand, net) > loose_len(cur, net) - EPS { return (Option.None, said) }
+        if score_if_cheaper(cand, cur_sc, w) is .Some(_) { return (Option.Some(cand), said) }
+        (Option.None, said)
+    }
+}
+
+/// Lay each net that wastes copper again as one tree, wide nets first. Stops at
+/// `until_ms` of the wall clock (0: no limit). Each kept change is a complete board.
+pub fn tree_pass(b: board.Board, w: Weights, until_ms: u64) -> board.Board needs { route.Timer } {
+    let cur = clone_board(b)
+    let sc = score(cur, "")
+    for net in tree_nets(cur) {
+        if until_ms > 0 && route.Timer.now_ms() >= until_ms { break }
+        let before = route.Timer.now_ms()
+        let (got, said) = tree_try(cur, sc, net, w)
+        if got is .Some(better) {
+            route.Timer.warn("tree: $net kept, $said, ${route.Timer.now_ms() - before} ms")
+            cur = better
+            sc = score(cur, "")
+        } else {
+            route.Timer.warn("tree: $net no gain, $said, ${route.Timer.now_ms() - before} ms")
+        }
+    }
+    cur
+}

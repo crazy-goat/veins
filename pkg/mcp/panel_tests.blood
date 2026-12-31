@@ -1,0 +1,61 @@
+namespace mcp
+
+test "a panel row keeps the groups in order, side by side and at one pitch" {
+    let f = new_file("t", 70.0, 50.0)
+    for r in ["A1", "B1", "A2", "B2"] {
+        f.parts.push(Part { ref: r.clone(), kind: "LED-5mm", x: 0.0, y: 0.0, placed: false })
+    }
+    f.panel.push(PanelGroup { label: "1", parts: ["A1", "B1"].to_vec() })
+    f.panel.push(PanelGroup { label: "2", parts: ["A2", "B2"].to_vec() })
+    let .Some((g, _)) = panel_group(f, "bottom") else {
+        assert false
+        return
+    }
+    assert g.parts == ["A1", "B1", "A2", "B2"].to_vec()
+    let inside = g.at[1].dx - g.at[0].dx
+    assert inside > 5.0 && inside < 8.0
+    assert std.f64.abs(g.at[3].dx - g.at[2].dx - inside) < 0.001
+    assert g.at[2].dx - g.at[0].dx > inside + 3.0
+    assert g.at[0].dy == g.at[3].dy && g.at[0].rotation == g.at[3].rotation
+}
+
+test "a long panel row stands closer, then in two rows; a barrel jack opens downwards" {
+    let f = new_file("t", 40.0, 40.0)
+    for n in 1..5u64 {
+        f.parts.push(Part { ref: "D${n}", kind: "LED-5mm", x: 0.0, y: 0.0, placed: false })
+        f.panel.push(PanelGroup { label: "${n}", parts: ["D${n}"].to_vec() })
+    }
+    let .Some((_, closer)) = panel_group(f, "bottom") else {
+        assert false
+        return
+    }
+    assert closer.contains("closer") || closer.is_empty()
+    f.width = 20.0
+    let .Some((g, two)) = panel_group(f, "bottom") else {
+        assert false
+        return
+    }
+    assert two.contains("two rows") && g.at[0].dy != g.at[3].dy
+    let .Some(t) = type_of(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 }) else {
+        assert false
+        return
+    }
+    t.name = "Barrel_Jack"
+    assert mouth_side(t) == .Some(0)
+}
+
+test "a header that works with one plug makes no panel row, whatever its name; a named edge keeps the row" {
+    let f = new_file("t", 60.0, 40.0)
+    for n in 1..3u64 {
+        f.parts.push(Part { ref: "SEL${n}", kind: "PinHeader-1x3", x: 0.0, y: 0.0, placed: false })
+        f.parts.push(Part { ref: "J${n}", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0, placed: false })
+        f.nets.push(Net { name: "A${n}", pins: ["SEL${n}.1", "J${n}.1"].to_vec() })
+        f.nets.push(Net { name: "B${n}", pins: ["SEL${n}.3", "J${n}.2"].to_vec() })
+    }
+    f.panel.push(PanelGroup { label: "code", parts: ["SEL1", "SEL2"].to_vec() })
+    assert jumper(f, f.parts[0]) && panel_group(f, "bottom") is .None
+    f.panel[0].edge = "top"
+    assert panel_group(f, "top") is .Some(_)
+    f.nets.push(Net { name: "GND", pins: ["SEL1.2"].to_vec() })
+    assert !jumper(f, f.parts[0])
+}

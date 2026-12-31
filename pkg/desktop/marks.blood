@@ -1,0 +1,284 @@
+namespace desktop
+
+// What the selection looks like: a veil dims the board, then the selected
+// copper is drawn again with an outline, in the colour of its side.
+
+/// The outline on each side of the selected copper, in mm and at least in points.
+const HALO_MM: f64 = 0.25
+const HALO_PX: f64 = 2.0
+
+/// The selected ref: the picked part, or the part of the panel.
+fn selected_ref(picked: str, panel: str) -> str {
+    if !picked.is_empty() {
+        picked.clone()
+    } else if panel.starts_with("part:") {
+        panel[5..].clone()
+    } else {
+        ""
+    }
+}
+
+/// The nets of a part without GND: GND reaches almost all parts.
+fn signal_nets(b: board.Board, ref: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for n in nets_of(b, ref) {
+        if n != "GND" {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+fn pad_ref(id: str) -> str {
+    std.text.split(id, ".")[0].clone()
+}
+
+/// The nets on the pads of a part.
+fn nets_of(b: board.Board, ref: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in b.pads {
+        if pad_ref(p.id) == ref && !p.net.is_empty() {
+            out.push(p.net.clone())
+        }
+    }
+    out
+}
+
+fn in_list(list: Vec<str>, v: str) -> bool {
+    for s in list {
+        if s == v {
+            return true
+        }
+    }
+    false
+}
+
+fn pad_shape(mut out: Vec<Prim>, p: board.Pad, grow: f64, rgb: u32) {
+    if p.shape == "rect" {
+        add_fill(mut out, rect_pts(p.x, p.y, p.w + 2.0 * grow, p.h + 2.0 * grow), rgb)
+    } else if p.shape == "oval" {
+        add_fill(mut out, ellipse_pts(p.x, p.y, p.w / 2.0 + grow, p.h / 2.0 + grow), rgb)
+    } else {
+        add_fill(mut out, circle_pts(p.x, p.y, p.w / 2.0 + grow), rgb)
+    }
+}
+
+/// The veil over the board, then the tracks, vias and pads of `nets`, and the
+/// pads of the part `ref`, with their outline.
+fn show_selection(b: board.Board, nets: Vec<str>, ref: str) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    add_fill(mut out, rect_pts(b.width / 2.0, b.height / 2.0, b.width, b.height), BOARD_RGB | VEIL)
+    for r in b.routes {
+        if in_list(nets, r.net) {
+            for p in r.pieces {
+                let pts = piece_pts(p)
+                for i in 1..pts.len() {
+                    add_line(mut out, pts[i - 1], pts[i], r.width + 2.0 * HALO_MM, 1.0 + 2.0 * HALO_PX, SEL_RGB)
+                }
+            }
+        }
+    }
+    for r in b.routes {
+        if in_list(nets, r.net) {
+            let rgb = if board.route_layer(b, r) == "top" { FRONT_RGB } else { BACK_RGB }
+            for p in r.pieces {
+                add_track(mut out, piece_pts(p), r.width, rgb)
+            }
+        }
+    }
+    for p in b.pads {
+        if in_list(nets, p.net) || pad_ref(p.id) == ref {
+            let rgb = if p.side == "top" { FRONT_RGB } else if p.side == "bottom" { BACK_RGB } else { THROUGH_RGB }
+            pad_shape(mut out, p, HALO_MM * 1.4, SEL_RGB)
+            pad_shape(mut out, p, 0.0, rgb)
+            if p.hole > 0.0 {
+                let e = board.drill_ends(p)
+                add_slot(mut out, e.0, e.1, p.hole / 2.0)
+            }
+        }
+    }
+    for v in b.vias {
+        if in_list(nets, v.net) {
+            add_fill(mut out, circle_pts(v.x, v.y, v.d / 2.0 + HALO_MM), SEL_RGB)
+            add_fill(mut out, circle_pts(v.x, v.y, v.d / 2.0), VIA_RGB)
+            add_fill(mut out, circle_pts(v.x, v.y, v.drill / 2.0), BG_RGB)
+        }
+    }
+    out
+}
+
+/// The selection of a net, to draw over the board.
+pub fn selection_net(b: board.Board, net: str) -> Vec<Prim> {
+    show_selection(b, [net.clone()].to_vec(), "")
+}
+
+/// The selection of a part: its pads and the nets on them.
+pub fn selection_part(b: board.Board, ref: str) -> Vec<Prim> {
+    show_selection(near_part(b, ref), nets_of(b, ref), ref)
+}
+
+/// A net with more pads than this, or a supply by its name, would light the
+/// whole board: of it a part shows only the piece that goes to the part.
+const SUPPLY_PADS: u64 = 6
+
+pub fn supply_net(b: board.Board, net: str) -> bool {
+    if net.starts_with("GND") || net.starts_with("VCC") || net.starts_with("+") {
+        return true
+    }
+    let n: u64 = 0
+    for p in b.pads {
+        if p.net == net {
+            n += 1
+        }
+    }
+    n > SUPPLY_PADS
+}
+
+fn in_pad(p: board.Pad, at: geom.Pt) -> bool {
+    std.f64.abs(at.x - p.x) <= p.w / 2.0 && std.f64.abs(at.y - p.y) <= p.h / 2.0
+}
+
+fn ends_of(r: board.Route) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for p in r.pieces {
+        let pts = piece_pts(p)
+        if pts.len() > 1 {
+            out.push(pts[0])
+            out.push(pts[pts.len() - 1])
+        }
+    }
+    out
+}
+
+/// The board with, of each supply net, only the copper from the pads of `ref`
+/// to the next pads.
+pub fn near_part(b: board.Board, ref: str) -> board.Board {
+    let out = b.clone()
+    for net in nets_of(b, ref) {
+        if !supply_net(b, net) {
+            continue
+        }
+        let own = Vec.new<board.Pad>()
+        let others = Vec.new<board.Pad>()
+        for p in b.pads {
+            if p.net == net {
+                if pad_ref(p.id) == ref { own.push(p.clone()) } else { others.push(p.clone()) }
+            }
+        }
+        let left = Vec.new<board.Route>()
+        let taken = Vec.new<board.Route>()
+        for r in b.routes {
+            if r.net != net {
+                continue
+            }
+            let at_part = false
+            for e in ends_of(r) {
+                for p in own {
+                    if in_pad(p, e) {
+                        at_part = true
+                    }
+                }
+            }
+            if at_part { taken.push(r.clone()) } else { left.push(r.clone()) }
+        }
+        let done: u64 = 0
+        while done < taken.len() {
+            // The points where this piece goes on: not the ones in a pad of
+            // another part.
+            let open = Vec.new<geom.Pt>()
+            for e in ends_of(taken[done]) {
+                let stop = false
+                for p in others {
+                    if in_pad(p, e) {
+                        stop = true
+                    }
+                }
+                if !stop {
+                    open.push(e)
+                }
+            }
+            let rest = Vec.new<board.Route>()
+            for r in left {
+                let joins = false
+                for e in ends_of(r) {
+                    for o in open {
+                        if geom.dist(e, o) < 0.06 {
+                            joins = true
+                        }
+                    }
+                }
+                if joins { taken.push(r.clone()) } else { rest.push(r.clone()) }
+            }
+            left = rest
+            done += 1
+        }
+        let routes = Vec.new<board.Route>()
+        for r in out.routes {
+            if r.net != net {
+                routes.push(r.clone())
+            }
+        }
+        let vias = Vec.new<board.Via>()
+        for v in out.vias {
+            let near = v.net != net
+            for r in taken {
+                for e in ends_of(r) {
+                    if geom.dist(e, geom.Pt { x: v.x, y: v.y }) < v.d / 2.0 {
+                        near = true
+                    }
+                }
+            }
+            if near {
+                vias.push(v.clone())
+            }
+        }
+        let pads = Vec.new<board.Pad>()
+        for p in out.pads {
+            let keep = p.net != net || pad_ref(p.id) == ref
+            for r in taken {
+                for e in ends_of(r) {
+                    if p.net == net && in_pad(p, e) {
+                        keep = true
+                    }
+                }
+            }
+            if keep {
+                pads.push(p.clone())
+            }
+        }
+        for r in taken {
+            routes.push(r.clone())
+        }
+        out.routes = routes
+        out.vias = vias
+        out.pads = pads
+    }
+    out
+}
+
+/// How bright the name of part `ref` is: dim when another thing is selected.
+pub fn label_alpha(b: board.Board, picked: str, panel: str, ref: str) -> f32 {
+    let part = selected_ref(picked, panel)
+    let nets = if !part.is_empty() {
+        let own = Vec.new<str>()
+        for n in nets_of(b, part) {
+            if !supply_net(b, n) {
+                own.push(n.clone())
+            }
+        }
+        own
+    } else if panel.starts_with("net:") {
+        [panel[4..].clone()].to_vec()
+    } else {
+        return 1.0
+    }
+    if ref == part {
+        return 1.0
+    }
+    for p in b.pads {
+        if pad_ref(p.id) == ref && in_list(nets, p.net) {
+            return 1.0
+        }
+    }
+    0.4
+}

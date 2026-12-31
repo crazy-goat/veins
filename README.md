@@ -1,0 +1,260 @@
+# Veins
+
+Veins makes printed circuit boards with two copper layers. An LLM writes the board through an MCP server. You can watch in a window. You can also write the board file by hand. Tracks are smooth curves, not 45 degree lines.
+
+**State: early.** Veins is a research prototype. File formats and commands can change. Read the [known limits](#known-limits) before you order a board.
+
+![A wall clock board with 106 parts, placed and routed by Veins](docs/img/clock.png)
+
+![The window with the first board](docs/img/window.png)
+
+## Install
+
+You need:
+
+- macOS on Apple silicon (tested). Linux x86_64 can build the commands, but it is not fully tested. There is no window on Linux.
+- The [Blood](https://github.com/anomalyco/blood) compiler 0.0.25 at `~/.blood/bin/blood` (or set `BLOOD=/path/to/blood`). Install it with:
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh | sh -s -- --version 0.0.25
+  ```
+
+- `rsvg-convert` for PNG pictures (`brew install librsvg`). Without it you get SVG only.
+- `curl` for the part search.
+
+Then:
+
+```sh
+git clone https://github.com/crazy-goat/veins.git
+cd veins
+bin/veins help       # the first run fetches the Blood packages and builds out/veins (needs the network)
+PATH="$HOME/.blood/bin:$PATH" blood build --release desktop.main -o out/veins-desktop   # the window
+```
+
+`bin/veins` works from any directory. To type only `veins`, add this line to your shell profile. An alias is not enough: your LLM agent runs commands without your aliases.
+
+```sh
+export PATH="/path/to/veins/bin:$PATH"
+```
+
+## First board in 5 minutes
+
+You can write the board file yourself (this section) or let an LLM do it ([Connect an LLM](#connect-an-llm)).
+
+A 5 V terminal, a resistor and an LED. Make an empty directory, then save this text as `led.board.json`:
+
+```json
+{
+  "name": "led",
+  "width": 20,
+  "height": 18,
+  "parts": [
+    {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"},
+    {"ref": "R1", "type": "R-7.62", "value": "330"},
+    {"ref": "D1", "type": "LED-5mm"}
+  ],
+  "nets": [
+    {"name": "+5V", "track": "power", "pins": ["J1.1", "R1.1"]},
+    {"name": "LED_A", "pins": ["R1.2", "D1.2"]},
+    {"name": "GND", "track": "ground", "pins": ["D1.1", "J1.2"]}
+  ]
+}
+```
+
+Sizes are in millimetres. Pin 1 of the LED is the cathode (minus). The [reference](docs/reference.md) lists the part types. `veins new name` makes an empty board file.
+
+```sh
+veins check led.board.json                     # what is wrong and what is next
+veins review led.board.json                    # the circuit in words: is this what you want?
+veins show led.board.json --view schematic     # look at the circuit
+veins open led.board.json                      # look at the board; you can check the schematic here
+veins place led.board.json
+veins route led.board.json
+veins try led.board.json                       # show parts that can move to a better place (optional)
+veins finish led.board.json                      # content? fewer vias, round tracks (optional)
+veins show led.board.json --view 3d
+```
+
+![Schematic of the first board](docs/img/first-board-schematic.png)
+
+![The first board in 3D](docs/img/first-board-3d.png)
+
+## A board with USB-C
+
+A USB-C socket, an LED and its resistor. **A USB-C socket needs two 5.1k resistors, one from CC1 to GND and one from CC2 to GND.** Without them, a USB-C supply gives no power.
+
+The socket is a part from the KiCad libraries. Get the libraries one time (this downloads about 40 MB, 170 MB on disk):
+
+```sh
+veins parts fetch all-footprints all-symbols
+veins parts pins USB_C_Receptacle_PowerOnly_6P    # shows the pin names
+```
+
+Save this text as `usb.board.json` in an empty directory. Then use the same commands as for the first board.
+
+```json
+{
+  "name": "usb",
+  "parts": [
+    {"ref": "J1", "type": "USB_C_Receptacle_PowerOnly_6P", "from": "lib:USB_C_Receptacle_PowerOnly_6P", "value": "5V in", "rotation": 0, "side": "both"},
+    {"ref": "R1", "type": "R-7.62", "value": "330", "rotation": 0, "side": "both"},
+    {"ref": "D1", "type": "LED-5mm", "value": "red", "rotation": 0, "side": "both"},
+    {"ref": "R2", "type": "R-7.62", "value": "5.1k", "rotation": 0, "side": "both"},
+    {"ref": "R3", "type": "R-7.62", "value": "5.1k", "rotation": 0, "side": "both"}
+  ],
+  "nets": [
+    {"name": "+5V", "track": "power", "pins": ["J1.A9", "J1.B9", "R1.1"]},
+    {"name": "LED_A", "pins": ["R1.2", "D1.2"]},
+    {"name": "GND", "track": "ground", "pins": ["J1.A12", "J1.B12", "J1.S1", "D1.1", "R2.2", "R3.2"]},
+    {"name": "CC1", "pins": ["J1.A5", "R2.1"]},
+    {"name": "CC2", "pins": ["J1.B5", "R3.1"]}
+  ],
+  "width": 30,
+  "height": 24,
+  "overrides": {"placement": [
+    {"ref": "J1", "x": 19, "y": 3.4, "rotation": 180},
+    {"ref": "R1", "x": 16, "y": 11, "rotation": 180},
+    {"ref": "D1", "x": 11, "y": 6, "rotation": 180},
+    {"ref": "R2", "x": 19.5, "y": 11, "rotation": 0},
+    {"ref": "R3", "x": 19.5, "y": 14.5, "rotation": 0}
+  ]}
+}
+```
+
+## A larger example
+
+`examples/clock/` is a wall clock with an LED ring (106 parts). Copy it, then place and route it. The route takes under a minute on an Apple M4.
+
+```sh
+cp -R examples/clock ~/veins-clock
+veins check ~/veins-clock/clock.board.json
+veins place ~/veins-clock/clock.board.json
+veins route ~/veins-clock/clock.board.json
+veins show ~/veins-clock/clock.board.json --out ~/veins-clock/clock.png
+```
+
+## Check the schematic (optional)
+
+No tool and no command waits for a person. The order is: parts, schematic, board, placement, tracks, factory files. Incomplete parts, open pins and electrical errors stop it.
+
+You can look at the schematic at any time in the window (`veins open`). Click **Approve schematic** to keep the mark "a person checked this version". Without the mark, `check` and the order text say: "No person has checked the schematic yet."
+
+## Connect an LLM
+
+The usual way is the command line. Start `veins open` (or the window program): the page "New project" makes a folder and gives you a text for your agent (Claude Code, Codex or another one that can run commands). The window shows the board when the agent writes it. There is one window, and each project is a tab in it. `veins` must be in the `PATH`.
+
+Each project has a name and a short ID (`p-7k2m`) that never changes: `veins new lamp "a red lamp"`, then `veins check lamp` or `veins check p-7k2m`. `veins projects` lists them; `veins projects rename <id> <name>` and `veins projects forget <id>` change only the list, never your files.
+
+Install the skill, in the folder where you work with the LLM:
+
+```sh
+mkdir -p .claude/skills && cp -R /path/to/veins/skills/veins* .claude/skills/
+```
+
+MCP is the second way, for an agent that cannot run commands:
+
+```sh
+claude mcp add veins -- /path/to/veins/bin/veins mcp
+```
+
+Other MCP clients (stdio):
+
+```json
+{"mcpServers": {"veins": {"command": "/path/to/veins/bin/veins", "args": ["mcp"]}}}
+```
+
+On macOS, `tools/app.sh` makes `out/Veins.app` with the icon.
+
+If a client gives no pictures, its `PATH` probably has no `rsvg-convert`.
+
+## Factory files
+
+```sh
+veins export led.board.json
+```
+
+This writes Gerber files, drill files, a parts list and `led-order.txt` to `led-gerber/`, and `led-upload-to-factory.zip` beside it. Upload this one file to the factory. `led-order.txt` gives size, thickness, layers and colours for the order form. `--out dir` writes the files to `dir`; a `led-gerber/` folder of an earlier export stays as it was. Look at the files in a second Gerber viewer before you order.
+
+If `export` refuses, it gives the reason, for example "First place the parts". Do this:
+
+1. Run `veins check led.board.json`.
+2. Repair the first error. Each error says what to do.
+3. Run `veins check` again until it shows `OK`.
+4. If a stage is missing, run `veins place` or `veins route`.
+5. Run `veins export` again.
+
+## Assembly manual
+
+```sh
+veins manual led.board.json --lang en
+```
+
+This writes `led.manual.html`: one soldering step on each page, a parts list and checks before the first power on. It has English and Polish. Add `--open` to open it.
+
+The manual needs a few words that only you know: what to connect first and what happens then. `check` and `manual` say what is missing. Add it with `veins note`, then make the manual again:
+
+```sh
+veins note led.board.json '{"first_power": "Connect 5 V to J1. The red light goes on."}'
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `veins new <name>` | Makes a project; with `name.board.json`, an empty board file |
+| `veins projects` | Lists, renames or forgets projects |
+| `veins check <board>` | Errors, warnings, hints and the next step |
+| `veins review <board>` | The circuit in words, with questions to answer |
+| `veins build <script.lua>` | Makes a board file from a Lua script |
+| `veins place <board> [--all]` | Places the parts |
+| `veins route <board> [--again] [--full]` | Connects the pins (enough to make the board) and waits. After a change of a routed board it lays only the tracks that no longer fit; `--full` routes everything with all steps |
+| `veins try <board> [moves]` | Tries other places for parts. Keeps a move only if the board gets better |
+| `veins finish <board>` | When you are content: fewer vias, shorter and round tracks, round pads; then the check |
+| `veins bend <board>` | The old word for `finish` |
+| `veins optimize <board>` | Tries to make a finished board better (vias, length) within a time |
+| `veins lock <board> <net>\|<pin> <pin>`, `veins unlock ...` | Keeps tracks: no command moves them |
+| `veins clear <board>` | Takes the tracks away; locked tracks stay |
+| `veins history <board> [--back <n>]` | Lists the changes and goes back to one |
+| `veins component <file.json\|-> [--board <board>] [--user]` | Makes a part that no library has, with a picture |
+| `veins show <board> [--view board\|schematic\|3d] [--out f.png]` | Draws a picture |
+| `veins export <board> [--out dir]` | Factory files |
+| `veins manual <board> [--lang en\|pl]` | Assembly manual (HTML) |
+| `veins note <board> <json>` | Adds your texts to the manual |
+| `veins open [board or directory]` | Starts the window |
+| `veins find <words> [--json]` | Searches parts on the web |
+| `veins parts find "need" ...` | Finds the best parts for each need, with pin names |
+| `veins parts pins <name> ...` | Shows the pins of parts |
+| `veins parts [list\|fetch <name>] [--json]` | KiCad libraries of parts |
+| `veins mcp` | MCP server |
+| `veins help [command]`, `veins version` | Help and version |
+
+Exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file.
+
+## Known limits
+
+| Limit | What you can do |
+|---|---|
+| The checks do not find a voltage regulator with IN and OUT swapped. | Compare the regulator pins with its data sheet. |
+| A board with no findings can still be wrong. The checks know a list of parts only. | Read the data sheets. Ask a person who knows electronics. |
+| A very full board can end with an open connection. The program names it. | Move a part, or make the board larger. Then route again. You can also use `veins try` or **Optimize**. |
+| Narrow pads (fine pitch chips) are hard. A track can stay missing or break a rule. | Run `veins check`. Select a part with legs if you can. |
+| Some parts have no height. This changes only the 3D picture. | Read the height in the data sheet before you select a case. |
+| USB-C is always a flat part (SMD). | Solder it with care, or ask the factory to solder it. |
+| Veins makes no program for a chip. | Write the program with other tools. |
+| Our own independent reader checks the factory files. No real order and no KiCad check proved them yet. | Look at the Gerber files in a second viewer. Order a small quantity first. |
+| Two copper layers only. | Make the board larger if the tracks do not fit. |
+| The program does not check safety distances. | Do not use it for mains voltage. |
+| The window has tests without a mouse only. It does not build on Linux. | On Linux, use the commands. |
+| The tests and the install steps were not run on Linux. Windows was not tested. | Use macOS on Apple silicon. |
+
+Parts from the KiCad libraries have the licence CC-BY-SA 4.0 with the KiCad library exception.
+
+## More
+
+- [Reference](docs/reference.md): commands, board file, MCP tools, window.
+- [Developer notes](docs/developer.md): tests, packages, the one-layer router and its live view.
+- [Contributing](CONTRIBUTING.md) and the [workflow](docs/workflow.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE). Parts from the KiCad libraries keep their own licence, see [NOTICE.md](NOTICE.md).

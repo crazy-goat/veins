@@ -1,0 +1,354 @@
+namespace mcp
+
+// What a person who did not design the board needs to finish it: the program
+// of a chip, what goes on each plug and a first test. All of it comes from the
+// board file and the library.
+
+/// A value that only names a kind ("NPN") hides the type of the library: the
+/// person buys by this text, so the type comes first.
+pub fn real_value(p: Part) -> str {
+    let code = type_word(p)
+    if code.is_empty() || p.value.lower().contains(code.lower()) {
+        return p.value.clone()
+    }
+    if p.value.is_empty() || p.value == p.kind { code } else { "${code} (${p.value})" }
+}
+
+/// The type that a person asks for in a shop: of a library part that is not
+/// bought by its value (a resistor) or by its shape (a plug, a switch).
+fn type_word(p: Part) -> str {
+    if is_builtin(p.origin) {
+        return ""
+    }
+    // Without the element at hand, the letter of the ref tells the kind.
+    let kind: str = match type_of(p) {
+        .Some(t) => manual_kind(p, t, p.kind.clone()),
+        .None => if p.ref.starts_with("Q") { "Q" } else if p.ref.starts_with("U") { "IC" } else { "" },
+    }
+    if !["Q", "IC", "REG", "D", "case", "OTHER", "MOD", "REL"].to_vec().contains(kind) {
+        return ""
+    }
+    let digit = false
+    for i in 0..p.kind.len() {
+        digit = digit || p.kind.byte(i) >= 48 && p.kind.byte(i) <= 57
+    }
+    if !digit {
+        return ""
+    }
+    // "xP" and "xN" stand for any package letters.
+    if p.kind.ends_with("xP") || p.kind.ends_with("xN") { p.kind[0..p.kind.len() - 2].clone() } else { p.kind.clone() }
+}
+
+/// The words for a transistor of the library: the legs differ between types.
+fn exact_type(lang: str, x: Item) -> str {
+    if x.kind != "Q" || is_builtin(x.p.origin) {
+        return ""
+    }
+    if lang == "en" { "; buy exactly this type; other types can have another order of the legs" } else { "; kup dokładnie ten typ; inne typy mogą mieć inną kolejność nóżek" }
+}
+
+/// Where a plug or terminal gets no word of what goes on it: one line with
+/// an example that has the real refs. "" when nothing lacks.
+fn plug_hint(f: BoardFile, items: Vec<Item>) -> str {
+    let rows = Vec.new<str>()
+    let names = Vec.new<str>()
+    for x in items {
+        if ["HDR", "TERM", "SOCK"].to_vec().contains(x.kind) && !programmable(x) && buy_note(f, x.p.ref).is_empty() {
+            names.push(if x.p.value.is_empty() { x.p.ref.clone() } else { "${x.p.ref} ${x.p.value}" })
+            rows.push("\"${x.p.ref}\": {\"buy\": \"what plugs in here\"}")
+        }
+    }
+    if rows.is_empty() {
+        return ""
+    }
+    "The board file does not say what to buy for ${std.text.join(names, ", ")}. Add it, for example: \"overrides\": {\"manual\": {\"parts\": {${std.text.join(rows, ", ")}}}} (Lua: buy(\"${rows[0].split("\"")[1]}\", \"...\"))."
+}
+
+/// The one sentence for a board whose chip comes empty.
+fn program_line(lang: str) -> str {
+    if lang == "en" { "This chip needs a program. Veins does not make it. Without it the board does nothing." } else { "Ten układ potrzebuje programu. Veins go nie tworzy. Bez programu płytka nic nie robi." }
+}
+
+/// The programmer for the chip and the plug of the board.
+fn programmer(lang: str, items: Vec<Item>) -> str {
+    let en = lang == "en"
+    let avr = false
+    let isp = false
+    for x in items {
+        let name = "${x.p.kind} ${x.p.value} ${x.t.name}".lower()
+        avr = avr || programmable(x) && (name.contains("atmega") || name.contains("attiny"))
+        isp = isp || name.contains("avr-isp-6")
+    }
+    if avr && isp {
+        return if en { "USB ISP programmer for AVR, 6 pin" } else { "Programator USB ISP do AVR, 6 pinów" }
+    }
+    if en { "a programmer for this chip" } else { "programator do tego układu" }
+}
+
+/// Beside the tools: the program and the programmer.
+fn program_tool(lang: str, items: Vec<Item>) -> str {
+    if !has_program_chip(items) {
+        return ""
+    }
+    let head = if lang == "en" { "To buy for the program:" } else { "Do kupienia dla programu:" }
+    "<p class=\"warn\">${program_line(lang)}</p><p>${head} ${h_esc(programmer(lang, items))}.</p>"
+}
+
+/// The net of a pad, or "".
+fn pad_net(f: BoardFile, x: Item, pin: str) -> str {
+    net_of(f, "${x.p.ref}.${pin}")
+}
+
+/// One table for each plug: the pin, its name, the print and the net.
+fn connect_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
+    let en = lang == "en"
+    let tables = ""
+    // "~{RST}" is the library's way to draw a bar over a name.
+    for x in items {
+        if !["HDR", "TERM", "SOCK", "CONN"].to_vec().contains(x.kind) || programmable(x) {
+            continue
+        }
+        let rows = ""
+        let seen = Vec.new<str>()
+        for pad in x.t.pads {
+            if pad.pin.is_empty() || seen.contains(pad.pin) {
+                continue
+            }
+            seen.push(pad.pin.clone())
+            let name = ""
+            for info in pins_of(x.p) {
+                if info.number == pad.pin {
+                    name = info.name.clone()
+                }
+            }
+            let net = pad_net(f, x, pad.pin)
+            // The board prints the net, else the pin name, beside the pins of these.
+            let said = plug_word(f, x.t, x.p.ref, pad.pin)
+            let print: str = if !connector_kind(x.p.kind) || front_names_off(f) { "—" } else if !said.is_empty() { said } else if net.is_empty() { name.clone() } else { net.clone() }
+            rows.push("<tr><td>${h_esc(pad.pin)}</td><td>${h_esc(if name.is_empty() || name == pad.pin { "—" } else { std.text.replace(std.text.replace(name, "~{", ""), "}", "") })}</td><td>${h_esc(print)}</td><td>${h_esc(if net.is_empty() { if en { "not connected" } else { "niepodłączony" } } else { net })}</td></tr>")
+        }
+        let head = if en { ["Pin", "Name of the part", "Printed on the board", "Net"] } else { ["Pin", "Nazwa w części", "Napis na płytce", "Sieć"] }
+        let note = buy_note(f, x.p.ref)
+        let goes: str = if note.is_empty() { auto_thing(x) } else { note }
+        let plug = if goes.is_empty() { "" } else { "<p><b>${if en { "What goes here:" } else { "Co tu podłączyć:" }}</b> ${h_esc(goes)}</p>" }
+        tables.push("<h2>${h_esc(x.p.ref)} ${h_esc(shown_words(f, x.p))}</h2>${plug}<table><tr><th>${head[0]}</th><th>${head[1]}</th><th>${head[2]}</th><th>${head[3]}</th></tr>${rows}</table>")
+    }
+    if tables.is_empty() {
+        return ""
+    }
+    let warn = if en { "Connect by the names on your part, not by the order: many sensors have another order of the wires. A wrong order can damage it." } else { "Łącz według nazw na twojej części, nie według kolejności: wiele czujników ma inną kolejność przewodów. Zła kolejność może je uszkodzić." }
+    "<section class=\"page parts\">${head("🔌", if en { "Connect" } else { "Podłączenie" }, f.name)}<div class=\"side\"><p class=\"warn\">${warn}</p>${tables}</div></section>\n"
+}
+
+/// The net behind the resistor of an LED, or the net itself. Only a net with
+/// these two pins alone is passed: else something else drives it, and a
+/// resistor there is a pull up or down.
+fn behind_resistor(f: BoardFile, items: Vec<Item>, net: str) -> str {
+    let alone = false
+    for n in f.nets {
+        alone = alone || n.name == net && n.pins.len() == 2
+    }
+    if is_ground(net) || is_supply(net) || !alone {
+        return net.clone()
+    }
+    for x in items {
+        if x.kind == "R" {
+            let one = pad_net(f, x, "1")
+            let two = pad_net(f, x, "2")
+            if one == net && !two.is_empty() {
+                return two
+            }
+            if two == net && !one.is_empty() {
+                return one
+            }
+        }
+    }
+    net.clone()
+}
+
+/// "pin 4 of U1" for a net that a chip drives, or "".
+fn chip_pin(items: Vec<Item>, f: BoardFile, net: str) -> str {
+    for x in items {
+        if x.kind != "IC" && x.kind != "MOD" {
+            continue
+        }
+        for pad in x.t.pads {
+            if !pad.pin.is_empty() && pad_net(f, x, pad.pin) == net {
+                return " (${x.p.ref}.${pad.pin})"
+            }
+        }
+    }
+    ""
+}
+
+/// The line that the person reads about a part: the label of its panel group,
+/// else nothing.
+fn panel_label(f: BoardFile, ref: str) -> str {
+    for g in f.panel {
+        if g.parts.contains(ref) && !g.label.is_empty() {
+            return "${g.label}: "
+        }
+    }
+    ""
+}
+
+/// What the model wrote about the block of a part, or "". Said once: `told`
+/// keeps the blocks that had their line.
+fn use_of(f: BoardFile, ref: str, mut told: Vec<str>) -> str {
+    for b in f.blocks {
+        if b.parts.contains(ref) && !b.about.is_empty() && !told.contains(b.name) {
+            told.push(b.name.clone())
+            return " — ${h_esc(b.about)}"
+        }
+    }
+    ""
+}
+
+/// The small grey line with pins and levels, for the helper, not the person.
+fn for_helper(lang: str, text: str) -> str {
+    "<br><span class=\"helper\">${if lang == "en" { "for your AI helper" } else { "dla pomocnika AI" }}: ${text}</span>"
+}
+
+fn colour_light(lang: str, value: str) -> str {
+    let en = lang == "en"
+    for (colour, pl) in [("green", "zielona dioda"), ("red", "czerwona dioda"), ("yellow", "żółta dioda"), ("blue", "niebieska dioda"), ("white", "biała dioda"), ("orange", "pomarańczowa dioda")] {
+        if value.lower() == colour {
+            return if en { "${colour} light" } else { pl.clone() }
+        }
+    }
+    if en { "light" } else { "dioda" }
+}
+
+/// The lines of the first test, at most ten. The checks of power are on the
+/// page before.
+fn test_lines(f: BoardFile, lang: str, items: Vec<Item>) -> Vec<str> {
+    let en = lang == "en"
+    let out = Vec.new<str>()
+    let told = Vec.new<str>()
+    for x in items {
+        if x.kind != "LED" {
+            continue
+        }
+        let k = ""
+        let a = ""
+        for pad in x.t.pads {
+            let label = pad_label(x, pad.pin.clone())
+            if label == "K" {
+                k = behind_resistor(f, items, pad_net(f, x, pad.pin))
+            } else {
+                a = behind_resistor(f, items, pad_net(f, x, pad.pin))
+            }
+        }
+        let watch = if has_use_text(f) { "" } else if en { ": watch when it is on and when it is off" } else { ": zobacz, kiedy świeci, a kiedy nie" }
+        let level = if is_ground(k) && !a.is_empty() {
+            for_helper(lang, "${h_esc(a)}${chip_pin(items, f, a)} ${if en { "high" } else { "stan wysoki" }}")
+        } else if is_supply(a) && !k.is_empty() {
+            for_helper(lang, "${h_esc(k)}${chip_pin(items, f, k)} ${if en { "low" } else { "stan niski" }}")
+        } else {
+            ""
+        }
+        out.push("${h_esc(panel_label(f, x.p.ref))}${colour_light(lang, x.p.value)}${if x.p.label.is_empty() { "" } else { " ${h_esc(x.p.label)}" }} (${h_esc(x.p.ref)})${watch}${use_of(f, x.p.ref, mut told)}${level}")
+    }
+    for x in items {
+        let name = "${h_esc(panel_label(f, x.p.ref))}"
+        if x.kind == "SW" && x.t.pads.len() >= 3 {
+            let pins = "1 ${net_word(f, lang, x, "1")}, 2 ${net_word(f, lang, x, "2")}, 3 ${net_word(f, lang, x, "3")}"
+            let said = if en { "move the switch (${x.p.ref}) to its two positions" } else { "przesuń przełącznik (${x.p.ref}) w obie pozycje" }
+            out.push("${name}${said}${use_of(f, x.p.ref, mut told)}${for_helper(lang, "${pins}; ${if en { "2 taken as the middle, check with the meter" } else { "2 przyjęty jako środkowy, sprawdź miernikiem" }}")}")
+        }
+        if x.kind == "BTN" {
+            let nets = Vec.new<str>()
+            for pad in x.t.pads {
+                let net = pad_net(f, x, pad.pin)
+                if !net.is_empty() && !nets.contains(net) {
+                    nets.push(net)
+                }
+            }
+            let said = if en { "press the button (${x.p.ref})" } else { "naciśnij przycisk (${x.p.ref})" }
+            let joins = if nets.len() == 2 { for_helper(lang, "${h_esc(nets[0])} + ${h_esc(nets[1])}") } else { "" }
+            out.push("${name}${said}${use_of(f, x.p.ref, mut told)}${joins}")
+        }
+        if x.kind == "POT" || x.kind == "KNOB" {
+            let line = pot_line(f, lang, items, x)
+            if !line.is_empty() {
+                out.push("${name}${line}${use_of(f, x.p.ref, mut told)}")
+            }
+        }
+    }
+    out.slice(0, std.num.min(out.len(), 10))
+}
+
+/// What to do with a potentiometer. A divider: watch the wiper. A variable
+/// resistor (the wiper joined to an end or to the supply, an end open):
+/// measure the ohms between its two used nets without power.
+fn pot_line(f: BoardFile, lang: str, items: Vec<Item>, x: Item) -> str {
+    let en = lang == "en"
+    let one = pad_net(f, x, "1")
+    let wiper = pad_net(f, x, "2")
+    let three = pad_net(f, x, "3")
+    let turn = if x.kind == "KNOB" { if en { "turn the knob" } else { "kręć gałką" } } else { if en { "turn the screw slowly" } else { "kręć powoli śrubką" } }
+    let divider = !wiper.is_empty() && !one.is_empty() && !three.is_empty() && wiper != one && wiper != three && !is_ground(wiper) && !is_supply(wiper)
+    if divider {
+        return "${turn} (${x.p.ref})${for_helper(lang, "${if en { "voltage of" } else { "napięcie" }} ${h_esc(wiper)}${chip_pin(items, f, wiper)}")}"
+    }
+    // Two pins that are on different nets; an open pin counts as its own.
+    let (first, second) = if !one.is_empty() && wiper != one { ("1", "2") } else if !three.is_empty() && wiper != three { ("2", "3") } else if !one.is_empty() && !three.is_empty() && one != three { ("1", "3") } else { return "" }
+    if en {
+        "without power: measure the ohms between pin ${first} and pin ${second} of ${x.p.ref} and ${turn}; the reading must change"
+    } else {
+        "bez zasilania: zmierz omy między pinem ${first} i pinem ${second} części ${x.p.ref} i ${turn}; odczyt musi się zmieniać"
+    }
+}
+
+/// True when the model wrote what the board does for the person.
+fn has_use_text(f: BoardFile) -> bool {
+    let said = !f.manual_first_power.is_empty()
+    for b in f.blocks {
+        said = said || !b.about.is_empty()
+    }
+    said
+}
+
+/// The lights and the switches of the board by their names, for people.
+fn control_names(f: BoardFile, lang: str, items: Vec<Item>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in items {
+        if x.kind == "LED" {
+            out.push("${panel_label(f, x.p.ref)}${colour_light(lang, x.p.value)} (${x.p.ref})")
+        } else if ["SW", "BTN", "KNOB", "POT"].to_vec().contains(x.kind) {
+            let said: str = if !x.p.label.is_empty() { x.p.label.clone() } else if x.p.value.is_empty() { word(lang, x.kind) } else { x.p.value.clone() }
+            out.push("${said} (${x.p.ref})")
+        }
+    }
+    out
+}
+
+/// The one line of `export` and `manual` for a board without that text.
+fn use_hint(f: BoardFile) -> str {
+    let names = control_names(f, "en", items_of(f))
+    let these = if names.is_empty() { "" } else { " ${std.text.join(names.slice(0, std.num.min(names.len(), 8)), ", ")}: <what each one does>." }
+    "The board file has no use text for the person. Add it (write what is true for this board), for example: veins note <file> '{\"first_power\": \"Connect <your supply>.${these} Nothing happens: <what to check>.\"}' (MCP: manual_note)"
+}
+
+fn net_word(f: BoardFile, lang: str, x: Item, pin: str) -> str {
+    let net = pad_net(f, x, pin)
+    if !net.is_empty() {
+        return h_esc(net)
+    }
+    if lang == "en" { "not used" } else { "nieużywany" }
+}
+
+fn test_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
+    let list = ""
+    let i: u64 = 0
+    for line in test_lines(f, lang, items) {
+        list.push(tick("t-${i}", line.split("<br><span class=\"helper\">")[0].clone()))
+        i += 1
+    }
+    if list.is_empty() {
+        return ""
+    }
+    "<section class=\"page parts\">${head("✔", if lang == "en" { "First test" } else { "Pierwszy test" }, f.name)}<ol class=\"ticks\">${list}</ol></section>\n"
+}
+
+

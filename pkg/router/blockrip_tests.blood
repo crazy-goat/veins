@@ -1,0 +1,110 @@
+namespace router
+
+/// Closed square of net B around (cx, cy) on one layer.
+fn rr_ring(cx: f64, cy: f64, half: f64, layer: str) -> board.Route {
+    let pieces = Vec.new<board.Piece>()
+    pieces.push(board.Piece { kind: "line", x0: cx - half, y0: cy - half, x1: cx + half, y1: cy - half })
+    pieces.push(board.Piece { kind: "line", x0: cx + half, y0: cy - half, x1: cx + half, y1: cy + half })
+    pieces.push(board.Piece { kind: "line", x0: cx + half, y0: cy + half, x1: cx - half, y1: cy + half })
+    pieces.push(board.Piece { kind: "line", x0: cx - half, y0: cy + half, x1: cx - half, y1: cy - half })
+    board.Route { net: "B", width: 0.3, pieces: pieces, layer: layer.clone() }
+}
+
+/// Net A: pads at (2, 5) and (18, 5), both through-hole. Net B rings the pad at (18, 5)
+/// on both layers, so the connection to that pad is blocked on both layers.
+fn rr_enclosed_board(move keepouts: Vec<Vec<geom.Pt>>) -> board.Board {
+    let pads = Vec.new<board.Pad>()
+    pads.push(board.Pad { id: "A1", x: 2.0, y: 5.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A", hole: 0.6 })
+    pads.push(board.Pad { id: "A2", x: 18.0, y: 5.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A", hole: 0.6 })
+    let routes = Vec.new<board.Route>()
+    routes.push(rr_ring(18.0, 5.0, 1.5, "top"))
+    routes.push(rr_ring(18.0, 5.0, 1.5, "bottom"))
+    board.Board {
+        name: "rip-enclosed",
+        width: 24.0,
+        height: 10.0,
+        track_width: 0.3,
+        clearance: 0.2,
+        pads: pads,
+        nets: ["A", "B"],
+        routes: routes,
+        keepouts: keepouts,
+    }
+}
+
+test "rip and reroute completes an enclosed pad with no DRC violation" {
+    let b = rr_enclosed_board(move Vec.new<Vec<geom.Pt>>())
+    assert net_missing(b, "A") == 1
+    let res = rip_reroute(b, "A", route.BlockerConfig {}, 4)
+    assert res.accepted
+    assert net_missing(res.out, "A") == 0
+    assert board.drc(res.out).len() == 0
+    assert res.after.missing < res.before.missing
+}
+
+test "rip and reroute returns the input board when the pad is walled by a keepout" {
+    let square = Vec.new<geom.Pt>()
+    square.push(geom.Pt { x: 15.0, y: 2.0 })
+    square.push(geom.Pt { x: 21.0, y: 2.0 })
+    square.push(geom.Pt { x: 21.0, y: 8.0 })
+    square.push(geom.Pt { x: 15.0, y: 8.0 })
+    let kos = Vec.new<Vec<geom.Pt>>()
+    kos.push(square)
+    let b = rr_enclosed_board(move kos)
+    let before = b.routes.len()
+    let res = rip_reroute(b, "A", route.BlockerConfig {}, 4)
+    assert !res.accepted
+    assert res.out.routes.len() == before
+    assert net_missing(res.out, "A") == 1
+    assert res.choices.len() == 1
+    assert !res.choices[0].found
+}
+
+test "remove_dangling removes a route stub and a via with one side" {
+    let pads = Vec.new<board.Pad>()
+    pads.push(board.Pad { id: "A1", x: 2.0, y: 5.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A", hole: 0.6 })
+    pads.push(board.Pad { id: "A2", x: 18.0, y: 5.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A", hole: 0.6 })
+    let main_pieces = Vec.new<board.Piece>()
+    main_pieces.push(board.Piece { kind: "line", x0: 2.0, y0: 5.0, x1: 18.0, y1: 5.0 })
+    let stub_pieces = Vec.new<board.Piece>()
+    stub_pieces.push(board.Piece { kind: "line", x0: 10.0, y0: 5.0, x1: 10.0, y1: 8.0 })
+    let routes = Vec.new<board.Route>()
+    routes.push(board.Route { net: "A", width: 0.3, pieces: main_pieces, layer: "top" })
+    routes.push(board.Route { net: "A", width: 0.3, pieces: stub_pieces, layer: "top" })
+    let vias = Vec.new<board.Via>()
+    vias.push(board.Via { net: "A", x: 6.0, y: 2.0, d: 0.6, drill: 0.3 })
+    let b = board.Board {
+        name: "dangling",
+        width: 24.0,
+        height: 10.0,
+        track_width: 0.3,
+        clearance: 0.2,
+        pads: pads,
+        nets: ["A"],
+        routes: routes,
+        vias: vias,
+    }
+    let p = remove_dangling(b)
+    assert p.routes.len() == 1
+    assert p.vias.is_empty()
+    assert net_missing(p, "A") == 0
+}
+
+test "trim_loose cuts a tail back to the joint and keeps the connection" {
+    let pads = Vec.new<board.Pad>()
+    pads.push(board.Pad { id: "A1", x: 2.0, y: 5.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A", hole: 0.6 })
+    pads.push(board.Pad { id: "A2", x: 10.0, y: 9.0, w: 1.0, h: 1.0, shape: "round", side: "through", net: "A", hole: 0.6 })
+    // The track goes 6 mm past the point where the branch leaves it.
+    let through = Vec.new<board.Piece>()
+    through.push(board.Piece { kind: "line", x0: 2.0, y0: 5.0, x1: 16.0, y1: 5.0 })
+    let branch = Vec.new<board.Piece>()
+    branch.push(board.Piece { kind: "line", x0: 10.0, y0: 5.0, x1: 10.0, y1: 9.0 })
+    let routes = Vec.new<board.Route>()
+    routes.push(board.Route { net: "A", width: 0.6, pieces: through, layer: "top" })
+    routes.push(board.Route { net: "A", width: 0.6, pieces: branch, layer: "top" })
+    let b = board.Board { name: "tail", width: 24.0, height: 12.0, track_width: 0.3, clearance: 0.2, pads: pads, nets: ["A"], routes: routes, vias: Vec.new<board.Via>() }
+    let p = trim_loose(b)
+    assert p.routes.len() == 2
+    assert board.piece_end(p.routes[0].pieces[0]).x < 10.5
+    assert net_missing(p, "A") == 0
+}

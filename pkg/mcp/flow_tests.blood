@@ -1,0 +1,87 @@
+namespace mcp
+
+fn flow_call(path: str, name: str, more: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":{\"file\":\"${path}\"${more}}}}")
+}
+
+test "schematic to factory files without an approval, also with an old one; open pins stop" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/flow-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let _ = flow_call(path, "board_new", ",\"name\":\"a\",\"width\":30,\"height\":20")
+        let _ = flow_call(path, "part_add", ",\"ref\":\"R1\",\"type\":\"R-7.62\"")
+        let _ = flow_call(path, "part_add", ",\"ref\":\"R2\",\"type\":\"R-7.62\"")
+        let _ = flow_call(path, "net_add", ",\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]")
+        assert flow_call(path, "board_place", "").contains("not complete")
+        let _ = flow_call(path, "net_add", ",\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]")
+        assert flow_call(path, "board_check", "").contains(UNCHECKED)
+        assert !flow_call(path, "board_place", "").contains("\"isError\":true")
+        // The route without the worker process, then the factory files.
+        assert run_worker(path, "fast") == 0
+        let out = flow_call(path, "board_export", "")
+        assert out.contains("\\\"files\\\":") && out.contains(UNCHECKED)
+        std.sys.Fs.write("${dir}/a.approved.json", bytes_of("{\"hash\":\"x\",\"time\":1,\"by\":\"chat\",\"said\":\"yes\",\"lines\":[\"net Z: R9.1\"]}"))?
+        let again = flow_call(path, "board_export", "")
+        assert again.contains("\\\"files\\\":") && again.contains(UNCHECKED)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
+
+test "no file of an export, a manual or a picture holds the home directory" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/paths-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let _ = flow_call(path, "board_new", ",\"name\":\"a\",\"width\":30,\"height\":20")
+        let _ = flow_call(path, "part_add", ",\"ref\":\"R1\",\"type\":\"R-7.62\"")
+        let _ = flow_call(path, "part_add", ",\"ref\":\"R2\",\"type\":\"R-7.62\"")
+        let _ = flow_call(path, "net_add", ",\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]")
+        let _ = flow_call(path, "net_add", ",\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]")
+        let _ = flow_call(path, "board_place", "")
+        assert run_worker(path, "fast") == 0
+        assert flow_call(path, "board_export", "").contains("\\\"files\\\":")
+        let _ = flow_call(path, "board_manual", "")
+        let _ = flow_call(path, "board_image", ",\"out\":\"${dir}/a.svg\"")
+        let seen: u64 = 0
+        for folder in [dir.clone(), "${dir}/a-gerber"] {
+            for e in std.sys.Fs.list(folder)? {
+                // The board file, the logs and the states are for the program.
+                let made = folder.ends_with("-gerber") || e.name.ends_with(".html") || e.name.ends_with(".svg") || e.name.ends_with(".zip")
+                if made {
+                    let data = std.sys.Fs.read("${folder}/${e.name}")?
+                    assert !holds_bytes(data, home)
+                    seen += 1
+                }
+            }
+        }
+        assert seen > 8
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
+
+/// True when the bytes of `text` are somewhere in `data`.
+fn holds_bytes(data: Vec<u8>, text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    while i + n <= data.len() {
+        let same = true
+        for k in 0..n {
+            if data[i + k] != text.byte(k) {
+                same = false
+                break
+            }
+        }
+        if same {
+            return true
+        }
+        i += 1
+    }
+    false
+}

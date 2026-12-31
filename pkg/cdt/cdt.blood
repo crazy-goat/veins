@@ -1,0 +1,1188 @@
+namespace cdt
+
+// Phase A: constrained Delaunay triangulation + dual-graph A* on one layer.
+// Obstacles are inflated pad polygons and inflated tracks of other nets;
+// board edges are an inset rectangle.
+
+const EPS: f64 = 1e-9
+const DEDUPE: f64 = 1e-7
+const BIG: f64 = 4294967296.0
+
+/// Closed obstacle polygon (vertices in order).
+pub struct Poly {
+    pub pts: Vec<geom.Pt>
+}
+
+/// Triangle of vertex indices, always counter-clockwise.
+@derive(Copy)
+pub struct Tri {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+/// Triangulation with free-space classification and dual adjacency.
+pub struct Cdt {
+    pub pts: Vec<geom.Pt>
+    pub tris: Vec<Tri>
+    pub cons: Set<u64>
+    pub cell_of_tri: Vec<i64>
+    pub tri_of_cell: Vec<u64>
+    pub centroid: Vec<geom.Pt>
+    /// 3 entries per free cell; slot k is the edge opposite vertex k.
+    pub adj: Vec<i64>
+    pub portal: Vec<geom.Pt>
+    pub polys: Vec<Poly>
+    pub bx0: f64
+    pub by0: f64
+    pub bx1: f64
+    pub by1: f64
+    /// True when a constraint could not be recovered and was dropped.
+    /// Paths on a degraded triangulation are not trusted.
+    pub degraded: bool
+}
+
+/// Maximum number of pending sub-segments for one constraint.
+const MAX_DEPTH: u64 = 64
+/// Maximum number of loop steps for one constraint.
+const MAX_STEPS: u64 = 256
+
+@derive(Copy)
+struct HeapItem {
+    f: f64
+    h: f64
+    idx: u64
+}
+
+fn ekey(a: u64, b: u64) -> u64 {
+    let lo = std.f64.min(a.to_f64(), b.to_f64()).to_u64()
+    let hi = std.f64.max(a.to_f64(), b.to_f64()).to_u64()
+    lo * 4294967296u64 + hi
+}
+
+fn e_a(k: u64) -> u64 { k / 4294967296u64 }
+fn e_b(k: u64) -> u64 { k % 4294967296u64 }
+
+fn orient(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn in_circle(a: geom.Pt, b: geom.Pt, c: geom.Pt, p: geom.Pt) -> f64 {
+    let ax = a.x - p.x
+    let ay = a.y - p.y
+    let bx = b.x - p.x
+    let by = b.y - p.y
+    let cx = c.x - p.x
+    let cy = c.y - p.y
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    a2 * (bx * cy - by * cx) - b2 * (ax * cy - ay * cx) + c2 * (ax * by - ay * bx)
+}
+
+fn pt_in_tri(p: geom.Pt, a: geom.Pt, b: geom.Pt, c: geom.Pt) -> bool {
+    let o1 = orient(a, b, p)
+    let o2 = orient(b, c, p)
+    let o3 = orient(c, a, p)
+    (o1 >= -EPS && o2 >= -EPS && o3 >= -EPS) || (o1 <= EPS && o2 <= EPS && o3 <= EPS)
+}
+
+fn tri_ccw(a: u64, b: u64, c: u64, pts: Vec<geom.Pt>) -> Tri {
+    if orient(pts[a], pts[b], pts[c]) < 0.0 {
+        Tri { a: a, b: c, c: b }
+    } else {
+        Tri { a: a, b: b, c: c }
+    }
+}
+
+fn dedupe_add(mut verts: Vec<geom.Pt>, p: geom.Pt) -> u64 {
+    let n = verts.len()
+    for i in 0..n {
+        if geom.dist(verts[i], p) < DEDUPE {
+            return i
+        }
+    }
+    verts.push(p)
+    n
+}
+
+/// Delaunay triangulation of pts by incremental Bowyer-Watson.
+pub fn delaunay(pts: Vec<geom.Pt>, sw: f64, sh: f64) -> Vec<Tri> {
+    let n = pts.len()
+    if n < 3 {
+        return Vec.new<Tri>()
+    }
+    let cx = sw / 2.0
+    let cy = sh / 2.0
+    let r = (sw + sh) * 50.0 + 1000.0
+    let all = pts.clone()
+    let s0 = all.len()
+    all.push(geom.Pt { x: cx - r, y: cy - r })
+    all.push(geom.Pt { x: cx + 3.0 * r, y: cy - r })
+    all.push(geom.Pt { x: cx, y: cy + 3.0 * r })
+    let tris = Vec.new<Tri>()
+    tris.push(Tri { a: s0, b: s0 + 1u64, c: s0 + 2u64 })
+
+    for pi in 0..n {
+        let p = pts[pi]
+        let nt = tris.len()
+        let bad = Vec.filled<bool>(nt, false)
+        let any_bad = false
+        for i in 0..nt {
+            let t = tris[i]
+            if in_circle(all[t.a], all[t.b], all[t.c], p) > 0.0 {
+                bad[i] = true
+                any_bad = true
+            }
+        }
+        if !any_bad {
+            for i in 0..nt {
+                let t = tris[i]
+                if pt_in_tri(p, all[t.a], all[t.b], all[t.c]) {
+                    bad[i] = true
+                    any_bad = true
+                    break
+                }
+            }
+        }
+        if !any_bad {
+            continue
+        }
+        let counts = Map.new<u64, u64>()
+        for i in 0..nt {
+            if !bad[i] { continue }
+            let t = tris[i]
+            let ks = [ekey(t.a, t.b), ekey(t.b, t.c), ekey(t.c, t.a)]
+            for k in 0..3u64 {
+                let key = ks[k]
+                let c = counts.lookup(key) ?? 0u64
+                counts.insert(key, c + 1u64)
+            }
+        }
+        let next_tris = Vec.with_capacity<Tri>(nt + 4)
+        for i in 0..nt {
+            if !bad[i] {
+                next_tris.push(tris[i])
+            }
+        }
+        for i in 0..nt {
+            if !bad[i] { continue }
+            let t = tris[i]
+            let ks = [ekey(t.a, t.b), ekey(t.b, t.c), ekey(t.c, t.a)]
+            for k in 0..3u64 {
+                let key = ks[k]
+                let c = counts.lookup(key) ?? 0u64
+                if c == 1u64 {
+                    let e1 = e_a(key)
+                    let e2 = e_b(key)
+                    next_tris.push(tri_ccw(e1, e2, pi, all))
+                }
+            }
+        }
+        tris = next_tris
+    }
+
+    // Drop triangles that touch the super-triangle vertices.
+    let real = Vec.with_capacity<Tri>(tris.len())
+    for t in tris {
+        if t.a < n && t.b < n && t.c < n {
+            if std.f64.abs(orient(pts[t.a], pts[t.b], pts[t.c])) > 1e-12 {
+                real.push(t)
+            }
+        }
+    }
+    real
+}
+
+fn has_edge(tris: Vec<Tri>, u: u64, v: u64) -> bool {
+    let key = ekey(u, v)
+    for t in tris {
+        if ekey(t.a, t.b) == key || ekey(t.b, t.c) == key || ekey(t.c, t.a) == key {
+            return true
+        }
+    }
+    false
+}
+
+fn proper_cross(a: geom.Pt, b: geom.Pt, c: geom.Pt, d: geom.Pt) -> bool {
+    let o1 = orient(a, b, c)
+    let o2 = orient(a, b, d)
+    let o3 = orient(c, d, a)
+    let o4 = orient(c, d, b)
+    ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS)) &&
+        ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
+}
+
+fn find_collinear(pts: Vec<geom.Pt>, u: u64, v: u64) -> Option<u64> {
+    let a = pts[u]
+    let b = pts[v]
+    let best: Option<u64> = .None
+    let best_d = 1e30
+    for w in 0..pts.len() {
+        if w == u || w == v { continue }
+        let p = pts[w]
+        if std.f64.abs(orient(a, b, p)) > 1e-8 { continue }
+        let d = geom.dist(a, p)
+        // w must be strictly between u and v. A vertex at or past an end
+        // would split the segment into a longer one and never terminate.
+        if d < DEDUPE || geom.dist(p, b) < DEDUPE { continue }
+        let t = seg_param(p, a, b)
+        if t <= 0.0 || t >= 1.0 { continue }
+        if d + geom.dist(p, b) > geom.dist(a, b) + 1e-6 { continue }
+        if d < best_d {
+            best_d = d
+            best = .Some(w)
+        }
+    }
+    best
+}
+
+fn ear_clip(mut out: Vec<Tri>, poly: Vec<u64>, pts: Vec<geom.Pt>) -> bool {
+    let cur = poly.clone()
+    while cur.len() > 3u64 {
+        let m = cur.len()
+        let clipped = for i in 0..m {
+            let ip = (i + m - 1u64) % m
+            let inx = (i + 1u64) % m
+            let ia = cur[ip]
+            let ib = cur[i]
+            let ic = cur[inx]
+            let a = pts[ia]
+            let b = pts[ib]
+            let c = pts[ic]
+            let o = orient(a, b, c)
+            if o <= EPS {
+                continue
+            }
+            let inside = for j in 0..m {
+                if j == ip || j == i || j == inx { continue }
+                let q = pts[cur[j]]
+                if orient(a, b, q) > EPS && orient(b, c, q) > EPS && orient(c, a, q) > EPS {
+                    break true
+                }
+            } else {
+                false
+            }
+            if inside { continue }
+            out.push(Tri { a: ia, b: ib, c: ic })
+            let nxt = Vec.with_capacity<u64>(m - 1u64)
+            for j in 0..m {
+                if j != i { nxt.push(cur[j]) }
+            }
+            cur = nxt
+            break true
+        } else {
+            false
+        }
+        if !clipped {
+            // Drop a collinear vertex if present.
+            let removed = for i in 0..m {
+                let ip = (i + m - 1u64) % m
+                let inx = (i + 1u64) % m
+                if std.f64.abs(orient(pts[cur[ip]], pts[cur[i]], pts[cur[inx]])) <= EPS {
+                    let nxt = Vec.with_capacity<u64>(m - 1u64)
+                    for j in 0..m {
+                        if j != i { nxt.push(cur[j]) }
+                    }
+                    cur = nxt
+                    break true
+                }
+            } else {
+                false
+            }
+            if !removed {
+                return false
+            }
+        }
+    }
+    if cur.len() == 3u64 {
+        let t = Tri { a: cur[0], b: cur[1], c: cur[2] }
+        if orient(pts[t.a], pts[t.b], pts[t.c]) > EPS {
+            out.push(t)
+        }
+    }
+    true
+}
+
+/// Insert constraint (u,v), split at collinear vertices. Iterative with a hard
+/// cap on pending parts and steps. None means the constraint cannot be recovered;
+/// cons can then hold some of its parts.
+fn recover_one(tris: Vec<Tri>, mut cons: Set<u64>, pts: Vec<geom.Pt>, u: u64, v: u64) -> Option<Vec<Tri>> {
+    let todo = Vec.new<(u64, u64)>()
+    todo.push((u, v))
+    let cur = tris.clone()
+    let steps: u64 = 0
+    while !todo.is_empty() {
+        steps = steps + 1u64
+        if steps > MAX_STEPS { return .None }
+        let seg = todo.pop() ?? { return .None }
+        let a = seg.0
+        let b = seg.1
+        if a == b { continue }
+        if has_edge(cur, a, b) {
+            cons.insert(ekey(a, b))
+            continue
+        }
+        if find_collinear(pts, a, b) is .Some(w) {
+            if todo.len() + 2u64 > MAX_DEPTH { return .None }
+            todo.push((w, b))
+            todo.push((a, w))
+            continue
+        }
+        let next = recover_segment(cur, mut cons, pts, a, b) ?? { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+/// Insert one constraint segment (u,v) by cavity retriangulation.
+/// Returns new triangles on success, None when blocked by another constraint or degenerate.
+fn recover_segment(tris: Vec<Tri>, mut cons: Set<u64>, pts: Vec<geom.Pt>, u: u64, v: u64) -> Option<Vec<Tri>> {
+    let key = ekey(u, v)
+    let pu = pts[u]
+    let pv = pts[v]
+    let nt = tris.len()
+    let start: i64 = -1
+    for i in 0..nt {
+        let t = tris[i]
+        let has_u = t.a == u || t.b == u || t.c == u
+        if !has_u { continue }
+        let p1 = t.a
+        let p2 = t.b
+        if t.b == u { p1 = t.a; p2 = t.c }
+        else if t.c == u { p1 = t.b; p2 = t.a }
+        else { p1 = t.b; p2 = t.c }
+        if orient(pu, pts[p1], pts[p2]) < 0.0 {
+            let tmp = p1
+            p1 = p2
+            p2 = tmp
+        }
+        if orient(pu, pts[p1], pv) > EPS && orient(pu, pv, pts[p2]) > EPS {
+            start = i.to_i64()
+            break
+        }
+    }
+    if start < 0 {
+        return .None
+    }
+    let collected = Vec.new<u64>()
+    let cur = start.to_u64()
+    let entry: Option<u64> = .None
+    let guard: u64 = 0
+    let reached = false
+    while guard <= nt + 2u64 {
+        guard = guard + 1u64
+        let t = tris[cur]
+        if t.a == v || t.b == v || t.c == v {
+            collected.push(cur)
+            reached = true
+            break
+        }
+        let ks = [ekey(t.b, t.c), ekey(t.c, t.a), ekey(t.a, t.b)]
+        let exit_k: Option<u64> = .None
+        for k in 0..3u64 {
+            let ek = ks[k]
+            if entry is .Some(e) {
+                if e == ek { continue }
+            }
+            let ea = e_a(ek)
+            let eb = e_b(ek)
+            if proper_cross(pts[ea], pts[eb], pu, pv) {
+                exit_k = .Some(ek)
+                break
+            }
+        }
+        let xk = exit_k ?? { return .None }
+        if cons.contains(xk) {
+            return .None
+        }
+        collected.push(cur)
+        let nb: i64 = -1
+        for j in 0..nt {
+            if j == cur { continue }
+            let tj = tris[j]
+            let k1 = ekey(tj.a, tj.b)
+            let k2 = ekey(tj.b, tj.c)
+            let k3 = ekey(tj.c, tj.a)
+            if k1 == xk || k2 == xk || k3 == xk {
+                nb = j.to_i64()
+                break
+            }
+        }
+        if nb < 0 {
+            return .None
+        }
+        entry = .Some(xk)
+        cur = nb.to_u64()
+    }
+    if !reached {
+        return .None
+    }
+
+    let in_cav = Set.new<u64>()
+    for ci in collected {
+        in_cav.insert(ci)
+    }
+    // Boundary directed edges of the cavity.
+    let cnt = Map.new<u64, u64>()
+    let dfrom = Map.new<u64, u64>()
+    for ci in collected {
+        let t = tris[ci]
+        let es = [[t.a, t.b], [t.b, t.c], [t.c, t.a]]
+        for k in 0..3u64 {
+            let a = es[k][0]
+            let b = es[k][1]
+            let ek = ekey(a, b)
+            let c = cnt.lookup(ek) ?? 0u64
+            cnt.insert(ek, c + 1u64)
+            dfrom.insert(ek, a)
+        }
+    }
+    let next_map = Map.new<u64, u64>()
+    let nbound: u64 = 0
+    cnt.for_each { k, c =>
+        if c == 1u64 {
+            let a = dfrom.get(k) ?? 0u64
+            let b = if e_a(k) == a { e_b(k) } else { e_a(k) }
+            next_map.insert(a, b)
+            nbound = nbound + 1u64
+        }
+    }
+    // Walk the boundary loop starting at u.
+    let loopv = Vec.with_capacity<u64>(nbound)
+    let pos = u
+    let steps: u64 = 0
+    while steps < nbound + 1u64 {
+        loopv.push(pos)
+        steps = steps + 1u64
+        let nxt = next_map.lookup(pos) ?? 0u64
+        if !next_map.contains(pos) {
+            return .None
+        }
+        pos = nxt
+        if pos == u {
+            break
+        }
+    }
+    if loopv.len() != nbound || pos != u {
+        return .None
+    }
+    let pv_pos: i64 = -1
+    for i in 0..loopv.len() {
+        if loopv[i] == v {
+            pv_pos = i.to_i64()
+            break
+        }
+    }
+    if pv_pos < 0 {
+        return .None
+    }
+    let pvu = pv_pos.to_u64()
+    let ch1 = Vec.with_capacity<u64>(pvu + 1u64)
+    for i in 0..=pvu {
+        ch1.push(loopv[i])
+    }
+    let ch2 = Vec.with_capacity<u64>(loopv.len() - pvu + 1u64)
+    for i in pvu..loopv.len() {
+        ch2.push(loopv[i])
+    }
+    ch2.push(loopv[0])
+    let new_polys = Vec.new<Tri>()
+    let ok1 = ear_clip(mut new_polys, ch1, pts)
+    let ok2 = ear_clip(mut new_polys, ch2, pts)
+    if !ok1 || !ok2 {
+        return .None
+    }
+    let out = Vec.with_capacity<Tri>(nt + new_polys.len())
+    for i in 0..nt {
+        if !in_cav.contains(i) {
+            out.push(tris[i])
+        }
+    }
+    for t in new_polys {
+        if std.f64.abs(orient(pts[t.a], pts[t.b], pts[t.c])) > 1e-12 {
+            out.push(tri_ccw(t.a, t.b, t.c, pts))
+        }
+    }
+    cons.insert(key)
+    .Some(out)
+}
+
+/// Build Delaunay then recover constraints. Returns (pts, tris, constrained edge keys).
+pub fn constrained(move verts: Vec<geom.Pt>, edges: Vec<(u64, u64)>, sw: f64, sh: f64) -> (Vec<geom.Pt>, Vec<Tri>, Set<u64>) {
+    let res = constrained_checked(move verts, edges, sw, sh)
+    (res.0, res.1, res.2)
+}
+
+/// Like constrained, plus a flag that is true when a constraint was dropped.
+fn constrained_checked(move verts: Vec<geom.Pt>, edges: Vec<(u64, u64)>, sw: f64, sh: f64) -> (Vec<geom.Pt>, Vec<Tri>, Set<u64>, bool) {
+    let degraded = false
+    let tris = delaunay(verts, sw, sh)
+    let cons = Set.new<u64>()
+    for ed in edges {
+        let u = ed.0
+        let v = ed.1
+        if u == v { continue }
+        if has_edge(tris, u, v) {
+            cons.insert(ekey(u, v))
+        } else {
+            if recover_one(tris, mut cons, verts, u, v) is .Some(nt) {
+                tris = nt
+            } else {
+                // Deterministic fallback: drop this constraint.
+                degraded = true
+            }
+        }
+    }
+    (verts, tris, cons, degraded)
+}
+
+fn point_in_poly(p: geom.Pt, poly: Vec<geom.Pt>) -> bool {
+    let n = poly.len()
+    if n < 3u64 { return false }
+    let inside = false
+    let j = n - 1u64
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[j]
+        if ((a.y > p.y) != (b.y > p.y)) {
+            let xcross = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if p.x < xcross {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+fn poly_bbox(poly: Vec<geom.Pt>) -> (f64, f64, f64, f64) {
+    let minx = 1e30
+    let maxx = -1e30
+    let miny = 1e30
+    let maxy = -1e30
+    for p in poly {
+        minx = std.f64.min(minx, p.x)
+        maxx = std.f64.max(maxx, p.x)
+        miny = std.f64.min(miny, p.y)
+        maxy = std.f64.max(maxy, p.y)
+    }
+    (minx, maxx, miny, maxy)
+}
+
+fn point_blocked(p: geom.Pt, polys: Vec<Poly>, bx0: f64, by0: f64, bx1: f64, by1: f64) -> bool {
+    if p.x < bx0 - EPS || p.x > bx1 + EPS || p.y < by0 - EPS || p.y > by1 + EPS {
+        return true
+    }
+    for poly in polys {
+        if poly.pts.len() < 3u64 { continue }
+        let bb = poly_bbox(poly.pts)
+        if p.x < bb.0 - EPS || p.x > bb.1 + EPS || p.y < bb.2 - EPS || p.y > bb.3 + EPS {
+            continue
+        }
+        if point_in_poly(p, poly.pts) {
+            return true
+        }
+    }
+    false
+}
+
+fn strictly_inside(p: geom.Pt, poly: Vec<geom.Pt>) -> bool {
+    if !point_in_poly(p, poly) { return false }
+    let n = poly.len()
+    for i in 0..n {
+        if geom.pt_seg_dist(p, poly[i], poly[(i + 1u64) % n]) <= DEDUPE {
+            return false
+        }
+    }
+    true
+}
+
+/// Parameter of p projected on a-b (0 at a, 1 at b).
+fn seg_param(p: geom.Pt, a: geom.Pt, b: geom.Pt) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 <= 0.0 { return 0.0 }
+    ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2
+}
+
+fn sorted_insert(mut ts: Vec<f64>, t: f64) {
+    if !(t > 0.0 && t < 1.0) { return }
+    ts.push(t)
+    let i = ts.len() - 1u64
+    while i > 0u64 && ts[i - 1u64] > ts[i] {
+        let tmp = ts[i]
+        ts[i] = ts[i - 1u64]
+        ts[i - 1u64] = tmp
+        i = i - 1u64
+    }
+}
+
+/// True when segment a-b never enters the interior of a polygon.
+/// Cuts the segment at every boundary contact and tests each part.
+fn seg_in_poly(a: geom.Pt, b: geom.Pt, poly: Vec<geom.Pt>) -> bool {
+    let n = poly.len()
+    let ts = Vec.new<f64>()
+    ts.push(0.0)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    for i in 0..n {
+        let c = poly[i]
+        let d = poly[(i + 1u64) % n]
+        if geom.pt_seg_dist(c, a, b) <= DEDUPE {
+            sorted_insert(mut ts, seg_param(c, a, b))
+        }
+        let ex = d.x - c.x
+        let ey = d.y - c.y
+        let den = dx * ey - dy * ex
+        if std.f64.abs(den) <= 1e-12 { continue }
+        let u = ((c.x - a.x) * dy - (c.y - a.y) * dx) / den
+        if u < -EPS || u > 1.0 + EPS { continue }
+        sorted_insert(mut ts, ((c.x - a.x) * ey - (c.y - a.y) * ex) / den)
+    }
+    ts.push(1.0)
+    for i in 1..ts.len() {
+        let t = (ts[i - 1u64] + ts[i]) / 2.0
+        if strictly_inside(geom.Pt { x: a.x + dx * t, y: a.y + dy * t }, poly) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the whole segment stays in the board box and outside all obstacles.
+/// Touching an obstacle boundary is allowed (the polygons include the clearance).
+fn seg_free(a: geom.Pt, b: geom.Pt, polys: Vec<Poly>, bx0: f64, by0: f64, bx1: f64, by1: f64) -> bool {
+    let sminx = std.f64.min(a.x, b.x)
+    let smaxx = std.f64.max(a.x, b.x)
+    let sminy = std.f64.min(a.y, b.y)
+    let smaxy = std.f64.max(a.y, b.y)
+    if sminx < bx0 - EPS || smaxx > bx1 + EPS || sminy < by0 - EPS || smaxy > by1 + EPS {
+        return false
+    }
+    for poly in polys {
+        if poly.pts.len() < 3u64 { continue }
+        let bb = poly_bbox(poly.pts)
+        if smaxx < bb.0 - EPS || sminx > bb.1 + EPS || smaxy < bb.2 - EPS || sminy > bb.3 + EPS {
+            continue
+        }
+        if seg_in_poly(a, b, poly.pts) {
+            return false
+        }
+    }
+    true
+}
+
+/// Maximum distance between a curve and its flattened chords (mm).
+const FLAT_TOL: f64 = 0.02
+
+/// Polyline for one track piece; empty for an unknown kind.
+fn flatten_piece(p: board.Piece) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    if p.kind == "line" {
+        out.push(geom.Pt { x: p.x0, y: p.y0 })
+        out.push(geom.Pt { x: p.x1, y: p.y1 })
+    } else if p.kind == "arc" {
+        let step = if p.r > FLAT_TOL { 2.0 * std.f64.acos(1.0 - FLAT_TOL / p.r) } else { std.f64.PI / 2.0 }
+        let nf = std.f64.ceil(std.f64.abs(geom.rad(p.sweep)) / step)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            out.push(geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * i.to_f64() / n.to_f64()))
+        }
+    } else if p.kind == "bezier" {
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        // Chord error is at most 0.75 * (largest second difference) / n^2.
+        let d1 = std.f64.hypot(p0.x - 2.0 * p1.x + p2.x, p0.y - 2.0 * p1.y + p2.y)
+        let d2 = std.f64.hypot(p1.x - 2.0 * p2.x + p3.x, p1.y - 2.0 * p2.y + p3.y)
+        let nf = std.f64.ceil(std.f64.sqrt(0.75 * std.f64.max(d1, d2) / FLAT_TOL))
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            out.push(geom.bez_pt(p0, p1, p2, p3, i.to_f64() / n.to_f64()))
+        }
+    }
+    out
+}
+
+/// Polygon that covers all points within r of segment a-b.
+fn capsule(a: geom.Pt, b: geom.Pt, r: f64) -> Poly {
+    let dir = std.f64.atan2(b.y - a.y, b.x - a.x)
+    let steps = 4u64
+    let da = std.f64.PI / steps.to_f64()
+    let rr = r / std.f64.cos(da / 2.0)
+    let pts = Vec.new<geom.Pt>()
+    for side in 0..2u64 {
+        let c = if side == 0u64 { b } else { a }
+        let start = dir - std.f64.PI / 2.0 + std.f64.PI * side.to_f64()
+        pts.push(geom.Pt { x: c.x + r * std.f64.cos(start), y: c.y + r * std.f64.sin(start) })
+        for k in 0..steps {
+            let ang = start + da * (k.to_f64() + 0.5)
+            pts.push(geom.Pt { x: c.x + rr * std.f64.cos(ang), y: c.y + rr * std.f64.sin(ang) })
+        }
+        let end = start + std.f64.PI
+        pts.push(geom.Pt { x: c.x + r * std.f64.cos(end), y: c.y + r * std.f64.sin(end) })
+    }
+    Poly { pts: pts }
+}
+
+fn on_board(pts: Vec<geom.Pt>, w: f64, h: f64) -> bool {
+    let bb = poly_bbox(pts)
+    !(bb.1 < 0.0 || bb.0 > w || bb.3 < 0.0 || bb.2 > h)
+}
+
+/// Grow a polygon outward by r with mitred corners.
+fn offset_poly(poly: Vec<geom.Pt>, r: f64) -> Poly {
+    let n = poly.len()
+    let area = 0.0
+    for i in 0..n {
+        let a = poly[i]
+        let c = poly[(i + 1) % n]
+        area = area + a.x * c.y - c.x * a.y
+    }
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 }
+    let pts = Vec.new<geom.Pt>()
+    for i in 0..n {
+        let a = poly[(i + n - 1) % n]
+        let v = poly[i]
+        let c = poly[(i + 1) % n]
+        let l1 = std.f64.max(geom.dist(a, v), EPS)
+        let l2 = std.f64.max(geom.dist(v, c), EPS)
+        let ax = sign * (v.y - a.y) / l1
+        let ay = -sign * (v.x - a.x) / l1
+        let bx = sign * (c.y - v.y) / l2
+        let by = -sign * (c.x - v.x) / l2
+        let k = r / std.f64.max(1.0 + ax * bx + ay * by, 0.2)
+        pts.push(geom.Pt { x: v.x + (ax + bx) * k, y: v.y + (ay + by) * k })
+    }
+    Poly { pts: pts }
+}
+
+/// Build obstacle polygons for other-net pads (inflated by clearance + width/2)
+/// and other-net tracks (also inflated by their half width).
+pub fn obstacle_polys(b: board.Board, net: str, width: f64) -> Vec<Poly> {
+    let margin = b.clearance + width / 2.0
+    let polys = Vec.new<Poly>()
+    for p in b.pads {
+        if p.net == net { continue }
+        let pts = Vec.new<geom.Pt>()
+        if p.shape == "round" {
+            let r = p.w / 2.0 + margin
+            let sides = 12u64
+            // Circumscribed polygon covers the true inflated circle.
+            let rr = r / std.f64.cos(std.f64.PI / sides.to_f64())
+            for k in 0..sides {
+                let ang = 2.0 * std.f64.PI * k.to_f64() / sides.to_f64()
+                pts.push(geom.Pt { x: p.x + rr * std.f64.cos(ang), y: p.y + rr * std.f64.sin(ang) })
+            }
+        } else {
+            let hw = p.w / 2.0 + margin
+            let hh = p.h / 2.0 + margin
+            pts.push(geom.Pt { x: p.x - hw, y: p.y - hh })
+            pts.push(geom.Pt { x: p.x + hw, y: p.y - hh })
+            pts.push(geom.Pt { x: p.x + hw, y: p.y + hh })
+            pts.push(geom.Pt { x: p.x - hw, y: p.y + hh })
+        }
+        // Keep only polygons that overlap the board.
+        if !on_board(pts, b.width, b.height) {
+            continue
+        }
+        polys.push(Poly { pts: pts })
+    }
+    for k in b.keepouts {
+        if k.len() < 3u64 { continue }
+        let poly = offset_poly(k, width / 2.0 + board.KEEPOUT_GAP)
+        if on_board(poly.pts, b.width, b.height) {
+            polys.push(move poly)
+        }
+    }
+    for route in b.routes {
+        if route.net == net { continue }
+        let r = route.width / 2.0 + margin
+        for piece in route.pieces {
+            let line = flatten_piece(piece)
+            let pad = if piece.kind == "line" { 0.0 } else { FLAT_TOL }
+            for i in 1..line.len() {
+                let poly = capsule(line[i - 1u64], line[i], r + pad)
+                if on_board(poly.pts, b.width, b.height) {
+                    polys.push(move poly)
+                }
+            }
+        }
+    }
+    polys
+}
+
+/// Split edges at crossings and at vertices that lie on them, so that no two
+/// constraints cross. Adds the crossing points to verts.
+fn planarize(mut verts: Vec<geom.Pt>, edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let ne = edges.len()
+    for i in 0..ne {
+        let a = verts[edges[i].0]
+        let b = verts[edges[i].1]
+        for j in (i + 1u64)..ne {
+            let c = verts[edges[j].0]
+            let d = verts[edges[j].1]
+            if std.f64.max(a.x, b.x) < std.f64.min(c.x, d.x) || std.f64.min(a.x, b.x) > std.f64.max(c.x, d.x) ||
+                std.f64.max(a.y, b.y) < std.f64.min(c.y, d.y) || std.f64.min(a.y, b.y) > std.f64.max(c.y, d.y) {
+                continue
+            }
+            if !proper_cross(a, b, c, d) { continue }
+            let o1 = orient(c, d, a)
+            let o2 = orient(c, d, b)
+            let t = o1 / (o1 - o2)
+            let _ = dedupe_add(mut verts, geom.Pt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+        }
+    }
+    let out = Vec.new<(u64, u64)>()
+    let seen = Set.new<u64>()
+    for i in 0..ne {
+        let u = edges[i].0
+        let v = edges[i].1
+        let a = verts[u]
+        let b = verts[v]
+        let ids = Vec.new<u64>()
+        let ts = Vec.new<f64>()
+        ids.push(u)
+        ts.push(0.0)
+        for w in 0..verts.len() {
+            if w == u || w == v { continue }
+            let p = verts[w]
+            if p.x < std.f64.min(a.x, b.x) - DEDUPE || p.x > std.f64.max(a.x, b.x) + DEDUPE ||
+                p.y < std.f64.min(a.y, b.y) - DEDUPE || p.y > std.f64.max(a.y, b.y) + DEDUPE {
+                continue
+            }
+            if geom.pt_seg_dist(p, a, b) > DEDUPE { continue }
+            let t = seg_param(p, a, b)
+            ids.push(w)
+            ts.push(t)
+            let k = ts.len() - 1u64
+            while k > 1u64 && ts[k - 1u64] > ts[k] {
+                let tt = ts[k]
+                ts[k] = ts[k - 1u64]
+                ts[k - 1u64] = tt
+                let ti = ids[k]
+                ids[k] = ids[k - 1u64]
+                ids[k - 1u64] = ti
+                k = k - 1u64
+            }
+        }
+        ids.push(v)
+        for k in 1..ids.len() {
+            let p = ids[k - 1u64]
+            let q = ids[k]
+            if p != q && seen.insert(ekey(p, q)) {
+                out.push((p, q))
+            }
+        }
+    }
+    out
+}
+
+/// Build the CDT for a board and net. margin = clearance + width/2.
+pub fn build(w: f64, h: f64, margin: f64, move polys: Vec<Poly>) -> Cdt {
+    build_edged(w, h, margin, move polys)
+}
+
+/// build with its own distance from the board edge: edge is the centre-line distance.
+pub fn build_edged(w: f64, h: f64, edge: f64, move polys: Vec<Poly>) -> Cdt {
+    let bx0 = edge
+    let by0 = edge
+    let bx1 = w - edge
+    let by1 = h - edge
+    let verts = Vec.new<geom.Pt>()
+    let edges = Vec.new<(u64, u64)>()
+    if bx1 <= bx0 || by1 <= by0 {
+        return Cdt {
+            pts: verts, tris: Vec.new<Tri>(), cons: Set.new<u64>(),
+            cell_of_tri: Vec.new<i64>(), tri_of_cell: Vec.new<u64>(),
+            centroid: Vec.new<geom.Pt>(), adj: Vec.new<i64>(), portal: Vec.new<geom.Pt>(),
+            polys: polys, bx0: bx0, by0: by0, bx1: bx1, by1: by1, degraded: false,
+        }
+    }
+    let c00 = dedupe_add(mut verts, geom.Pt { x: bx0, y: by0 })
+    let c10 = dedupe_add(mut verts, geom.Pt { x: bx1, y: by0 })
+    let c11 = dedupe_add(mut verts, geom.Pt { x: bx1, y: by1 })
+    let c01 = dedupe_add(mut verts, geom.Pt { x: bx0, y: by1 })
+    edges.push((c00, c10))
+    edges.push((c10, c11))
+    edges.push((c11, c01))
+    edges.push((c01, c00))
+    for poly in polys {
+        let n = poly.pts.len()
+        if n < 3u64 { continue }
+        let idx = Vec.with_capacity<u64>(n)
+        for p in poly.pts {
+            idx.push(dedupe_add(mut verts, p))
+        }
+        for i in 0..n {
+            let a = idx[i]
+            let b = idx[(i + 1u64) % n]
+            if a != b {
+                edges.push((a, b))
+            }
+        }
+    }
+    let split = planarize(mut verts, edges)
+    let res = constrained_checked(move verts, split, w, h)
+    let pts = res.0
+    let tris = res.1
+    let cons = res.2
+    let degraded = res.3
+
+    let ntri = tris.len()
+    let cell_of_tri = Vec.filled<i64>(ntri, -1)
+    let tri_of_cell = Vec.new<u64>()
+    let centroid = Vec.new<geom.Pt>()
+    for i in 0..ntri {
+        let t = tris[i]
+        let a = pts[t.a]
+        let b = pts[t.b]
+        let c = pts[t.c]
+        if std.f64.abs(orient(a, b, c)) <= 1e-12 {
+            continue
+        }
+        let cen = geom.Pt { x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0 }
+        if point_blocked(cen, polys, bx0, by0, bx1, by1) {
+            continue
+        }
+        cell_of_tri[i] = tri_of_cell.len().to_i64()
+        tri_of_cell.push(i)
+        centroid.push(cen)
+    }
+    let nc = tri_of_cell.len()
+    let adj = Vec.filled<i64>(nc * 3u64, -1)
+    let portal = Vec.filled<geom.Pt>(nc * 3u64, geom.Pt { x: 0.0, y: 0.0 })
+    let owner = Map.new<u64, u64>()
+    for ti in 0..ntri {
+        let t = tris[ti]
+        let ks = [ekey(t.b, t.c), ekey(t.c, t.a), ekey(t.a, t.b)]
+        for k in 0..3u64 {
+            let key = ks[k]
+            if owner.lookup(key) is .Some(enc) {
+                let tj = enc / 3u64
+                let k2 = enc % 3u64
+                let ci = cell_of_tri[ti]
+                let cj = cell_of_tri[tj]
+                if ci >= 0 && cj >= 0 && !cons.contains(key) {
+                    let ciu = ci.to_u64()
+                    let cju = cj.to_u64()
+                    let ea = pts[e_a(key)]
+                    let eb = pts[e_b(key)]
+                    let mid = geom.Pt { x: (ea.x + eb.x) / 2.0, y: (ea.y + eb.y) / 2.0 }
+                    if seg_free(centroid[ciu], mid, polys, bx0, by0, bx1, by1) &&
+                        seg_free(mid, centroid[cju], polys, bx0, by0, bx1, by1) {
+                        adj[ciu * 3u64 + k] = cju.to_i64()
+                        adj[cju * 3u64 + k2] = ciu.to_i64()
+                        portal[ciu * 3u64 + k] = mid
+                        portal[cju * 3u64 + k2] = mid
+                    }
+                }
+            } else {
+                owner.insert(key, ti * 3u64 + k)
+            }
+        }
+    }
+    Cdt {
+        pts: pts, tris: tris, cons: cons,
+        cell_of_tri: cell_of_tri, tri_of_cell: tri_of_cell, centroid: centroid,
+        adj: adj, portal: portal, polys: polys,
+        bx0: bx0, by0: by0, bx1: bx1, by1: by1, degraded: degraded,
+    }
+}
+
+/// Build the CDT for a board, net and track width.
+pub fn build_for_board(b: board.Board, net: str, width: f64) -> Cdt {
+    let polys = obstacle_polys(b, net, width)
+    build_edged(b.width, b.height, b.edge_clearance + width / 2.0, move polys)
+}
+
+pub fn free_count(c: Cdt) -> u64 {
+    c.tri_of_cell.len()
+}
+
+/// Locate a point in a free cell: containing triangle, else nearest visible centroid.
+pub fn locate(c: Cdt, p: geom.Pt) -> Option<u64> {
+    let nc = c.tri_of_cell.len()
+    for ci in 0..nc {
+        let ti = c.tri_of_cell[ci]
+        let t = c.tris[ti]
+        if pt_in_tri(p, c.pts[t.a], c.pts[t.b], c.pts[t.c]) &&
+            seg_free(p, c.centroid[ci], c.polys, c.bx0, c.by0, c.bx1, c.by1) {
+            return .Some(ci)
+        }
+    }
+    let best: Option<u64> = .None
+    let best_d = 1e30
+    for ci in 0..nc {
+        let q = c.centroid[ci]
+        let d = geom.dist(p, q)
+        if d >= best_d - EPS { continue }
+        if !seg_free(p, q, c.polys, c.bx0, c.by0, c.bx1, c.by1) { continue }
+        if point_blocked(p, c.polys, c.bx0, c.by0, c.bx1, c.by1) { continue }
+        best_d = d
+        best = .Some(ci)
+    }
+    best
+}
+
+fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+    if a.f != b.f { return a.f < b.f }
+    if a.h != b.h { return a.h < b.h }
+    a.idx < b.idx
+}
+
+fn heap_push(mut h: Vec<HeapItem>, it: HeapItem) {
+    h.push(it)
+    loop (i: u64 = h.len() - 1) {
+        if i == 0 { break }
+        let p = (i - 1) / 2
+        if !heap_less(h[i], h[p]) { break }
+        let tmp = h[i]
+        h[i] = h[p]
+        h[p] = tmp
+        continue(p)
+    }
+}
+
+fn heap_pop(mut h: Vec<HeapItem>) -> Option<HeapItem> {
+    if h.is_empty() { return .None }
+    let top = h[0]
+    let last = h[h.len() - 1u64]
+    let _ = h.pop() ?? top
+    if h.is_empty() { return .Some(top) }
+    h[0] = last
+    let n = h.len()
+    loop (i: u64 = 0) {
+        let l = i * 2u64 + 1u64
+        if l >= n { break }
+        let r = l + 1u64
+        let c = l
+        if r < n && heap_less(h[r], h[l]) { c = r }
+        if !heap_less(h[c], h[i]) { break }
+        let tmp = h[i]
+        h[i] = h[c]
+        h[c] = tmp
+        continue(c)
+    }
+    .Some(top)
+}
+
+/// A* on the dual graph. Returns centroid(start), portal midpoints..., centroid(goal).
+/// A cell centroid is added between two portals when the direct chord is blocked.
+pub fn route_dual(c: Cdt, from_cell: u64, to_cell: u64) -> Option<Vec<geom.Pt>> {
+    let nc = c.tri_of_cell.len()
+    if from_cell >= nc || to_cell >= nc {
+        return .None
+    }
+    if from_cell == to_cell {
+        let out = Vec.new<geom.Pt>()
+        out.push(c.centroid[from_cell])
+        return .Some(out)
+    }
+    let g = Vec.filled<f64>(nc, 1e30)
+    let parent = Vec.filled<i64>(nc, -1)
+    let parent_portal = Vec.filled<u64>(nc, 0u64)
+    let closed = Vec.filled<bool>(nc, false)
+    let open = Vec.with_capacity<HeapItem>(256)
+    let goal = c.centroid[to_cell]
+    let h0 = geom.dist(c.centroid[from_cell], goal)
+    g[from_cell] = 0.0
+    heap_push(mut open, HeapItem { f: h0, h: h0, idx: from_cell })
+    let found = false
+    loop {
+        if open.is_empty() { break }
+        let it = heap_pop(mut open) ?? { break }
+        if closed[it.idx] { continue }
+        if it.idx == to_cell {
+            found = true
+            break
+        }
+        closed[it.idx] = true
+        let cur = it.idx
+        for k in 0..3u64 {
+            let nb = c.adj[cur * 3u64 + k]
+            if nb < 0 { continue }
+            let nbu = nb.to_u64()
+            if closed[nbu] { continue }
+            let step = geom.dist(c.centroid[cur], c.centroid[nbu])
+            let ng = g[cur] + step
+            if ng < g[nbu] - EPS {
+                g[nbu] = ng
+                parent[nbu] = cur.to_i64()
+                parent_portal[nbu] = cur * 3u64 + k
+                let hh = geom.dist(c.centroid[nbu], goal)
+                heap_push(mut open, HeapItem { f: ng + hh, h: hh, idx: nbu })
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    let rev = Vec.new<u64>()
+    let cur = to_cell
+    loop {
+        rev.push(cur)
+        let pi = parent[cur]
+        if pi < 0 { break }
+        cur = pi.to_u64()
+    }
+    let n = rev.len()
+    let chain = Vec.with_capacity<u64>(n)
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        chain.push(rev[i])
+    }
+    let out = Vec.with_capacity<geom.Pt>(n * 2u64 + 1u64)
+    out.push(c.centroid[chain[0]])
+    for j in 1..n {
+        let cell = chain[j]
+        let pp = parent_portal[cell]
+        let next_pt = c.portal[pp]
+        if j > 1u64 && !seg_free(out[out.len() - 1u64], next_pt, c.polys, c.bx0, c.by0, c.bx1, c.by1) {
+            out.push(c.centroid[chain[j - 1u64]])
+        }
+        out.push(next_pt)
+    }
+    out.push(c.centroid[chain[n - 1u64]])
+    .Some(out)
+}
+
+fn push_dedupe(mut pts: Vec<geom.Pt>, p: geom.Pt) {
+    if pts.len() > 0u64 {
+        if geom.dist(pts[pts.len() - 1u64], p) < 1e-7 {
+            return
+        }
+    }
+    pts.push(p)
+}
+
+/// Plan a corridor polyline for one connection: from, dual route (centroids + portals), to.
+pub fn plan_path(b: board.Board, net: str, from: geom.Pt, to: geom.Pt, width: f64) -> Option<Vec<geom.Pt>> {
+    plan_on(build_for_board(b, net, width), from, to)
+}
+
+fn plan_on(c: Cdt, from: geom.Pt, to: geom.Pt) -> Option<Vec<geom.Pt>> {
+    if c.degraded {
+        return .None
+    }
+    let fc = locate(c, from) ?? { return .None }
+    let tc = locate(c, to) ?? { return .None }
+    let mid = route_dual(c, fc, tc) ?? { return .None }
+    let out = Vec.new<geom.Pt>()
+    push_dedupe(mut out, from)
+    for p in mid {
+        push_dedupe(mut out, p)
+    }
+    push_dedupe(mut out, to)
+    // Never return a polyline that enters an obstacle.
+    for i in 1..out.len() {
+        if !seg_free(out[i - 1u64], out[i], c.polys, c.bx0, c.by0, c.bx1, c.by1) {
+            return .None
+        }
+    }
+    .Some(out)
+}

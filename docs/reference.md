@@ -1,0 +1,360 @@
+# Reference
+
+Details of the commands, the board file, the MCP server and the window. Start with the [README](../README.md).
+
+## Parts on the back
+
+A part has `"side": "front"` or `"side": "back"`. `"parts_side": "back"` in the board file is the side of each part that has no side. As seen from the front, a back part is mirrored: x is negated about the origin of the part, then the part is turned by `rotation` (in KiCad: angle plus 180). Flat (SMD) parts may lie over flat parts of the other side (`board_place` does not stack them). No body may stand over a leg of a part on the other side.
+
+One call with `board_set` sets this: `{"parts_side": "back", "front": "H*,M*"}`. Then call `board_place`.
+
+## Printed texts
+
+`"texts": [{"text": "1..12", "x": 55, "y": 55, "r": 40, "size": 3}]`. With `r` above 0 the words stand around the circle: `1..12` (12 at the top), `5..60 step 5`, `dots 60`. `"side": "back"` prints on the back; x and y are as seen from the front. `"front_names": "no"` removes the part names from the front.
+
+## The board JSON, in chapters
+
+`veins help json` shows the index; `veins help json start` is the first chapter. The MCP tool `help` gives the same text with the topic `json <chapter>`. Read the chapters to write a board file. This page is the full list of commands and fields.
+
+`veins build script.lua [--out name.board.json]` makes a board file with a Lua 5.1 script. The default file is the script name with `.board.json`. `veins help lua` shows the chapters: start, functions, repeat, traps, errors.
+
+- The script has no files, network, `os`, `io` or `require`. The limits are 10 million steps, 64 MB and 2000 board calls.
+- Each refused call and each error names the script line. Nothing is written while there is an error.
+- `{find="need"}` on a part is refused with at most three choices. Veins does not choose for you.
+- A new build keeps the places of the parts that did not change.
+- There is no MCP tool for scripts. A model needs a shell.
+
+## The veins command
+
+`bin/veins <command>` works on a board file. It needs no LLM. It calls the same code as the MCP server and the window. The first run builds `out/veins`. The binary also works from any directory.
+
+```sh
+bin/veins new mine                      # an empty board file mine.board.json
+bin/veins check mine.board.json         # errors, warnings and hints
+bin/veins place mine.board.json         # place the parts
+bin/veins route mine.board.json         # route and wait
+bin/veins finish mine.board.json
+bin/veins optimize mine.board.json --moves vias,length,parts --minutes 2
+bin/veins try mine.board.json             # picture and the parts that may move
+bin/veins try mine.board.json '[{"ref":"R1","dx":-5,"dy":2}]'   # kept only if better
+bin/veins export mine.board.json --out gerber
+bin/veins show mine.board.json --view 3d
+bin/veins open mine.board.json          # the board window
+bin/veins help
+bin/veins find BC337                    # a table; --json for machines
+bin/veins parts list                    # a table; --json for machines
+```
+
+`veins parts buy <project or board> [--json] [--csv]` is the shopping list: one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given".
+
+`place`, `route`, `bend` and `export` need no approval. Incomplete parts, open pins and electrical errors stop them. You can check the schematic in the window; the commands that write refuse when an agent holds the file.
+
+## Check a board file
+
+`bin/veins check` checks a board file like a compiler. It needs no LLM. It only reads files. It gives the same findings as the MCP tool `board_check`, plus the state of the routed file.
+
+```sh
+bin/veins check out/blinker.board.json
+```
+
+```
+out/blinker.board.json:24: warning: net +5V: the track width is not set, ... (width) - Do this before board_route.
+checked up to stage tracks (the last one that the file has reached)
+  parts: done
+  schematic: done
+  placement: done
+  tracks: done
+OK, 1 warnings
+```
+
+A `hint` line is advice. It never changes the exit code. Options: `--no-hints`, `--json`, `--factory <rules.json>`, `--stage parts|schematic|placement|tracks`. The exit code is 0 when the stage has no error and nothing is missing, 1 when it has, and 2 when the file cannot be read or the use is wrong. The first run builds `out/veins`.
+
+## Assembly manual
+
+```sh
+veins manual <board> [--lang en|pl] [--out file.html] [--open]
+```
+
+It writes one self-contained HTML file (default `<name>.manual.html`) in English and Polish, with an EN / PL switch (`--lang` sets the language shown first; own texts stay as written): all parts, one soldering step on each page, direction marks, a list of parts with a direction and the check before the first power on. Arrow keys change the page. Print it as A4 landscape. MCP tools: `board_manual`, `manual_note`.
+
+The optional field `assembly` of the board file sets the steps: `[{"title", "parts": [...], "note"}]`. Without it, equal parts make one step: low parts first, modules last, and the block order decides between equal ones. The texts of the owner are in `overrides.manual`: `{"parts": {"U1": {"text", "own_page": true}}, "pages": [{"title", "text", "parts", "after"}]}`.
+
+## MCP server
+
+The MCP server lets a model create and check a board. It uses MCP over stdio. It keeps no board state. Each call reads the board file, changes it and writes it back. A routing run is a separate process.
+
+### Build
+
+Run this command in the `veins` directory:
+
+```sh
+blood build mcp.main -o out/veins-mcp
+```
+
+Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line from stdin and writes each reply on one line to stdout. Logs go to stderr.
+
+### Tools
+
+| Tool | Input | Result |
+|---|---|---|
+| `board_new` | `file`, `name`, `width`, `height` | Creates a board file. It does not overwrite an existing file. Returns the error list. |
+| `part_add` | `file`, `ref`, `type`, optional `x`, `y`, `rotation`, `value` | Adds a part. Without `x` and `y` the part is not placed. An invalid part is still written. Returns the error list. |
+| `part_set` | `file`, `ref`, optional `value`, `corner`, `inset`, `edge`, `fixed`, `autoplace` | Changes settings of a part. `autoplace`: the routing may move or turn the part (default: only parts that `board_place` put; not connectors, holes or groups). `false`: it stays. `corner` keeps a mounting hole in a corner when the board size changes. |
+| `part_add`, `part_set` field `near` | `{"pin": "U1.8", "max": 5}` | The part stays near the pin (decoupling capacitor). `board_place` keeps it, `board_check` tests it. |
+| `schematic_approve` | `file`, `person_said` | Optional mark "a person checked this schematic" (`<name>.approved.json`). No tool waits for it; a change of parts, values, nets or `nc` makes it old. Without it `board_check`, `board_factory` and the order text say so. |
+| `erc_accept` | `file`, `rule`, `where`, `reason` | Accepts one electrical warning. `board_check` and `schematic_show` list the findings in `electrical`; an error stops placing, routing and the factory files. |
+| `schematic_list` | `file` | The netlist as text. |
+| `net_set` | `file`, `name`, `width` | Changes the track width of a net. |
+| `board_route` | `ground_fill` | `lines` (default), `small`, `medium`, `full`; `auto` removes the choice. `board_factory` and `board_export` add the GND fill; the choice in the window wins. |
+| `part_move` | `file`, `ref`, `x`, `y`, optional `rotation`, `side` | Writes the position in `parts` and deletes the generated position of the part. |
+| `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |
+| `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
+| `board_export` | `file`, optional `rules` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. |
+| `board_measure` | `file` | Numbers: placed parts, airwires, open connections, vias, copper, errors per rule, change since the last different call, stage and `next`. |
+| `board_place` | `file`, optional `all` | Places the parts that have no position (with `all`: all but mounting holes and parts with `"fixed": true`). Screw terminals and parts with `"edge": true` go to a board edge. Writes only `overrides.placement`. |
+| `part_remove` | `file`, `ref` | Removes a part. Its pins stay in the nets. Returns the error list. |
+| `net_add` | `file`, `name`, `pins`, optional `width` | Adds pins (`R1.2`) to a net. It makes the net if necessary. `width` is the track width in mm. Returns the error list. |
+| `zone_add` | `file`, `name`, `points` (`[[x,y],...]`), `of` | Adds a zone without copper. A zone with the same name is replaced. With `of` (a part) the points are from its origin at rotation 0 and the zone moves and turns with it. Returns the error list. |
+| `connections` | `file`, `from`, optional `to` | Answers questions about the planned nets. `from` and `to` are a pin, a part or a net. Without `to`, it lists the pins. With `to`, it says if both are on one net. If not, it gives the shortest path through parts. Connectors and chips are not part of a path. It does not look at copper. |
+| `board_check` | `file` | Returns all errors. Each error has a location, a reason and a hint. |
+| `board_set` | `file`, `ground_plane` | Without it (the default) GND is laid as tracks, with no copper area and no fill; also `no`. `yes` or `auto` is a choice for GND connections that tracks cannot complete (`auto`: the program takes the area or tracks). Tracks that are already laid keep their area until the next route. With GND tracks, a GND net without its own width or track type is as wide as the widest supply net; with a narrower written width, `check` warns. With the plane the back side is GND copper: SMD GND pads get a short track and a via, the router routes the other nets, then the fill is poured and each GND piece is connected. The fill is full. GND is routed as tracks when open pads stay, or with `auto` when the plane has more than 6 loose pieces before they are connected. |
+| `board_set` | `file`, `track_width` | Sets the board track width. A net with the same width loses its own width. Returns the error list. |
+| `net_remove` | `file`, `name`, optional `pins` | Removes a net, or only these pins. A net without pins goes away. Returns the error list. |
+| `zone_remove` | `file`, `name` | Removes a zone. Returns the error list. |
+| `board_route` | `file`, optional `stages` | Starts a routing run and returns at once. `fast` (default): connect the pins. `full`: route, devia, relay, move. It does not start when the board has errors or a run is active. |
+| `board_finish` (old: `board_bend`) | `file` | Optional, when content with places and connections. Removes vias, shortens and rounds tracks, adds drops in a background run. It refuses when there is no routing or the routing is out of date. |
+| `track_lock` | `file`, `net` or `pins`, optional `unlock` | Locks tracks: no tool moves or changes them. |
+| `board_optimize` | `file`, `goal`, `percent`, `minutes`, `move_parts`, `moves` | Optional last step for a finished board. Optimizes it in a background run. `goal`: `shorter` (less copper), `fewer_vias` or `both` (default). `percent`: the aim, default 20. `minutes`: the time limit, default 2. Bending and drops run after it. The factory files are old afterwards. With 12 or more movable parts, it first places all of them again and routes several candidates. Then it turns, shifts or swaps parts with `autoplace` (at most half of the time) and writes their places to the board file. `move_parts: false`: the parts stay. `moves` is a list of what may change: `vias` (remove vias), `length` (shorten tracks), `parts` (move and turn parts); it wins over `goal`. `board_route` (`full`) does the same in a stage `move` of about 5 s and also takes `move_parts`. |
+| `places_look` | `file` | The picture with a mm grid (also `<name>.look.png`) and each part that may move: place, turn, size, `near` limit, longest connections with the place of the other end; then the fixed parts as boxes. |
+| `places_try` | `file`, `moves` | Optional, up to 6 rounds after routing. `moves`: `[{ref, x, y, dx, dy, rotation}]`. Moves a copy and routes it in the background (`route_status` gives the answer), keeps it with its tracks as one history step only when the price is lower: 1000 per open connection, 20 per via, mm (without GND when only one board has the plane). A part with a set place, moved by a person, in a group, a hole or an edge connector does not move. A collision is refused with a free place. |
+| `route_status` | `file` | `never started`, `running` (stage and seconds), `done` or `failed` (reason). After each finished stage: vias, copper mm, missing connections and verify errors. |
+| `route_stop` | `file` | Stops the run of this board. |
+| `part_find`, `part_search` | `words` | Search real parts on the web, or components and footprints on this computer. |
+| `component_show`, `component_create` | see `tools/list` | Show or make a component (symbol and footprint). |
+| `library_list`, `library_request` | `words` or `name` | KiCad libraries. A request waits for the person in the window. |
+| `board_manual`, `manual_note` | `file` | The assembly manual and the texts of the owner. |
+| `parts_buy` | `file`, `format` | The shopping list: table, json or csv. |
+| `schematic_show` | `file` | Returns the schematic drawing (parts and connections, no positions). Writes `<name>.schematic.svg` and `.png`. A red circle is an open pin; a cross is a pin in `nc`. |
+| `schematic_note` | `file`, `title`, `text`, `header`, `rows`, `block`, `x`, `y` | A note or a small table on the schematic (field `notes`), in a block or on the sheet. Without `text` and `rows` it is removed. Changes nothing in the circuit. |
+| `block_set` | `file`, `name`, `parts` | Names a block of the schematic drawing (field `blocks`): a frame with a title. Empty `parts` removes it. |
+| `pin_nc` | `file`, `pins` or `rest`, `remove` | Marks pins that are connected to nothing on purpose (field `nc`). |
+| `board_show` | `file`, optional `view` (`routed`, `placement`), `side`, `marks` | Returns a PNG image with the routed tracks. Writes `<name>.svg` and `<name>.png` next to the file. |
+
+Units are millimetres. The origin is the top left corner. The y axis goes down.
+
+| Type | Part | Position |
+|---|---|---|
+| `M3` | Mounting hole, drill 3.2 mm, copper-free radius 3.5 mm | Centre |
+| `R-7.62` | Axial resistor, pin pitch 7.62 mm. Pin 2 is to the right of pin 1. | Pin 1 |
+| `PinHeader-1xN`, `PinSocket-1xN` | N pins in one row (1 to 40), pitch 2.54 mm. The row goes down from pin 1. | Pin 1 |
+| `Terminal-3.5-1xN` | Screw terminal, pitch 3.5 mm. The pins go right from pin 1. | Pin 1 |
+| `C-5.0` | Disc capacitor, pitch 5 mm | Pin 1 |
+| `CP-6.3` | Electrolytic capacitor, 6.3 mm, pitch 2.5 mm. Pin 1 is plus. | Pin 1 |
+| `D-7.62` | Axial diode, pitch 7.62 mm. Pin 1 is the cathode. | Pin 1 |
+| `LED-5mm` | LED, pitch 2.54 mm. Pin 1 is the cathode. | Pin 1 |
+| `TO92-Wide` | Transistor, 3 leads in one row, pitch 2.54 mm | Pin 1 |
+| `DIP-N` | N pins (even, 4 to 40), rows 7.62 mm apart. Pins go down the left row and up the right row. | Pin 1 |
+| `Relay-SRD` | SRD relay. Pins 2 and 5 are the coil. Pin 1 is common. Pins 3 and 4 are contacts. | Pin 1 |
+| `Button-12mm` | Push button 12 x 12 mm. Pins 1 and 2 have two pads each. | Pin 1 |
+
+`part_add` takes no `pins`: the pin order comes from the library. A transistor or a chip is not a bare `TO92-Wide` or `DIP-N`: add it with `from` (for example `lib:BC547`), for a TO92 with `footprint` `TO92-Wide`. A part that no library has needs `component_create`; pins with names need a data sheet link.
+
+The board file has an optional `track_width`: the width of each net without its own `width`.
+
+The rotation is counterclockwise in degrees, the same as in KiCad. It must be a multiple of 90. In the picture, front tracks are red and back tracks are blue. A dashed line is a connection without copper. The part labels do not cover pads.
+
+The check also reports: pads that are too near each other, the edge or a mounting hole; part bodies that overlap; a pad in a zone.
+
+`board_show` needs `rsvg-convert` on the PATH to make the PNG. Without it, the SVG is still written.
+
+### Routing
+
+The routing is a derived result. The board file stays the only source of data. You can delete each of these files and make it again.
+
+| File next to the board file | Content |
+|---|---|
+| `<name>.routed.json` | The newest result. The worker writes it after each stage (temporary file, then rename). |
+| `<name>.straight.routed.json` | The result before bending. `board_bend` always starts from it. |
+| `<name>.route-status.json` | The state of the newest run |
+| `<name>.route.log` | Messages of the worker |
+| `.<name>.route.lock` | The worker holds this lock while it lives. A free lock with the state `running` means that the worker died. |
+
+A run of `board_optimize` adds `optimize` to `<name>.route-status.json`:
+
+| Field | Meaning |
+|---|---|
+| `goal`, `percent` | What the person asked for |
+| `start_vias`, `vias`, `target_vias` | Vias at the start, now, and the aim |
+| `start_mm`, `mm`, `target_mm` | Copper in mm at the start, now, and the aim |
+| `seconds_left` | Time left, with the time kept for bending |
+| `tracks` | What start and now both count: `straight` tracks, or `rounded` ones at the end of a run that rounds |
+| `gains` | Changes kept |
+| `ended` | Empty while it runs, else `target reached`, `time` or `no more gain` |
+
+The `optimize` object also has `moves`, `moved` and the tries and kept changes of `loops`, `tracks` and `parts`. `route_status` also gives `optimize_says`, one line for people. `<name>.live.json` holds the best board (stage `optimize`). The two routed files are written at each gain. `<name>.live.try.json` holds the try that runs, as in the other stages. The time limit covers bending too.
+
+The worker is the same program with the arguments `route-worker <file> <kind>`. It runs in its own session and does not write to stdout. It **survives the end of the server**, so a client restart does not lose a long run. Use `route_stop` to end it.
+
+The routed file records a hash of the board input (`input_hash`). A change of a `value` or of the board name does not change it. When the copper input changes, `board_show` does not draw the old tracks, and `route_status` says `out_of_date`. Run `board_route` again.
+
+A full run on a large board takes minutes. Set `BLOOD_THREADS` to limit the number of threads.
+
+Example, one message per line on stdin:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_route","arguments":{"file":"boards/demo.board.json"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"route_status","arguments":{"file":"boards/demo.board.json"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_show","arguments":{"file":"boards/demo.board.json"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_bend","arguments":{"file":"boards/demo.board.json"}}}
+```
+
+### Example board file
+
+```json
+{
+  "name": "demo",
+  "width": 100,
+  "height": 61,
+  "parts": [
+    {"ref": "H1", "type": "M3", "x": 4, "y": 4, "rotation": 0, "side": "both"},
+    {"ref": "H2", "type": "M3", "x": 96, "y": 4, "rotation": 0, "side": "both"},
+    {"ref": "H3", "type": "M3", "x": 4, "y": 57, "rotation": 0, "side": "both"},
+    {"ref": "H4", "type": "M3", "x": 96, "y": 57, "rotation": 0, "side": "both"}
+  ]
+}
+```
+
+Each part line has `ref`, `type`, `x`, `y`, `rotation` and `side`. `side` is `front`, `back` or `both`.
+
+The file can also have `nets` and `zones`, one line for each. A net line has `name`, `pins` and an optional `width`. A zone line has `name` and `points`.
+
+A zone, a text (`texts`), a hole part (M2, M3, ...) or a cutout (`{"of": "U3", "path": [...]}`) can name the part that it belongs to: `"of": "U3"`. Its points (or `x`, `y`) are then in mm from the origin of the part at rotation 0. It moves, turns and changes side with the part, by every way of moving. The placement keeps other parts out of it. It may leave the board only where the part stands at that edge. A line without `of` has board positions; `check` proposes an owner when a zone or text lies beside one part, and never changes the file.
+
+`board_export` also writes `<name>-F_Silkscreen.gto` (front side only) and `<name>-parts.csv` (ref, value, footprint, quantity, LCSC number, data sheet).
+
+## Track types
+
+A net can use a type: `{"name": "PUMP1", "track": "pump", ...}`. Own types are in the board file:
+
+```json
+"track_types": {"pump": {"width": 1.5, "clearance": 0.3, "current": 2, "note": "12 V pumps"}}
+```
+
+The value of a net comes from, in this order: its own `width`, its type, the type `default`. The built-in `default` is `track_width` and the clearance of the board. An own type replaces the predefined type of the same name. An own type without `width` gets the width from `current`.
+
+| Type | Current | Width |
+|---|---|---|
+| `signal` | 0.75 A | 0.25 mm |
+| `fine` | 0.2 A | 0.16 mm |
+| `power` | 1.5 A | 0.55 mm |
+| `high_current` | 5 A | 2.8 mm |
+| `ground` | 2 A | 0.8 mm |
+| `relay_contact` | 3 A | 1.4 mm |
+
+The widths follow IPC-2221 for an outer layer: `I = 0.048 * dT^0.44 * A^0.725` (A in square mil), 35 um copper, 10 K rise, rounded up to 0.05 mm, at least 0.16 mm. No type is for mains voltage: this program does not check safety distances. A type has no own via size.
+
+The MCP tools are `track_types`, `track_type_set` and `net_set` with `track`.
+
+## Board colour
+
+The board file can have `color` (solder mask: `green` default, `red`, `blue`, `black`, `white`, `yellow`, `purple`) and `silk_color` (`white` or `black`; default: black on a white mask, else white). Set them with `board_set` or with the buttons in the 3D tab of the window. Tracks stay valid and no new approval is necessary. The Gerber files hold no colour: `board_export` and `veins export` write `<name>-order.txt` with size, thickness, layers and colours. Choose them in the order form of the factory.
+
+## Board window (desktop)
+
+The window shows one board file. It updates by itself when the file changes. You can edit the text on the left; Cmd+S (Ctrl+S on Linux) saves, Cmd+R loads the file, Cmd+Z and Cmd+Shift+Z undo and redo, Cmd+A, C, X and V select all, copy, cut and paste.
+
+### Start
+
+Run this command in the `veins` directory:
+
+```sh
+bin/veins open boards/demo.board.json
+```
+
+`open` needs the window program: `blood build --release desktop.main -o out/veins-desktop`.
+
+Or give a directory. The window then shows the `*.board.json` file that changed last, and it switches when another file changes:
+
+```sh
+bin/veins open
+```
+
+With no argument, it looks in `boards`, or in the present directory when there is no `boards`.
+
+### What you see
+
+- The header: file name, size, number of parts, and the time of the last change.
+- Left side: the text of the file with line numbers. Read only. The wheel scrolls it. A red line defines a part or a net that an error names, or has the JSON parse error.
+- Right side, the board: outline, holes with their copper-free zones, pads, tracks (red on top, blue on the bottom), vias, part bodies, zones, and airwires (thin dashed lines for connections without copper yet), and part refs.
+- The button `⚠ n` shows the number of errors. It opens the list below the board; a click on an error selects its line in the text.
+
+The buttons **Route**, **Bend** and **Stop** above the board do what the MCP tools `board_route`, `board_bend` and `route_stop` do; a run goes on when the window closes, and a grey button says why after a click.
+
+While an agent works on a board of the directory through MCP, the window is read only and the header says which agent. Unsaved text goes to `<name>.unsaved.json` beside the board. A part without a position is not drawn; the header counts such parts.
+
+The button **Place** does what `board_place` does: it gives a position to each part that has none. It runs in a second process, so the window stays alive.
+
+The button **GND** goes through "GND: lines" (only tracks), "GND: fill small" (copper about 3 mm around the tracks) and "GND: fill full" (all free area), on both sides. The fill and the factory check run in the background; a line over the board shows the work and has a Stop button. The fill is added to the finished routing; no track changes. The choice is kept in `<name>.fill` beside the board.
+
+**3D** shows the board in 3D: a drag turns it, the wheel zooms, and four buttons give fixed views.
+
+While an agent is connected, **Place**, **Route** and **Bend** are off; **Stop**, the approval, **Gerber** and the views stay on.
+
+A click on a part of the board marks it and selects its line in the text. **Front**, **Back** and **Labels** show or hide the copper of a side and the part names.
+
+**Libraries** lists the KiCad libraries in groups, with a filter and check boxes for the recommended ones and for all of KiCad; the dialog shows the number of parts in the collection. Nothing is fetched without your click on **Fetch selected**, then converted to components; **Remove** deletes a library or refuses a request.
+
+Above the button you see the warnings, the accepted ones with their reason, estimated parts, missing data sheets and the notes of the parts. **Approve schematic** keeps your mark in `<name>.approved.json`. The agent does not wait for it.
+
+The step bar shows parts, schematic, board, placement, tracks, the checks and the JLCPCB factory check; a click on a step opens its points in the side panel. A click on a track, pad or part opens it there too. The text of the file is hidden until **Code**. Keys: 1 to 5 views (code, schematic, board, 3D, manual), F B L switches, 0 fit, Esc close. When all are green, **Gerber** writes the files of the shown board, with its GND fill, to `<name>-gerber/`. The schematic dot is yellow with the count of open pins; each other dot shows its own state, and Gerber asks once before it writes with open pins.
+
+**Boards** lists the board files of the directory; a click opens one.
+
+The tabs **Board** and **Schematic** change the right side; each keeps its zoom and pan. In the schematic a double click shows the block at that place, and the next one the whole sheet. A board without a size opens on the schematic.
+
+The button **Theme** goes through System (follows macOS), Light and Dark. The choice is kept in `~/.config/veins/theme`.
+
+### Bad files
+
+The window looks at the file four times each second. A file that is half written or not valid keeps the last good board. The window shows the reason below the board.
+
+### Tracks
+
+The window reads `<name>.routed.json` and `<name>.route-status.json` beside `<name>.board.json`.
+
+- It draws the tracks and vias when the routing belongs to the present board.
+- When the board changed after the routing, the header says `routing is out of date` and no tracks are drawn.
+- The header shows the state and the stage of the run.
+- Dashed lines show only the connections without copper.
+
+### Mouse
+
+- Turn the wheel to zoom. The point under the pointer stays in place.
+- Drag the board to move it.
+- Double click to fit the board again.
+
+### Limits
+
+- A part ref is shown near the middle of the part body. A ref never covers a pad. A ref with no free place is not shown; zoom in to see it.
+- Refs are shown only for MCP board files.
+
+## Clear tracks
+
+The tool `tracks_clear` and the button "Clear tracks" in the Board view remove the tracks, vias, drops and GND fill. Parts, outline and zones stay. The history keeps the tracks. No board has tracks laid by hand, thus `which` = `automatic` and `all` do the same.
+
+## Edit in the Board view
+
+The switch "Edit" is off at the start and opens when the schematic is complete. Drag a part with the mouse: grid 0.1 mm (0.5 mm in a far view), Shift slow, Alt free. R or the right button turns by 90°. F or "Other side" puts the chosen part on the other side; a part on the back has a double blue frame. The "Back" view is mirrored, as a board turned over; the pointer and the arrow keys move as seen. Arrows move 0.5 mm (Shift 0.1, Alt 5). The panel has X, Y and angle of the chosen part; type a value and press Enter or "Move there". Escape puts the part back. Cmd+Z and Shift+Cmd+Z undo and redo. A place over other pads or outside the board is not taken. A part with a set place is grey with a lock; "Unlock" and "Lock" in the panel change it (Cmd+Z reverses). A moved part gets `by_hand` in `overrides.placement`; `board_place` does not move it again. "Back to the previous state" returns places and tracks. When Edit is switched off, only the nets of the moved parts are routed again, then bent and given drops as after a normal run; if that leaves a fault, the whole board is routed.
+
+## Locked stages
+
+The stages open in order. The window and the tools use one rule set (`gates` in `pkg/mcp/stage.blood`).
+
+| Stage | Complete when | Locked tools until the stage before is complete |
+|---|---|---|
+| Schematic | each part has a symbol and a footprint; each pin is on a net or marked NC; no net has one pin | (always open) |
+| Placement | a size; each part has a place; no errors (overlap, outside the outline) | `board_place` |
+| Tracks | the tracks fit the board, all connected, no rule errors | `board_route`, `board_bend`, `board_optimize` |
+| Outputs | | `board_factory`, `board_export`, `board_manual`, `board_show` with `view: "3d"` |
+
+A later change locks the later stages again. No file is deleted.

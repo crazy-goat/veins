@@ -1,0 +1,500 @@
+namespace desktop
+
+// The state of the start page: step 1 "New project", step 2 "Give this text to
+// your agent". A window in step 2 waits for the board of its project only.
+
+pub const IDEA: str = "Water two plants when the soil is dry. I have an ESP32-C3, two 12 V pumps and two soil sensors."
+
+/// The choices: button, project name, description. The first is the person's
+/// own empty project.
+pub const IDEAS: [(str, str, str); 6] = [
+    ("Empty project", "", ""),
+    ("Water plants", "water-plants", IDEA),
+    ("Night light", "night-light", "A night light with six warm LEDs. It switches on when it is dark. Power from USB."),
+    ("Thermometer", "thermometer", "Show the temperature of two rooms on a small display. Power from USB."),
+    ("Quiz game", "quiz-game", "A quiz game for four players. Each player has a big button and a light. The first button wins and a buzzer sounds. Power from USB."),
+    ("Fridge alarm", "fridge-alarm", "Beep when the fridge door is open for more than one minute. It runs on two AA batteries."),
+]
+
+pub struct Page {
+    /// The home directory and the default folder of projects.
+    home: str = ""
+    default_home: str = ""
+    name: ui.TextField = ui.TextField {}
+    /// True after the person typed a name.
+    name_mine: bool = false
+    idea: Editor = Editor {}
+    /// The chosen item of IDEAS and the text of each, so that no text is lost.
+    pick: u64 = 0
+    texts: Vec<str> = []
+    /// The clipboard refused the text: the page says so and marks it.
+    copy_failed: bool = false
+    /// The agent wrote on the board of the waiting project.
+    works: bool = false
+    /// The description as the registry has it.
+    saved_text: str = ""
+    /// The folder of new projects, "" for Documents/Veins.
+    parent: str = ""
+    /// The project of step 2; "" in step 1.
+    folder: str = ""
+    id: str = ""
+    title: str = ""
+    seen_file: str = ""
+    /// The text box has the keyboard.
+    box_focus: bool = false
+    /// The mouse button is down in the text box.
+    dragging: bool = false
+    /// The project that this window made and that the person left with Back.
+    made: str = ""
+    /// The name that the folder gets.
+    free: str = ""
+    notice: str = ""
+    projects: Vec<mcp.Project> = []
+    /// The small pictures of "Your projects".
+    cards: Vec<Card> = []
+    /// Step 2 as "This project is empty": no copy a short time ago.
+    later: bool = false
+    /// When the text went to the clipboard, seconds; 0 never.
+    copied_at: u64 = 0
+    /// The first shown line of the text box and of the letter, in points.
+    box_px: f64 = 0.0
+    letter_px: f64 = 0.0
+    /// The wheel or a click placed the box: it does not follow the cursor.
+    wheeled: bool = false
+    /// The choice before the one that took the person's words away, plus 1.
+    undo: u64 = 0
+    /// The button was pressed with no description.
+    want_words: bool = false
+    /// The second process that makes a small picture, 0 when none.
+    worker: u64 = 0
+    /// The command that puts veins into the PATH, "" when it is there.
+    repair: str = ""
+    /// A file dialog is open: 1 a folder for projects, 2 a board file.
+    asking: u8 = 0
+    focused: bool = false
+}
+
+/// The text for the agent. The ID is "" before the project is made.
+pub fn agent_text(name: str, id: str, words: str) -> str {
+    let project: str = if id.is_empty() { "Project: $name (its ID is made when you create the project)" } else { "Project: $name (ID $id)\nUse the ID in every veins command, for example: veins check $id" }
+    let want: str = if words.trim().is_empty() { "(ask me)" } else { words.trim().clone() }
+    "Design a circuit board for me with the command line program \"veins\".\n\n$project\n\nWhat I want: $want\n\n1. Run \"veins help\" first and follow it.\n2. Do many things in one command: search all parts together, write the whole design as one file.\n3. Run \"veins check\" and repair until it says OK. Connect the pins with \"veins route\" and look at the picture. When you are content with the places, run \"veins finish\", then make the factory files.\nAsk me only what I alone can know: my parts, my power supply, my box."
+}
+
+priv fn parent_of(p: Page) -> str needs { std.sys.Env } {
+    if p.parent.is_empty() { mcp.projects_home() } else { p.parent.clone() }
+}
+
+/// True when the folder holds only the text of the page: never used.
+priv fn unused(folder: str) -> bool needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(folder)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for e in entries {
+        if e.name != "veins.project" && e.name != ".DS_Store" {
+            return false
+        }
+    }
+    true
+}
+
+/// The name for the folder: the name of the field, or with -2, -3 when a
+/// project or folder of this name is there.
+pub fn free_name(mut p: Page) needs { std.sys.Fs, std.sys.Env } {
+    let base = mcp.folder_name(if p.name.value.trim().is_empty() { mcp.name_from(p.idea.text) } else { p.name.value.clone() })
+    let out = base.clone()
+    let parent = parent_of(p)
+    let n: u64 = 1
+    while !out.is_empty() {
+        let folder = "${parent}/$out"
+        let taken: bool = mcp.file_there(folder) || mcp.find_project(out) is .Some(_)
+        if !taken || folder == p.made {
+            break
+        }
+        n += 1
+        out = mcp.next_name(base, n)
+    }
+    p.free = out
+}
+
+pub fn new_page(mut p: Page) needs { std.sys.Fs, std.sys.Env } {
+    p.home = std.sys.Env.var_non_empty("HOME") ?? ""
+    p.default_home = mcp.projects_home()
+    ui.TextField.set(mut p.name, IDEAS[0].1)
+    let texts = Vec.new<str>()
+    for i in 0..6u64 {
+        texts.push(IDEAS[i].2.clone())
+    }
+    p.texts = texts
+    p.pick = 0
+    load(mut p.idea, "")
+    p.projects = mcp.projects()
+    free_name(mut p)
+}
+
+/// A choice of IDEAS: its name and text; the text of the choice before stays.
+pub fn take_idea(mut p: Page, at: u64) needs { std.sys.Fs, std.sys.Env } {
+    if at >= p.texts.len() {
+        return
+    }
+    let kept = !p.idea.text.trim().is_empty() && p.idea.text != IDEAS[p.pick].2
+    p.undo = if kept && at != p.pick { p.pick + 1 } else { 0 }
+    p.texts[p.pick] = p.idea.text.clone()
+    p.pick = at
+    let text = p.texts[at].clone()
+    replace_all_text(mut p, text)
+    if !p.name_mine {
+        ui.TextField.set(mut p.name, IDEAS[at].1)
+    }
+    p.notice = ""
+    free_name(mut p)
+    // The field shows the name that the project gets, at once.
+    if !p.name_mine && !IDEAS[at].1.is_empty() {
+        ui.TextField.set(mut p.name, p.free.clone())
+    }
+}
+
+pub fn replace_all_text(mut p: Page, text: str) {
+    // A new text shows its start.
+    p.box_px = 0.0
+    p.letter_px = 0.0
+    p.wheeled = true
+    p.idea.anchor = 0
+    p.idea.caret = p.idea.text.len()
+    replace(mut p.idea, text, false)
+}
+
+/// "Create project": the folder with the text of the page.
+pub fn create_project(mut p: Page) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    free_name(mut p)
+    if p.free.is_empty() {
+        p.notice = "Give the project a name."
+        return
+    }
+    let folder = "${parent_of(p)}/${p.free}"
+    let done = (try std.sys.Fs.make_dir_all(folder)).is_ok()
+    let entered: Option<mcp.Project> = if done { mcp.register_project(p.free, "${folder}/${p.free}.board.json", p.idea.text) } else { .None }
+    let .Some(project) = entered else {
+        p.notice = "Veins may not write in this folder. Choose another one with \"Change…\"."
+        return
+    }
+    p.id = project.id.clone()
+    p.title = project.name.clone()
+    // The person went back and gave another name: the unused folder goes.
+    if !p.made.is_empty() && p.made != folder && unused(p.made) {
+        if mcp.project_of(mcp.project_board_in(p.made)) is .Some(old) {
+            let _ = mcp.change_project(old.id, "")
+        }
+        let _ = try std.sys.Fs.remove_tree(p.made)
+    }
+    p.made = folder.clone()
+    p.folder = folder
+    p.notice = ""
+    p.works = false
+    p.saved_text = p.idea.text.clone()
+}
+
+/// Step 2 of a project of the list.
+pub fn open_waiting(mut p: Page, project: mcp.Project) {
+    replace_all_text(mut p, project.description)
+    p.folder = project.folder.clone()
+    p.id = project.id.clone()
+    p.title = project.name.clone()
+    p.notice = ""
+    p.works = false
+    p.later = true
+    p.saved_text = project.description.clone()
+}
+
+/// True when the board is not there yet or has no part.
+pub fn empty_board(board: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !mcp.file_there(board) {
+        return true
+    }
+    try {
+        mcp.load(board)?.parts.is_empty()
+    } catch {
+        mcp.FileError { .. } => false,
+    }
+}
+
+pub fn leave_waiting(mut p: Page) needs { std.sys.Fs, std.sys.Env } {
+    p.folder = ""
+    p.notice = ""
+    p.projects = mcp.projects()
+    free_name(mut p)
+}
+
+/// The example as a new project; its board file, "" when it cannot be written.
+pub fn make_example() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let p = Page {}
+    ui.TextField.set(mut p.name, "example-night-light")
+    free_name(mut p)
+    let folder = "${mcp.projects_home()}/${p.free}"
+    let board = mcp.project_board_in(folder)
+    let done = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(board, std.bytes.of_str(example_board()).view_of())?
+        std.sys.Fs.write_atomic("${folder}/${p.free}.routed.json", std.bytes.of_str(example_routed()).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if done && mcp.register_project(p.free, board, "The finished example.") is .Some(_) { board } else { "" }
+}
+
+priv fn run_detached(script: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "veins")
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left),
+        }
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn answer_file(what: str) -> str needs { std.sys.Env, std.sys.Process } {
+    "${mcp.state_dir()}/${what}-${std.sys.Process.pid()}"
+}
+
+/// Ask a new terminal, with the short PATH of a program from the Dock, whether
+/// it finds veins. The answer comes into a file.
+pub fn check_path() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all(mcp.state_dir())
+    run_detached(r#"out=$1; if /usr/bin/env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" TERM=dumb PATH=/usr/bin:/bin:/usr/sbin:/sbin "${SHELL:-/bin/zsh}" -ilc 'command -v veins' >/dev/null 2>&1 </dev/null; then echo yes; else echo no; fi >"$out.tmp"; mv "$out.tmp" "$out""#, [answer_file("path")].to_vec())
+}
+
+/// The one command that puts the directory of this program into the PATH.
+pub fn repair_command(dir: str, home: str, shell: str) -> str {
+    let at: str = if !home.is_empty() && dir.starts_with("${home}/") { "$$HOME${dir[home.len()..]}" } else { dir.clone() }
+    let file: str = if shell.ends_with("bash") { "~/.bash_profile" } else { "~/.zshrc" }
+    "echo 'export PATH=\"${at}:$$PATH\"' >> ${file}"
+}
+
+/// A file dialog of macOS, after a click of the person.
+pub fn ask_file(mut p: Page, what: u8) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    p.asking = what
+    let _ = try std.sys.Fs.make_dir_all(mcp.state_dir())
+    let choose: str = if what == 1 { "choose folder with prompt \"Folder for your projects\"" } else { "choose file with prompt \"Open a board (name.board.json)\"" }
+    run_detached(r#"/usr/bin/osascript -e "POSIX path of ($2)" >"$1.tmp" 2>/dev/null; mv "$1.tmp" "$1""#, [answer_file("ask"), choose].to_vec())
+}
+
+/// The answer of a second process, once.
+priv fn taken(what: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let file = answer_file(what)
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(t) = text else { return .None }
+    let said: str = t.trim().clone()
+    let _ = try std.sys.Fs.remove(file)
+    .Some(said)
+}
+
+/// The window on the start page: made at its start when there is no board. It
+/// takes no board of a directory by itself.
+pub fn start_page(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.good is .Some(_) || s.broken || !(s.target.is_empty() || s.dir_mode && newest_board(s.target).is_empty()) {
+        return
+    }
+    s.dir_mode = false
+    s.target = ""
+    s.file = ""
+    new_page(mut s.page)
+    check_path()
+}
+
+/// This window now belongs to the board file, and shows it when it is there.
+priv fn bind_board(mut s: Viewer, board: str) {
+    s.dir_mode = false
+    s.target = board.clone()
+    s.file = ""
+    s.page.folder = ""
+    s.seen_valid = false
+}
+
+pub fn on_page(mut s: Viewer, act: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if act == "create" && s.page.folder.is_empty() && s.page.idea.text.trim().is_empty() {
+        // The button is quiet until there is a description.
+        s.page.want_words = true
+    } else if act == "create" && s.page.folder.is_empty() {
+        // One button: the project, and its text to the clipboard.
+        create_project(mut s.page)
+        if !s.page.folder.is_empty() {
+            copy_text(mut s, s.page.title.clone(), s.page.id.clone(), s.page.idea.text.clone())
+        }
+    } else if act.starts_with("idea") {
+        for i in 0..6u64 {
+            if act == "idea$i" {
+                take_idea(mut s.page, i)
+            }
+        }
+    } else if act == "agenttext" {
+        if mcp.project_of(mcp.full_path(s.file)) is .Some(project) {
+            copy_text(mut s, project.name.clone(), project.id.clone(), project.description.clone())
+            s.notice = "Copied. Paste it into your agent."
+        }
+    } else if act == "change" {
+        ask_file(mut s.page, 1)
+    } else if act == "open" {
+        ask_file(mut s.page, 2)
+    } else if act == "change-text" {
+        s.page.later = true
+        s.page.want_words = true
+    } else if act == "undo" {
+        if s.page.undo > 0 {
+            take_idea(mut s.page, s.page.undo - 1)
+            s.page.undo = 0
+        }
+    } else if act == "show-folder" {
+        run_detached(r#"/usr/bin/open "$1""#, [folder_of(s)].to_vec())
+        s.menu = ""
+    } else if act == "copy-folder" {
+        s.clip = .Some(folder_of(s))
+        s.menu = ""
+    } else if act == "copy" {
+        copy_text(mut s, s.page.title.clone(), s.page.id.clone(), s.page.idea.text.clone())
+    } else if act == "repair" {
+        s.clip = .Some(s.page.repair.clone())
+        s.page.later = true
+        s.page.notice = "Command copied. Run it, then copy the text."
+    } else if act == "example" {
+        let board = make_example()
+        if board.is_empty() {
+            s.page.notice = "Veins may not write in Documents. Choose another folder."
+        } else {
+            bind_board(mut s, board)
+            look(mut s)
+        }
+    } else {
+        for i in 0..s.page.projects.len() {
+            if act == "p$i" {
+                let project = s.page.projects[i].clone()
+                if !mcp.file_there(project.folder) {
+                    s.page.notice = "The folder of ${project.name} is not found. Use \"Open another…\"."
+                } else if mcp.file_there(project.board) {
+                    let _ = mcp.register_project(project.name, project.board, "")
+                    bind_board(mut s, project.board)
+                    look(mut s)
+                } else {
+                    open_waiting(mut s.page, project)
+                }
+            }
+        }
+    }
+}
+
+/// The person comes to this page: "Copied" turns into "This project is empty"
+/// when the copy is older than 10 minutes, and never while they read it.
+pub fn came_to_front(mut p: Page) needs { std.sys.Clock } {
+    if (std.time.wall_ns() / 1000000000).to_u64() > p.copied_at + 600 {
+        p.later = true
+    }
+}
+
+/// The folder of the project of this view.
+pub fn folder_of(s: Viewer) -> str {
+    if !s.page.folder.is_empty() { s.page.folder.clone() } else { dir_of(s.file) }
+}
+
+priv fn copy_text(mut s: Viewer, name: str, id: str, words: str) needs { std.sys.Clock } {
+    s.page.later = false
+    s.page.copied_at = (std.time.wall_ns() / 1000000000).to_u64()
+    s.clip = .Some(agent_text(name, id, words))
+    s.page.copy_failed = false
+    s.page.notice = "Copied. Now paste it into your agent."
+}
+
+/// Each tick on the start page: the board of this project, a board that
+/// `veins open` asks for, and the answers of the second processes.
+pub fn page_tick(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // The name of the board of this window, from the registry.
+    if !s.file.is_empty() && s.page.seen_file != s.file {
+        s.page.seen_file = s.file.clone()
+        let project = mcp.project_of(mcp.full_path(s.file))
+        s.page.title = if project is .Some(p) { p.name.clone() } else { "" }
+        // A project with no part yet never shows an empty board: its tab
+        // shows the text for the agent.
+        if project is .Some(p) && empty_board(s.file) {
+            open_waiting(mut s.page, p)
+            s.good = .None
+            s.broken = false
+            s.show_code = false
+            s.file = ""
+            s.target = ""
+            s.page.seen_file = ""
+        }
+    }
+    if !on_start(s) {
+        return
+    }
+    if s.page.folder.is_empty() {
+        // The name from the words follows the words.
+        if s.page.name.value.trim().is_empty() {
+            free_name(mut s.page)
+        }
+        card_tick(mut s.page, 5)
+    }
+    let answer = taken("path")
+    if answer is .Some(found) && found == "no" {
+        let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+        if !me.is_empty() && stamp_of("${dir_of(me)}/veins") is .Some(_) {
+            s.page.repair = repair_command(dir_of(me), s.page.home, std.sys.Env.var("SHELL") ?? "")
+        }
+    }
+    if s.page.asking != 0 {
+        let picked = taken("ask")
+        if picked is .Some(path) {
+            if s.page.asking == 1 && !path.is_empty() {
+                s.page.parent = if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+                free_name(mut s.page)
+            } else if path.ends_with(BOARD_SUFFIX) {
+                let file = file_name(path)
+                let _ = mcp.register_project(mcp.folder_name(file[0..file.len() - BOARD_SUFFIX.len()].clone()), path, "")
+                bind_board(mut s, path)
+            } else if !path.is_empty() {
+                s.page.notice = "This is not a board file (name.board.json)."
+            }
+            s.page.asking = 0
+        }
+    }
+    if !s.page.folder.is_empty() {
+        let board = mcp.project_board_in(s.page.folder)
+        s.page.works = mcp.used_lately(board) || mcp.activity(board) is .Some(a) && a.who == "agent" && a.state == "running"
+        if !empty_board(board) {
+            bind_board(mut s, board)
+        } else if s.page.idea.text != s.page.saved_text {
+            // The description was changed on the card.
+            let _ = mcp.register_project(s.page.title, board, s.page.idea.text)
+            s.page.saved_text = s.page.idea.text.clone()
+        }
+    }
+}
+
+/// The name of the window: the project, else the board file.
+pub fn window_name(s: Viewer) -> str {
+    if on_start(s) {
+        return if s.page.folder.is_empty() { "New project" } else { s.page.title.clone() }
+    }
+    if !s.page.title.is_empty() {
+        return s.page.title.clone()
+    }
+    let name = file_name(s.file)
+    if name.ends_with(BOARD_SUFFIX) { name[0..name.len() - BOARD_SUFFIX.len()].clone() } else { name }
+}
+
+/// The board of this window for the list of windows: "" on the free start page.
+pub fn window_board(s: Viewer) -> str needs { std.sys.Env } {
+    let board: str = if !s.page.folder.is_empty() { mcp.project_board_in(s.page.folder) } else if !s.file.is_empty() { s.file.clone() } else { s.target.clone() }
+    if board.is_empty() { "" } else { mcp.full_path(board) }
+}

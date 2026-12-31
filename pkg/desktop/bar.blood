@@ -1,0 +1,378 @@
+namespace desktop
+
+// The top bar with its two menus, and the controls on the picture: labels,
+// the GND copper and the sides.
+
+/// Height of the bar below the space of the title bar, in points.
+const BAR_ROW: f64 = 40.0
+/// Width of a menu.
+const MENU_W: f64 = 240.0
+
+/// The names of the GND choices and the words of the file for them.
+const GND_NAMES: [str; 4] = ["Tracks", "Small", "Medium", "Whole back"]
+pub const GND_WORDS: [str; 4] = ["off", "small", "patches", "full"]
+const THEMES: [str; 3] = ["system", "light", "dark"]
+
+/// The place of the choice in GND_WORDS.
+pub fn gnd_at(fill: str) -> u64 {
+    for i in 0..GND_WORDS.len() {
+        if GND_WORDS[i] == fill {
+            return i
+        }
+    }
+    0
+}
+
+pub fn theme_at(at: u64) -> str {
+    if at < THEMES.len() { THEMES[at].clone() } else { "system" }
+}
+
+priv struct Seg {
+    box: ui.StyleId
+    on: ui.StyleId
+    off: ui.StyleId
+    text: ui.StyleId
+}
+
+/// The looks of the tool line below the picture: no boxes, only words.
+priv fn quiet_looks(mut v: ui.View<Msg>, k: Colors) -> Seg {
+    let item = ui.Style.plain().with_pad_xy(8.0, 4.0).with_radius(7.0).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0))
+    Seg {
+        box: v.style(ui.Style.plain()),
+        on: v.style(item.with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0))),
+        off: v.style(item.with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0))),
+        text: v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0))),
+    }
+}
+
+priv fn seg_looks(mut v: ui.View<Msg>, k: Colors) -> Seg {
+    let item = ui.Style.plain().with_pad_xy(9.0, 4.0).with_radius(7.0)
+    let on = item.with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0))
+    let off = item.with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.0, ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.muted, 1.0))
+    Seg {
+        box: v.style(ui.Style.plain().with_radius(10.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0))),
+        on: v.style(on),
+        off: v.style(off),
+        text: v.style(ui.Style.plain().with_pad_xy(8.0, 5.0).with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0))),
+    }
+}
+
+priv fn group(l: Seg) -> ui.Box {
+    ui.Box { style: l.box, w: ui.Sizing.hug(), gap: 2.0, pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0, bottom: 3.0 } }
+}
+
+/// True on the page "New project".
+pub fn free_page(s: Viewer) -> bool {
+    on_start(s) && s.page.folder.is_empty()
+}
+
+/// The height of the row of tabs and the bar.
+pub fn top_rows(s: Viewer) -> f64 {
+    if free_page(s) || !on_start(s) { TOP_PAD } else { TOP_PAD + BAR_ROW }
+}
+
+/// The bar: the board name at the left, the views and ⋯ at the right.
+pub fn draw_bar(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64) {
+    let l = seg_looks(mut v, k)
+    let name_look = v.style(ui.Style.plain().with_pad_xy(10.0, 5.0).with_radius(7.0).with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let back = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.column, 1.0)))
+    let glass = v.style(ui.Style.plain().with_pad_xy(8.0, 1.0).with_radius(7.0).with_font(ui.Font.sized(22.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let field = v.style(ui.Style.plain().with_radius(8.0).with_pad_xy(10.0, 6.0).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    v.col("top", ui.Box { style: back, h: ui.Sizing.fixed(top_rows(s).to_f32()), pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
+        draw_tabs(mut v, s, k, w)
+        // A project with no part keeps a second row; the board window has its
+        // views above the picture.
+        if !free_page(s) && on_start(s) {
+            draw_views_row(mut v, s, k, w)
+        }
+    }
+}
+
+/// The views, the search and the agent's line, `w` wide.
+pub fn draw_views_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64) {
+    let l = seg_looks(mut v, k)
+    let name_look = v.style(ui.Style.plain().with_pad_xy(10.0, 5.0).with_radius(7.0).with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let glass = v.style(ui.Style.plain().with_pad_xy(8.0, 1.0).with_radius(7.0).with_font(ui.Font.sized(22.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let field = v.style(ui.Style.plain().with_radius(8.0).with_pad_xy(10.0, 6.0).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+        v.row("bar", ui.Box { h: ui.Sizing.fixed(BAR_ROW.to_f32()), gap: 8.0 }) { mut v =>
+            if s.run.running && !board_view(s) {
+                draw_dots(mut v, s, k)
+            }
+            if !s.agent.is_empty() && !s.follow_state.live {
+                v.button_styled("agent", "Take over from ${s.agent}", l.off, Msg.Release)
+            }
+            if on_start(s) && !s.page.folder.is_empty() {
+                // A project with no part: its views, none of them changes the page.
+                let faint = v.style(ui.Style.plain().with_pad_xy(9.0, 4.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.line, 1.0)))
+                v.row("views", group(l)) { mut v =>
+                    v.button_styled("source", "Code", l.off, Msg.Page { act: "" })
+                    v.button_styled("schematic", "Schematic", l.off, Msg.Page { act: "" })
+                    v.button_styled("board", "Board", l.on, Msg.Page { act: "" })
+                    v.button_styled("three", "3D", faint, Msg.Page { act: "" })
+                    v.button_styled("book", "Manual", faint, Msg.Page { act: "" })
+                }
+            }
+            if s.good is .Some(_) {
+                let narrow = w < 1000.0
+                let code = s.show_code
+                let manual = s.manual_tab
+                let cube = s.three.open
+                let plain = !code && !manual && !cube
+                let grey = v.style(ui.Style.plain().with_pad_xy(9.0, 4.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.line, 1.0)))
+                let board_shut = !locked(s, mcp.PLACEMENT).is_empty()
+                let out_shut = !locked(s, mcp.OUTPUTS).is_empty()
+                v.row("views", group(l)) { mut v =>
+                    v.button_styled("source", if work_tab(s) == "code" { "Code •" } else { "Code" }, if code { l.on } else { l.off }, Msg.ToggleCode)
+                    v.button_styled("schematic", if work_tab(s) == "schematic" { "Schematic •" } else { "Schematic" }, if plain && on_sheet(s) { l.on } else { l.off }, Msg.Tab { schematic: true })
+                    v.button_styled("board", if work_tab(s) == "board" { "Board •" } else { "Board" }, if board_shut { grey } else if plain && !on_sheet(s) { l.on } else { l.off }, Msg.Tab { schematic: false })
+                    v.button_styled("three", if work_tab(s) == "3d" { "3D •" } else { "3D" }, if out_shut { grey } else if cube { l.on } else { l.off }, Msg.ShowThree)
+                    v.button_styled("book", "Manual", if out_shut { grey } else if manual { l.on } else { l.off }, Msg.ManualTab)
+                }
+                if !narrow || s.finding {
+                    v.text_field("find", "Find a part", s.find, ui.FieldSpec { w: ui.Sizing.fixed(if narrow { 96.0 } else { 132.0 }), h: ui.Sizing.fixed(30.0), style: field }, { move change => Msg.Find { change: change } })
+                } else {
+                    v.button_styled("glass", "⌕", glass, Msg.FindStart)
+                }
+            }
+            if w >= 700.0 || s.follow_state.live {
+                draw_agent_line(mut v, s, k)
+            }
+            v.rect("grow", ui.Box { h: ui.Sizing.fixed(BAR_ROW.to_f32()) })
+            v.on_input({ move e => title_input(e) })
+            if board_view(s) {
+                let free = panel_reason(s, mcp.PLACEMENT).is_empty() && !s.run.running && !s.live.on
+                let look = v.style(ui.Style.plain().with_pad_xy(12.0, 6.0).with_radius(8.0).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(if s.edit.on { k.line } else { k.column }, 1.0)).with_color(ui.Color.from_rgb(if free { k.text } else { k.off_text }, 1.0)))
+                v.button_styled("move", if s.edit.on { "✓ Move parts" } else { "Move parts" }, look, if free { Msg.EditSwitch } else { Msg.Tick })
+            }
+            // The tab has the name of the project; here is only its menu.
+            if on_start(s) && !s.page.folder.is_empty() {
+                v.button_styled("name", "Project ▾", name_look, Msg.Menu { what: "boards" })
+            }
+        }
+}
+
+/// The empty area of the top bar: it moves the window, a double click makes
+/// it large.
+fn title_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Down { clicks, .. } { .Send(Msg.Title { double: clicks >= 2u32 }) } else { .Pass }
+}
+
+priv fn board_name(s: Viewer) -> str {
+    match s.good {
+        // A project is told by its name: three windows stay apart.
+        .Some(m) => if m.board.name.is_empty() || dir_of(s.file).ends_with("/${window_name(s)}") { window_name(s) } else { m.board.name.clone() },
+        .None => window_name(s),
+    }
+}
+
+/// The open menu, over the window below the bar.
+pub fn draw_menu(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64) {
+    if s.menu.is_empty() {
+        return
+    }
+    let l = seg_looks(mut v, k)
+    let card = v.style(ui.Style.plain().with_radius(10.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.muted, 1.0)))
+    let item = v.style(ui.Style.plain().with_pad_xy(8.0, 6.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let left = if s.menu == "boards" { 12.0 } else { w - MENU_W - 12.0 }
+    v.col("menu", ui.Box { h: ui.Sizing.Hug, pad: ui.Insets { left: left.to_f32(), top: top_rows(s).to_f32() } }) { mut v =>
+        v.col("card", ui.Box { style: card, w: ui.Sizing.fixed(MENU_W.to_f32()), gap: 2.0, pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+            if s.menu == "boards" {
+                if !folder_of(s).is_empty() {
+                    v.button_box("show-folder", "Show the folder", ui.Sizing.fixed((MENU_W - 16.0).to_f32()), ui.Sizing.Hug, item, Msg.Page { act: "show-folder" })
+                    v.button_box("copy-folder", "Copy the folder path", ui.Sizing.fixed((MENU_W - 16.0).to_f32()), ui.Sizing.Hug, item, Msg.Page { act: "copy-folder" })
+                }
+                v.text("head", "Boards in this folder", l.text)
+                for i in 0..s.files.len() {
+                    let mark: str = if s.files[i] == s.file { "  ✓" } else { "" }
+                    v.button_box("f${i}", "${file_name(s.files[i])}${mark}", ui.Sizing.fixed((MENU_W - 16.0).to_f32()), ui.Sizing.Hug, item, Msg.Open { at: i })
+                }
+            } else {
+                if !on_start(s) {
+                    let wide = ui.Sizing.fixed((MENU_W - 16.0).to_f32())
+                    if !folder_of(s).is_empty() {
+                        v.button_box("show-folder", "Show the folder", wide, ui.Sizing.Hug, item, Msg.Page { act: "show-folder" })
+                        v.button_box("copy-folder", "Copy the folder path", wide, ui.Sizing.Hug, item, Msg.Page { act: "copy-folder" })
+                    }
+                    if s.files.len() > 1 {
+                        v.text("boards", "Boards in this folder", l.text)
+                        for i in 0..s.files.len() {
+                            let mark: str = if s.files[i] == s.file { "  ✓" } else { "" }
+                            v.button_box("f${i}", "${file_name(s.files[i])}${mark}", wide, ui.Sizing.Hug, item, Msg.Open { at: i })
+                        }
+                    }
+                }
+                v.text("mcp", "For an agent that cannot run commands:", l.text)
+                if !s.page.title.is_empty() && !s.file.is_empty() {
+                    v.button_box("agenttext", "Copy the text for my agent", ui.Sizing.fixed((MENU_W - 16.0).to_f32()), ui.Sizing.Hug, item, Msg.Page { act: "agenttext" })
+                }
+                v.button_box("connect", "Connect by MCP (copy)", ui.Sizing.fixed((MENU_W - 16.0).to_f32()), ui.Sizing.Hug, item, Msg.CopyCommand)
+                v.text("head", "Theme", l.text)
+                v.row("theme", group(l)) { mut v =>
+                    for i in 0..3u64 {
+                        v.button_styled("t${i}", if i == 0 { "As Mac" } else if i == 1 { "Light" } else { "Dark" }, if s.theme == THEMES[i] { l.on } else { l.off }, Msg.Theme { at: i })
+                    }
+                }
+                let wide = ui.Sizing.fixed((MENU_W - 16.0).to_f32())
+                v.button_box("libs", "Part libraries", wide, ui.Sizing.Hug, item, Msg.Libraries)
+                if !s.auto {
+                    v.button_box("auto", "GND: forget my choice", wide, ui.Sizing.Hug, item, Msg.GndAuto)
+                }
+                v.button_box("keys", "Keys", wide, ui.Sizing.Hug, item, Msg.Panel { what: "keys" })
+            }
+        }
+    }
+}
+
+/// The two bars stand at the board, not at the edges: the free space beside
+/// them, for a stage `cw` wide and `high` high.
+pub fn bar_side(s: Viewer, cw: f64, high: f64) -> f64 {
+    let .Some(m) = s.good else {
+        return 12.0
+    }
+    if !board_view(s) || m.board.width <= 0.0 || m.board.height <= 0.0 {
+        return 12.0
+    }
+    let zoom = std.f64.min((cw - 60.0) / m.board.width, (high - 126.0) / m.board.height)
+    let wide = std.f64.max(m.board.width * zoom, std.f64.min(cw - 60.0, 620.0))
+    std.f64.max((cw - wide) / 2.0, 12.0)
+}
+
+/// Below this width of the picture the controls take two rows.
+const STRIP_ONE: f64 = 660.0
+
+/// The height at the bottom of the picture that the controls take.
+pub fn strip_h(cw: f64) -> f64 {
+    if cw < STRIP_ONE { 88.0 } else { 48.0 }
+}
+
+/// The controls on the picture of the board, at its lower right corner. In a
+/// narrow picture they take two rows.
+pub fn draw_strip(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
+    let front = v.style(ui.Style.plain().with_radius(2.0).with_bg(ui.Color.from_rgb(if s.light { 0xc24e0a } else { 0xf28c4c }, 1.0)))
+    let back = v.style(ui.Style.plain().with_radius(2.0).with_bg(ui.Color.from_rgb(if s.light { 0x0b5fc0 } else { 0x4fa3ff }, 1.0)))
+    let l = quiet_looks(mut v, k)
+    let two = cw < STRIP_ONE
+    let side = bar_side(s, cw, ch + VIEWS_H) - 12.0
+    v.col("strip", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), gap: 6.0, pad: ui.Insets { left: side.to_f32(), top: (ch - strip_h(cw)).to_f32(), right: side.to_f32() } }) { mut v =>
+        // In a narrow picture the sides stand above, the zoom stays in the corner.
+        if two {
+            v.row("second", ui.Box { h: ui.Sizing.fixed(34.0), gap: 8.0, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
+                v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+                sides_group(mut v, s, l, front, back)
+            }
+        }
+        v.row("first", ui.Box { h: ui.Sizing.fixed(34.0), gap: 8.0, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
+            v.row("lab", group(l)) { mut v =>
+                v.button_styled("names", if s.names { "✓ Labels" } else { "Labels" }, if s.names { l.on } else { l.off }, Msg.ShowNames)
+                v.button_styled("parts", if s.parts_off { "Parts" } else { "✓ Parts" }, if s.parts_off { l.off } else { l.on }, Msg.ShowParts)
+            }
+            if !two {
+                sides_group(mut v, s, l, front, back)
+            }
+            v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+            draw_zoom(mut v, s, k, cw / 2.0, (ch - strip_h(cw)) / 2.0)
+        }
+    }
+}
+
+/// The zoom buttons in their row under the sheet or the 3D picture.
+pub fn draw_zoom_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
+    v.row("zoomrow", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ZOOM_H.to_f32()), gap: 8.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0 } }) { mut v =>
+        v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+        draw_zoom(mut v, s, k, cw / 2.0, ch / 2.0)
+    }
+}
+
+priv fn swatch(mut v: ui.View<Msg>, key: str, look: ui.StyleId) {
+    v.col(key, ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { left: 6.0, top: 11.0 } }) { mut v =>
+        v.rect("c", ui.Box { style: look, w: ui.Sizing.fixed(16.0), h: ui.Sizing.fixed(4.0) })
+    }
+}
+
+priv fn sides_group(mut v: ui.View<Msg>, s: Viewer, l: Seg, front: ui.StyleId, back: ui.StyleId) {
+    v.row("sides", group(l)) { mut v =>
+        v.button_styled("both", "Both sides", if s.front && s.back { l.on } else { l.off }, Msg.Side { at: 0 })
+        swatch(mut v, "fc", front)
+        v.button_styled("front", "Front", if s.front && !s.back { l.on } else { l.off }, Msg.Side { at: 1 })
+        swatch(mut v, "bc", back)
+        v.button_styled("back", "Back", if s.back && !s.front { l.on } else { l.off }, Msg.Side { at: 2 })
+    }
+}
+
+/// One step of the zoom buttons and keys.
+pub const ZOOM_STEP: f64 = 1.25
+/// The height of the row of the zoom buttons under the sheet and the 3D picture.
+pub const ZOOM_H: f64 = 48.0
+
+/// The three zoom messages of a view: in, out, show all; "" grey at a limit.
+/// (x, y) is the middle of the view.
+pub fn zoom_msgs(s: Viewer, x: f64, y: f64) -> (Option<Msg>, Option<Msg>, Msg) {
+    if s.three.open {
+        // The wheel of 3D: a step dy zooms by 1 - dy / 10.
+        let z = s.three.view.zoom
+        let closer: Option<Msg> = if z < zoomed(s.three.view, -1000.0, false).zoom { .Some(Msg.Zoom3 { dy: 10.0 * (1.0 - ZOOM_STEP), precise: false }) } else { .None }
+        let farther: Option<Msg> = if z > zoomed(s.three.view, 1000.0, false).zoom { .Some(Msg.Zoom3 { dy: 10.0 * (1.0 - 1.0 / ZOOM_STEP), precise: false }) } else { .None }
+        return (closer, farther, Msg.ZoomAll3)
+    }
+    let shown = s.camera
+    let framed: Option<Camera> = .None
+    if on_sheet(s) && s.good is .Some(m) {
+        // The middle of the view is half of its size.
+        let (c, is_framed) = sheet_camera(s, m, x * 2.0, y * 2.0)
+        if is_framed {
+            shown = c
+            framed = .Some(c)
+        }
+    }
+    (if shown.zoom < MAX_ZOOM { .Some(Msg.ZoomBy { x: x, y: y, factor: ZOOM_STEP, framed: framed }) } else { .None }, if shown.zoom > MIN_ZOOM { .Some(Msg.ZoomBy { x: x, y: y, factor: 1.0 / ZOOM_STEP, framed: framed }) } else { .None }, Msg.ShowAll)
+}
+
+/// The zoom buttons "+", "-" and "Show all" with their keys, for a view whose
+/// middle is (x, y).
+pub fn draw_zoom(mut v: ui.View<Msg>, s: Viewer, k: Colors, x: f64, y: f64) {
+    let l = quiet_looks(mut v, k)
+    let grey = v.style(ui.Style.plain().with_pad_xy(9.0, 4.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_color(ui.Color.from_rgb(k.line, 1.0)))
+    let (closer, farther, all) = zoom_msgs(s, x, y)
+    // Not while a person types.
+    if !s.show_code && !s.finding && !s.remark && !s.edit.typing {
+        // The fields of a chosen part take digits and the minus.
+        let numbers = s.edit.on && !s.edit.sel.is_empty()
+        if closer is .Some(m) {
+            v.key(.Char { ch: '+' }, ui.Mods {}, m.clone())
+            v.key(.Char { ch: '+' }, ui.Mods { shift: true }, m.clone())
+            v.key(.Char { ch: '=' }, ui.Mods {}, m.clone())
+        }
+        if !numbers {
+            if farther is .Some(m) {
+                v.key(.Char { ch: '-' }, ui.Mods {}, m.clone())
+            }
+            v.key(.Char { ch: '0' }, ui.Mods {}, all.clone())
+        }
+    }
+    // The tooltip stands left of the group: the group ends the row, so its
+    // buttons do not move under the pointer.
+    if s.zoom_tip > 0 {
+        let tip: str = if s.zoom_tip == 1 { "Zoom in (+)" } else if s.zoom_tip == 2 { "Zoom out (-)" } else { "Show all (0)" }
+        let look = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+        v.col("tip", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 9.0 } }) { mut v => v.text("t", tip, look) }
+    }
+    v.row("zoom", group(l)) { mut v =>
+        zoom_button(mut v, s, "out", " − ", if farther is .Some(_) { l.off } else { grey }, farther ?? Msg.ZoomTip { at: 2 }, 2)
+        zoom_button(mut v, s, "in", " + ", if closer is .Some(_) { l.off } else { grey }, closer ?? Msg.ZoomTip { at: 1 }, 1)
+        zoom_button(mut v, s, "all", "Show all", l.off, all, 3)
+    }
+}
+
+priv fn zoom_button(mut v: ui.View<Msg>, s: Viewer, key: str, label: str, look: ui.StyleId, move msg: Msg, at: u64) {
+    let shown = s.zoom_tip == at
+    v.col(key, ui.Box { w: ui.Sizing.fixed(if at == 3 { 84.0 } else { 34.0 }) }) { mut v =>
+        v.button_styled("b", label, look, move msg)
+        v.on_input({ move e =>
+            match e.kind {
+                .Move => if shown { ui.Reply.Pass } else { ui.Reply.Send(Msg.ZoomTip { at: at }) },
+                .Leave => ui.Reply.Send(Msg.ZoomTip { at: 0 }),
+                _ => ui.Reply.Pass,
+            }
+        })
+    }
+}

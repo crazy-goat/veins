@@ -1,0 +1,1720 @@
+namespace mcp
+
+/// Parts keep this distance from a round edge when they are placed.
+const PLACE_EDGE: f64 = 1.0
+const SLICES: u64 = 12
+const STRAIGHT: f64 = 2.5
+const PLUG_ROOM: f64 = 8.0
+
+// Automatic placement of a board file. The method is in pkg/place; this file
+// turns the parts into its boxes and writes only overrides.placement.
+
+/// Annealing moves of one placement.
+const PLACE_STEPS: u64 = 400000
+
+/// The result of a placement. Save `file` to keep it.
+pub struct Placed {
+    file: BoardFile
+    /// Number of parts that the run could move.
+    moved: u64
+    /// Parts that have no legal place; they have the best one found.
+    unplaced: Vec<str>
+    /// Airwire length before (placed parts only) and after, in mm.
+    before_mm: f64
+    after_mm: f64
+    /// True: the parts were spread over the board.
+    spread: bool = false
+}
+
+/// The total length of the airwires, in mm.
+pub fn airwire_mm(f: BoardFile) -> f64 {
+    let total = 0.0
+    for w in airwires(f) {
+        total += geom.dist(w.0, w.1)
+    }
+    total
+}
+
+fn shape_of(f: BoardFile, part: Part, t: PartType, turn: u64, names: Vec<str>) -> place.Shape {
+    let p = part.clone()
+    p.x = 0.0
+    p.y = 0.0
+    p.rotation = 90.0 * turn.to_f64()
+    let box = place.Rect { x0: 1e30, y0: 1e30, x1: -1e30, y1: -1e30 }
+    let pins = Vec.new<place.Pin>()
+    let ends = Vec.new<geom.Pt>()
+    let odd = turn % 2 == 1
+    for q in t.pads {
+        let at = geom_place(p, q.x, q.y)
+        ends.push(at)
+        let hw = (if odd { q.h } else { q.w }) / 2.0
+        let hh = (if odd { q.w } else { q.h }) / 2.0
+        box = union(box, at.x - hw, at.y - hh, at.x + hw, at.y + hh)
+        let net = net_of(f, "${p.ref}.${q.pin}")
+        for n in 0..names.len() {
+            if names[n] == net {
+                pins.push(place.Pin { dx: at.x, dy: at.y, net: n })
+                break
+            }
+        }
+    }
+    if t.x1 > t.x0 && t.y1 > t.y0 {
+        let body = on_board_body(t)
+        let a = geom_place(p, body.x0, body.y0)
+        let b = geom_place(p, body.x1, body.y1)
+        box = union(box, std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.max(a.x, b.x), std.f64.max(a.y, b.y))
+    }
+    // The 3D model may be larger than the drawn body: the collision check
+    // uses the model, so the place must too.
+    if !t.name.starts_with("Terminal") && !t.name.contains("USB") && antenna_side(t) is .None {
+        for b in bounds_of(p, t) {
+            box = union(box, b.x0, 0.0 - b.y1, b.x1, 0.0 - b.y0)
+        }
+    }
+    // The words of a plug need their strip: no body there, tracks may cross.
+    if word_strip(f, p, t) is .Some(strip) {
+        let a = geom_place(p, strip.x0, strip.y0)
+        let b = geom_place(p, strip.x1, strip.y1)
+        box = union(box, std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.max(a.x, b.x), std.f64.max(a.y, b.y))
+    }
+    if t.drill > 0.0 {
+        let r = std.f64.max(t.keepout, t.drill / 2.0)
+        box = union(box, 0.0 - r, 0.0 - r, r, r)
+    }
+    // The keepout of a module holds off other parts; it may be over the edge.
+    let keeps = Vec.new<place.Rect>()
+    if t.free.len() == 4 {
+        let a = geom_place(p, t.free[0], t.free[1])
+        let b = geom_place(p, t.free[2], t.free[3])
+        keeps.push(union(nothing(), std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.max(a.x, b.x), std.f64.max(a.y, b.y)))
+    }
+    let legs = Vec.new<place.Rect>()
+    for q in t.pads {
+        if q.drill > 0.0 {
+            let at = geom_place(p, q.x, q.y)
+            let hw = (if odd { q.h } else { q.w }) / 2.0
+            let hh = (if odd { q.w } else { q.h }) / 2.0
+            legs.push(union(nothing(), at.x - hw, at.y - hh, at.x + hw, at.y + hh))
+        }
+    }
+    // The zones and texts of the part are a part of its shape. Only a module
+    // with an antenna or a part at an edge may have them over the board edge.
+    let boxes = [box].to_vec()
+    let outer = box
+    let over_edge = antenna_side(t) is .Some(_) || (part.edge ?? false)
+    for a in attached_boxes(f, p) {
+        if over_edge {
+            keeps.push(a)
+        } else {
+            boxes.push(a)
+            outer = union(outer, a.x0, a.y0, a.x1, a.y1)
+        }
+    }
+    place.Shape { box: outer, boxes: boxes, covers: Vec.new<place.Rect>(), ends: ends, pins: pins, keeps: keeps, legs: legs }
+}
+
+/// How far the opening of a USB connector may hang over the board edge, mm.
+const USB_OVER: f64 = 1.5
+
+fn is_usb(t: PartType) -> bool {
+    t.name.starts_with("USB")
+}
+
+/// The side where the cable goes in, at rotation 0: 0 down, 1 right, 2 up,
+/// 3 left. A USB footprint without a cable side opens away from its contacts.
+fn mouth_side(t: PartType) -> Option<u64> {
+    if !t.cable.is_empty() {
+        let side: u64 = if t.cable == "right" { 1 } else if t.cable == "up" { 2 } else if t.cable == "left" { 3 } else { 0 }
+        return .Some(side)
+    }
+    // A barrel jack: the plug goes in at the far end of the body, below the pins.
+    if fold_case(t.name).contains("barrel") {
+        return .Some(0)
+    }
+    if !is_usb(t) {
+        return .None
+    }
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    let n: f64 = 0.0
+    for q in t.pads {
+        if !(q.drill > 0.0) {
+            dx += q.x - (t.x0 + t.x1) / 2.0
+            dy += q.y - (t.y0 + t.y1) / 2.0
+            n += 1.0
+        }
+    }
+    if n == 0.0 || std.f64.abs(dx) / n < 1.0 && std.f64.abs(dy) / n < 1.0 {
+        return .None
+    }
+    let side: u64 = if std.f64.abs(dy) >= std.f64.abs(dx) { if dy < 0.0 { 0 } else { 2 } } else if dx < 0.0 { 1 } else { 3 }
+    .Some(side)
+}
+
+/// The part of the body that must be on the board: the antenna end of a module
+/// (its copper-free area) may lie over the edge.
+fn on_board_body(t: PartType) -> place.Rect {
+    let r = place.Rect { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1 }
+    if antenna_side(t) is .Some(side) {
+        if side == 2 {
+            r.y0 = std.f64.min(std.f64.max(r.y0, t.free[3]), r.y1)
+        } else if side == 0 {
+            r.y1 = std.f64.max(std.f64.min(r.y1, t.free[1]), r.y0)
+        } else if side == 3 {
+            r.x0 = std.f64.min(std.f64.max(r.x0, t.free[2]), r.x1)
+        } else {
+            r.x1 = std.f64.max(std.f64.min(r.x1, t.free[0]), r.x0)
+        }
+    }
+    r
+}
+
+fn geom_place(p: Part, x: f64, y: f64) -> geom.Pt {
+    place(p, x, y)
+}
+
+/// The covered area of a group at `turn` quarter turns, from the group origin.
+fn cover_of(f: BoardFile, g: Group, turn: u64) -> place.Rect {
+    let box = nothing()
+    for p in g.cover {
+        let r = turned(p.x, p.y, turn)
+        box = union(box, r.x, r.y, r.x, r.y)
+    }
+    if !g.cover.is_empty() {
+        return box
+    }
+    for k in 0..g.parts.len() {
+        for p in f.parts {
+            if p.ref == g.parts[k] {
+                if type_of(p) is .Some(t) {
+                    let one = shape_of(f, p, t, (turn + (quarter(g.at[k].rotation) ?? 0)) % 4, Vec.new<str>()).box
+                    let r = turned(g.at[k].dx, g.at[k].dy, turn)
+                    box = union(box, one.x0 + r.x, one.y0 + r.y, one.x1 + r.x, one.y1 + r.y)
+                }
+            }
+        }
+    }
+    box
+}
+
+/// A part that is not of the group and too high, or out of reach, under the
+/// covered area of a placed group. `f` is resolved.
+fn check_cover(f: BoardFile, mut out: Vec<Problem>) {
+    for g in f.groups {
+        let limit = group_limit(f, g)
+        if !(limit > 0.0) || g.at.len() != g.parts.len() {
+            continue
+        }
+        let .Some(o) = group_origin(f, g.name) else {
+            continue
+        }
+        let c = cover_of(f, g, o.1)
+        for p in f.parts {
+            if !p.placed || has_ref(g.parts, p.ref) || type_of(p) is .None || fits_under_part(p, limit) {
+                continue
+            }
+            if type_of(p) is .Some(t) {
+                let b = shape_of(f, p, t, quarter(p.rotation) ?? 0, Vec.new<str>()).box
+                let ox = std.f64.min(o.0.x + c.x1, p.x + b.x1) - std.f64.max(o.0.x + c.x0, p.x + b.x0)
+                let oy = std.f64.min(o.0.y + c.y1, p.y + b.y1) - std.f64.max(o.0.y + c.y0, p.y + b.y0)
+                if ox > 1e-6 && oy > 1e-6 {
+                    out.push(Problem { location: "part ${p.ref} under group ${g.name}", reason: "the part (about ${num(height_of(p.kind))} mm high) is under the module, where only low parts up to ${num(limit)} mm may be", hint: "Move part ${p.ref} out of the covered area by at least ${num(std.f64.ceil(std.f64.min(ox, oy) * 2.0) / 2.0)} mm (part_move), or call board_place." })
+                }
+            }
+        }
+    }
+}
+
+/// The height that the placement compares with the limit of a module.
+fn under_height(kind: str) -> f64 {
+    if fits_under(kind, 1000.0) { height_of(kind) } else { 1000.0 }
+}
+
+fn nothing() -> place.Rect {
+    place.Rect { x0: 1e30, y0: 1e30, x1: -1e30, y1: -1e30 }
+}
+
+fn union(a: place.Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> place.Rect {
+    place.Rect { x0: std.f64.min(a.x0, x0), y0: std.f64.min(a.y0, y0), x1: std.f64.max(a.x1, x1), y1: std.f64.max(a.y1, y1) }
+}
+
+/// The ties of the parts with near. A tie from a member of a group is not
+/// used here; board_check still tests it.
+fn add_ties(f: BoardFile, now: BoardFile, mut items: Vec<place.Item>, members: Vec<Vec<(u64, Pose)>>) {
+    for k in 0..members.len() {
+        if members[k].len() != 1 || f.parts[members[k][0].0].near.is_empty() {
+            continue
+        }
+        let part = f.parts[members[k][0].0].clone()
+        let max = if part.near_max > 0.0 { part.near_max } else { NEAR_MM }
+        for m in 0..members.len() {
+            if m == k {
+                continue
+            }
+            for member in members[m] {
+                let other = now.parts[member.0].clone()
+                let pose = member.1.clone()
+                let .Some(t) = type_of(other) else {
+                    continue
+                }
+                for pad in t.pads {
+                    if "${other.ref}.${pad.pin}" != part.near {
+                        continue
+                    }
+                    let at = Vec.new<geom.Pt>()
+                    for q: u64 in 0..4 {
+                        let turned_part = other.clone()
+                        turned_part.x = 0.0
+                        turned_part.y = 0.0
+                        turned_part.rotation = 90.0 * ((q + (quarter(pose.rotation) ?? 0)) % 4).to_f64()
+                        let c = geom_place(turned_part, pad.x, pad.y)
+                        let r = turned(pose.dx, pose.dy, q)
+                        at.push(geom.Pt { x: c.x + r.x, y: c.y + r.y })
+                    }
+                    if items[k].ties.is_empty() {
+                        items[k].ties.push(place.Tie { other: m, at: at, max: max })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Place the parts that have no position in parts. With `all`: each part but
+/// the mounting holes and the fixed parts.
+/// The parts of a group move as one. Screw terminals and parts with edge true
+/// go to a board edge.
+pub fn place_board(f: BoardFile, all: bool) -> Placed needs { std.tasks.Tasks } {
+    place_with(f, all, PLACE_STEPS)
+}
+
+/// place_board with a chosen number of annealing moves. The words that the
+/// program writes beside screw terminals are a wish: their room is kept only on
+/// a board that is half empty, and when the places are not worse for it.
+fn place_with(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks } {
+    let done = place_words(source, all, steps)
+    if steps != PLACE_STEPS {
+        return done
+    }
+    align_kept(mut done.file)
+    // A word without room: once more with a deeper strip, taken when fewer
+    // words are lost and the connections are not longer.
+    let lost = words_lost(done.file)
+    if lost == 0 {
+        return done
+    }
+    let wide = source.clone()
+    wide.wide_words = true
+    let other = place_words(wide, all, steps)
+    other.file.wide_words = source.wide_words
+    align_kept(mut other.file)
+    let fine = other.unplaced.len() <= done.unplaced.len() && words_lost(other.file) < lost && other.after_mm <= done.after_mm * 1.05 && check(other.file).len() <= check(done.file).len()
+    if fine { other } else { done }
+}
+
+/// align_plugs, unless it breaks a rule of the file.
+fn align_kept(mut f: BoardFile) {
+    let before = f.clone()
+    align_plugs(mut f)
+    if rules_broken(f).len() > rules_broken(before).len() {
+        f = before
+    }
+}
+
+/// How many plugs find no room to print their words.
+fn words_lost(f: BoardFile) -> u64 {
+    let limits = silk_limits("")
+    let n: u64 = 0
+    for line in silkscreen(f, to_board(f), limits.0, limits.1).1 {
+        if line.contains("no room beside it for its words") {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Equal plugs that the file wants at one edge stand in one line: each goes as
+/// near to the edge as the nearest of them, when no error comes with it.
+fn align_plugs(mut f: BoardFile) {
+    for p in f.parts.clone() {
+        if p.edge_side.is_empty() || p.placed || by_hand(f, p.ref) {
+            continue
+        }
+        let mine = edge_gap(f, p.ref, p.edge_side)
+        let least = mine
+        for q in f.parts {
+            if q.kind == p.kind && q.edge_side == p.edge_side && q.side == p.side {
+                let g = edge_gap(f, q.ref, q.edge_side)
+                if g >= 0.0 {
+                    least = std.f64.min(least, g)
+                }
+            }
+        }
+        let by = mine - least
+        if !(by > 0.05) || by > 2.5 {
+            continue
+        }
+        let next = f.clone()
+        for i in 0..next.overrides.len() {
+            if next.overrides[i].ref == p.ref {
+                if p.edge_side == "top" { next.overrides[i].y -= by }
+                if p.edge_side == "bottom" { next.overrides[i].y += by }
+                if p.edge_side == "left" { next.overrides[i].x -= by }
+                if p.edge_side == "right" { next.overrides[i].x += by }
+            }
+        }
+        if check(next).len() <= check(f).len() {
+            f = next
+        }
+    }
+}
+
+/// The room between the body of a part and the edge "side"; -1 without a place.
+fn edge_gap(f: BoardFile, ref: str, side: str) -> f64 {
+    for p in resolved(f).parts {
+        if p.ref == ref && p.placed && body_box(p) is .Some(b) {
+            return if side == "top" { b.0.y } else if side == "bottom" { f.height - b.1.y } else if side == "left" { b.0.x } else { f.width - b.1.x }
+        }
+    }
+    -1.0
+}
+
+fn place_words(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks } {
+    let bare = source.clone()
+    bare.bare_words = true
+    let best = place_rows(bare, all, steps)
+    best.file.bare_words = source.bare_words
+    if steps != PLACE_STEPS || fill_of(source) > HALF_FULL || !words_taken(best.file) {
+        return best
+    }
+    let kept = place_rows(source, all, steps)
+    let fine = kept.unplaced.len() <= best.unplaced.len() && worth(kept) <= worth(best) * WORDS_PRICE && check(kept.file).len() <= check(best.file).len()
+    if fine { kept } else { best }
+}
+
+/// Above this fill the words get no room of their own.
+const HALF_FULL: f64 = 0.5
+/// The places with room for the words may cost this much more, as a factor.
+const WORDS_PRICE: f64 = 1.01
+
+/// The estimate of the price: 10 mm for each crossing and the airwires.
+fn worth(p: Placed) -> f64 {
+    p.after_mm + 10.0 * crossings_of(p.file).to_f64()
+}
+
+/// True when a body stands where the own words of a screw terminal go.
+fn words_taken(f: BoardFile) -> bool {
+    let now = resolved(f)
+    for p in now.parts {
+        if !p.placed || !p.kind.starts_with("Terminal") {
+            continue
+        }
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        let .Some(strip) = word_strip(f, p, t) else {
+            continue
+        }
+        let a = geom_place(p, strip.x0, strip.y0)
+        let b = geom_place(p, strip.x1, strip.y1)
+        for q in now.parts {
+            if q.ref == p.ref || !q.placed || q.side != p.side {
+                continue
+            }
+            if body_box(q) is .Some(box) {
+                if box.0.x < std.f64.max(a.x, b.x) && box.1.x > std.f64.min(a.x, b.x) && box.0.y < std.f64.max(a.y, b.y) && box.1.y > std.f64.min(a.y, b.y) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn place_rows(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks } {
+    let best = place_once(source, all, steps)
+    if steps != PLACE_STEPS {
+        return best
+    }
+    // Equal numbered parts in a row: taken when nothing gets worse and the
+    // connections get at most a little longer. One more run for all rows.
+    let rows = row_groups(source, all)
+    if rows.is_empty() {
+        return if best.spread { number_order(source, all, move best) } else { best }
+    }
+    let with = source.clone()
+    for g in rows {
+        with.groups.push(g.clone())
+    }
+    let next = place_once(with, all, steps)
+    next.file.groups = source.groups.clone()
+    if next.unplaced.is_empty() && next.after_mm <= best.after_mm * ROW_LONGER && check(next.file).len() <= check(best.file).len() {
+        return next
+    }
+    if best.spread { number_order(source, all, move best) } else { best }
+}
+
+/// Rounds of the large neighbourhood search after the first placement.
+const LNS_ROUNDS: u64 = 150
+
+/// A net with a track of this width or more is a wide supply net, and the
+/// room that its track keeps from a pad, mm.
+const WIDE_SUPPLY: f64 = 1.0
+const SUPPLY_CLEAR: f64 = 0.25
+
+/// So many placements of the search are routed at most.
+const LNS_ROUTED: u64 = 4
+
+/// The search must make the routed board this much cheaper to win.
+const LNS_WIN: f64 = 0.99
+
+/// What the first routing of the places costs: 20 mm for a via, 1000 mm for an
+/// open connection, and the copper.
+fn route_price(f: BoardFile) -> f64 needs { std.tasks.Tasks } {
+    let b = provide { route.Timer.Null } { router.route_parallel(to_board(f), "") }
+    1000.0 * router.missing_count(b, "").to_f64() + 20.0 * b.vias.len().to_f64() + board.total_len(b)
+}
+
+/// The better of both: the places as they are, or with groups of parts taken
+/// out and put back better (package place, lns). The quick price of the search
+/// is only an estimate, so the first routing of both boards decides. Parts with
+/// a set position, groups and holes stay.
+fn better_of_both(done: Placed) -> Placed needs { std.tasks.Tasks } {
+    if !done.unplaced.is_empty() { return done.clone() }
+    let f = done.file.clone()
+    let free = Vec.new<u64>()
+    for i in 0..f.parts.len() {
+        if may_move(f, i) { free.push(i) }
+    }
+    if free.len() < 2 { return done.clone() }
+    let built = problem_of(f, false, free.view_of())
+    let spots = Vec.new<place.Spot>()
+    for it in built.problem.items {
+        spots.push(place.Spot { x: it.x, y: it.y, turn: it.turn })
+    }
+    let found = place.lns_all(built.problem.clone(), place.Answer { spots: spots, failed: Vec.new<u64>(), cost: 0.0 }, LNS_ROUNDS)
+    // One routed result of a placement moves much: route the best few. The
+    // first must win against the places as they are, else the others are not
+    // tried (this keeps the time of a board that the search does not help).
+    let base = route_price(f) + place.supply_price(built.problem)
+    let best = base * LNS_WIN
+    let kept = f.clone()
+    let won = false
+    let last = -1.0
+    let tried: u64 = 0
+    for got in found {
+        if tried >= LNS_ROUTED { break }
+        let file = spread(f, built, got.spots.view_of()).0
+        if check(file).len() > check(f).len() || rules_broken(file).len() > rules_broken(f).len() { continue }
+        tried += 1
+        let price = route_price(file) + place.supply_price(problem_of(file, false, free.view_of()).problem)
+        if price < best {
+            best = price
+            kept = file
+            won = true
+        }
+        if !won || std.f64.abs(price - last) < 1.0e-6 { break }
+        last = price
+    }
+    if !won { return done.clone() }
+    Placed { file: kept.clone(), moved: done.moved, unplaced: Vec.new<str>(), before_mm: done.before_mm, after_mm: airwire_mm(kept), spread: done.spread }
+}
+
+fn place_once(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks } {
+    let built = problem_of(source, all, [])
+    let problem = built.problem.clone()
+    let answer = place.solve(problem, steps)
+    // A big empty board with the parts in one place: spread them, when that
+    // costs little.
+    let spread_out = false
+    if answer.failed.is_empty() && (all || fresh_board(built.f)) && fill_of(built.f) < SPARSE && place.bunched(built.problem, answer) {
+        let own = built.problem.clone()
+        let other = place.air(mut own, move answer.clone())
+        let first = built.problem.clone()
+        let second = built.problem.clone()
+        if place.price(mut second, other.clone()) <= place.price(mut first, answer.clone()) * SPREAD_PRICE {
+            answer = other
+            spread_out = true
+        }
+    }
+    let spots = Vec.new<place.Spot>()
+    for s in answer.spots {
+        spots.push(place.Spot { x: s.x, y: s.y, turn: s.turn })
+    }
+    let out = spread(source, built, spots.view_of())
+    let moved = out.1
+    let file = out.0.clone()
+    let unplaced = Vec.new<str>()
+    for k in answer.failed {
+        for member in built.members[k] {
+            unplaced.push(built.f.parts[member.0].ref.clone())
+        }
+    }
+    let coil = false
+    for p in source.parts {
+        coil = coil || is_coil(p)
+    }
+    if coil && steps == PLACE_STEPS && unplaced.is_empty() {
+        file = improve_converter(source, file)
+    }
+    let before_mm = airwire_mm(built.f)
+    let after_mm = airwire_mm(file)
+    Placed { file: file, moved: moved, unplaced: unplaced, before_mm: before_mm, after_mm: after_mm, spread: spread_out }
+}
+
+/// A board as the problem of package place, and the parts of each item.
+struct Built {
+    f: BoardFile
+    problem: place.Problem
+    members: Vec<Vec<(u64, Pose)>>
+    /// The items that are panel rows: fixed, but their place is new.
+    rows: Vec<u64>
+    /// The items that keep turn 0.
+    locked: Vec<u64>
+}
+
+
+const PANEL: str = "panel row"
+const PANEL_TOP: str = "panel row top"
+
+/// Where the block `k` stands at its edge: as near to the middle as the parts
+/// that stay where they are allow. None: the edge has no room.
+/// True when no part but the mounting holes has a place.
+fn fresh_board(f: BoardFile) -> bool {
+    for p in resolved(f).parts {
+        if p.placed && !(type_of(p) is .Some(t) && t.drill > 0.0) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parts may spread on a board that they fill less than this.
+const SPARSE: f64 = 0.35
+/// The spread places may cost this much more, as a factor.
+const SPREAD_PRICE: f64 = 1.05
+
+/// True for a pin header that works with another plug and takes no cable of
+/// its own, a code jumper for example: it has no supply and no ground pin, and
+/// more than half of its wired pins go to one other plug.
+pub fn jumper(f: BoardFile, p: Part) -> bool {
+    if !p.kind.starts_with("PinHeader-1x") || !p.edge_side.is_empty() {
+        return false
+    }
+    let mine = Vec.new<str>()
+    let start = "${p.ref}."
+    for n in f.nets {
+        for pin in n.pins {
+            if pin.starts_with(start) {
+                if is_ground(n.name) || is_supply(n.name) {
+                    return false
+                }
+                mine.push(n.name.clone())
+            }
+        }
+    }
+    for q in f.parts {
+        if q.ref == p.ref || !is_connector(q.kind) {
+            continue
+        }
+        let shared: u64 = 0
+        let other = "${q.ref}."
+        for name in mine {
+            for n in f.nets {
+                if n.name == name {
+                    for pin in n.pins {
+                        if pin.starts_with(other) {
+                            shared += 1
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if shared * 2 > mine.len() {
+            return true
+        }
+    }
+    false
+}
+
+fn row_widths(f: BoardFile, group_of: Vec<u64>, widths: Vec<f64>, close: f64) -> Vec<f64> {
+    let sizes = Vec.new<f64>()
+    for n in 0..f.panel.len() {
+        let w: f64 = 0.0
+        for i in 0..widths.len() {
+            if group_of[i] == n {
+                w += widths[i] + if w > 0.0 { close } else { 0.0 }
+            }
+        }
+        sizes.push(w)
+    }
+    sizes
+}
+
+fn long_row(sizes: Vec<f64>, apart: f64) -> f64 {
+    let all: f64 = 0.0
+    for w in sizes {
+        if w > 0.0 {
+            all += w + if all > 0.0 { apart } else { 0.0 }
+        }
+    }
+    all
+}
+
+/// The mm along an edge that its parts outside the panel row need.
+fn edge_need(f: BoardFile, edge: str, row: Vec<str>) -> f64 {
+    let all: f64 = 0.0
+    for p in resolved(f).parts {
+        if p.edge_side == edge && !row.contains(p.ref) && type_of(p) is .Some(t) {
+            let b = shape_of(f, p, t, 0, Vec.new<str>()).box
+            all += std.f64.max(b.x1 - b.x0, b.y1 - b.y0) + 1.0
+        }
+    }
+    all
+}
+
+fn members_of(f: BoardFile, list: Vec<(u64, Pose)>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for m in list {
+        out.push(f.parts[m.0].ref.clone())
+    }
+    out
+}
+
+fn row_spot(f: BoardFile, items: Vec<place.Item>, k: u64, top: bool, beside: f64) -> Option<geom.Pt> {
+    let box = items[k].shapes[0].box
+    let y: f64 = if top { 1.0 - box.y0 } else { f.height - 1.0 - box.y1 }
+    let middle = std.f64.floor((f.width - (box.x1 + box.x0)) / 2.0 * 2.0) / 2.0
+    // Other parts of this edge: the row leaves them their room at one end.
+    if beside > 0.0 && (f.width - (box.x1 - box.x0)) / 2.0 < beside + 9.0 {
+        middle = std.f64.min(middle, std.f64.max(9.0 - box.x0, std.f64.floor((f.width - 9.0 - beside - box.x1) * 2.0) / 2.0))
+    }
+    for step: u64 in 0..(f.width.to_u64() * 4) {
+        let by = (step + 1) / 2
+        let x = middle + by.to_f64() * (if step % 2 == 0 { -0.5f64 } else { 0.5 })
+        if x + box.x0 < 1.0 || x + box.x1 > f.width - 1.0 {
+            continue
+        }
+        let free = true
+        for i in 0..items.len() {
+            if i == k || items[i].movable {
+                continue
+            }
+            let o = items[i].shapes[items[i].turn].box
+            free = free && (items[i].x + o.x0 >= x + box.x1 + 1.0 || items[i].x + o.x1 <= x + box.x0 - 1.0 || items[i].y + o.y0 >= y + box.y1 + 1.0 || items[i].y + o.y1 <= y + box.y0 - 1.0)
+        }
+        if free {
+            return .Some(geom.Pt { x: x, y: y })
+        }
+    }
+    .None
+}
+
+/// The parts of "panel" for one edge as one group: one row, the groups in the
+/// order of the file and at the same pitch, a little apart. A part with a
+/// place that the person gave stays there and is not in the row. A part that
+/// is much wider than high (a switch) is turned a quarter.
+/// The second value says what was loosened to make the row fit, or "".
+fn panel_group(f: BoardFile, edge: str) -> Option<(Group, str)> {
+    let refs = Vec.new<str>()
+    let group_of = Vec.new<u64>()
+    let centres = Vec.new<geom.Pt>()
+    let widths = Vec.new<f64>()
+    let turns = Vec.new<u64>()
+    let heights = Vec.new<f64>()
+    for n in 0..f.panel.len() {
+        if (f.panel[n].edge == "top") != (edge == "top") {
+            continue
+        }
+        for r in f.panel[n].parts {
+            for p in f.parts {
+                // Jumpers stand by what they set, not in a row at an edge,
+                // unless the file names the edge.
+                if p.ref != r || p.placed || by_hand(f, r) || refs.contains(r) || in_group(f, r) || jumper(f, p) && f.panel[n].edge.is_empty() {
+                    continue
+                }
+                let .Some(t) = type_of(p) else {
+                    continue
+                }
+                let one = p.clone()
+                one.x = 0.0
+                one.y = 0.0
+                one.rotation = 0.0
+                let b = shape_of(f, one, t, 0, Vec.new<str>()).box
+                let turn: u64 = 0
+                if b.y1 - b.y0 < b.x1 - b.x0 - 2.0 {
+                    turn = 1
+                    one.rotation = 90.0
+                    b = shape_of(f, one, t, 1, Vec.new<str>()).box
+                }
+                refs.push(r.clone())
+                group_of.push(n)
+                turns.push(turn)
+                widths.push(b.x1 - b.x0)
+                heights.push(b.y1 - b.y0)
+                centres.push(geom.Pt { x: (b.x0 + b.x1) / 2.0, y: (b.y0 + b.y1) / 2.0 })
+            }
+        }
+    }
+    if refs.is_empty() {
+        return .None
+    }
+    // What the other parts of this edge need beside the row, and the holes.
+    let beside = edge_need(f, edge, refs)
+    let room = f.width - 3.0
+    let wish = if beside > 0.0 { f.width - 18.0 - beside } else { room }
+    let apart: f64 = 3.0
+    let close: f64 = 1.5
+    let loosened = ""
+    let sizes = row_widths(f, group_of, widths, close)
+    if long_row(sizes, apart) > wish {
+        apart = 1.0
+        close = 0.5
+        sizes = row_widths(f, group_of, widths, close)
+        loosened = "the parts of the ${edge} panel row stand closer"
+    }
+    // Still longer than the board: the later groups make a second row.
+    let lines: u64 = 1
+    if long_row(sizes, apart) > room {
+        lines = 2
+        loosened = "the ${edge} panel row is in two rows"
+    }
+    let tall: f64 = 0.0
+    for h in heights {
+        tall = std.f64.max(tall, h)
+    }
+    let cell: f64 = 0.0
+    let used: u64 = 0
+    for w in sizes {
+        cell = std.f64.max(cell, w)
+        if w > 0.0 { used += 1 }
+    }
+    let per = (used + lines - 1) / lines
+    // The same pitch when the board holds it.
+    let same = per.to_f64() * cell + (per.to_f64() - 1.0) * apart <= room
+    let at = Vec.new<Pose>()
+    for _ in refs {
+        at.push(Pose { dx: 0.0, dy: 0.0 })
+    }
+    let start: f64 = 0.0
+    let line: u64 = 0
+    let inline: u64 = 0
+    for n in 0..f.panel.len() {
+        if !(sizes[n] > 0.0) {
+            continue
+        }
+        if inline == per {
+            line += 1
+            inline = 0
+            start = 0.0
+        }
+        let x = start + if same { (cell - sizes[n]) / 2.0 } else { 0.0 }
+        // The second row stands inward of the first one.
+        let inward = (tall + 2.5) * line.to_f64()
+        let lift: f64 = if edge == "top" { inward } else { 0.0 - inward }
+        for i in 0..refs.len() {
+            if group_of[i] == n {
+                let dx = x + widths[i] / 2.0 - centres[i].x
+                at[i] = Pose { dx: dx, dy: lift - centres[i].y, rotation: 90.0 * turns[i].to_f64() }
+                x += widths[i] + close
+            }
+        }
+        start += apart + if same { cell } else { sizes[n] }
+        inline += 1
+        if start - apart > room {
+            return .None
+        }
+    }
+    let name: str = if edge == "top" { PANEL_TOP } else { PANEL }
+    .Some((Group { name: name, parts: refs, at: at }, loosened))
+}
+
+fn in_group(f: BoardFile, ref: str) -> bool {
+    for g in f.groups {
+        if has_ref(g.parts, ref) {
+            return true
+        }
+    }
+    false
+}
+
+/// With `only` not empty: these parts alone may move.
+fn problem_of(source: BoardFile, all: bool, only: [u64]) -> Built {
+    let f = converter_ties(source)
+    let now = resolved(f)
+    let names = Vec.new<str>()
+    for n in f.nets {
+        names.push(n.name.clone())
+    }
+    let weights = net_weights(f)
+    // One item for each group and for each part outside a group.
+    let items = Vec.new<place.Item>()
+    let members = Vec.new<Vec<(u64, Pose)>>()
+    let done = Vec.new<str>()
+    let rows = Vec.new<(u64, bool)>()
+    let locked = Vec.new<u64>()
+    let all_groups = f.groups.clone()
+    for edge in ["bottom", "top"] {
+        if panel_group(f, edge) is .Some(g) {
+            all_groups.push(g.0.clone())
+        }
+    }
+    let grouped = Vec.new<str>()
+    for g in all_groups {
+        for r in g.parts {
+            grouped.push(r.clone())
+        }
+    }
+    for g in order_groups(f, grouped) {
+        all_groups.push(g.clone())
+    }
+    for g in all_groups {
+        if g.at.len() != g.parts.len() {
+            continue
+        }
+        let list = Vec.new<(u64, Pose)>()
+        for k in 0..g.parts.len() {
+            for i in 0..f.parts.len() {
+                if f.parts[i].ref == g.parts[k] && type_of(f.parts[i]) is .Some(_) && !has_ref(done, g.parts[k]) {
+                    list.push((i, g.at[k].clone()))
+                    done.push(g.parts[k].clone())
+                }
+            }
+        }
+        if list.is_empty() {
+            continue
+        }
+        // The group stays when a member has a position that the run keeps.
+        let x = 0.0
+        let y = 0.0
+        let turn: u64 = 0
+        let kept = false
+        for member in list {
+            let i = member.0
+            let drill = match type_of(f.parts[i]) {
+                .Some(t) => t.drill,
+                .None => 0.0,
+            }
+            if !kept && (by_hand(f, f.parts[i].ref) || !all && now.parts[i].placed || given(f, i) && (f.parts[i].fixed || drill > 0.0 || !lock_on(f, f.parts[i].ref).is_empty())) {
+                let pose = member.1.clone()
+                turn = ((quarter(now.parts[i].rotation) ?? 0) + 4 - (quarter(pose.rotation) ?? 0)) % 4
+                let r = turned(pose.dx, pose.dy, turn)
+                x = now.parts[i].x - r.x
+                y = now.parts[i].y - r.y
+                kept = true
+            }
+        }
+        let shapes = Vec.new<place.Shape>()
+        for q: u64 in 0..4 {
+            let shape = place.Shape { box: nothing(), boxes: Vec.new<place.Rect>(), covers: Vec.new<place.Rect>(), pins: Vec.new<place.Pin>() }
+            for member in list {
+                let i = member.0
+                let pose = member.1.clone()
+                if type_of(f.parts[i]) is .Some(t) {
+                    let one = shape_of(f, now.parts[i], t, (q + (quarter(pose.rotation) ?? 0)) % 4, names)
+                    let r = turned(pose.dx, pose.dy, q)
+                    let box = union(nothing(), one.box.x0 + r.x, one.box.y0 + r.y, one.box.x1 + r.x, one.box.y1 + r.y)
+                    shape.boxes.push(box)
+                    shape.box = union(shape.box, box.x0, box.y0, box.x1, box.y1)
+                    for k in one.keeps {
+                        shape.keeps.push(union(nothing(), k.x0 + r.x, k.y0 + r.y, k.x1 + r.x, k.y1 + r.y))
+                    }
+                    for k in one.legs {
+                        shape.legs.push(union(nothing(), k.x0 + r.x, k.y0 + r.y, k.x1 + r.x, k.y1 + r.y))
+                    }
+                    for pin in one.pins {
+                        shape.pins.push(place.Pin { dx: pin.dx + r.x, dy: pin.dy + r.y, net: pin.net })
+                    }
+                }
+            }
+            for z in f.zones {
+                if z.group == g.name && z.points.len() >= 3 {
+                    let box = nothing()
+                    for p in z.points {
+                        let r = turned(p.x, p.y, q)
+                        box = union(box, r.x, r.y, r.x, r.y)
+                    }
+                    shape.boxes.push(box)
+                    shape.box = union(shape.box, box.x0, box.y0, box.x1, box.y1)
+                }
+            }
+            // Room above the panel row for the printed labels.
+            if g.name.starts_with(PANEL) {
+                let box = shape.box
+                let y: f64 = if g.name == PANEL_TOP { box.y1 } else { box.y0 - 2.2 }
+                let strip = if q == 0 { union(nothing(), box.x0, y, box.x1, y + 2.2) } else { box }
+                shape.boxes.push(strip)
+                shape.box = union(shape.box, strip.x0, strip.y0, strip.x1, strip.y1)
+            }
+            if group_limit(f, g) > 0.0 {
+                shape.covers = [cover_of(f, g, q)].to_vec()
+            }
+            shapes.push(shape)
+        }
+        // A row of an order rule never turns.
+        let ordered = g.name.starts_with(ORDER_ROW)
+        if ordered {
+            for q in 1..4 {
+                shapes[q] = shapes[0].clone()
+            }
+            locked.push(items.len())
+        }
+        // The panel: at its edge, not turned, in the order of the file.
+        let panel = g.name.starts_with(PANEL)
+        // A row of an order rule with a wanted edge is a row of plugs.
+        let row_side: u64 = if ordered { row_want(f, g.parts) } else { 0 }
+        let plugs = g.name.starts_with(PLUG_ROW) || row_side > 0
+        if panel && !kept {
+            rows.push((items.len(), g.name == PANEL_TOP))
+        }
+        let side: u64 = if panel { 1 } else { 0 }
+        let tall: f64 = 0.0
+        for member in list {
+            tall = std.f64.max(tall, under_height(f.parts[member.0].kind))
+        }
+        items.push(place.Item { height: tall, shapes: shapes, x: x, y: y, turn: turn, side: side, movable: !kept && only.len() == 0, limit: group_limit(f, g), edge: panel || plugs, cable: panel, want: if g.name == PANEL_TOP { 3 } else if panel { 1 } else if row_side > 0 { row_side } else if plugs { plug_want(f, g.parts) } else { 0 } })
+        members.push(list)
+    }
+    for i in 0..f.parts.len() {
+        // A hole of a part is in the shape of that part.
+        if has_ref(done, f.parts[i].ref) || !f.parts[i].of.is_empty() {
+            continue
+        }
+        let t = match type_of(f.parts[i]) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let kept = by_hand(f, f.parts[i].ref) || !all && now.parts[i].placed || given(f, i) && (f.parts[i].fixed || t.drill > 0.0 || !lock_on(f, f.parts[i].ref).is_empty())
+        let limit = part_limit(f, f.parts[i])
+        let covered = f.parts[i].module.len() > 1
+        let shapes = Vec.new<place.Shape>()
+        for turn: u64 in 0..4 {
+            let shape = shape_of(f, now.parts[i], t, turn, names)
+            if limit > 0.0 {
+                // Only the pads block; the body is a cover for low parts.
+                shape.covers = [shape.box].to_vec()
+                let pads = Vec.new<place.Rect>()
+                for q in t.pads {
+                    let one = now.parts[i].clone()
+                    one.x = 0.0
+                    one.y = 0.0
+                    one.rotation = 90.0 * turn.to_f64()
+                    let at = geom_place(one, q.x, q.y)
+                    let hw = (if turn % 2 == 1 { q.h } else { q.w }) / 2.0
+                    let hh = (if turn % 2 == 1 { q.w } else { q.h }) / 2.0
+                    pads.push(union(nothing(), at.x - hw, at.y - hh, at.x + hw, at.y + hh))
+                }
+                shape.boxes = pads
+            }
+            if covered {
+                let one = now.parts[i].clone()
+                one.x = 0.0
+                one.y = 0.0
+                one.rotation = 90.0 * turn.to_f64()
+                if module_box(one, t) is .Some(box) {
+                    shape.covers = [box].to_vec()
+                }
+            }
+            shapes.push(shape)
+        }
+        // A kept part keeps its real rotation, so its shape is that one.
+        let turn = quarter(now.parts[i].rotation) ?? 0
+        let cable = f.parts[i].kind.starts_with("Terminal-") || t.cable == "down"
+        let antenna = antenna_side(t)
+        // The side that looks out: the mouth of a connector, or the antenna.
+        let facing = mouth_side(t) ?? (antenna ?? 0)
+        let looks = cable || antenna is .Some(_) || mouth_side(t) is .Some(_)
+        // A pin header in one row is a connector for a cable.
+        let header = f.parts[i].kind.starts_with("PinHeader-1x") && !jumper(f, f.parts[i])
+        let edge = f.parts[i].edge ?? (looks || is_usb(t) || header)
+        // What a hand turns or pushes likes the board edge when parts spread.
+        let by_people = f.parts[i].kind.starts_with("Potentiometer") || f.parts[i].kind.starts_with("SW_") || f.parts[i].kind.starts_with("Button")
+        let pull = f.parts[i].edge is .None && header
+        let free = only.len() == 0 && !kept || has_index(only, i)
+        items.push(place.Item { shapes: shapes, x: now.parts[i].x, y: now.parts[i].y, turn: turn, movable: free, edge: edge, cable: looks, face0: if f.parts[i].side == "back" && facing % 2 == 1 { 4 - facing } else { facing }, hot: is_heat_source(f.parts[i]), sensor: is_heat_sensor(f.parts[i]), want: edge_want(f.parts[i].edge_side), pull: pull, hand: by_people && f.parts[i].edge is .None, side: if t.pads.is_empty() { 0 } else if f.parts[i].side == "back" { 2 } else { 1 }, plug: f.parts[i].kind.starts_with("PinHeader-1x"), height: under_height(f.parts[i].kind), limit: if covered { MODULE_LIMIT } else { limit } })
+        let list = Vec.new<(u64, Pose)>()
+        list.push((i, Pose { dx: 0.0, dy: 0.0 }))
+        members.push(list)
+    }
+    // The panel rows go first, each as one fixed block: the other parts are
+    // placed around them.
+    let fixed_rows = Vec.new<u64>()
+    for row in rows {
+        if only.len() == 0 {
+            if row_spot(f, items, row.0, row.1, edge_need(f, if row.1 { "top" } else { "bottom" }, members_of(f, members[row.0]))) is .Some(at) {
+                items[row.0].x = at.x
+                items[row.0].y = at.y
+                items[row.0].movable = false
+                fixed_rows.push(row.0)
+            }
+        }
+    }
+    let blocks = Vec.new<place.Rect>()
+    for z in f.zones {
+        if z.group.is_empty() && z.of.is_empty() && z.points.len() >= 3 {
+            let r = place.Rect { x0: 1e30, y0: 1e30, x1: -1e30, y1: -1e30 }
+            for p in z.points {
+                r = union(r, p.x, p.y, p.x, p.y)
+            }
+            blocks.push(r)
+        }
+    }
+    // A text of the person keeps its strip free, as a panel label does.
+    // Words on a circle find their own places; they keep no room.
+    for t in f.silk_texts {
+        if t.r > 0.0 || !t.of.is_empty() {
+            continue
+        }
+        let h = std.f64.max(t.size, 0.8)
+        for m in marks_of(t) {
+            let half = std.f64.max(0.4, m.0.len().to_f64() * h * 0.75 - h * 0.25) / 2.0 + 0.6
+            blocks.push(place.Rect { x0: m.1 - half, y0: m.2 - h / 2.0 - 0.6, x1: m.1 + half, y1: m.2 + h / 2.0 + 0.6 })
+        }
+    }
+    // The corners that a round outline cuts off, as slices of rectangles.
+    let radii = radii_of(f)
+    let a = radii.0 - PLACE_EDGE
+    let c = radii.1 - PLACE_EDGE
+    if a > 0.0 && c > 0.0 {
+        for k in 0..SLICES {
+            let x0 = radii.0 * k.to_f64() / SLICES.to_f64()
+            let x1 = radii.0 * (k + 1).to_f64() / SLICES.to_f64()
+            // The depth at the outer side of the slice: a little more than cut.
+            let dx = std.f64.min((radii.0 - x0) / a, 1.0)
+            let y = radii.1 - c * std.f64.sqrt(1.0 - dx * dx)
+            // Near the middle of a side the outline is almost straight: a plug
+            // must still reach it there.
+            if y < STRAIGHT && radii.0 - x1 < PLUG_ROOM { continue }
+            blocks.push(place.Rect { x0: x0, y0: 0.0, x1: x1, y1: y })
+            blocks.push(place.Rect { x0: f.width - x1, y0: 0.0, x1: f.width - x0, y1: y })
+            blocks.push(place.Rect { x0: x0, y0: f.height - y, x1: x1, y1: f.height })
+            blocks.push(place.Rect { x0: f.width - x1, y0: f.height - y, x1: f.width - x0, y1: f.height })
+        }
+    }
+    for r in cut_blocks(f) {
+        blocks.push(r)
+    }
+    add_ties(f, now, mut items, members)
+    add_rules(f, now, mut items, members)
+    // The wide supply nets, for the price of their ways round pin rows.
+    let wide = Vec.new<f64>()
+    for n in f.nets {
+        let w = net_width_of(f, n)
+        wide.push(if w >= WIDE_SUPPLY && !is_ground(n.name) { w + 2.0 * SUPPLY_CLEAR } else { 0.0 })
+    }
+    let problem = place.Problem { width: f.width, height: f.height, items: items, blocks: blocks, weights: weights, wide: wide }
+    Built { locked: locked, rows: fixed_rows, f: f, problem: problem, members: members }
+}
+
+/// The file with the items at `spots`, and the number of parts that got one.
+fn spread(source: BoardFile, built: Built, spots: [place.Spot]) -> (BoardFile, u64) {
+    let now = resolved(built.f)
+    let out = source.clone()
+    let moved: u64 = 0
+    for k in 0..built.members.len() {
+        let spot = spots[k]
+        if has_index(built.locked.view_of(), k) {
+            spot.turn = 0
+        }
+        for member in built.members[k] {
+            let part = built.f.parts[member.0]
+            // A kept item still gives a place to members without a position.
+            if !built.problem.items[k].movable && now.parts[member.0].placed && !has_index(built.rows.view_of(), k) {
+                continue
+            }
+            let pose = member.1.clone()
+            let r = turned(pose.dx, pose.dy, spot.turn)
+            let q = ((quarter(pose.rotation) ?? 0) + spot.turn) % 4
+            let rotation = if q == 3 { -90.0 } else { 90.0 * q.to_f64() }
+            let hand = by_hand(out, part.ref)
+            out.overrides = without_override(out, part.ref)
+            // x, y written in the part wins over "overrides": the new place
+            // of such a part goes into the part itself.
+            let own = false
+            for i in 0..out.parts.len() {
+                if out.parts[i].ref == part.ref && out.parts[i].placed && !hand {
+                    out.parts[i].x = spot.x + r.x
+                    out.parts[i].y = spot.y + r.y
+                    out.parts[i].rotation = rotation
+                    own = true
+                }
+            }
+            if !own {
+                out.overrides.push(Placement { ref: part.ref.clone(), x: spot.x + r.x, y: spot.y + r.y, rotation: rotation, by_hand: hand })
+            }
+            if built.problem.items[k].edge {
+                flush(mut out, part.ref)
+            }
+            moved += 1
+        }
+    }
+    (out, moved)
+}
+
+/// The mouth of a USB connector goes to the board edge: a cable must reach it,
+/// and the placer only keeps it near.
+fn flush(mut f: BoardFile, ref: str) {
+    let now = resolved(f)
+    for p in now.parts {
+        if p.ref != ref {
+            continue
+        }
+        let .Some(t) = type_of(p) else {
+            return
+        }
+        let .Some(base) = mouth_side(t) else {
+            return
+        }
+        let .Some(box) = body_box(p) else {
+            return
+        }
+        if !is_usb(t) {
+            return
+        }
+        let face = face_of(p, base)
+        let gap = if face == 0 { f.height - box.1.y } else if face == 1 { f.width - box.1.x } else if face == 2 { box.0.y } else { box.0.x }
+        for i in 0..f.overrides.len() {
+            if f.overrides[i].ref == ref {
+                if face % 2 == 0 {
+                    f.overrides[i].y += if face == 0 { gap } else { -gap }
+                } else {
+                    f.overrides[i].x += if face == 1 { gap } else { -gap }
+                }
+            }
+        }
+    }
+}
+
+fn has_index(list: [u64], i: u64) -> bool {
+    for v in list {
+        if v == i { return true }
+    }
+    false
+}
+
+/// Place the parts of a board file and write overrides.placement.
+/// Bodies that cut each other do not stay: a part that the placer put there
+/// gets a new place. Set and hand-moved parts stay.
+fn unstick(mut f: BoardFile) {
+    for hit in collisions(resolved(f)) {
+        if !hit.0.starts_with("parts ") {
+            continue
+        }
+        let pair = hit.0[6..].clone().split(" and ")
+        if pair.len() != 2 {
+            continue
+        }
+        for k: u64 in 0..2 {
+            let name = pair[1 - k].clone()
+            let auto = !by_hand(f, name)
+            let free = f.overrides.len()
+            if auto {
+                f.overrides = without_override(f, name)
+            }
+            if f.overrides.len() < free {
+                break
+            }
+        }
+    }
+}
+
+/// Equal plugs with numbered refs (J1, J2, J3) at one edge stand in the order
+/// of their numbers: left to right, or top to bottom. They have the same
+/// shape, so they only change places. A place of a person stays.
+fn order_plugs(mut f: BoardFile, lost: Vec<str>) {
+    // A part without a place has no spot to give to another one.
+    let done = lost.clone()
+    for first in f.parts.clone() {
+        if first.edge_side.is_empty() || first.placed || done.contains(first.ref) || by_hand(f, first.ref) {
+            continue
+        }
+        let prefix = split_ref(first.ref).0
+        let refs = Vec.new<str>()
+        let spots = Vec.new<Placement>()
+        for p in f.parts {
+            if p.kind == first.kind && !lost.contains(p.ref) && p.edge_side == first.edge_side && p.side == first.side && !p.placed && !by_hand(f, p.ref) && split_ref(p.ref).0 == prefix {
+                for o in f.overrides {
+                    if o.ref == p.ref {
+                        refs.push(p.ref.clone())
+                        spots.push(o.clone())
+                        done.push(p.ref.clone())
+                    }
+                }
+            }
+        }
+        if refs.len() < 2 || prefix.is_empty() {
+            continue
+        }
+        let across = first.edge_side == "top" || first.edge_side == "bottom"
+        // By number; by place.
+        for i in 0..refs.len() {
+            for j in i + 1..refs.len() {
+                if split_ref(refs[j]).1 < split_ref(refs[i]).1 {
+                    let t = refs[i].clone()
+                    refs[i] = refs[j].clone()
+                    refs[j] = t
+                }
+                let before = if across { spots[j].x < spots[i].x } else { spots[j].y < spots[i].y }
+                if before {
+                    let t = spots[i].clone()
+                    spots[i] = spots[j].clone()
+                    spots[j] = t
+                }
+            }
+        }
+        for i in 0..refs.len() {
+            f.overrides = without_override(f, refs[i])
+            let o = spots[i].clone()
+            f.overrides.push(Placement { ref: refs[i].clone(), x: o.x, y: o.y, rotation: o.rotation, side: o.side.clone() })
+        }
+    }
+}
+
+/// Old places of the program that break the "edge" of a part do not stay: the
+/// part is placed again. A place that a person set by hand stays. Returns the
+/// refs.
+fn drop_bad_edges(mut f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for e in geometry(resolved(f)).0 {
+        if !e.location.starts_with("part ") || !e.reason.starts_with("it has \"edge") {
+            continue
+        }
+        let name = e.location[5..].clone()
+        if by_hand(f, name) {
+            continue
+        }
+        let before = f.overrides.len()
+        f.overrides = without_override(f, name)
+        if f.overrides.len() < before {
+            out.push(name)
+        }
+    }
+    // A place that the program chose and that a new outline cuts goes too.
+    // So does a place that a new size left outside the board.
+    if has_size(f) {
+        for e in check(resolved(f)) {
+            let cut = e.reason.contains("over the board edge") || e.reason.contains("near the board edge") || e.reason.contains("outside the board")
+            if !cut { continue }
+            for q in resolved(f).parts {
+                let named = e.location == "part ${q.ref}" || e.location.starts_with("pin ${q.ref}.")
+                if !named || out.contains(q.ref) || by_hand(f, q.ref) { continue }
+                let before = f.overrides.len()
+                f.overrides = without_override(f, q.ref)
+                if f.overrides.len() < before {
+                    out.push(q.ref.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The size "90x55" as numbers.
+fn size_of(said: str) -> Option<(f64, f64)> {
+    let two = std.text.split(said.trim().lower(), "x")
+    if two.len() != 2 {
+        return .None
+    }
+    let w: Option<f64> = try { .Some(std.num.parse_f64(two[0].trim())?) } catch { _ => .None }
+    let h: Option<f64> = try { .Some(std.num.parse_f64(two[1].trim())?) } catch { _ => .None }
+    let .Some(wide) = w else { return .None }
+    let .Some(high) = h else { return .None }
+    if wide >= 10.0 && high >= 10.0 && wide <= 1000.0 && high <= 1000.0 { .Some((wide, high)) } else { .None }
+}
+
+/// The board with a new size. A mounting hole with written x, y on the right or
+/// lower half moves with its edge; a hole with a corner follows by itself.
+fn resized(f: BoardFile, wide: f64, high: f64) -> BoardFile {
+    let out = f.clone()
+    for i in 0..out.parts.len() {
+        let p = out.parts[i].clone()
+        if p.corner.is_empty() && p.placed && type_of(p) is .Some(t) && t.pads.is_empty() && t.drill > 0.0 {
+            if p.x > f.width / 2.0 { p.x += wide - f.width }
+            if p.y > f.height / 2.0 { p.y += high - f.height }
+            out.parts[i] = p
+        }
+    }
+    out.width = wide
+    out.height = high
+    out.auto_w = 0.0
+    out.auto_h = 0.0
+    out
+}
+
+/// True when a text of the board names a case.
+fn names_case(f: BoardFile) -> bool {
+    let words = f.about.clone()
+    for t in f.silk_texts {
+        words = "${words} ${t.text}"
+    }
+    let low = fold_case(words)
+    low.contains("case") || low.contains("box") || low.contains("enclosure") || low.contains("obudow")
+}
+
+/// Place all parts on a new size. The file stays as it was when they do not fit.
+fn place_sized(path: str, said: str) -> ToolOut needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
+    let .Some(size) = size_of(said) else {
+        return tool_error("size is width x height in mm, for example 90x55")
+    }
+    let .Some(before) = read_maybe(path) else {
+        return tool_error("cannot read ${path}")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let next = resized(f, size.0, size.1)
+    let refused = "the parts do not fit on ${num(size.0)} x ${num(size.1)} mm: the file is unchanged"
+    if !holds(next, size.0, size.1) {
+        return tool_error(refused.clone())
+    }
+    try {
+        save(path, next)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let args: Option<std.json.Value> = try { .Some(std.json.Value.parse("{\"file\":${std.json.encode(path)},\"all\":true}")?) } catch { std.json.Bad { .. } => .None }
+    let .Some(a) = args else {
+        return tool_error("cannot place")
+    }
+    let out = board_place(a)
+    if out.is_error || !out.text.contains("\"no_place\": []") {
+        let _ = write_whole(path, before)
+        return tool_error(refused.clone())
+    }
+    let case_note: str = if names_case(f) { "; the board text names a case: check that this size fits it" } else { "" }
+    ToolOut { text: "{\"resized\": ${std.json.encode("width ${num(size.0)}, height ${num(size.1)}${case_note}")}, ${out.text[1..out.text.len()]}", is_error: false, image: out.image.clone() }
+}
+
+pub fn board_place(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    if args.get_view("restore") is .Some(v) && (v.as_bool() ?? false) {
+        let why = restore_places(path)
+        if !why.is_empty() {
+            return tool_error(why.clone())
+        }
+    }
+    if arg_text(args, "size") is .Some(said) {
+        return place_sized(path, said)
+    }
+    let all = match args.get_view("all") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let again = Vec.new<str>()
+    if !all {
+        again = drop_bad_edges(mut f)
+        unstick(mut f)
+    }
+    let module = module_hint(f, all)
+    if !module.is_empty() {
+        return tool_error("not placed: ${module}")
+    }
+    if !size_open(f) {
+        let why = too_small(f)
+        if !why.is_empty() {
+            return tool_error("not placed: ${why}")
+        }
+    }
+    let note = ""
+    let sized = f.clone()
+    // Without all, a board with placed parts keeps its size.
+    let started = false
+    for p in resolved(f).parts {
+        started = started || p.placed && !(type_of(p) is .Some(t) && t.drill > 0.0)
+    }
+    if size_open(f) && (all || !started || !has_size(f)) {
+        match proposed(f, all) {
+            .Some(p) => {
+                sized = p.0.clone()
+                note = p.1.clone()
+            }
+            .None => return tool_error("no tried board size holds all parts; give width and height with board_set, or raise board_limits"),
+        }
+    }
+    // A big board with most parts in place: fewer moves are enough, and the
+    // answer comes before the model gives up.
+    let kept: u64 = 0
+    let free: u64 = 0
+    for q in resolved(sized).parts {
+        if q.placed {
+            kept += 1
+        } else {
+            free += 1
+        }
+    }
+    let steps = if !all && kept > 40 { std.num.max(20000, std.num.min(PLACE_STEPS, free * 1000)) } else { PLACE_STEPS }
+    let done = place_with(sized, all, steps)
+    if steps == PLACE_STEPS { done = better_of_both(done) }
+    let fresh = false
+    // Old places that the program made may be in the way after a change.
+    if !all && started && !done.unplaced.is_empty() {
+        let other = place_with(sized, true, PLACE_STEPS)
+        if other.unplaced.len() < done.unplaced.len() {
+            done = other
+            fresh = true
+        }
+    }
+    // Parts without room do not block the others.
+    let ways = Vec.new<str>()
+    let then = ""
+    if !all && started && !done.unplaced.is_empty() && !report_fields(done.file).contains("\"error_count\": 0,") {
+        for name in done.unplaced {
+            done.file.overrides = without_override(done.file, name)
+        }
+        for name in done.unplaced {
+            let way = way_out(path, done.file, name)
+            if then.is_empty() {
+                then = way.0.clone()
+            }
+            ways.push("${name}: ${way.1}: ${way.0}")
+        }
+    }
+    order_plugs(mut done.file, done.unplaced.clone())
+    try {
+        save(path, done.file)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    for edge in ["bottom", "top"] {
+        if panel_group(f, edge) is .Some(g) && !g.1.is_empty() {
+            note.push("\"loosened\": ${std.json.encode(g.1)}, ")
+        }
+    }
+    // A position that stood in the part is never changed in silence.
+    let changed = Vec.new<str>()
+    for p in f.parts {
+        for q in done.file.parts {
+            if p.placed && p.ref == q.ref && (std.f64.abs(p.x - q.x) > 0.05 || std.f64.abs(p.y - q.y) > 0.05) {
+                changed.push("${p.ref} from (${num(p.x)}, ${num(p.y)}) to (${num(q.x)}, ${num(q.y)})")
+            }
+        }
+    }
+    if !changed.is_empty() {
+        note.push("\"your_positions_changed\": ${std.json.encode("positions given in the parts were changed: ${std.text.join(changed, "; ")}")}, ")
+    }
+    let below = under_list(resolved(done.file))
+    if !below.is_empty() {
+        note.push("\"under\": [${std.text.join(below, ", ")}], \"under_note\": \"solder the parts below first\", ")
+    }
+    // The placer also counts wishes (room, an edge). A part is only without a
+    // place when the board check finds an error.
+    let fields = report_fields(done.file)
+    if !ways.is_empty() {
+        note.push("\"no_room\": ${std.json.encode(ways)}, \"then\": ${std.json.encode(then)}, ")
+    }
+    if fields.contains("\"error_count\": 0,") && !done.unplaced.is_empty() {
+        note.push("\"tight\": ${std.json.encode(done.unplaced)}, \"tight_note\": \"these parts are placed and pass the checks, with less room than wished\", ")
+        done.unplaced = Vec.new<str>()
+    }
+    let reasons = Vec.new<str>()
+    for q in done.file.parts {
+        if !q.near.is_empty() && done.unplaced.contains(q.ref) {
+            reasons.push("${q.ref}: the placer found no spot within ${num(if q.near_max == 0.0 { 5.0 } else { q.near_max })} mm of ${q.near} on the ${if q.side.is_empty() { "front" } else { q.side.clone() }} side")
+        }
+    }
+    for line in no_room_why(done.file, done.unplaced.clone()) {
+        reasons.push(line.clone())
+    }
+    let tried = if done.unplaced.is_empty() { "" } else { tried_size(done.file) }
+    if !tried.is_empty() {
+        reasons.push(tried.clone())
+    }
+    if done.unplaced.is_empty() && (all || !started) {
+        let less = snugger(done.file, done.after_mm)
+        if !less.is_empty() {
+            note.push("\"smaller\": ${std.json.encode(less)}, ")
+        }
+        let roomy = roomier(done.file)
+        if !roomy.is_empty() {
+            note.push("\"roomier\": ${std.json.encode(roomy)}, ")
+        }
+    }
+    // A tried size says more than the estimate from the areas.
+    let kept = rules_lost(done.file, done.unplaced.clone())
+    if !kept.is_empty() {
+        note.push("\"rules_not_kept\": ${std.json.encode(kept)}, ")
+    }
+    let space = if tried.is_empty() { space_text(done.file) } else { "" }
+    if !space.is_empty() {
+        note.push("\"space\": ${std.json.encode(space)}, ")
+    }
+    if !reasons.is_empty() {
+        note.push("\"why\": ${std.json.encode(reasons)}, ")
+    }
+    if fresh {
+        note.push("\"placed_again\": \"the places that the program made before were in the way: all parts are placed again\", ")
+    }
+    if !again.is_empty() {
+        note.push("\"placed_again\": ${std.json.encode("${std.text.join(again, ", ")}: the old place broke its \"edge\" or the outline, placed again")}, ")
+    }
+    note.push("\"places\": ${std.json.encode(places_note(path))}, ")
+    let text = "{${note}\"moved\": ${done.moved}, \"no_place\": ${std.json.encode(done.unplaced)}, \"airwire_before_mm\": ${num(done.before_mm)}, \"airwire_after_mm\": ${num(done.after_mm)}, ${fields}}"
+    ToolOut { text: text, is_error: false, image: "" }
+}
+
+/// Two equal pin rows with the same value that are in no group, and that have
+/// no position: most likely one module (ESP32) that plugs into both. Empty: no
+/// such pair. The text says how to go on. `all`: rows with a position count too.
+pub fn module_hint(f: BoardFile, all: bool) -> str {
+    let now = resolved(f)
+    let grouped = Vec.new<str>()
+    for g in f.groups {
+        for p in g.parts {
+            grouped.push(p.clone())
+        }
+    }
+    for i in 0..f.parts.len() {
+        let a = f.parts[i].clone()
+        if !(a.kind.starts_with("PinHeader-1x") || a.kind.starts_with("PinSocket-1x")) || a.value.is_empty() || has_ref(grouped, a.ref) {
+            continue
+        }
+        let same = Vec.new<u64>()
+        for j in 0..f.parts.len() {
+            if f.parts[j].kind == a.kind && f.parts[j].value == a.value && !has_ref(grouped, f.parts[j].ref) {
+                same.push(j)
+            }
+        }
+        if same.len() != 2 || same[0] != i || (!all && now.parts[i].placed && now.parts[same[1]].placed) {
+            continue
+        }
+        let b = f.parts[same[1]].ref.clone()
+        return "${a.ref} and ${b} look like one module (${a.value}): give a group with the row distance of the module in mm, for example group_add {\"file\": \"<this file>\", \"name\": ${std.json.encode(a.value)}, \"parts\": [\"${a.ref}\", \"${b}\"], \"at\": [[0, 0, 0], [25.4, 0, 0]]}. If they are separate connectors, give them different values with part_set. "
+    }
+    ""
+}
+
+
+/// The box of a type at a place.
+fn box_at(t: PartType, x: f64, y: f64, quarters: u64) -> (f64, f64, f64, f64) {
+    let a = turned(t.x0, t.y0, quarters)
+    let b = turned(t.x1, t.y1, quarters)
+    (x + std.f64.min(a.x, b.x), y + std.f64.min(a.y, b.y), x + std.f64.max(a.x, b.x), y + std.f64.max(a.y, b.y))
+}
+
+/// One way out for a part without room: the call, and what it does.
+fn way_out(path: str, f: BoardFile, name: str) -> (str, str) {
+    let file = "\"file\":${std.json.encode(path)}"
+    let now = resolved(f)
+    let found: Option<PartType> = .None
+    for p in now.parts {
+        if p.ref == name {
+            found = type_of(p)
+        }
+    }
+    if found is .Some(t) {
+        for side in ["front", "back"] {
+            let taken = Vec.new<(f64, f64, f64, f64)>()
+            for p in now.parts {
+                if p.ref == name || !p.placed {
+                    continue
+                }
+                if type_of(p) is .Some(o) {
+                    if side == "front" && p.side != "back" || side == "back" && p.side != "front" {
+                        taken.push(box_at(o, p.x, p.y, quarter(p.rotation) ?? 0))
+                    } else {
+                        // The other side: only its holes and pins are in the way.
+                        for pad in o.pads {
+                            let at = geom_place(p, pad.x, pad.y)
+                            let h = std.f64.max(pad.w, pad.h) / 2.0
+                            taken.push((at.x - h, at.y - h, at.x + h, at.y + h))
+                        }
+                    }
+                }
+            }
+            for q: u64 in 0..2 {
+                let y = 1.0
+                while y < f.height {
+                    let x = 1.0
+                    while x < f.width {
+                        let b = box_at(t, x, y, q)
+                        let free = b.0 >= 1.0 && b.1 >= 1.0 && b.2 <= f.width - 1.0 && b.3 <= f.height - 1.0
+                        for r in taken {
+                            free = free && (b.2 + 0.5 <= r.0 || b.0 >= r.2 + 0.5 || b.3 + 0.5 <= r.1 || b.1 >= r.3 + 0.5)
+                        }
+                        if free {
+                            let turn = if q == 0 { 0.0 } else { 90.0 }
+                            let call = "part_move {${file},\"ref\":${std.json.encode(name)},\"x\":${num(x)},\"y\":${num(y)},\"rotation\":${num(turn)},\"side\":\"${side}\"}"
+                            return ("call ${call}", "there is a free place on the ${side}")
+                        }
+                        x += 1.0
+                    }
+                    y += 1.0
+                }
+            }
+        }
+    }
+    ("call board_set {${file},\"width\":${num(f.width + 20.0)},\"height\":${num(f.height)}}", "no free place on this board; make it larger, then board_place")
+}
+
+fn edge_want(side: str) -> u64 {
+    if side == "bottom" { 1 } else if side == "right" { 2 } else if side == "top" { 3 } else if side == "left" { 4 } else { 0 }
+}
+
+fn by_hand(f: BoardFile, ref: str) -> bool {
+    for o in f.overrides {
+        if o.ref == ref && o.by_hand {
+            return true
+        }
+    }
+    false
+}
+
+/// Where the places are, and where the parts that a person touches stand.
+pub fn places_note(path: str) -> str needs { std.sys.Fs } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return "",
+    }
+    let set = Vec.new<str>()
+    let touched = Vec.new<str>()
+    for p in resolved(f).parts {
+        if !p.placed {
+            continue
+        }
+        if by_hand(f, p.ref) || given_place(f, p.ref) {
+            set.push(p.ref.clone())
+        }
+        let kind = "${p.kind} ${p.origin}"
+        if touched.len() < 12 && (kind.contains("Terminal") || kind.contains("USB") || kind.contains("Button") || kind.contains("Battery") || kind.contains("PinHeader")) {
+            touched.push("${p.ref} x ${num(p.x)} y ${num(p.y)} ${if p.side == "back" { "back" } else { "front" }}")
+        }
+    }
+    let here = if touched.is_empty() { "" } else { " Now: ${std.text.join(touched, "; ")}." }
+    let shown: str = if set.len() > 12 { "${std.text.join(set.slice(0, 12), ", ")} and ${set.len() - 12} more" } else { std.text.join(set, ", ") }
+    let own = if set.is_empty() { "" } else { " Set by you: ${shown}." }
+    let size = size_line(f)
+    let also = if size.is_empty() { "" } else { "\n${size}" }
+    "written into ${path}: overrides.placement. To fix a part, write x, y in the part; this wins.${own}${here}${also}"
+}
+
+fn given_place(f: BoardFile, ref: str) -> bool {
+    for p in f.parts {
+        if p.ref == ref {
+            return p.placed
+        }
+    }
+    false
+}
+
+/// The crossings of the airwires of a placed board.
+fn crossings_of(f: BoardFile) -> u64 {
+    let p = problem_of(f, false, []).problem
+    let spots = Vec.new<place.Spot>()
+    for it in p.items {
+        spots.push(place.Spot { x: it.x, y: it.y, turn: it.turn })
+    }
+    let own = p.clone()
+    place.crossed(mut own, spots.view_of())
+}

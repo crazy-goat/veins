@@ -1,0 +1,199 @@
+namespace desktop
+
+// The buttons Route, Bend and Stop. They call the functions of the MCP tools,
+// and the progress comes from route_status, so a run of the LLM looks the same.
+
+/// The buttons of the header.
+@derive(Copy, Eq) pub enum Button {
+    Route
+    Bend
+    Stop
+    Place
+}
+
+/// What the header says about the newest run of the board.
+pub struct RunView {
+    running: bool = false
+    /// True when a finished routing exists that fits the saved board.
+    routed: bool = false
+    /// The stages and the result, "" when there was no run.
+    progress: str = ""
+    /// The result in the words of a user, "" while it runs or after a failure.
+    summary: str = ""
+    /// What the run does now, in words.
+    now: str = ""
+}
+
+/// Why a button does nothing now, or "" when it is active.
+pub fn blocked(button: Button, run: RunView, unsaved: bool, broken: bool, errors: u64, unplaced: u64) -> str {
+    if button is .Stop {
+        return if run.running { "" } else { "no run is active" }
+    }
+    if run.running {
+        "a run is active"
+    } else if unsaved {
+        "save the text first"
+    } else if broken {
+        "fix the text first"
+    } else if button is .Place {
+        // Unplaced parts are errors, and Place is what corrects them.
+        if unplaced == 0 { "all parts have a position" } else { "" }
+    } else if errors > 0 {
+        "fix ${errors} ${if errors == 1 { "error" } else { "errors" }} first"
+    } else if button is .Bend && !run.routed {
+        "route the board first"
+    } else {
+        ""
+    }
+}
+
+/// The run as route_status tells it: the stages in order, then the end.
+pub fn run_view(status: str) -> RunView {
+    try {
+        let root = std.json.Value.parse(status)?
+        let state = str_at(root, "state")
+        if state != "running" && state != "done" && state != "failed" {
+            return RunView {}
+        }
+        let stage = str_at(root, "stage")
+        let doing: str = if state != "running" {
+            ""
+        } else if stage == "devia" {
+            "${STEPS[1]}."
+        } else if stage == "relay" || stage == "move" {
+            "${STEPS[2]}."
+        } else if root.get_view("connections") is .Some(_) {
+            "${whole(num_at(root, "connections_done"))} of ${whole(num_at(root, "connections"))} connections"
+        } else {
+            ""
+        }
+        let parts = Vec.new<str>()
+        let total: f64 = 0.0
+        let finished: u64 = 0
+        let missing: f64 = 0.0
+        let verify: u64 = 0
+        let vias = 0.0
+        let copper = 0.0
+        if root.get_view("finished") is .Some(list) {
+            finished = list.len()
+            for i in 0..finished {
+                if list.at_view(i) is .Some(r) {
+                    parts.push("${str_at(r, "stage")} ${whole(num_at(r, "vias"))} vias ${whole(num_at(r, "copper_mm"))} mm")
+                    total += num_at(r, "seconds")
+                    vias = num_at(r, "vias")
+                    copper = num_at(r, "copper_mm")
+                    // Missing connections and errors of the last stage only.
+                    missing = 0.0
+                    if r.get_view("missing") is .Some(nets) {
+                        for k in 0..nets.len() {
+                            if nets.at_view(k) is .Some(n) {
+                                missing += num_at(n, "missing")
+                            }
+                        }
+                    }
+                    verify = if r.get_view("verify_errors") is .Some(es) { es.len() } else { 0u64 }
+                }
+            }
+        }
+        // The stage without a result: it runs now, or the run failed in it.
+        let open = ""
+        if root.get_view("stages") is .Some(stages) {
+            if stages.at_view(finished) is .Some(.Str(s)) {
+                open = s.clone()
+            }
+        }
+        let end = ""
+        if state == "running" {
+            if !open.is_empty() {
+                parts.push("${open} ${whole(num_at(root, "stage_seconds"))} s")
+            }
+        } else if state == "done" {
+            end = ": done in ${whole(total)} s, ${whole(missing)} missing, ${verify} verify errors"
+        } else {
+            if !open.is_empty() {
+                parts.push(open)
+            }
+            end = ": failed: ${str_at(root, "reason")}"
+        }
+        let current = !(root.get_view("out_of_date") is .Some(_))
+        // A bend that failed or was stopped leaves the routing before it.
+        let bend_only = root.get_view("stages") is .Some(st) && st.at_view(0) is .Some(.Str(first)) && first == "flow"
+        RunView {
+            now: doing,
+            running: state == "running",
+            routed: current && (state == "done" || (state == "failed" && bend_only)),
+            progress: "${std.text.join(parts, " > ")}${end}",
+            summary: if state != "done" { "" } else { "${if missing == 0.0 { "all connected" } else { "${whole(missing)} connections missing" }}, ${if verify == 0 { "no errors" } else { "${verify} errors" }}, ${whole(vias)} vias, ${whole(copper)} mm" },
+        }
+    } catch {
+        std.json.Bad { .. } => RunView { progress: "the status of the run is not valid" },
+    }
+}
+
+/// The parts that board_place could not place well, "" when there are none.
+priv fn no_place(report: str) -> str {
+    try {
+        let root = std.json.Value.parse(report)?
+        match root.get_view("no_place") {
+            .Some(list) => if list.len() == 0 { "" } else { "no legal place for ${list.len()} parts" },
+            .None => "",
+        }
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+priv fn str_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(.Str(s)) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn num_at(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(n) => n.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+priv fn whole(v: f64) -> str {
+    "${std.f64.floor(v + 0.5).to_i64()}"
+}
+
+priv fn file_args(path: str) -> std.json.Value {
+    let text = "{\"file\": ${std.json.encode(path)}}"
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+/// The state of the newest run of a board file.
+pub fn look_run(path: str) -> RunView needs { std.sys.Fs, std.sys.Clock } {
+    run_view(mcp.route_state(file_args(path)).text)
+}
+
+/// The Place button. It runs the seeds side by side, so it needs Tasks.
+pub fn place_now(path: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process } {
+    let out = mcp.board_place(file_args(path))
+    if out.is_error { out.text.clone() } else { no_place(out.text) }
+}
+
+/// Do what a button does. Returns "" or why it did not work.
+pub fn press_button(button: Button, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = file_args(path)
+    let out = match button {
+        .Route => mcp.board_route(args),
+        .Bend => mcp.board_bend(args),
+        .Stop => mcp.route_stop(args),
+        // The second process does this one, see place_now.
+        .Place => return "",
+    }
+    if out.is_error {
+        out.text.clone()
+    } else {
+        ""
+    }
+}

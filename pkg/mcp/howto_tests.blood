@@ -1,0 +1,182 @@
+namespace mcp
+
+// Each call that SKILL.md or a help topic shows: its tool and argument names
+// are those of the server, and it runs on the example board.
+
+/// The calls of a text: lines of two spaces, a tool name and a JSON object.
+priv fn calls_of(text: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for line in text.split("\n") {
+        if !line.starts_with("  ") || !line.contains(" {\"") {
+            continue
+        }
+        let parts = std.text.split(line.trim(), " {")
+        let name = parts[0].clone()
+        out.push((name, line.trim()[parts[0].len() + 1..line.trim().len()].clone()))
+    }
+    out
+}
+
+/// The calls that need the web, a route run or a note of the person: only
+/// their names are checked. The tracks are made in the test itself.
+priv fn not_run(name: str) -> bool {
+    ["part_search", "part_find", "board_route", "board_finish", "route_status", "note_answer"].to_vec().contains(name)
+}
+
+/// The keys of a JSON object on one line, in the order of the text.
+priv fn keys_of(json: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let depth: i64 = 0
+    let quoted = false
+    let from: u64 = 0
+    for i in 0..json.len() {
+        let c = json.byte(i)
+        if c == '"' {
+            if quoted && depth == 1 && i + 1 < json.len() && json.byte(i + 1) == ':' {
+                out.push(json[from..i].clone())
+            }
+            quoted = !quoted
+            from = i + 1
+        } else if !quoted && (c == '{' || c == '[') {
+            depth += 1
+        } else if !quoted && (c == '}' || c == ']') {
+            depth -= 1
+        }
+    }
+    out
+}
+
+priv fn names_are_right(name: str, json: str) -> bool {
+    match try std.json.Value.parse(tools_list_json()) {
+        .Ok(v) => {
+            let .Some(list) = v.get_view("tools") else { return false }
+            for i in 0..list.len() {
+                let .Some(t) = list.at_view(i) else { continue }
+                if text_or(t.to_owned(), "name", "") != name { continue }
+                let .Some(schema) = t.get_view("inputSchema") else { return false }
+                let .Some(props) = schema.get_view("properties") else { return false }
+                let keys = keys_of(json)
+                for k in keys {
+                    if props.get_view(k).is_none() { return false }
+                }
+                for k in texts(schema.to_owned(), "required") {
+                    if !keys.contains(k) { return false }
+                }
+                return true
+            }
+            false
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn empty_dir(n: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let dir = "${home}/tmp/veins-mcp/howto/${std.sys.Process.pid()}-${n}"
+    if std.sys.Fs.exists(dir)? {
+        std.sys.Fs.remove_tree(dir)?
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+/// Run one call on the board file; the text of a failure, or "".
+priv fn run_call(name: str, json: str, file: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let args = json.replace("led.board.json", file)
+    let reply = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}")
+    if reply.contains("\"isError\":true") { "${name} ${json}: ${reply}" } else { "" }
+}
+
+/// A small lamp from nothing to the factory files, as calls of the server.
+const LAMP: str = r##"
+  board_design {"file":"led.board.json","name":"lamp","width":40,"height":30,"parts":[{"ref":"J1","type":"Terminal-3.5-1x2","value":"5V"},{"ref":"R1","type":"R-7.62","value":"330"},{"ref":"D1","type":"LED-5mm","value":"red"}],"nets":[{"name":"+5V","pins":["J1.1","R1.1"]},{"name":"LED","pins":["R1.2","D1.A"]},{"name":"GND","pins":["D1.K","J1.2"]}]}
+  board_new {"file":"led.board.json","name":"led","width":30,"height":20}
+  part_add {"file":"led.board.json","ref":"J1","type":"PinHeader-1x2","value":"5V"}
+  part_add {"file":"led.board.json","ref":"R1","type":"R-7.62","value":"330"}
+  part_add {"file":"led.board.json","ref":"D1","type":"LED-5mm","value":"red"}
+  net_add {"file":"led.board.json","name":"VCC","pins":["J1.1","R1.1"]}
+  net_add {"file":"led.board.json","name":"LED_A","pins":["R1.2","D1.A"]}
+  net_add {"file":"led.board.json","name":"GND","pins":["D1.K","J1.2"]}
+  net_set {"file":"led.board.json","name":"VCC","track":"power"}
+  board_check {"file":"led.board.json"}
+  board_place {"file":"led.board.json"}
+  board_route {"file":"led.board.json"}
+  route_status {"file":"led.board.json"}
+  board_finish {"file":"led.board.json"}
+  board_optimize {"file":"led.board.json","goal":"both","minutes":2}   (optional; ask the person first)
+  route_status {"file":"led.board.json"}
+  board_factory {"file":"led.board.json"}
+  board_export {"file":"led.board.json"}
+  board_manual {"file":"led.board.json","lang":"en"}
+"##
+
+test "each call of the lamp example and of the help topics is right and runs" {
+    provide { std.tasks.PoolTasks, route.Timer.Null } {
+    provide { std.sys.Host } {
+        try {
+            let skill = std.sys.Fs.read_text("skills/veins/SKILL.md")?
+            assert skill.split("\n").len() <= 61
+            let example = calls_of(LAMP)
+            assert example.len() > 10
+            let topics = [""].to_vec()
+            for t in HOWTO_TOPICS { topics.push(t.clone()) }
+            let number: u64 = 0
+            let bad = Vec.new<str>()
+            // The example first, then each topic on a fresh copy of it.
+            // The placement is slow and the same for each copy: run it once.
+            let placed = ""
+            let routed = ""
+            for c in example {
+                if !names_are_right(c.0, c.1) { bad.push("lamp: ${c.0} ${c.1}") }
+            }
+            for topic in topics {
+                number += 1
+                let file = "${empty_dir(number)?}/led.board.json"
+                for c in example {
+                    // The short way makes a board of its own.
+                    if c.0 == "board_design" {
+                        if number > 1 { continue }
+                        let failed = run_call(c.0, c.1, "${file}.short.board.json")
+                        if !failed.is_empty() { bad.push(failed) }
+                        continue
+                    }
+                    // The topic of the schematic starts from an empty board.
+                    if topic == "schematic" && c.0 != "board_new" { continue }
+                    if c.0 == "board_place" && !placed.is_empty() {
+                        std.sys.Fs.write_atomic(file, std.bytes.of_str(placed).view_of())?
+                    } else if !not_run(c.0) {
+                        let failed = run_call(c.0, c.1, file)
+                        if !failed.is_empty() { bad.push(failed) }
+                    }
+                    if c.0 == "board_place" && placed.is_empty() {
+                        placed = std.sys.Fs.read_text(file)?
+                    }
+                    if c.0 == "board_route" {
+                        let f = load(file)?
+                        // The same board for each copy: route it once.
+                        if routed.is_empty() {
+                            routed = routed_text(router.route_parallel(to_board(f), ""), input_hash(f))
+                        }
+                        std.sys.Fs.write_atomic("${run_base(file)}.routed.json", std.bytes.of_str(routed).view_of())?
+                    }
+                }
+                let text = howto(topic) ?? ""
+                if text.is_empty() || !topic.is_empty() && text.split("\n").len() > 15 { bad.push("too long: ${topic}") }
+                for c in calls_of(text) {
+                    if !names_are_right(c.0, c.1) { bad.push("${topic}: ${c.0} ${c.1}") }
+                    // These two make the board and its parts, which exist already.
+                    let again = topic.is_empty() && c.0 != "board_place" || topic == "schematic" && c.0 == "board_new"
+                    if !not_run(c.0) && !again {
+                        let failed = run_call(c.0, c.1, file)
+                        if !failed.is_empty() { bad.push(failed) }
+                    }
+                }
+            }
+            for x in bad { std.sys.Stdio.eprintln(x) }
+            assert bad.is_empty()
+        } catch {
+            _ => assert false,
+        }
+    }
+    }
+}

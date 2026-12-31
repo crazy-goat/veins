@@ -1,0 +1,345 @@
+namespace desktop
+
+/// Height of one code line and the size of its font, in points.
+const CODE_H: f64 = 15.0
+const CODE_PT: f32 = 11.0
+/// Width of the line numbers, in points.
+const NUM_W: f32 = 36.0
+/// Lines of one wheel step of a device that sends lines.
+const WHEEL_LINES: f64 = 3.0
+
+/// The text of the shown file as lines: the lines with an error and the first
+/// line on the screen.
+pub struct Code {
+    lines: Vec<str> = []
+    marks: Vec<bool> = []
+    top: f64 = 0.0
+    /// The first column on the screen while the person scrolls sideways;
+    /// with `follow` the view goes with the caret instead.
+    left: f64 = 0.0
+    follow: bool = true
+    /// The scroll bar in the hand: 0 none, 1 the vertical, 2 the horizontal.
+    drag: u8 = 0
+    /// The errors of the last check.
+    errors: Vec<str> = []
+    /// The lines that the last change of the file added or changed.
+    fresh: Vec<str> = []
+}
+
+/// Names that an error gives: (true, ref) for a part, (false, name) for a net.
+/// The place of an error is the text before the first ": ".
+priv fn named(error: str) -> Vec<(bool, str)> {
+    let out = Vec.new<(bool, str)>()
+    let words = std.text.split(std.text.split(error, ": ")[0], " ")
+    if words.len() < 2 {
+        return out
+    }
+    if words[0] == "net" || words[0] == "net_rules" {
+        out.push((false, std.text.split(error, ": ")[0][words[0].len() + 1..].clone()))
+    } else if words[0] == "part" || words[0] == "parts" || words[0] == "pin" || words[0] == "pins" || words[0] == "pad" {
+        for i in 1..words.len() {
+            if words[i] == "at" {
+                break
+            }
+            if words[i] != "and" {
+                out.push((true, std.text.split(words[i], ".")[0].replace(",", "")))
+            }
+        }
+    }
+    out
+}
+
+/// For each line: true when it defines a part or a net that an error names.
+pub fn error_marks(lines: Vec<str>, errors: Vec<str>) -> Vec<bool> {
+    let keys = Vec.new<str>()
+    for e in errors {
+        for n in named(e) {
+            let (part, name) = n
+            if name.is_empty() {
+                continue
+            }
+            if part {
+                keys.push("\"ref\":\"${name}\"")
+                keys.push("\"id\":\"${name}.")
+            } else {
+                keys.push("\"name\":\"${name}\"")
+            }
+        }
+    }
+    let out = Vec.new<bool>()
+    for l in lines {
+        let tight = l.replace(" ", "")
+        // A net name with a space loses it in both texts.
+        let hit = false
+        for k in keys {
+            if tight.contains(k.replace(" ", "")) {
+                hit = true
+            }
+        }
+        out.push(hit)
+    }
+    out
+}
+
+/// Line index (from 0) of the parse error, None when the text is valid JSON.
+pub fn bad_line(text: str) -> Option<u64> {
+    try {
+        let _ = std.json.Value.parse(text)?
+        .None
+    } catch {
+        e => {
+            let line: u64 = 0
+            for i in 0..least(e.offset(), text.len()) {
+                if text.byte(i) == 10u8 {
+                    line += 1
+                }
+            }
+            .Some(line)
+        }
+    }
+}
+
+/// Take a new text without a new check: the old errors mark the lines again.
+pub fn set_lines(mut c: Code, text: str) {
+    let lines = Vec.new<str>()
+    for l in std.text.split(text, "\n") {
+        lines.push(l.replace("\t", "    "))
+    }
+    c.marks = error_marks(lines, c.errors)
+    let differs = lines.len() != c.lines.len()
+    if !differs {
+        for i in 0..lines.len() {
+            if lines[i] != c.lines[i] {
+                differs = true
+                break
+            }
+        }
+    }
+    if differs && !c.lines.is_empty() {
+        c.fresh = Vec.new<str>()
+        for line in lines {
+            if !c.lines.contains(line) {
+                c.fresh.push(line.clone())
+            }
+        }
+    }
+    c.lines = lines
+}
+
+/// Take a checked text. The marks come from the errors, and from the parse
+/// error when the text is not valid JSON.
+pub fn set_text(mut c: Code, text: str, errors: Vec<str>) {
+    c.errors = errors.clone()
+    set_lines(mut c, text)
+    if bad_line(text) is .Some(at) {
+        if at < c.marks.len() {
+            c.marks[at] = true
+        }
+    }
+}
+
+/// Scroll so that a line is on the screen, which holds `rows` lines.
+pub fn show_line(mut c: Code, row: u64, rows: u64) {
+    let y = row.to_f64()
+    let n = if rows == 0 { 1.0 } else { rows.to_f64() }
+    c.follow = true
+    if y < c.top {
+        c.top = y
+    } else if y >= std.f64.floor(c.top) + n {
+        c.top = y - n + 1.0
+    }
+}
+
+/// Width of a scroll bar in points.
+const BAR: f64 = 10.0
+const THUMB_MIN: f64 = 24.0
+
+/// The farthest scroll position: the end of the content is at the end of the
+/// view. 0 when the content fits.
+pub fn scroll_limit(content: f64, view: f64) -> f64 {
+    std.f64.max(content - view, 0.0)
+}
+
+/// A position inside the limits.
+pub fn clamped(pos: f64, content: f64, view: f64) -> f64 {
+    std.f64.min(std.f64.max(pos, 0.0), scroll_limit(content, view))
+}
+
+/// The start and the length of the thumb of a bar on a track.
+pub fn thumb(pos: f64, content: f64, view: f64, track: f64) -> (f64, f64) {
+    let len = std.f64.min(std.f64.max(track * view / std.f64.max(content, 1.0), THUMB_MIN), track)
+    let limit = scroll_limit(content, view)
+    let at = if limit <= 0.0 { 0.0 } else { clamped(pos, content, view) / limit * (track - len) }
+    (at, len)
+}
+
+/// The position that puts the middle of the thumb at `at` on the track.
+pub fn thumb_to(at: f64, content: f64, view: f64, track: f64) -> f64 {
+    let len = thumb(0.0, content, view, track).1
+    if track - len <= 0.0 {
+        return 0.0
+    }
+    clamped((at - len / 2.0) / (track - len) * scroll_limit(content, view), content, view)
+}
+
+/// Where the text view stands and how big it is, in lines and columns.
+@derive(Copy) struct Span {
+    top: f64
+    left: f64
+    rows: f64
+    cols: f64
+    /// Lines and columns of the text, with a small margin.
+    tall: f64
+    wide: f64
+}
+
+/// Draw the lines that fit into a panel of w x h points, with the selection and
+/// the caret. A long caret line shifts all lines to the left.
+fn draw_code(mut v: ui.View<Msg>, c: Code, e: Editor, selecting: bool, w: f64, h: f64, k: Colors, mark_fresh: bool) {
+    let font = ui.Font { face: ui.FACE_MONO, size_pt: CODE_PT }
+    let num = v.style(ui.Style.plain().with_font(font).with_color(ui.Color.from_rgb(k.code_number, 1.0)))
+    let txt = v.style(ui.Style.plain().with_font(font).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let red = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(k.code_mark, 1.0)), clip_children: true })
+    let plain = v.style(ui.Style { clip_children: true })
+    let blue = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(k.selection, 1.0)) })
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(k.caret, 1.0)) })
+    let adv = v.measure_text("0000000000", font).to_f64() / 10.0
+    let count = (h / CODE_H).to_u64()
+    let (crow, ccol) = row_col(e.text, e.caret)
+    let vis = if adv > 0.0 { ((w - NUM_W.to_f64()) / adv).to_u64() } else { 0 }
+    let longest: u64 = 0
+    for line in c.lines {
+        let n = cells(line, 0, line.len())
+        if n > longest {
+            longest = n
+        }
+    }
+    let tall = c.lines.len().to_f64() + 1.0
+    let wide = longest.to_f64() + 2.0
+    let top = clamped(c.top, tall, count.to_f64())
+    let follow = if ccol + 2 > vis { ccol + 2 - vis } else { 0 }
+    let shift = if c.follow { follow } else { clamped(c.left, wide, vis.to_f64()).to_u64() }
+    let at_now = Span { top: top, left: shift.to_f64(), rows: count.to_f64(), cols: vis.to_f64(), tall: tall, wide: wide }
+    let (a, b) = span(e)
+    let (arow, acol) = row_col(e.text, a)
+    let (brow, bcol) = row_col(e.text, b)
+    let panel = ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()), gap: 0.0, style: plain }
+    v.stack("code", panel) { mut v =>
+    v.col("lines", panel) { mut v =>
+        let first = top.to_u64()
+        for i in first..least(first + count, c.lines.len()) {
+            let row = ui.Box { h: ui.Sizing.fixed(CODE_H.to_f32()), gap: 0.0, style: if c.marks[i] { red } else if mark_fresh && c.fresh.contains(c.lines[i]) { blue } else { plain } }
+            v.row_ix(i, row) { mut v =>
+                v.col("n", ui.Box { w: ui.Sizing.fixed(NUM_W), pad: ui.Insets { left: 6.0 } }) { mut v => v.text("t", "${i + 1}", num) }
+                let line = c.lines[i].clone()
+                // Only the cells that fit, so the layout does not shorten a part.
+                let len = least(cells(line, 0, line.len()), shift + vis - least(vis, 1))
+                // Cells where the selection starts and ends on this line.
+                let from = if a == b || i < arow || i > brow { 0 } else if i == arow { acol } else { 0 }
+                let to = if a == b || i < arow || i > brow { 0 } else if i == brow { bcol } else { len }
+                let cuts = [shift, from, to, if i == crow { ccol } else { shift }, len]
+                let at = shift
+                let n: u64 = 0
+                while true {
+                    if i == crow && at == ccol && ccol >= shift {
+                        v.rect("c", ui.Box { w: ui.Sizing.fixed(1.5), h: ui.Sizing.fixed(CODE_H.to_f32()), style: bar })
+                    }
+                    let next = len
+                    for x in cuts {
+                        if x > at && x < next {
+                            next = x
+                        }
+                    }
+                    if next <= at {
+                        break
+                    }
+                    let part = line[cell_byte(line, 0, at)..cell_byte(line, 0, next)].clone()
+                    if at >= from && at < to {
+                        v.col("s${n}", ui.Box { style: blue }) { mut v => v.text("t", part, txt) }
+                    } else {
+                        v.text("p${n}", part, txt)
+                    }
+                    at = next
+                    n += 1
+                }
+            }
+        }
+    }
+    draw_bars(mut v, at_now, w, h, k)
+    }
+    let drag = c.drag
+    v.on_input({ move ev => code_input(ev, at_now, w, h, adv, count, selecting, drag) })
+}
+
+/// The bars of the text view, only for a text that is larger than the view.
+priv fn draw_bars(mut v: ui.View<Msg>, at: Span, w: f64, h: f64, k: Colors) {
+    let down = scroll_limit(at.tall, at.rows) > 0.0
+    let across = scroll_limit(at.wide, at.cols) > 0.0
+    if !down && !across {
+        return
+    }
+    let t = thumb(at.top, at.tall, at.rows, h)
+    let a = thumb(at.left, at.wide, at.cols, w - BAR)
+    let line = k.line
+    let ink = k.muted
+    v.canvas_static("code-bars-$w-$h-${t.0}-${t.1}-${a.0}-${a.1}-$down-$across", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx =>
+        if down {
+            fill_box(mut ctx, w - BAR, 0.0, w, h, line)
+            fill_box(mut ctx, w - BAR + 2.0, t.0, w - 2.0, t.0 + t.1, ink)
+        }
+        if across {
+            fill_box(mut ctx, 0.0, h - BAR, w - BAR, h, line)
+            fill_box(mut ctx, a.0, h - BAR + 2.0, a.0 + a.1, h - 2.0, ink)
+        }
+    })
+}
+
+/// The mouse places the caret and selects; the keys and the typed text edit.
+priv fn code_input(e: ui.InputEvent, at: Span, w: f64, h: f64, adv: f64, rows: u64, selecting: bool, drag: u8) -> ui.Reply<Msg> {
+    let y = std.f64.max(e.y.to_f64(), 0.0)
+    let x = std.f64.max(e.x.to_f64() - NUM_W.to_f64(), 0.0)
+    let shift = at.left.to_u64()
+    let row = at.top.to_u64() + (y / CODE_H).to_u64()
+    let down = e.x.to_f64() >= w - BAR && scroll_limit(at.tall, at.rows) > 0.0
+    let across = !down && y >= h - BAR && scroll_limit(at.wide, at.cols) > 0.0
+    let held: u8 = if drag != 0 { drag } else if !(e.kind is .Down { .. }) { 0 } else if down { 1 } else if across { 2 } else { 0 }
+    if held != 0 {
+        let to: u8 = if e.kind is .Up { .. } || e.kind is .Cancel { 0 } else { held }
+        if e.kind is .Down { .. } || e.kind is .Move || to == 0 {
+            let top = if held == 1 { thumb_to(y, at.tall, at.rows, h) } else { at.top }
+            let left = if held == 2 { thumb_to(e.x.to_f64(), at.wide, at.cols, w - BAR) } else { at.left }
+            return .Send(Msg.ScrollTo { top: top, left: left, drag: to })
+        }
+    }
+    let col = shift + if adv > 0.0 { (x / adv + 0.5).to_u64() } else { 0 }
+    match e.kind {
+        .Wheel { dx, dy, precise } => {
+            let down = if precise { dy.to_f64() / CODE_H } else { dy.to_f64() * WHEEL_LINES }
+            let right = if precise { dx.to_f64() / std.f64.max(adv, 1.0) } else { dx.to_f64() * WHEEL_LINES }
+            .Send(Msg.ScrollTo { top: clamped(at.top + down, at.tall, at.rows), left: clamped(at.left + right, at.wide, at.cols), drag: 0 })
+        }
+        .Down { .. } => .Send(Msg.Point { row: row, col: col, extend: e.mods.shift }),
+        .Move => if selecting { .Send(Msg.Point { row: row, col: col, extend: true }) } else { .Pass },
+        .Up { .. } => .Send(Msg.Release),
+        .Cancel => .Send(Msg.Release),
+        .Text { text } => .Send(Msg.Typed { text: text.clone(), rows: rows }),
+        .Key { key, .. } => {
+            // Save and reload belong to the window.
+            if e.mods.cmd && is_window_key(key) {
+                .Pass
+            } else if key is .Enter || key is .Space || key is .Up || key is .Down || !(ui.edit_key(key, e.mods) is .Pass) {
+                .Send(Msg.Key { key: key, mods: e.mods, rows: rows })
+            } else {
+                .Pass
+            }
+        }
+        _ => .Pass,
+    }
+}
+
+priv fn is_window_key(key: ui.KeyIn) -> bool {
+    match key {
+        ui.KeyIn.Char { ch } => ch == 's' || ch == 'r' || ch == 'S' || ch == 'R',
+        _ => false,
+    }
+}

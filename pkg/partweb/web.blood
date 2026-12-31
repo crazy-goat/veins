@@ -1,0 +1,318 @@
+/// Search for real parts on the web: the search of jlcsearch and the PDF link
+/// of the data sheet from the database of jlcpcb-parts-database. All answers
+/// are data only. No key and no personal data are sent.
+namespace partweb
+
+pub const SEARCH_URL: str = "https://jlcsearch.tscircuit.com/api/search"
+pub const DB_URL: str = "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components.sqlite3"
+/// An answer is kept for one day, in ns.
+const KEEP_NS: i64 = 86400000000000
+/// Largest search answer, in bytes.
+const SIZE_LIMIT: u64 = 1048576
+/// Longest text of an answer that is passed on.
+const TEXT_LIMIT: u64 = 200
+/// The time of one search, all sources together, in ns.
+const TOTAL_NS: i64 = 5000000000
+const LINK_LIMIT: u64 = 400
+
+/// The addresses and the cache directory.
+pub struct Sources {
+    pub search: str
+    pub db: str
+    pub dir: str
+}
+
+/// One part of the web. Empty texts: not known.
+pub struct WebPart {
+    pub lcsc: u64
+    pub number: str
+    pub package: str
+    pub description: str = ""
+    pub stock: u64 = 0
+    pub price: f64 = 0.0
+    pub maker: str = ""
+    /// A http(s) link of the data sheet.
+    pub pdf: str = ""
+    pub parameters: str = ""
+    /// The day of the search answer and of the database row.
+    pub search_date: str = ""
+    pub db_date: str = ""
+}
+
+pub struct Found {
+    pub parts: Vec<WebPart>
+    /// The sources that did not answer, with the reason.
+    pub failed: Vec<str>
+}
+
+/// The addresses of VEINS_FIND_SEARCH and VEINS_FIND_DB, else the built-in ones.
+pub fn sources(dir: str) -> Sources needs { std.sys.Env } {
+    Sources { search: std.sys.Env.var_non_empty("VEINS_FIND_SEARCH") ?? SEARCH_URL, db: std.sys.Env.var_non_empty("VEINS_FIND_DB") ?? DB_URL, dir: dir.clone() }
+}
+
+/// One line, at most `limit` bytes.
+fn short(s: str, limit: u64) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        // Cut before a whole UTF-8 character.
+        if out.len() >= limit && (c < 128 || c >= 192) {
+            break
+        }
+        out.push(if c < 32 { 32 } else { c })
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+/// A query value for an address.
+fn escape(s: str) -> str {
+    let out = Vec.new<u8>()
+    let hex: str = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' {
+            out.push(c)
+        } else {
+            out.push('%')
+            out.push(hex.byte(c.to_u64() / 16))
+            out.push(hex.byte(c.to_u64() % 16))
+        }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+/// The UTC day of a time in ns since 1970, as 2026-12-30.
+fn day_of(ns: i64) -> str {
+    let z = ns / 86400000000000 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "${y}-${if m < 10 { "0" } else { "" }}${m}-${if d < 10 { "0" } else { "" }}${d}"
+}
+
+/// A file of the cache that is younger than one day, with its day.
+fn fresh(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock } {
+    let at: Option<i64> = try { .Some(std.sys.Fs.stat(path)?.modified.ns) } catch { _ => .None }
+    let .Some(ns) = at else {
+        return .None
+    }
+    if std.time.wall_ns() - ns > KEEP_NS {
+        return .None
+    }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    match text {
+        .Some(t) => .Some((t.clone(), day_of(ns))),
+        .None => .None,
+    }
+}
+
+/// GET an address into the cache file. The reason of a failure is the error.
+fn get(url: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") {
+        return "the address is not https"
+    }
+    let tmp = "${path}.${std.sys.Process.pid()}"
+    let proto = if url.starts_with("https://") { "=https" } else { "=http" }
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "--fail", "--proto", proto, "--max-time", "3", "--max-filesize", "${SIZE_LIMIT}", "-o", tmp.clone(), "--", url.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    let done: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
+    let .Some(o) = done else {
+        return "cannot run curl"
+    }
+    let good = match o.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    if !good {
+        let _ = try std.sys.Fs.remove(tmp)
+        return short(o.stderr.trim(), TEXT_LIMIT)
+    }
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { .. } => return "cannot write the cache",
+    }
+    ""
+}
+
+fn text_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => short(f.as_str() ?? "", TEXT_LIMIT),
+        .None => "",
+    }
+}
+
+fn number_at(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+/// "TO-92" and "to92" are the same; "TO-92-3" is a TO-92 too.
+fn plain(package: str) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..package.len() {
+        let c = package.byte(i)
+        if c != '-' && c != ' ' {
+            out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+/// The parts of a search answer, or None when it is not one.
+pub fn hits(body: str, package: str, limit: u64) -> Option<Vec<WebPart>> {
+    let v: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(body)?) } catch { _ => .None }
+    let .Some(all) = v else {
+        return .None
+    }
+    let .Some(list) = all.get_view("components") else {
+        return .None
+    }
+    let out = Vec.new<WebPart>()
+    let want = plain(package)
+    for i in 0..list.len() {
+        if out.len() >= limit {
+            break
+        }
+        if list.at_view(i) is .Some(item) {
+            let c = item.to_owned()
+            let lcsc = number_at(c, "lcsc")
+            if lcsc < 1.0 || lcsc > 1000000000.0 || !plain(text_at(c, "package")).contains(want) {
+                continue
+            }
+            let stock = number_at(c, "stock")
+            out.push(WebPart { lcsc: lcsc.to_u64(), number: text_at(c, "mfr"), package: text_at(c, "package"), description: text_at(c, "description"), stock: if stock > 0.0 && stock < 1.0e12 { stock.to_u64() } else { 0 }, price: number_at(c, "price") })
+        }
+    }
+    .Some(out)
+}
+
+/// The first parameters of the attributes text of the database.
+fn parameters_of(attributes: str) -> str {
+    let v: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(attributes)?) } catch { _ => .None }
+    let .Some(a) = v else {
+        return ""
+    }
+    let out = Vec.new<str>()
+    for part in std.json.encode(a).split(",\"") {
+        if out.len() >= 6 {
+            break
+        }
+        let one = Vec.new<u8>()
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c != '{' && c != '}' && c != '"' {
+                one.push(c)
+            }
+        }
+        out.push(std.text.from_utf8(one) catch { _ => "" })
+    }
+    short(std.text.join(out, "; "), TEXT_LIMIT)
+}
+
+/// What the database knows of one part, as the cache keeps it.
+@derive(std.Json) struct Sheet {
+    maker: str = ""
+    pdf: str = ""
+    parameters: str = ""
+    date: str = ""
+}
+
+/// The database row of one part; `db` is opened at the first need.
+fn sheet(s: Sources, lcsc: u64, deadline: i64, mut db: Vec<sqlite_read.Db>) -> Sheet needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sqlite_read.SqlError } {
+    let path = "${s.dir}/lcsc-${lcsc}.json"
+    if fresh(path) is .Some(kept) {
+        let old: Option<Sheet> = try { .Some(std.json.decode<Sheet>(kept.0)?) } catch { _ => .None }
+        if old is .Some(o) {
+            return o.clone()
+        }
+    }
+    if !db.is_empty() {
+        db[0].deadline = deadline
+    }
+    if db.is_empty() {
+        db.push(sqlite_read.open_until(s.db, "${s.dir}/db", deadline)?)
+    }
+    let out = Sheet { }
+    {
+        if sqlite_read.row(mut db[0], "jlc_components", lcsc)? is .Some(r) {
+            let link = r.get("datasheet")
+            let web = (link.starts_with("https://") || link.starts_with("http://")) && !link.contains(" ") && link.len() <= LINK_LIMIT
+            let seconds = std.json.decode<u64>(r.get("fetched_at")) catch { _ => 0 }
+            out = Sheet { maker: short(r.get("manufacturer"), TEXT_LIMIT), pdf: if web { short(link, LINK_LIMIT) } else { "" }, parameters: parameters_of(r.get("attributes")), date: if seconds > 0 && seconds < 100000000000 { day_of(seconds.to_i64() * 1000000000) } else { "" } }
+        }
+    }
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(out)).view_of())
+    out
+}
+
+/// Search the web. Each source can fail alone.
+pub fn find(s: Sources, words: str, package: str, limit: u64) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    find_within(s, words, package, limit, TOTAL_NS)
+}
+
+/// As find, with another time for all sources together, in ns.
+pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.time.wall_ns() + total
+    let none = Vec.new<WebPart>()
+    let failed = Vec.new<str>()
+    try {
+        std.sys.Fs.make_dir_all(s.dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            failed.push("cache: cannot make ${s.dir}")
+            return Found { parts: none, failed: failed }
+        }
+    }
+    // With a package the list is filtered here, so ask for more.
+    let ask = if package.is_empty() { limit } else { limit * 6 }
+    let url = "${s.search}?q=${escape(words)}&limit=${ask}&full=true"
+    let name = "${s.dir}/q-${escape(words)}-${ask}.json"
+    let name = if name.len() > s.dir.len() + 200 { name[0..s.dir.len() + 200].clone() } else { name }
+    let answer = fresh(name)
+    if answer is .None {
+        let why = get(url, name)
+        if !why.is_empty() {
+            failed.push("jlcsearch (search, stock): ${why}")
+        }
+        answer = fresh(name)
+    }
+    let .Some(got) = answer else {
+        return Found { parts: none, failed: failed }
+    }
+    let .Some(found) = hits(got.0, package, limit) else {
+        let _ = try std.sys.Fs.remove(name)
+        failed.push("jlcsearch (search, stock): the answer is not the expected JSON")
+        return Found { parts: none, failed: failed }
+    }
+    let db = Vec.new<sqlite_read.Db>()
+    let down = false
+    for i in 0..found.len() {
+        found[i].search_date = got.1.clone()
+        if down {
+            continue
+        }
+        try {
+            let row = sheet(s, found[i].lcsc, deadline, mut db)?
+            found[i].maker = row.maker.clone()
+            found[i].pdf = row.pdf.clone()
+            found[i].parameters = row.parameters.clone()
+            found[i].db_date = row.date.clone()
+        } catch {
+            sqlite_read.SqlError { message } => {
+                down = true
+                failed.push("jlcpcb-parts-database (maker, pdf): ${message}")
+            }
+        }
+    }
+    Found { parts: found, failed: failed }
+}

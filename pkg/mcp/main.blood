@@ -1,0 +1,178 @@
+namespace mcp
+
+/// Longest message line accepted, in bytes.
+const MAX_LINE_BYTES: u64 = 16777216
+
+/// Read messages from stdin, one per line, and write each reply on its own line.
+/// Only replies go to stdout. Logs go to stderr. Ends when stdin closes.
+pub fn serve() -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    // A newer converter reads the kept library archives again (about 5 s).
+    try {
+        if parts.refresh(parts.default_dir())? {
+            std.sys.Stdio.eprintln("parts: the libraries were converted again")
+        }
+    } catch {
+        parts.LibraryError { message } => std.sys.Stdio.eprintln("parts: ${message}"),
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_LINE_BYTES))
+    let session = Session {}
+    let status = read_loop(mut reader, mut session)
+    clear_marks(session)
+    status
+}
+
+fn read_loop(mut reader: std.io.StdinLineReader, mut session: Session) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    loop {
+        let next = try {
+            std.io.StdinLineReader.next_line_bytes(mut reader)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("veins-mcp: cannot read stdin")
+                return 1
+            }
+        }
+        match next {
+            .Some(bytes) => {
+                let decoded: Option<str> = try {
+                    .Some(std.text.from_utf8(bytes)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                let reply = match decoded {
+                    .Some(line) => {
+                        note_message(mut session, line)
+                        if line.trim().is_empty() { "" } else { handle_session_line(line, session.last_file) }
+                    }
+                    .None => error_reply("null", -32700, "parse error: the line is not valid UTF-8"),
+                }
+                if !reply.is_empty() {
+                    try {
+                        std.sys.Stdio.write_out("${reply}\n")?
+                    } catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("veins-mcp: cannot write stdout")
+                            return 1
+                        }
+                    }
+                }
+            }
+            .None => return 0,
+        }
+    }
+}
+
+/// Fetch libraries of the catalogue on the command of the person:
+/// veins-mcp fetch <name>... ("all": the two archives with all libraries).
+pub fn fetch_command(names: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let dir = parts.default_dir()
+    let total: u64 = 0
+    for r in parts.records(dir) {
+        total += r.bytes
+    }
+    let failed: u8 = 0
+    for l in parts.list(dir, parts.catalog()) {
+        let wanted = names.contains(l.item.name) || (names.contains("all") && l.item.bundle && l.fetched.is_none())
+        if !wanted {
+            continue
+        }
+        // A second run goes on: what is there is not fetched again.
+        if l.item.bundle && l.fetched.is_some() && parts.bundle_there(dir, l.item.kind) {
+            std.sys.Stdio.eprintln("${l.item.name}: already here")
+            continue
+        }
+        std.sys.Stdio.eprintln("${l.item.name}: downloading...")
+        if total > 314572800 {
+            std.sys.Stdio.eprintln("stopped: all libraries together are over 300 MB")
+            return 1
+        }
+        let begin = std.time.wall_ns()
+        let got: Option<parts.Record> = try {
+            let shown: u64 = 0
+            .Some(parts.fetch(dir, l.item.clone(), |n: u64| {
+                if n / 5000000 > shown {
+                    shown = n / 5000000
+                    std.sys.Stdio.eprintln("  ${n / 1000000} MB")
+                }
+                n <= parts.SIZE_LIMIT
+            })?)
+        } catch {
+            parts.LibraryError { message } => {
+                std.sys.Stdio.eprintln("${l.item.name}: ${message}; run the same command again, it fetches only what is missing")
+                failed = 1
+                .None
+            }
+        }
+        if got is .Some(r) {
+            total += r.bytes
+            std.sys.Stdio.eprintln("${l.item.name}: ${r.bytes} bytes, ${(std.time.wall_ns() - begin) / 1000000} ms")
+        }
+    }
+    std.sys.Stdio.eprintln("all fetched libraries: ${total} bytes in ${dir}")
+    std.sys.Stdio.eprintln("converting the parts (about a minute)...")
+    if import_command() != 0 {
+        return 1
+    }
+    failed
+}
+
+/// Make the collection of components from the fetched libraries.
+fn import_command() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let begin = std.time.wall_ns()
+    try {
+        let found = parts.migrate(parts.default_dir())?
+        std.sys.Stdio.eprintln("parts import: ${found.made} components from ${found.symbols} symbols and ${found.footprints} footprints of ${found.libraries} libraries, ${found.failed.len()} failed, ${(std.time.wall_ns() - begin) / 1000000} ms")
+        for i in 0..std.num.min(found.failed.len(), 5) {
+            std.sys.Stdio.eprintln("  ${found.failed[i]}")
+        }
+        0
+    } catch {
+        parts.LibraryError { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+    }
+}
+
+/// The 3D picture of a board file: veins-mcp view3d <board> <angle> <png>.
+fn view3d_command(path: str, angle: str, target: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    try {
+        std.sys.Fs.write(target, picture_3d(f, path, angle))?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+/// Without arguments: the server. With route-worker: one routing run.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == WORKER_ARG {
+            provide { std.tasks.PoolTasks } {
+                run_worker(args[1], args[2])
+            }
+        } else if args.len() >= 2 && args[0] == "fetch" {
+            provide { std.tasks.PoolTasks } {
+                fetch_command(args.slice(1, args.len()))
+            }
+        } else if args.len() == 1 && args[0] == "parts-import" {
+            provide { std.tasks.PoolTasks } {
+                import_command()
+            }
+        } else if args.len() == 4 && args[0] == "view3d" {
+            view3d_command(args[1], args[2], args[3])
+        } else {
+            provide { std.tasks.PoolTasks } {
+                serve()
+            }
+        }
+    }
+}

@@ -1,0 +1,284 @@
+namespace place
+
+// Large neighbourhood search on a legal placement. One round takes a few
+// connected or neighbouring items off the board, finds for each the best
+// legal spots on a grid around the group, and puts the group back in the
+// cheapest combination of those spots. The quick price (airwires, crossings,
+// wishes) judges; a round is kept only when the price falls and no rule
+// breaks. The same seed gives the same places on each computer.
+
+/// Items taken out in one round.
+const LNS_GROUP: u64 = 5
+/// Spots kept for each item of the group, the cheapest first.
+const LNS_SPOTS: u64 = 6
+/// A combination may leave the cheapest spots by this many ranks in all.
+const LNS_RANKS: u64 = 5
+/// Grid of the spots (mm) and how far they reach around the group (mm).
+const LNS_STEP: f64 = 2.0
+const LNS_REACH: f64 = 14.0
+/// Runs side by side, each with its own seed.
+const LNS_RUNS: u64 = 8
+
+struct Cand {
+    spot: Spot
+    score: f64
+}
+
+fn body(p: Problem, i: u64) -> geom.Pt {
+    let o = centre_of(p, i, p.items[i].turn)
+    geom.Pt { x: p.items[i].x + o.x, y: p.items[i].y + o.y }
+}
+
+/// How many nets the two items share.
+fn shared(p: Problem, i: u64, j: u64) -> u64 {
+    let n: u64 = 0
+    for a in p.items[i].shapes[0].pins {
+        for b in p.items[j].shapes[0].pins {
+            if a.net == b.net {
+                n += 1
+                break
+            }
+        }
+    }
+    n
+}
+
+/// The group of a round: the pivot, then the movable items that share the
+/// most nets with it, the nearest first among equals.
+fn group_of(p: Problem, movable: Vec<u64>, pivot: u64, mut rng: std.rand.Rng) -> Vec<u64> {
+    let c = body(p, pivot)
+    let rest = Vec.new<(f64, u64)>()
+    // Every second round takes neighbours only: parts that block each other.
+    let by_place = std.rand.Rng.below(mut rng, 2) == 0
+    for i in movable {
+        if i == pivot { continue }
+        let d = geom.dist(c, body(p, i))
+        let key = if by_place { d } else { d - 1000.0 * shared(p, pivot, i).to_f64() }
+        rest.push((key, i))
+    }
+    rest.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else if a.1 < b.1 { Ordering.Less } else { Ordering.Greater } }
+    let out = [pivot].to_vec()
+    for r in rest {
+        if out.len() >= LNS_GROUP { break }
+        out.push(r.1)
+    }
+    out
+}
+
+/// The cheapest legal spots of item i with the group off the board: its own
+/// spot first, then by the way of its pins to the pins that stay.
+fn spots_of(mut q: Quick, i: u64, group: Vec<u64>, box: Rect) -> Vec<Cand> {
+    let old = spot(q, i)
+    // The pins that stay, by net.
+    let anchors = Vec.new<(u64, geom.Pt)>()
+    for pin in q.p.items[i].shapes[0].pins {
+        if q.nets[pin.net].is_empty() { continue }
+        for e in q.nets[pin.net] {
+            if group.contains(e.0) { continue }
+            let it = q.p.items[e.0]
+            let o = it.shapes[it.turn].pins[e.1]
+            anchors.push((pin.net, geom.Pt { x: it.x + o.dx, y: it.y + o.dy }))
+        }
+    }
+    let found = Vec.new<Cand>()
+    let turns = q.p.items[i].shapes.len()
+    let points = Vec.new<(f64, f64)>()
+    let y = box.y0
+    while y <= box.y1 {
+        let x = box.x0
+        while x <= box.x1 {
+            points.push((x, y))
+            x += LNS_STEP
+        }
+        y += LNS_STEP
+    }
+    // The places of the other parts of the group: an exchange. The grid does
+    // not find these for a part that a rule holds on an edge.
+    let own = body(q.p, i)
+    for g in group {
+        if g == i { continue }
+        let c = body(q.p, g)
+        points.push((c.x, c.y))
+        points.push((c.x, own.y))
+        points.push((own.x, c.y))
+    }
+    for at in points {
+        {
+            let x = at.0
+            let y = at.1
+            for turn in 0..turns {
+                let s = at_centre(q.p, i, x, y, turn)
+                q.p.items[i].x = s.x
+                q.p.items[i].y = s.y
+                q.p.items[i].turn = s.turn
+                let c = local(q.p, q.placed, i)
+                if c.0 > 1.0e-9 { continue }
+                let score = c.1
+                for pin in q.p.items[i].shapes[turn].pins {
+                    let best = 1.0e30
+                    for a in anchors {
+                        if a.0 == pin.net { best = std.f64.min(best, geom.dist(a.1, geom.Pt { x: s.x + pin.dx, y: s.y + pin.dy })) }
+                    }
+                    if best < 1.0e29 { score += q.p.weights[pin.net] * best }
+                }
+                found.push(Cand { spot: s, score: score })
+            }
+        }
+    }
+    q.p.items[i].x = old.x
+    q.p.items[i].y = old.y
+    q.p.items[i].turn = old.turn
+    found.sort_by { a, b => if a.score < b.score { Ordering.Less } else if a.score > b.score { Ordering.Greater } else { Ordering.Equal } }
+    let out = [Cand { spot: old, score: 0.0 }].to_vec()
+    for f in found {
+        if out.len() >= LNS_SPOTS { break }
+        out.push(Cand { spot: Spot { x: f.spot.x, y: f.spot.y, turn: f.spot.turn }, score: f.score })
+    }
+    out
+}
+
+/// Try every combination of spots whose ranks sum to at most `left`. Keeps
+/// the cheapest legal one in `best` (change of price, rank of each item).
+fn combine(mut q: Quick, group: Vec<u64>, cands: Vec<Vec<Cand>>, mut pick: Vec<u64>, left: u64, supply: f64, mut best: (f64, Vec<u64>)) {
+    let k = pick.len()
+    if k == group.len() {
+        let same = true
+        for r in pick {
+            if r != 0 { same = false }
+        }
+        if same { return }
+        let spots = Vec.new<(u64, Spot)>()
+        for g in 0..group.len() {
+            let s = cands[g][pick[g]].spot
+            spots.push((group[g], Spot { x: s.x, y: s.y, turn: s.turn }))
+        }
+        let d = shift(mut q, spots.view_of())
+        let bad = 0.0
+        for g in group {
+            bad += broken(q, g)
+        }
+        // The supply ways cost time: only for a try that can still win.
+        if bad <= 1.0e-9 && supply >= 0.0 && d - supply < best.0 - 1.0e-6 {
+            d += supply_price(q.p) - supply
+        }
+        undo(mut q)
+        if bad <= 1.0e-9 && d < best.0 - 1.0e-6 {
+            best = (d, pick.clone())
+        }
+        return
+    }
+    for r in 0..cands[k].len() {
+        if r > left { break }
+        let next = pick.clone()
+        next.push(r)
+        combine(mut q, group, cands, mut next, left - r, supply, mut best)
+    }
+}
+
+/// One run: `rounds` rounds from the places of p. Returns the places and the
+/// fall of the quick price (0: nothing found).
+fn lns_run(p: Problem, movable: Vec<u64>, rounds: u64, seed: u64) -> Found {
+    // All nets count, also supply and ground: the parts of a whole net move.
+    let q = quick_of(p, 1000000)
+    let rng = std.rand.seeded(seed)
+    let gain = 0.0
+    // Below 0: the board has no wide supply net with a plug.
+    let supply = supply_price(q.p)
+    if supply <= 0.0 { supply = -1.0 }
+    for _ in 0..rounds {
+        let pivot = movable[std.rand.Rng.below(mut rng, movable.len())]
+        let group = group_of(q.p, movable, pivot, mut rng)
+        let box = Rect { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 }
+        for g in group {
+            let c = body(q.p, g)
+            box.x0 = std.f64.min(box.x0, c.x)
+            box.y0 = std.f64.min(box.y0, c.y)
+            box.x1 = std.f64.max(box.x1, c.x)
+            box.y1 = std.f64.max(box.y1, c.y)
+        }
+        box = Rect { x0: std.f64.max(0.0, snap(box.x0 - LNS_REACH)), y0: std.f64.max(0.0, snap(box.y0 - LNS_REACH)), x1: std.f64.min(q.p.width, box.x1 + LNS_REACH), y1: std.f64.min(q.p.height, box.y1 + LNS_REACH) }
+        for g in group {
+            q.placed[g] = false
+        }
+        let cands = Vec.new<Vec<Cand>>()
+        for g in group {
+            cands.push(spots_of(mut q, g, group, box))
+        }
+        for g in group {
+            q.placed[g] = true
+        }
+        let best: (f64, Vec<u64>) = (0.0, Vec.new<u64>())
+        let pick = Vec.new<u64>()
+        combine(mut q, group, cands, mut pick, LNS_RANKS, supply, mut best)
+        if best.1.is_empty() { continue }
+        let spots = Vec.new<(u64, Spot)>()
+        for g in 0..group.len() {
+            let s = cands[g][best.1[g]].spot
+            spots.push((group[g], Spot { x: s.x, y: s.y, turn: s.turn }))
+        }
+        let _ = shift(mut q, spots.view_of())
+        gain += best.0
+        if supply >= 0.0 { supply = supply_price(q.p) }
+        q.back_items = Vec.new<(u64, Spot)>()
+        q.back_trees = Vec.new<(u64, Vec<Seg>)>()
+    }
+    let spots = Vec.new<Spot>()
+    for i in 0..p.items.len() {
+        spots.push(spot(q, i))
+    }
+    Found { spots: spots, price: gain }
+}
+
+/// Make a legal placement cheaper. `answer` must have a place for each item;
+/// the result is never dearer by the quick price and breaks no rule that the
+/// start keeps.
+pub fn lns(p: Problem, answer: Answer, rounds: u64) -> Answer needs { std.tasks.Tasks } {
+    let all = lns_all(p, answer, rounds)
+    if all.is_empty() { return answer.clone() }
+    all[0].clone()
+}
+
+/// The different cheaper placements that the runs found, cheapest first by
+/// the quick price. Empty when no run made the start cheaper. The quick price
+/// is an estimate: the caller routes some of these and keeps the best.
+pub fn lns_all(p: Problem, answer: Answer, rounds: u64) -> Vec<Answer> needs { std.tasks.Tasks } {
+    let out = Vec.new<Answer>()
+    if !answer.failed.is_empty() { return out }
+    let from = p.clone()
+    let movable = Vec.new<u64>()
+    for i in 0..from.items.len() {
+        from.items[i].x = answer.spots[i].x
+        from.items[i].y = answer.spots[i].y
+        from.items[i].turn = answer.spots[i].turn
+        if from.items[i].movable { movable.push(i) }
+    }
+    if movable.len() < 2 { return out }
+    let seeds = Vec.new<u64>()
+    for k in 0..LNS_RUNS {
+        seeds.push(SEED * 100 + k)
+    }
+    let runs = std.tasks.par_map(seeds.view_of(), {
+        (s: u64) -> Found => lns_run(from.clone(), movable.clone(), rounds, s)
+    })
+    let order = Vec.new<u64>()
+    for k in 0..runs.len() {
+        if runs[k].price < -1.0e-6 { order.push(k) }
+    }
+    order.sort_by { a, b => if runs[a].price < runs[b].price - 1.0e-6 { Ordering.Less } else if runs[a].price > runs[b].price + 1.0e-6 { Ordering.Greater } else if a < b { Ordering.Less } else { Ordering.Greater } }
+    for k in order {
+        let spots = Vec.new<Spot>()
+        for s in runs[k].spots {
+            spots.push(Spot { x: s.x, y: s.y, turn: s.turn })
+        }
+        let known = false
+        for o in out {
+            let same = true
+            for i in 0..spots.len() {
+                if std.f64.abs(o.spots[i].x - spots[i].x) > 1.0e-6 || std.f64.abs(o.spots[i].y - spots[i].y) > 1.0e-6 || o.spots[i].turn != spots[i].turn { same = false }
+            }
+            if same { known = true }
+        }
+        if !known { out.push(Answer { spots: spots, failed: Vec.new<u64>(), cost: answer.cost + runs[k].price }) }
+    }
+    out
+}

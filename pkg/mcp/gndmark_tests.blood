@@ -1,0 +1,74 @@
+namespace mcp
+
+/// The lines of the ground symbols in a silkscreen.
+fn mark_lines(text: str) -> u64 {
+    let on = false
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if line == "G04 ground marks*" { on = true }
+        if line == "G04 end of ground marks*" { on = false }
+        if on && line.ends_with("D01*") { n += 1 }
+    }
+    n
+}
+
+test "each ground pad gets three lines, on the front and on the back; the switch ends it" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 8.0, y: 5.0, value: "1k" })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 8.0, y: 14.0, value: "1k", side: "back" })
+    f.nets.push(Net { name: "GND", pins: ["R1.1", "R2.2"].to_vec() })
+    let front = silkscreen(f, to_board(f), 0.15, 1.0)
+    let under = back_silkscreen(f, to_board(f), 0.15, 1.0) ?? ("", Vec.new<str>())
+    assert mark_lines(front.0) == 3 && mark_lines(under.0) == 3
+    assert front.1.is_empty() && under.1.is_empty()
+    f.no_gnd_marks = true
+    assert mark_lines(silkscreen(f, to_board(f), 0.15, 1.0).0) == 0
+    assert format(f).contains("\"silk\": {\"gnd\": false}")
+}
+
+test "a plug that says GND gets no second mark" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "J1", kind: "PinHeader-1x2", x: 10.0, y: 10.0 })
+    f.nets.push(Net { name: "GND", pins: ["J1.1"].to_vec() })
+    f.nets.push(Net { name: "VCC", pins: ["J1.2"].to_vec() })
+    let out = silkscreen(f, to_board(f), 0.15, 1.0)
+    assert mark_lines(out.0) == 0 && out.1.is_empty()
+}
+
+test "a ground pad with no room is counted, not marked" {
+    let f = new_file("t", 2.3, 2.3)
+    f.parts.push(Part { ref: "J1", kind: "PinHeader-1x2", x: 1.15, y: 1.15 })
+    f.nets.push(Net { name: "GND", pins: ["J1.1"].to_vec() })
+    f.nc.push("J1.2")
+    let out = silkscreen(f, to_board(f), 0.15, 1.0)
+    assert std.text.join(out.1, "\n").contains("GND mark: 0 of 1 pads, no room at J1.1")
+}
+
+
+test "the single letter G is never printed: GND or the symbol stands there" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "J1", kind: "PinHeader-1x2", x: 15.0, y: 15.0 })
+    f.nets.push(Net { name: "GND", pins: ["J1.1"].to_vec() })
+    f.nc.push("J1.2")
+    f.pin_words.push(PinWords { ref: "J1", words: ["G", "IN"].to_vec() })
+    let out = silkscreen(f, to_board(f), 0.15, 1.0).0
+    assert out.contains("G04 ground word*") || out.contains("G04 ground marks*\nX")
+}
+
+test "board_set over MCP turns the ground symbols off and on" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/gnd-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/t.board.json"
+        save(path, new_file("t", 20.0, 20.0))?
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board_set\",\"arguments\":{\"file\":\"${path}\",\"silk\":{\"gnd\":"
+        let _ = handle_line("${call}false}}}}")
+        assert load(path)?.no_gnd_marks
+        let _ = handle_line("${call}true}}}}")
+        assert !load(path)?.no_gnd_marks
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

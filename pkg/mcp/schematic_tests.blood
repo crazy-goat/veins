@@ -1,0 +1,80 @@
+namespace mcp
+
+test "the schematic shows names, nc crosses and open pins" {
+    let f = new_file("t", 0.0, 0.0)
+    f.parts.push(Part { ref: "J1", kind: "PinHeader-1x4", x: 0.0, y: 0.0, placed: false })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0, placed: false, value: "1k" })
+    f.nets.push(Net { name: "SIG", pins: ["J1.1", "R1.1"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["J1.2", "R1.2"].to_vec() })
+    f.nc = ["J1.3"].to_vec()
+    let d = schematic_of(f)
+    let svg = schematic.svg(d)
+    assert svg.contains(">R1</text>") || svg.contains(">R1 1k</text>")
+    assert svg.contains(">SIG</text>")
+    let red: u64 = 0
+    for c in d.circles {
+        if c.ink == "#d00000" {
+            red += 1
+        }
+    }
+    assert red == 1
+    let dark = schematic.svg_themed(d, true)
+    assert dark.contains("fill=\"${schematic.background(true)}\"")
+    assert !dark.contains("#101010")
+}
+
+test "blocks have titles, are saved, and do not change the routing hash" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 5.0, y: 5.0 })
+    let before = input_hash(f)
+    f.blocks.push(SchBlock { name: "Divider", parts: ["R1"].to_vec() })
+    f.nc = ["R1.1"].to_vec()
+    assert input_hash(f) == before
+    let back = try {
+        parse(format(f))?
+    } catch {
+        _ => new_file("bad", 0.0, 0.0),
+    }
+    assert back.blocks.len() == 1
+    assert schematic.svg(schematic_of(back)).contains(">Divider</text>")
+}
+
+test "a transistor is drawn from its pin names, never from its place" {
+    let q = Part { ref: "Q1", kind: "TO92-Wide", x: 0.0, y: 0.0, value: "BC337", pins: [("1", "C"), ("2", "B"), ("3", "E")].to_vec() }
+    let cbe: Vec<str> = ["C", "B", "E"].to_vec()
+    let sgd: Vec<str> = ["S", "G", "D"].to_vec()
+    let none: Vec<str> = ["", "", ""].to_vec()
+    assert device_of(q, cbe) == "npn"
+    assert device_of(Part { ref: "Q2", kind: "TO92-Wide", x: 0.0, y: 0.0, value: "2N7000" }, sgd) == "nmos"
+    assert device_of(q, none) == "?"
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "Q3", kind: "TO92-Wide", x: 0.0, y: 0.0, value: "BC337" })
+    assert schematic.svg(schematic_of(f)).contains(">Q3 BC337 ?</text>")
+    let g = new_file("g", 30.0, 20.0)
+    for r in ["R1", "R2"] {
+        g.parts.push(Part { ref: r.clone(), kind: "R-7.62", x: 0.0, y: 0.0 })
+    }
+    g.nets.push(Net { name: "IN", pins: ["R1.1"].to_vec() })
+    g.nets.push(Net { name: "BASE", pins: ["R1.2", "R2.1"].to_vec() })
+    g.nets.push(Net { name: "GND", pins: ["R2.2"].to_vec() })
+    assert schematic.svg(schematic_of(g)).contains(">IN</text>")
+}
+
+test "without blocks a small part goes to the connector of its net, not to Other" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "SIG", pins: ["J1.1", "R1.1"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["J1.2", "R1.2"].to_vec() })
+    assert !schematic.svg(schematic_of(f)).contains(">Other</text>")
+}
+
+test "a note is saved, drawn and removed, and changes no net" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 })
+    let rows = Vec.new<Vec<str>>()
+    rows.push(["R1", "limits current"].to_vec())
+    f.notes = [SchNote { title: "Parts", text: "Plain words.", rows: rows }].to_vec()
+    let svg = schematic.svg(schematic_of(f))
+    assert svg.contains(">Parts</text>") && svg.contains(">Plain words.</text>") && svg.contains(">limits current</text>")
+}

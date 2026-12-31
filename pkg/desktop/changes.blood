@@ -1,0 +1,201 @@
+namespace desktop
+
+// "What changed": the history of the board in the column, the marks of the
+// changed parts on the sheet and the board, follow the agent, and go back.
+
+/// One change as the window lists it.
+pub struct ChangeRow {
+    id: u64
+    /// "now", "20 s" or the time of day.
+    when: str
+    text: str
+    who: str
+    parts: Vec<str>
+    /// True for a change of the last minute.
+    recent: bool
+    /// Time of day, for "go back".
+    at: str
+    secs: i64
+}
+
+fn history_index(path: str) -> str {
+    "${run_base(path)}.history/index.json"
+}
+
+/// Keep the board of this moment in the history. The hash of the board and of
+/// the tracks stops a second copy of the same state.
+pub fn record(path: str, who: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = mcp.history_record(path, who, "")
+}
+
+/// "Went back to change 2: Added pump 1" names the time of that change, not
+/// its number.
+priv fn change_text(entries: Vec<mcp.HistoryEntry>, text: str) -> str needs { std.sys.Clock } {
+    for e in entries {
+        let head = "Went back to change ${e.id}: "
+        if text.starts_with(head) {
+            let clock = local_clock(e.time.to_i64() * 1000000000)
+            return "Went back to ${clock[..5]}: ${change_text(entries, text[head.len()..].clone())}"
+        }
+    }
+    text.clone()
+}
+
+/// The changes of the board, newest first, with their times in words.
+pub fn change_rows(entries: Vec<mcp.HistoryEntry>) -> Vec<ChangeRow> needs { std.sys.Clock } {
+    let now = std.time.wall_ns() / 1000000000
+    let out = Vec.new<ChangeRow>()
+    for i in 0..entries.len() {
+        let e = entries[entries.len() - 1 - i].clone()
+        let secs: i64 = e.time.to_i64()
+        let age = now - secs
+        let clock = local_clock(secs * 1000000000)
+        let at: str = clock[..5].clone()
+        let when: str = if age < 10 { "now" } else if age < 60 { "${age / 10 * 10} s" } else { at.clone() }
+        let who: str = if e.who == "person" { "you" } else { e.who.clone() }
+        out.push(ChangeRow { id: e.id, when: when, text: change_text(entries, e.text), who: who, parts: e.parts.clone(), recent: age < 60, at: at, secs: secs })
+    }
+    out
+}
+
+/// The parts that the sheet and the board mark: those of the chosen change,
+/// else those of the newest change while the person follows the agent.
+pub fn marked_parts(s: Viewer) -> Vec<str> {
+    for r in s.changes {
+        if r.id == s.chosen {
+            return r.parts.clone()
+        }
+    }
+    if s.follow && !s.follow_state.act.parts.is_empty() && !s.follow_state.shown.is_empty() {
+        return s.follow_state.act.parts.clone()
+    }
+    if s.follow && !s.agent.is_empty() && !s.changes.is_empty() && s.changes[0].recent && s.changes[0].who == "agent" {
+        return s.changes[0].parts.clone()
+    }
+    Vec.new<str>()
+}
+
+/// The box of these parts on the sheet.
+pub fn parts_area(sheet: Sheet, parts: Vec<str>) -> Option<Area> {
+    let found = false
+    let a = Area { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    for sp in sheet.spots {
+        if !parts.contains(sp.0) {
+            continue
+        }
+        if !found {
+            a = sp.1
+            found = true
+        } else {
+            a = Area { x0: std.f64.min(a.x0, sp.1.x0), y0: std.f64.min(a.y0, sp.1.y0), x1: std.f64.max(a.x1, sp.1.x1), y1: std.f64.max(a.y1, sp.1.y1) }
+        }
+    }
+    if found { .Some(a) } else { .None }
+}
+
+/// The camera that shows the area with room around it.
+pub fn show_area(base: Fit, a: Area, cw: f64, ch: f64) -> Camera {
+    let wide = std.f64.max(a.x1 - a.x0, 300.0)
+    let high = std.f64.max(a.y1 - a.y0, 200.0)
+    let scale = 0.7 * std.f64.min(cw / wide, ch / high)
+    let zoom = std.f64.min(scale / base.scale, MAX_ZOOM)
+    Camera { zoom: zoom, px: cw / 2.0 - zoom * (base.ox + (a.x0 + a.x1) / 2.0 * base.scale), py: ch / 2.0 - zoom * (base.oy + (a.y0 + a.y1) / 2.0 * base.scale) }
+}
+
+/// Frames in the colour of the agent around the marked parts of the sheet.
+pub fn draw_marks(mut v: ui.View<Msg>, sheet: Sheet, parts: Vec<str>, f: Fit, cw: f64, ch: f64, color: u32) {
+    let boxes = Vec.new<(f64, f64, f64, f64)>()
+    let key = "marks-${f.ox}-${f.oy}-${f.scale}"
+    for sp in sheet.spots {
+        if parts.contains(sp.0) {
+            boxes.push((px_x(f, sp.1.x0) - 5.0, px_y(f, sp.1.y0) - 5.0, px_x(f, sp.1.x1) + 5.0, px_y(f, sp.1.y1) + 5.0))
+            key.push("-${sp.0}")
+        }
+    }
+    if boxes.is_empty() {
+        return
+    }
+    v.canvas_static(key, ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx =>
+        for b in boxes {
+            frame_box(mut ctx, b.0, b.1, b.2, b.3, color)
+            frame_box(mut ctx, b.0 - 1.0, b.1 - 1.0, b.2 + 1.0, b.3 + 1.0, color)
+        }
+    })
+}
+
+/// The list under the steps; `h` is the free height.
+pub fn draw_changes(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64) {
+    let look = ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0))
+    let quiet = v.style(look)
+    let head = v.style(ui.Style.plain().with_font(ui.Font.sized(14.0, ui.FACE_BOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let line = ui.Style.plain().with_pad_xy(8.0, 6.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0))
+    let row = v.style(line)
+    let on = v.style(line.with_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.0, ui.Color.from_rgb(k.agent, 1.0)))
+    let button = v.style(ui.Style.plain().with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, 8.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let wide = ui.Sizing.fixed(width.to_f32())
+    v.row("changes-head", ui.Box { w: wide, gap: 8.0 }) { mut v =>
+        v.text("t", "What changed", head)
+    }
+    let text_w = width - 62.0 - 52.0
+    v.scroll("changes", ui.Box { h: ui.Sizing.fixed(std.f64.max(h - 70.0, 80.0).to_f32()), gap: 2.0 }) { mut v =>
+        for i in 0..s.changes.len() {
+            let r = s.changes[i].clone()
+            // Equal changes in a row are one line: the newest.
+            if i > 0 && s.changes[i - 1].text == r.text && s.changes[i - 1].who == r.who && s.changes[i - 1].recent == r.recent {
+                continue
+            }
+            if i == 0 && r.recent {
+                v.text("g-now", "In the last minute", quiet)
+            }
+            if !r.recent && (i == 0 || s.changes[i - 1].recent) {
+                v.text("g-before", "Before", quiet)
+            }
+            let parts = lines_of(mut v, r.text, 13.0, ui.FACE_REGULAR, text_w - 24.0)
+            let shown: str = if parts.len() > 1 { "${parts[0]}…" } else { r.text.clone() }
+            v.row("c${r.id}", ui.Box { w: wide, gap: 4.0 }) { mut v =>
+                v.col("w", ui.Box { w: ui.Sizing.fixed(44.0), pad: ui.Insets { top: 7.0 } }) { mut v => v.text("t", r.when.clone(), quiet) }
+                v.button_box("x", shown, ui.Sizing.fixed(text_w.to_f32()), ui.Sizing.Hug, if r.id == s.chosen { on } else { row }, Msg.Change { id: r.id })
+                v.col("who", ui.Box { w: ui.Sizing.fixed(48.0), pad: ui.Insets { top: 7.0 } }) { mut v => v.text("t", r.who.clone(), quiet) }
+            }
+            if r.id == s.chosen {
+                v.button_box("back${r.id}", if s.agent.is_empty() { "Use this one again" } else { "Ask the agent to go back" }, wide, ui.Sizing.Hug, button, Msg.GoBack)
+            }
+        }
+    }
+}
+
+/// The whole blocks that hold these parts; only the parts when no block does.
+fn changed_area(m: Model, parts: Vec<str>) -> Option<Area> {
+    let found = false
+    let a = Area { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    for b in m.blocks {
+        let touched = false
+        for p in b.parts {
+            if parts.contains(p) {
+                touched = true
+            }
+        }
+        if touched && frame_of(m.sheet, b) is .Some(one) {
+            a = if found { Area { x0: std.f64.min(a.x0, one.x0), y0: std.f64.min(a.y0, one.y0), x1: std.f64.max(a.x1, one.x1), y1: std.f64.max(a.y1, one.y1) } } else { one }
+            found = true
+        }
+    }
+    if found { .Some(a) } else { parts_area(m.sheet, parts) }
+}
+
+/// A frame around each of these parts on the board.
+fn draw_part_marks(mut v: ui.View<Msg>, boxes: Vec<mcp.OutlineBox>, parts: Vec<str>, f: Fit, cw: f64, ch: f64, color: u32) {
+    let at = Vec.new<(f64, f64, f64, f64)>()
+    for b in boxes {
+        if parts.contains(b.ref) {
+            let sx = span_x(f, b.x0, b.x1)
+            at.push((sx.0 - 3.0, f.oy + b.y0 * f.scale - 3.0, sx.1 + 3.0, f.oy + b.y1 * f.scale + 3.0))
+        }
+    }
+    v.canvas_static("changed-${at.len()}-${f.scale}-${f.ox}-${f.oy}-${f.back}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx =>
+        for r in at {
+            frame_box(mut ctx, r.0, r.1, r.2, r.3, color)
+            frame_box(mut ctx, r.0 - 1.0, r.1 - 1.0, r.2 + 1.0, r.3 + 1.0, color)
+        }
+    })
+}

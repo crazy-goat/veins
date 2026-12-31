@@ -1,0 +1,73 @@
+namespace router
+
+fn nt_pad(id: str, net: str, x: f64, y: f64) -> board.Pad {
+    board.Pad { id: id.clone(), x: x, y: y, w: 1.7, h: 1.7, shape: "rect", side: "through", net: net.clone(), hole: 1.0 }
+}
+
+/// A wide net of seven pads in a chain, and four thin signals across it. The
+/// thin signal S4 is short and is laid first, across the straight way of the
+/// wide net from U10 to C1 on the back; S1 and S2 take the front.
+fn nt_board() -> board.Board {
+    let pads = Vec.new<board.Pad>()
+    pads.push(nt_pad("C2", "WIDE", 9.0, 12.0))
+    pads.push(nt_pad("U14", "WIDE", 16.0, 12.0))
+    pads.push(nt_pad("U13", "WIDE", 20.0, 12.0))
+    pads.push(nt_pad("U10", "WIDE", 28.0, 12.0))
+    pads.push(nt_pad("C1", "WIDE", 46.0, 27.0))
+    pads.push(nt_pad("C4", "WIDE", 53.0, 24.0))
+    pads.push(nt_pad("J1", "WIDE", 53.0, 33.0))
+    pads.push(nt_pad("A1", "S1", 14.0, 20.0))
+    pads.push(nt_pad("B1", "S1", 56.0, 12.0))
+    pads.push(nt_pad("A2", "S2", 14.0, 26.0))
+    pads.push(nt_pad("B2", "S2", 56.0, 17.0))
+    pads.push(nt_pad("A3", "S3", 24.0, 5.0))
+    pads.push(nt_pad("B3", "S3", 24.0, 35.0))
+    pads.push(nt_pad("A4", "S4", 36.0, 5.0))
+    pads.push(nt_pad("B4", "S4", 36.0, 35.0))
+    board.Board {
+        name: "net-tree",
+        width: 62.0,
+        height: 40.0,
+        track_width: 0.3,
+        clearance: 0.2,
+        pads: pads,
+        nets: ["WIDE", "S1", "S2", "S3", "S4"],
+        routes: Vec.new<board.Route>(),
+        keepouts: Vec.new<Vec<geom.Pt>>(),
+        net_rules: [board.NetRule { net: "WIDE", width: 1.2, clearance: 0.2 }],
+    }
+}
+
+fn nt_len(b: board.Board, net: str) -> f64 {
+    let sum = 0.0
+    for r in b.routes {
+        if r.net == net { sum = sum + board.route_len(r) }
+    }
+    sum
+}
+
+test "a wide net goes straight when a thin signal in its way gives way" {
+    let routed = route_board(nt_board(), "")
+    assert missing_count(routed, "") == 0
+    // The fault: the wide net goes round the thin signal.
+    assert nt_len(routed, "WIDE") > 70.0
+    let before = score(routed, "")
+    let after_b = provide { route.Timer.Null } { tree_pass(routed, Weights { via: 20.0 }, 0) }
+    let after = score(after_b, "")
+    assert after.drc == 0
+    assert after.missing == 0
+    assert after.vias == 0
+    // The straight chain of the pads is 59 mm.
+    assert nt_len(after_b, "WIDE") < 61.0
+    assert after.len < before.len - 5.0
+}
+
+test "a net that is a straight chain is not tried" {
+    let pads = Vec.new<board.Pad>()
+    for i in 0..4u64 {
+        pads.push(nt_pad("P${i}", "A", 5.0 + 6.0 * i.to_f64(), 5.0))
+    }
+    let b = board.Board { name: "row", width: 30.0, height: 10.0, track_width: 0.3, clearance: 0.2, pads: pads, nets: ["A"], routes: Vec.new<board.Route>(), keepouts: Vec.new<Vec<geom.Pt>>() }
+    let routed = route_board(b, "")
+    assert tree_nets(routed).is_empty()
+}

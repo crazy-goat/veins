@@ -1,0 +1,235 @@
+namespace optimize
+
+// The last step of a board: make a finished board better, one small change at a
+// time. A change is kept only when the goal gets better and no connection or
+// rule is lost, so the board in the session is always the best complete one.
+//
+// The caller has the clock: it calls step until it returns FINISHED or the time
+// is over, and writes the board after each IMPROVED.
+
+/// Extra copper (of the start) that fewer vias may cost.
+const FEWER_MAX_MM: f64 = 1.03
+/// Copper (mm) that a change must save.
+const GAIN_MM: f64 = 0.05
+/// A connection with less wasted copper than this and no via is left alone.
+const MIN_KEY: f64 = 0.5
+/// Rounds without a gain that end the work.
+const IDLE_ROUNDS: u64 = 2
+
+pub const TRIED: u64 = 0
+pub const IMPROVED: u64 = 1
+pub const FINISHED: u64 = 2
+
+/// The move that runs.
+const LOOPS: u64 = 0
+const BLOCKERS: u64 = 1
+const MOVES: u64 = 2
+
+pub struct Session {
+    pub board: board.Board
+    /// shorter, fewer_vias or both.
+    pub goal: str
+    pub start_vias: u64
+    pub start_mm: f64
+    pub vias: u64
+    pub mm: f64
+    pub target_vias: u64
+    pub target_mm: f64
+    /// Kept changes of each move: loops, blockers.
+    pub kept: Vec<u64>
+    /// Changes tried.
+    pub tries: u64
+    /// Of them, loops cut.
+    pub loop_tries: u64 = 0
+    /// False: no track moves at all (only parts move, before the session).
+    pub tracks: bool = true
+    drc: u64
+    wrong: u64
+    round: u64
+    idle: u64
+    gained: bool
+    phase: u64
+    fresh: bool
+    spans: Vec<Span>
+    next_span: u64
+    tried: Vec<str>
+    /// When the last try of each kind went to the watcher.
+    lifted_at: u64 = 0
+    kept_at: u64 = 0
+}
+
+pub fn start(b: board.Board, goal: str, percent: u64) -> Session {
+    let sc = router.score_without_drc(b, "")
+    let part = 1.0 - std.f64.min(percent.to_f64(), 100.0) / 100.0
+    let vias = sc.vias
+    Session { board: b.clone(), goal: goal.clone(), start_vias: vias, start_mm: sc.len, vias: vias, mm: sc.len,
+        target_vias: std.f64.floor(vias.to_f64() * part + 1.0e-9).to_u64(), target_mm: sc.len * part,
+        kept: [0u64, 0u64].to_vec(), tries: 0, drc: board.drc(b).len(), wrong: verify.verify_board(b).violations.len(),
+        round: 0, idle: 0, gained: false, phase: 0, fresh: true, spans: Vec.new<Span>(), next_span: 0, tried: Vec.new<str>() }
+}
+
+pub fn reached(s: Session) -> bool {
+    if s.goal == "shorter" {
+        s.mm <= s.target_mm
+    } else if s.goal == "fewer_vias" {
+        s.vias <= s.target_vias
+    } else {
+        s.vias <= s.target_vias && s.mm <= s.target_mm
+    }
+}
+
+/// The order of the moves: with vias as the goal they go first.
+fn move_of(s: Session) -> u64 {
+    if s.goal == "shorter" { s.phase } else { 1 - s.phase }
+}
+
+/// True when the change from the present board to these values is a gain.
+fn gain(s: Session, vias: u64, mm: f64) -> bool {
+    let shorter = mm < s.mm - GAIN_MM
+    if s.goal == "shorter" {
+        vias <= s.vias && shorter
+    } else {
+        // Never longer than the start, except a little when the person asked
+        // for fewer vias only.
+        let most = if s.goal == "fewer_vias" { s.start_mm * FEWER_MAX_MM } else { s.start_mm }
+        vias < s.vias && mm <= most || vias == s.vias && shorter
+    }
+}
+
+/// Keep the candidate when it is a gain and loses nothing.
+fn keep(mut s: Session, cand: board.Board) -> bool {
+    let sc = router.score_without_drc(cand, "")
+    if sc.missing > 0 || !gain(s, sc.vias, sc.len) {
+        return false
+    }
+    if board.drc(cand).len() > s.drc || verify.verify_board(cand).violations.len() > s.wrong {
+        return false
+    }
+    let which = move_of(s)
+    s.kept[which] = s.kept[which] + 1
+    s.board = cand.clone()
+    s.vias = sc.vias
+    s.mm = sc.len
+    s.gained = true
+    true
+}
+
+fn has(xs: Vec<str>, x: str) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// The connection not tried yet with the most to win.
+fn worst(s: Session, vias_first: bool) -> Option<relay.Unit> {
+    let best: Option<relay.Unit> = Option.None
+    let top = 0.0
+    for net in s.board.nets {
+        for u in relay.units_of(s.board, net) {
+            let weight = if vias_first { 1000.0 * u.vias.len().to_f64() + u.key } else { u.key }
+            if u.vias.is_empty() && u.key < MIN_KEY || has(s.tried, u.sig) { continue }
+            if best is .None || weight > top {
+                top = weight
+                best = Option.Some(u.clone())
+            }
+        }
+    }
+    best
+}
+
+fn next_phase(mut s: Session) -> u64 {
+    s.phase += 1
+    s.fresh = true
+    s.tried = Vec.new<str>()
+    if s.phase < MOVES {
+        return TRIED
+    }
+    s.phase = 0
+    s.round += 1
+    s.idle = if s.gained { 0u64 } else { s.idle + 1 }
+    s.gained = false
+    if s.idle >= IDLE_ROUNDS { FINISHED } else { TRIED }
+}
+
+/// "Try 41: moves SDA to drop a via (12 kept)", for the watcher.
+fn words(s: Session, what: str) -> str {
+    "Try ${s.tries}: ${what} (${s.kept[0] + s.kept[1]} kept)"
+}
+
+/// Show the watcher what a kept change did.
+fn show_kept(mut s: Session, old: board.Board, net: str) needs { route.Timer } {
+    let what = if s.vias < old.vias.len() {
+        "moved ${net}, ${old.vias.len() - s.vias} via less"
+    } else {
+        "made ${net} shorter"
+    }
+    s.kept_at = router.show_try(old, [], [], Option<board.Board>.Some(s.board.clone()), words(s, what), s.kept_at)
+}
+
+/// One change, tried: TRIED, IMPROVED or FINISHED. A watcher of the clock sees
+/// the tracks that a try takes out and what a kept one puts back.
+pub fn step(mut s: Session) -> u64 needs { route.Timer } {
+    if !s.tracks || reached(s) {
+        return FINISHED
+    }
+    let which = move_of(s)
+    if which == LOOPS {
+        if s.fresh {
+            s.spans = spans(s.board)
+            s.next_span = 0
+            s.fresh = false
+        }
+        let c = verify.checker(s.board)
+        // Blocked cuts are cheap: take them in one step, a few at a time.
+        for _ in 0..50 {
+            if s.next_span >= s.spans.len() {
+                return next_phase(mut s)
+            }
+            let sp = s.spans[s.next_span]
+            s.next_span += 1
+            if way(s.board, c, sp) is .Some(r) {
+                let cand = s.board.clone()
+                cand.routes[sp.route] = r.clone()
+                s.tries += 1
+                s.loop_tries += 1
+                let routes = s.board.routes.len()
+                let net = r.net.clone()
+                s.lifted_at = router.show_try(s.board, [sp.route].to_vec(), [], Option<board.Board>.None, words(s, "cuts a loop of ${net}"), s.lifted_at)
+                let old = s.board.clone()
+                if keep(mut s, router.remove_dangling(cand)) {
+                    show_kept(mut s, old, net)
+                    // With the same count the routes keep their places.
+                    if s.board.routes.len() == routes {
+                        s.spans = spans_after(s.board, s.spans.view_of(), s.next_span, sp.route)
+                        s.next_span = 0
+                    } else {
+                        s.fresh = true
+                    }
+                    return IMPROVED
+                }
+            }
+        }
+        return TRIED
+    }
+    let vias_first = s.goal != "shorter"
+    let .Some(u) = worst(s, vias_first) else {
+        return next_phase(mut s)
+    }
+    s.tried.push(u.sig.clone())
+    s.tries += 1
+    let why = if u.vias.is_empty() { "to shorten it" } else { "to drop a via" }
+    s.lifted_at = router.show_try(s.board, u.routes.clone(), u.vias.clone(), Option<board.Board>.None, words(s, "moves ${u.net} ${why}"), s.lifted_at)
+    let old = s.board.clone()
+    let cur = router.Score { drc: s.drc, missing: 0, incomplete: 0, vias: s.vias, len: s.mm }
+    // The second round lays in the other order.
+    for first in [s.round % 2 == 1, s.round % 2 == 0] {
+        if devia.step(s.board, cur, u, first) is .Some(cand) {
+            if keep(mut s, cand) {
+                show_kept(mut s, old, u.net)
+                return IMPROVED
+            }
+        }
+    }
+    TRIED
+}

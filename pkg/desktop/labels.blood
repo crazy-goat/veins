@@ -1,0 +1,114 @@
+namespace desktop
+
+/// The ref of one part: the centre and the half size of its body, in mm.
+pub struct Label {
+    text: str
+    x: f64
+    y: f64
+    half_w: f64
+    half_h: f64
+}
+
+/// A rectangle on the canvas, in points.
+@derive(Copy) pub struct Area {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+/// Body of a part on the board, in mm. None for an unknown part type.
+pub fn body_of(p: mcp.Part) -> Option<Area> {
+    match mcp.type_of(p) {
+        .Some(t) => {
+            let a = mcp.place(p, t.x0, t.y0)
+            let b = mcp.place(p, t.x1, t.y1)
+            .Some(Area { x0: std.f64.min(a.x, b.x), y0: std.f64.min(a.y, b.y), x1: std.f64.max(a.x, b.x), y1: std.f64.max(a.y, b.y) })
+        }
+        .None => .None,
+    }
+}
+
+/// One label for each part with a known body.
+pub fn part_labels(f: mcp.BoardFile) -> Vec<Label> {
+    let out = Vec.new<Label>()
+    for p in f.parts {
+        if p.side == "front" && mcp.front_names_off(f) { continue }
+        match body_of(p) {
+            .Some(a) => out.push(Label { text: p.r#ref.clone(), x: (a.x0 + a.x1) / 2.0, y: (a.y0 + a.y1) / 2.0, half_w: (a.x1 - a.x0) / 2.0, half_h: (a.y1 - a.y0) / 2.0 }),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// True when two areas have a common part.
+pub fn overlap(a: Area, b: Area) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+priv fn free(a: Area, taken: Vec<Area>) -> bool {
+    for t in taken {
+        if overlap(a, t) {
+            return false
+        }
+    }
+    true
+}
+
+/// Step between two places that a label tries, in points.
+const STEP: f64 = 3.0
+/// Rings of places around the centre that a label tries.
+const RINGS: u64 = 10
+
+/// A free place for a text of w x h points, as near to (cx, cy) as possible.
+/// None when every place covers a taken area.
+pub fn place_label(cx: f64, cy: f64, w: f64, h: f64, taken: Vec<Area>) -> Option<Area> {
+    for ring in 0..RINGS {
+        let d = ring.to_f64() * STEP
+        for dy in [0.0f64, -1.0, 1.0] {
+            for dx in [0.0f64, -1.0, 1.0] {
+                let x = cx + dx * d - w / 2.0
+                let y = cy + dy * d - h / 2.0
+                let a = Area { x0: x, y0: y, x1: x + w, y1: y + h }
+                if free(a, taken) {
+                    return .Some(a)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The largest keepout that is taken for a pin, in mm.
+const PIN_MM: f64 = 5.0
+
+/// Areas that a label must not cover: pads and holes, on the canvas.
+pub fn pad_areas(b: board.Board, f: Fit) -> Vec<Area> {
+    let out = Vec.new<Area>()
+    for p in b.pads {
+        let hw = p.w / 2.0
+        let hh = if p.shape == "circle" { p.w / 2.0 } else { p.h / 2.0 }
+        let sx = span_x(f, p.x - hw, p.x + hw)
+        out.push(Area { x0: sx.0, y0: px_y(f, p.y - hh), x1: sx.1, y1: px_y(f, p.y + hh) })
+    }
+    for h in b.holes {
+        let r = h.drill / 2.0
+        let sx = span_x(f, h.x - r, h.x + r)
+        out.push(Area { x0: sx.0, y0: px_y(f, h.y - r), x1: sx.1, y1: px_y(f, h.y + r) })
+    }
+    // A pin with no net is a small keepout on the board, not a pad.
+    for k in b.keepouts {
+        if k.len() > 0 {
+            let a = Area { x0: k[0].x, y0: k[0].y, x1: k[0].x, y1: k[0].y }
+            for q in k {
+                a = Area { x0: std.f64.min(a.x0, q.x), y0: std.f64.min(a.y0, q.y), x1: std.f64.max(a.x1, q.x), y1: std.f64.max(a.y1, q.y) }
+            }
+            if a.x1 - a.x0 <= PIN_MM && a.y1 - a.y0 <= PIN_MM {
+                let sx = span_x(f, a.x0, a.x1)
+                out.push(Area { x0: sx.0, y0: px_y(f, a.y0), x1: sx.1, y1: px_y(f, a.y1) })
+            }
+        }
+    }
+    out
+}

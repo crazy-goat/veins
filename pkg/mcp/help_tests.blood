@@ -1,0 +1,30 @@
+namespace mcp
+
+priv fn line_of(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}"
+}
+
+test "next, numbers and marks follow the state of the board" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-mcp/tests/${std.sys.Process.pid()}/help"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/t.board.json"
+        let f = new_file("t", 30.0, 20.0)
+        f.parts.push(Part { ref: "H1", kind: "M3", x: 10.0, y: 10.0 })
+        f.parts.push(Part { ref: "H2", kind: "M3", x: 12.0, y: 10.0 })
+        f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 4.0, y: 4.0 })
+        f.nets.push(Net { name: "A", pins: ["R1.1", "R1.2"].to_vec() })
+        f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 4.0, y: 4.0 })
+        f.nets.push(Net { name: "A", pins: ["R1.1", "R1.2"].to_vec() })
+        try save(path, f)
+        let args = "{\"name\":\"board_measure\",\"arguments\":{\"file\":${std.json.encode(path)}}}"
+        let m = handle_line(line_of("tools/call", args))
+        assert m.contains("NOT COMPLETE")
+        assert m.contains("overlap")
+        assert marks_svg(f, check(f)).contains(">1</text>")
+        assert handle_line(line_of("initialize", "{}")).contains("board_place")
+    }
+    }
+}

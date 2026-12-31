@@ -1,0 +1,81 @@
+namespace mcp
+
+// What sort of capacitor a person has to buy. The footprint decides first,
+// then the words in the value. A wrong guess is a wrong part on the table.
+
+/// The footprint is for a capacitor with a plus and a minus.
+pub fn polar_footprint(footprint: str) -> bool {
+    footprint.starts_with("CP-") || footprint.contains("CP_") || footprint.contains("C_Polarized") || footprint.contains("C_Elec") || footprint.contains("C_Tantal")
+}
+
+/// The sort that the footprint says, or "".
+fn footprint_sort(footprint: str) -> str {
+    if footprint.contains("Tantal") || footprint.contains("CP_EIA") { return "tantalum" }
+    if polar_footprint(footprint) { return "electrolytic" }
+    if footprint.contains("C_Rect") || footprint.contains("FKS") || footprint.contains("MKS") || footprint.lower().contains("film") { return "film" }
+    if footprint.contains("C_Disc") { return "ceramic" }
+    ""
+}
+
+/// The sort that the words of the value say, or "".
+fn value_sort(value: str) -> str {
+    let text: str = " ${value.lower()} "
+    for (word, sort) in [("tantal", "tantalum"), ("electrolytic", "electrolytic"), ("elektrolit", "electrolytic"), ("ceramic", "ceramic"), ("ceramiczn", "ceramic"), (" film", "film"), ("foliow", "film"), (" mks", "film"), (" mkt", "film"), (" fks", "film"), (" mkp", "film")] {
+        if text.contains(word) {
+            return sort.clone()
+        }
+    }
+    ""
+}
+
+/// A plain ceramic footprint: C-5.0 and the like, or an SMD chip.
+fn plain_footprint(footprint: str) -> bool {
+    footprint.starts_with("C-") || footprint.starts_with("C_0") || footprint.starts_with("C_1") || footprint.starts_with("C_2")
+}
+
+/// "electrolytic", "tantalum", "film", "ceramic" or "" (not known), and the
+/// sort of the value when it contradicts the footprint.
+pub fn cap_sort(footprint: str, value: str) -> (str, str) {
+    let shape = footprint_sort(footprint)
+    let said = value_sort(value)
+    if !shape.is_empty() {
+        let other: str = if said != shape { said.clone() } else { "" }
+        return (shape, other)
+    }
+    if plain_footprint(footprint) {
+        // These shapes take a ceramic or a film part.
+        if said == "electrolytic" || said == "tantalum" { return ("", said) }
+        return (if said.is_empty() { "ceramic" } else { said }, "")
+    }
+    (said, "")
+}
+
+/// The name of the sort as a person reads it.
+pub fn cap_word(lang: str, sort: str) -> str {
+    let en = lang == "en"
+    if sort == "electrolytic" { return if en { "Electrolytic capacitor" } else { "Kondensator elektrolityczny" } }
+    if sort == "tantalum" { return if en { "Tantalum capacitor" } else { "Kondensator tantalowy" } }
+    if sort == "film" { return if en { "Film capacitor" } else { "Kondensator foliowy" } }
+    if sort == "ceramic" { return if en { "Ceramic capacitor" } else { "Kondensator ceramiczny" } }
+    if en { "Capacitor" } else { "Kondensator" }
+}
+
+/// The value without the words for the sort, which the name already says.
+pub fn without_sort(value: str) -> str {
+    let kept = Vec.new<str>()
+    for w in value.split(" ") {
+        if value_sort(w).is_empty() && !w.is_empty() {
+            kept.push(w.clone())
+        }
+    }
+    std.text.join(kept, " ")
+}
+
+/// The same for several parts.
+pub fn cap_words(lang: str, sort: str) -> str {
+    let one = cap_word(lang, sort)
+    if lang == "en" {
+        return "${one}s"
+    }
+    std.text.replace(std.text.replace(one, "Kondensator", "Kondensatory"), "owy", "owe").replace("czny", "czne")
+}

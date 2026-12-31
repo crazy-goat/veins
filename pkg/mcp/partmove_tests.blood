@@ -1,0 +1,63 @@
+namespace mcp
+
+/// Two resistors and two pins; R1 and R2 have their place from board_place.
+priv fn loose_file() -> BoardFile {
+    let f = new_file("loose", 40.0, 30.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0, rotation: 0.0, side: "both", placed: false })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 0.0, y: 0.0, rotation: 0.0, side: "both", placed: false })
+    f.parts.push(Part { ref: "J1", kind: "PinHeader-1x2", x: 4.0, y: 15.0, rotation: 0.0, side: "both", placed: true, fixed: true })
+    f.overrides.push(Placement { ref: "R1", x: 22.0, y: 5.0, rotation: 180.0, side: "both" })
+    f.overrides.push(Placement { ref: "R2", x: 22.0, y: 22.0, rotation: 0.0, side: "both" })
+    f.nets.push(Net { name: "A", pins: ["J1.1", "R1.1"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["J1.2", "R2.1"].to_vec() })
+    f.nets.push(Net { name: "C", pins: ["R1.2", "R2.2"].to_vec() })
+    f
+}
+
+test "the program moves only parts that it placed or that say autoplace" {
+    let f = loose_file()
+    assert f.overrides.len() == 2
+    assert type_of(f.parts[0]) is .Some(_)
+    assert may_move(f, 0)
+    assert may_move(f, 1)
+    assert !may_move(f, 2)
+    f.parts[0].autoplace = .Some(false)
+    assert !may_move(f, 0)
+    // A given place stays unless the part says autoplace.
+    f.parts[1].placed = true
+    assert !may_move(f, 1)
+    f.parts[1].autoplace = .Some(true)
+    assert may_move(f, 1)
+    let back = try {
+        parse(format(f))?
+    } catch {
+        FileError { .. } => new_file("x", 1.0, 1.0),
+    }
+    assert back.parts.len() == 3 && back.parts[0].autoplace == .Some(false) && back.parts[1].autoplace == .Some(true) && back.parts[2].autoplace == .None
+}
+
+test "a part move never moves a fixed part and never costs more" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch_dir("move")?
+        let path = "${dir}/loose.board.json"
+        save(path, loose_file())?
+        assert run_worker(path, "full") == 0
+        let after = load(path)?
+        assert after.parts[2].x == 4.0 && after.parts[2].y == 15.0 && after.parts[2].rotation == 0.0
+        let .Some(status) = read_status(run_base(path)) else {
+            assert false
+            return
+        }
+        assert status.stages.len() == 4 && status.results.len() == 4
+        let relay = status.results[2].clone()
+        let moved = status.results[3].clone()
+        assert moved.missing.is_empty() && moved.verify_errors.is_empty()
+        assert moved.copper_mm + 20.0 * moved.vias.to_f64() <= relay.copper_mm + 20.0 * relay.vias.to_f64() + 0.001
+        // The routed file belongs to the board file as it is now.
+        let .Some(r) = read_routed("${dir}/loose.straight.routed.json") else {
+            assert false
+            return
+        }
+        assert r.1 == input_hash(after)
+    }
+}

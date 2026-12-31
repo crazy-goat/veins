@@ -1,0 +1,231 @@
+namespace mcp
+
+// Short answers: an edit names only its new errors, and the messages say what
+// would be right.
+
+/// The result of an edit: all errors are counted, only the new ones are listed.
+fn edit_fields(before: BoardFile, after: BoardFile) -> str {
+    let old = Vec.new<str>()
+    for p in errors_of(before) {
+        old.push("${p.location}|${p.reason}")
+    }
+    let all = errors_of(after)
+    let fresh = Vec.new<Problem>()
+    for p in all {
+        if !has_ref(old, "${p.location}|${p.reason}") {
+            fresh.push(p.clone())
+        }
+    }
+    let rows = Vec.new<str>()
+    for p in fresh {
+        rows.push("{\"location\": ${std.json.encode(p.location)}, \"reason\": ${std.json.encode(p.reason)}, \"hint\": ${std.json.encode(p.hint)}}")
+    }
+    let ok = if all.is_empty() { "true" } else { "false" }
+    let older = Vec.new<str>()
+    for p in all {
+        if has_ref(old, "${p.location}|${p.reason}") {
+            older.push("${p.location}: ${p.reason}")
+        }
+    }
+    "\"this_call\": \"done\", \"new_errors\": ${fresh.len()}, \"errors\": [${std.text.join(rows, ", ")}], \"older_errors\": ${older.len()}, \"ok\": ${ok}, \"error_count\": ${all.len()}, \"stage\": ${std.json.encode(stage_of(after).name)}, \"todo\": ${std.json.encode(todo_of(after))}"
+}
+
+/// Why a pin REF.NUMBER does not exist: the part is missing, or it has other
+/// pins.
+fn missing_pin(f: BoardFile, pin: str) -> str {
+    let part = pin.split(".")[0].clone()
+    for p in f.parts {
+        if p.ref != part {
+            continue
+        }
+        let numbers = Vec.new<str>()
+        for info in pins_of(p) {
+            numbers.push(if info.name.is_empty() { info.number.clone() } else { "${info.number} (${info.name})" })
+        }
+        if numbers.is_empty() {
+            return "pin ${pin} does not exist: ${part} has no pins"
+        }
+        return "pin ${pin} does not exist: ${part} has the pins ${std.text.join(numbers, ", ")}"
+    }
+    "pin ${pin} does not exist: there is no part ${part}"
+}
+
+/// Changes of letters from one text to another, capital letters ignored.
+fn distance(a: str, b: str) -> u64 {
+    let row = Vec.new<u64>()
+    for j in 0..b.len() + 1 {
+        row.push(j)
+    }
+    for i in 0..a.len() {
+        let left = i + 1
+        let corner = i
+        for j in 0..b.len() {
+            let x = a.byte(i)
+            let y = b.byte(j)
+            let same = x == y || x >= 65 && x <= 90 && x + 32 == y || y >= 65 && y <= 90 && y + 32 == x
+            let best = if same { corner } else { corner + 1 }
+            if left + 1 < best {
+                best = left + 1
+            }
+            if row[j + 1] + 1 < best {
+                best = row[j + 1] + 1
+            }
+            corner = row[j + 1]
+            row[j + 1] = best
+            left = best
+        }
+    }
+    row[b.len()]
+}
+
+/// The known type name nearest to a wrong one.
+fn nearest_type(name: str) -> str {
+    let best = ""
+    let score: u64 = 1000
+    for known in known_type_names() {
+        let d = distance(name, known)
+        if d < score {
+            score = d
+            best = known.clone()
+        }
+    }
+    best
+}
+
+/// Why the parts cannot fit the board, or "": their boxes need more area than
+/// the board has.
+fn too_small(f: BoardFile) -> str {
+    let area: f64 = 0.0
+    for p in f.parts {
+        if type_of(p) is .Some(t) {
+            let b = shape_of(f, p, t, 0, Vec.new<str>()).box
+            area += (b.x1 - b.x0) * (b.y1 - b.y0)
+        }
+    }
+    if area <= f.width * f.height {
+        return ""
+    }
+    "board too small: the parts alone cover ${num(std.f64.ceil(area))} mm2 and the board ${num(f.width)} x ${num(f.height)} mm has ${num(f.width * f.height)} mm2; use ${smallest_size(f)} with board_set"
+}
+
+/// The netlist as text: each net with its pins, then each part with its pins.
+pub fn schematic_list(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
+    let path = arg_path(args)
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let lines = Vec.new<str>()
+    lines.push("nets:")
+    for n in f.nets {
+        let pins = Vec.new<str>()
+        for pin in n.pins {
+            let words = pin.split(".")
+            let label = pin.clone()
+            for p in f.parts {
+                if words.len() == 2 && p.ref == words[0] {
+                    for info in pins_of(p) {
+                        if info.number == words[1] && !info.name.is_empty() {
+                            label = "${label}(${info.name})"
+                        }
+                    }
+                    if !p.value.is_empty() {
+                        label = "${label}[${p.value}]"
+                    }
+                }
+            }
+            pins.push(label)
+        }
+        lines.push("${n.name}${track_label(f, n)}: ${std.text.join(pins, " ")}")
+    }
+    lines.push("parts:")
+    for p in f.parts {
+        let pins = Vec.new<str>()
+        for info in pins_of(p) {
+            let pin = "${p.ref}.${info.number}"
+            let net = net_of(f, pin)
+            let to = if !net.is_empty() { net } else if has_ref(f.nc, pin) { "nc" } else { "open" }
+            pins.push("${info.number}=${to}")
+        }
+        lines.push("${p.ref} ${p.kind} ${p.value}: ${std.text.join(pins, " ")}")
+    }
+    ToolOut { text: std.text.join(lines, "\n"), is_error: false, image: "" }
+}
+
+/// Change the track width of a net that exists.
+pub fn net_set(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    let name = arg_text(args, "name") ?? ""
+    let width = arg_num(args, "width") ?? -1.0
+    let track = arg_text(args, "track")
+    if path.is_empty() || name.is_empty() || track is .None && !(width >= 0.0) {
+        return tool_error("give file, name (the net) and track (a type, \"\": default) or width (mm; 0: from the type)")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    for i in 0..f.nets.len() {
+        if f.nets[i].name == name {
+            if track is .Some(t) {
+                if !t.is_empty() && t != "default" && find_type(f, t) is .None {
+                    return tool_error(unknown_type(f, t))
+                }
+                f.nets[i].track = if t == "default" { "" } else { t.clone() }
+                // The own width would hide the type.
+                f.nets[i].width = 0.0
+            }
+            if width >= 0.0 {
+                f.nets[i].width = width
+            }
+            return write_and_check(path, f)
+        }
+    }
+    tool_error("there is no net ${name}")
+}
+
+/// The name of a pin when it says more than the number, else "".
+fn pin_word(f: BoardFile, pin: str) -> str {
+    let words = pin.split(".")
+    if words.len() != 2 {
+        return ""
+    }
+    for p in f.parts {
+        if p.ref == words[0] {
+            for info in pins_of(p) {
+                if info.number == words[1] && info.name != info.number {
+                    return info.name.clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// A call used numbers of pins that have names: say at once what they are.
+fn with_pin_names(path: str, given: Vec<str>, move done: ToolOut) -> ToolOut needs { std.sys.Fs } {
+    if done.is_error || !done.text.starts_with("{") {
+        return done
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return done,
+    }
+    let is = Vec.new<str>()
+    for pin in given {
+        let name = pin_word(f, pin)
+        if !name.is_empty() {
+            is.push("${pin} is ${name}")
+        }
+    }
+    if is.is_empty() {
+        return done
+    }
+    let more = if is.len() > 8 { " and ${is.len() - 8} more" } else { "" }
+    let shown: str = std.text.join(if is.len() > 8 { is[0..8].to_vec() } else { is }, ", ")
+    let note = "${shown}${more}. Check that this is what you meant; write pins by name (REF.NAME), for example M1.DIN."
+    ToolOut { text: "{\"pin_names\": ${std.json.encode(note)}, ${done.text[1..done.text.len()]}", is_error: false, image: done.image.clone() }
+}

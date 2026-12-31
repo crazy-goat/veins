@@ -1,0 +1,412 @@
+namespace gerber
+
+// Factory files of a routed board: Gerber RS-274X with X2 attributes (mm, 4.6
+// format) and Excellon drill files (mm). The board has y down. Gerber has y up,
+// so every y becomes `height - y`. The back layer is not mirrored.
+
+/// Largest allowed distance between a curve and its short lines, in mm.
+const MAX_SAGITTA: f64 = geom.CURVE_TOL
+
+/// Mask opening: this much larger than the pad on each side, in mm.
+const MASK_MARGIN: f64 = 0.05
+
+/// One output file.
+pub struct File {
+    name: str
+    text: str
+}
+
+/// Draw commands of one Gerber layer and the apertures that they use.
+priv struct Layer {
+    apertures: Vec<str> = []
+    body: str = ""
+    selected: u64 = 0
+}
+
+/// Coordinate in nanometres (4.6 format in mm).
+priv fn nm(v: f64) -> i64 {
+    (v * 1000000.0).round().to_i64()
+}
+
+/// A millimetre value with 6 decimals.
+priv fn mm(v: f64) -> str {
+    let n = nm(v)
+    let a = if n < 0 { -n } else { n }
+    let s = if n < 0 { "-" } else { "" }
+    s.push("${a / 1000000}.")
+    let digits = "${a % 1000000}"
+    for _ in 0..6 - digits.len() {
+        s.push("0")
+    }
+    s.push(digits)
+    s
+}
+
+/// Select the aperture, for example "C,0.200000". Define it when it is new.
+priv fn select(mut l: Layer, aperture: str) {
+    let code: u64 = 0
+    for i in 0..l.apertures.len() {
+        if l.apertures[i] == aperture {
+            code = i + 10
+        }
+    }
+    if code == 0 {
+        l.apertures.push(aperture.clone())
+        code = l.apertures.len() + 9
+    }
+    if code != l.selected {
+        l.body.push("D${code}*\n")
+        l.selected = code
+    }
+}
+
+priv fn op(mut l: Layer, p: geom.Pt, height: f64, code: str) {
+    l.body.push("X${nm(p.x)}Y${nm(height - p.y)}${code}*\n")
+}
+
+/// The points of one route piece, in board coordinates.
+priv fn piece_points(p: board.Piece) -> Vec<geom.Pt> fails { std.Malformed } {
+    let start = board.piece_start(p)
+    let end = board.piece_end(p)
+    if p.kind == "line" {
+        let pts = Vec.new<geom.Pt>()
+        pts.push(start)
+        pts.push(end)
+        pts
+    } else if p.kind == "bezier" {
+        geom.bez_flat(start, geom.Pt { x: p.p1x, y: p.p1y }, geom.Pt { x: p.p2x, y: p.p2y }, end, MAX_SAGITTA)
+    } else if p.kind == "arc" {
+        // A chord of angle t has the sagitta r * (1 - cos(t / 2)).
+        let n: u64 = 1
+        if p.r > MAX_SAGITTA {
+            let half = geom.rad(std.f64.abs(p.sweep)) / 2.0
+            while p.r * (1.0 - (half / n.to_f64()).cos()) > MAX_SAGITTA {
+                n += 1
+            }
+        }
+        let pts = Vec.new<geom.Pt>()
+        for i in 0..n + 1 {
+            pts.push(geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * i.to_f64() / n.to_f64()))
+        }
+        pts
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+/// Aperture of a pad, grown by `grow` on each side. The pad size is already
+/// turned: the board stores w and h along the board axes.
+priv fn pad_aperture(p: board.Pad, grow: f64) -> str fails { std.Malformed } {
+    let w = p.w + 2.0 * grow
+    let h = p.h + 2.0 * grow
+    if p.shape == "round" {
+        "C,${mm(w)}"
+    } else if p.shape == "rect" {
+        "R,${mm(w)}X${mm(h)}"
+    } else if p.shape == "oval" {
+        "O,${mm(w)}X${mm(h)}"
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn all_pads(b: board.Board) -> Vec<board.Pad> {
+    let pads = b.pads.clone()
+    for p in b.nonet_pads {
+        pads.push(p.clone())
+    }
+    pads
+}
+
+priv fn finish(l: Layer, function: str, polarity: str) -> str {
+    let s = "%TF.GenerationSoftware,Veins,gerber,0.1*%\n%TF.FileFunction,${function}*%\n%TF.FilePolarity,${polarity}*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n"
+    for i in 0..l.apertures.len() {
+        s.push("%ADD${i + 10}${l.apertures[i]}*%\n")
+    }
+    s.push(l.body)
+    s.push("M02*\n")
+    s
+}
+
+priv fn put_region(mut l: Layer, ring: Vec<geom.Pt>, height: f64) {
+    if ring.len() < 3 { return }
+    l.body.push("G36*\n")
+    op(mut l, ring[0], height, "D02")
+    for i in 1..ring.len() {
+        op(mut l, ring[i], height, "D01")
+    }
+    op(mut l, ring[0], height, "D01")
+    l.body.push("G37*\n")
+}
+
+priv fn ring_area(ring: Vec<geom.Pt>) -> f64 {
+    let sum = 0.0
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let c = ring[(i + 1) % ring.len()]
+        sum += a.x * c.y - c.x * a.y
+    }
+    std.f64.abs(sum) / 2.0
+}
+
+/// The fills of one side, before all other copper: a clear hole erases only
+/// fill. Large areas come first, so a hole never erases an area inside it.
+priv fn fill_regions(mut l: Layer, b: board.Board, side: str) {
+    let done = Vec.filled<bool>(b.fills.len(), false)
+    for _ in 0..b.fills.len() {
+        let best = b.fills.len()
+        let best_area = -1.0
+        for i in 0..b.fills.len() {
+            if done[i] || b.fills[i].side != side { continue }
+            let a = ring_area(b.fills[i].outline)
+            if a > best_area {
+                best = i
+                best_area = a
+            }
+        }
+        if best == b.fills.len() { break }
+        done[best] = true
+        put_region(mut l, b.fills[best].outline, b.height)
+        if !b.fills[best].holes.is_empty() {
+            l.body.push("%LPC*%\n")
+            for h in b.fills[best].holes {
+                put_region(mut l, h, b.height)
+            }
+            l.body.push("%LPD*%\n")
+        }
+    }
+}
+
+priv fn copper(b: board.Board, side: str) -> Layer fails { std.Malformed } {
+    let l = Layer { }
+    fill_regions(mut l, b, side)
+    for route in b.routes {
+        if board.route_layer(b, route) != side {
+            continue
+        }
+        select(mut l, "C,${mm(route.width)}")
+        for piece in route.pieces {
+            let pts = piece_points(piece)?
+            op(mut l, pts[0], b.height, "D02")
+            for i in 1..pts.len() {
+                op(mut l, pts[i], b.height, "D01")
+            }
+        }
+    }
+    for p in all_pads(b) {
+        if board.pad_on(p.side, side) {
+            select(mut l, pad_aperture(p, 0.0)?)
+            op(mut l, geom.Pt { x: p.x, y: p.y }, b.height, "D03")
+        }
+    }
+    for v in b.vias {
+        select(mut l, "C,${mm(v.d)}")
+        op(mut l, geom.Pt { x: v.x, y: v.y }, b.height, "D03")
+    }
+    l
+}
+
+/// Openings for the pads and the mounting holes. Vias stay covered.
+priv fn mask(b: board.Board, side: str) -> Layer fails { std.Malformed } {
+    let l = Layer { }
+    for p in all_pads(b) {
+        if board.pad_on(p.side, side) {
+            select(mut l, pad_aperture(p, MASK_MARGIN)?)
+            op(mut l, geom.Pt { x: p.x, y: p.y }, b.height, "D03")
+        }
+    }
+    for h in b.holes {
+        let long = board.hole_long(h)
+        let grown = 2.0 * MASK_MARGIN
+        if long > h.drill {
+            let up = h.upright ?? false
+            let w = if up { h.drill } else { long }
+            let t = if up { long } else { h.drill }
+            select(mut l, "O,${mm(w + grown)}X${mm(t + grown)}")
+        } else {
+            select(mut l, "C,${mm(h.drill + grown)}")
+        }
+        op(mut l, geom.Pt { x: h.x, y: h.y }, b.height, "D03")
+    }
+    l
+}
+
+/// True when the SMD pad `outer` holds a smaller SMD pad of its part and net.
+/// Such a large thermal pad gets paste only through the small pads.
+priv fn holds_paste_windows(pads: Vec<board.Pad>, outer: board.Pad) -> bool {
+    let part = outer.id.split("#")[0].clone()
+    for p in pads {
+        if p.hole <= 0.0 && p.side == outer.side && p.id != outer.id && p.id.split("#")[0] == part
+            && p.w * p.h < outer.w * outer.h
+            && std.f64.abs(p.x - outer.x) + p.w / 2.0 <= outer.w / 2.0 + 0.001
+            && std.f64.abs(p.y - outer.y) + p.h / 2.0 <= outer.h / 2.0 + 0.001 {
+            return true
+        }
+    }
+    false
+}
+
+/// Solder paste: one opening for each SMD pad of one side, as large as the pad.
+/// Empty when the side has no SMD pad.
+priv fn paste(b: board.Board, side: str) -> Layer fails { std.Malformed } {
+    let l = Layer { }
+    let pads = all_pads(b)
+    for p in pads {
+        if p.hole <= 0.0 && p.side == side && !holds_paste_windows(pads, p) {
+            select(mut l, pad_aperture(p, 0.0)?)
+            op(mut l, geom.Pt { x: p.x, y: p.y }, b.height, "D03")
+        }
+    }
+    l
+}
+
+/// The board outline: the rectangle of the board size.
+priv fn outline(b: board.Board) -> Layer {
+    let l = Layer { }
+    select(mut l, "C,${mm(0.1)}")
+    let radii = board.corner_radii(b.shape, b.width, b.height, b.corner_radius)
+    let w = b.width
+    let h = b.height
+    let rx = radii.0
+    let ry = radii.1
+    // Any shape: each loop as short lines.
+    if !b.edges.is_empty() {
+        for ring in b.edges {
+            op(mut l, ring[0], h, "D02")
+            for i in 1..ring.len() + 1 {
+                op(mut l, ring[i % ring.len()], h, "D01")
+            }
+        }
+        return l
+    }
+    if rx <= 0.0 || ry <= 0.0 {
+        op(mut l, geom.Pt { x: 0.0, y: 0.0 }, h, "D02")
+        op(mut l, geom.Pt { x: w, y: 0.0 }, h, "D01")
+        op(mut l, geom.Pt { x: w, y: h }, h, "D01")
+        op(mut l, geom.Pt { x: 0.0, y: h }, h, "D01")
+        op(mut l, geom.Pt { x: 0.0, y: 0.0 }, h, "D01")
+        return l
+    }
+    // Once round: a straight side, then a quarter turn, for the four corners.
+    // (end of the side, centre of the arc, end of the arc), y down.
+    let corners = [
+        (geom.Pt { x: w - rx, y: 0.0 }, geom.Pt { x: w - rx, y: ry }, geom.Pt { x: w, y: ry }),
+        (geom.Pt { x: w, y: h - ry }, geom.Pt { x: w - rx, y: h - ry }, geom.Pt { x: w - rx, y: h }),
+        (geom.Pt { x: rx, y: h }, geom.Pt { x: rx, y: h - ry }, geom.Pt { x: 0.0, y: h - ry }),
+        (geom.Pt { x: 0.0, y: ry }, geom.Pt { x: rx, y: ry }, geom.Pt { x: rx, y: 0.0 }),
+    ]
+    op(mut l, geom.Pt { x: rx, y: 0.0 }, h, "D02")
+    let last = geom.Pt { x: rx, y: 0.0 }
+    let round_arc = std.f64.abs(rx - ry) < 1e-6
+    for c in corners {
+        if geom.dist(last, c.0) > 1e-6 { op(mut l, c.0, h, "D01") }
+        if round_arc {
+            // Clockwise on the screen is clockwise in the file too (G02).
+            l.body.push("G75*\nG02*\nX${nm(c.2.x)}Y${nm(h - c.2.y)}I${nm(c.1.x - c.0.x)}J${nm(c.0.y - c.1.y)}D01*\nG01*\n")
+        } else {
+            // An ellipse has no arc command: short chords.
+            for i in 1..ELLIPSE_STEPS + 1 {
+                let t = std.f64.PI / 2.0 * i.to_f64() / ELLIPSE_STEPS.to_f64()
+                let p = geom.Pt {
+                    x: c.1.x + (c.0.x - c.1.x) * std.f64.cos(t) + (c.2.x - c.1.x) * std.f64.sin(t),
+                    y: c.1.y + (c.0.y - c.1.y) * std.f64.cos(t) + (c.2.y - c.1.y) * std.f64.sin(t),
+                }
+                op(mut l, p, h, "D01")
+            }
+        }
+        last = c.2
+    }
+    l
+}
+
+const ELLIPSE_STEPS: u64 = 90
+
+/// One hole: diameter and centre in board coordinates.
+priv struct Drill {
+    d: f64
+    at: geom.Pt
+    /// End of a slot; the same as `at` for a round hole.
+    to: geom.Pt
+}
+
+priv fn excellon(holes: Vec<Drill>, height: f64, function: str) -> str {
+    let tools = Vec.new<str>()
+    for h in holes {
+        let d = mm(h.d)
+        if !tools.contains(d) {
+            tools.push(d)
+        }
+    }
+    let s = "M48\n; #@! TF.FileFunction,${function}\nFMAT,2\nMETRIC\n"
+    for i in 0..tools.len() {
+        s.push("T${i + 1}C${tools[i]}\n")
+    }
+    s.push("%\nG90\nG05\n")
+    for i in 0..tools.len() {
+        s.push("T${i + 1}\n")
+        for h in holes {
+            if mm(h.d) == tools[i] {
+                s.push("X${mm(h.at.x)}Y${mm(height - h.at.y)}")
+                if h.to.x != h.at.x || h.to.y != h.at.y {
+                    s.push("G85X${mm(h.to.x)}Y${mm(height - h.to.y)}")
+                }
+                s.push("\n")
+            }
+        }
+    }
+    s.push("M30\n")
+    s
+}
+
+/// All factory files of a routed board. A plated slot is a G85 line.
+pub fn files(b: board.Board) -> Vec<File> fails { std.Malformed } {
+    let plated = Vec.new<Drill>()
+    for p in all_pads(b) {
+        if p.hole > 0.0 {
+            let ends = board.drill_ends(p)
+            plated.push(Drill { d: p.hole, at: ends.0, to: ends.1 })
+        }
+    }
+    for v in b.vias {
+        let c = geom.Pt { x: v.x, y: v.y }
+        plated.push(Drill { d: v.drill, at: c, to: c })
+    }
+    let bare = Vec.new<Drill>()
+    for h in b.holes {
+        let ends = board.hole_ends(h)
+        bare.push(Drill { d: h.drill, at: ends.0, to: ends.1 })
+    }
+    let out = Vec.new<File>()
+    out.push(File { name: "${b.name}-F_Cu.gtl", text: finish(copper(b, "top")?, "Copper,L1,Top", "Positive") })
+    out.push(File { name: "${b.name}-B_Cu.gbl", text: finish(copper(b, "bottom")?, "Copper,L2,Bot", "Positive") })
+    out.push(File { name: "${b.name}-F_Mask.gts", text: finish(mask(b, "top")?, "Soldermask,Top", "Negative") })
+    out.push(File { name: "${b.name}-B_Mask.gbs", text: finish(mask(b, "bottom")?, "Soldermask,Bot", "Negative") })
+    for (side, file, function) in [("top", "F_Paste.gtp", "Paste,Top"), ("bottom", "B_Paste.gbp", "Paste,Bot")] {
+        let l = paste(b, side)?
+        if !l.body.is_empty() {
+            out.push(File { name: "${b.name}-${file}", text: finish(l, function, "Positive") })
+        }
+    }
+    out.push(File { name: "${b.name}-Edge_Cuts.gm1", text: finish(outline(b), "Profile,NP", "Positive") })
+    out.push(File { name: "${b.name}-PTH.drl", text: excellon(plated, b.height, "Plated,1,2,PTH") })
+    out.push(File { name: "${b.name}-NPTH.drl", text: excellon(bare, b.height, "NonPlated,1,2,NPTH") })
+    out
+}
+
+/// Command line entry. Write the factory files of a routed board.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: gerber.main -- <routed.json> <outdir>")
+            fail std.Malformed { at: 0 }
+        }
+        let b = board.parse(std.sys.Fs.read_text(args[0])?)?
+        std.sys.Fs.make_dir_all(args[1])?
+        for f in files(b)? {
+            let path = "${args[1]}/${f.name}"
+            std.sys.write_text(path, f.text)?
+            std.sys.Stdio.write_out("${path}\n")?
+        }
+    }
+}

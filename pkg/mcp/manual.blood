@@ -1,0 +1,2083 @@
+namespace mcp
+
+// The assembly manual: one self-contained HTML file from the board file.
+
+/// One part of the manual.
+struct Item {
+    p: Part
+    t: PartType
+    /// R, C, CP, D, LED, Q, case, IC, MOD, REG, TERM, HDR, SOCK, BTN, REL, OTHER.
+    kind: str
+    block: u64
+    /// Soldered on top of the pads, no wires through the board.
+    smd: bool = false
+    /// A large pad under the chip.
+    thermal: bool = false
+    /// Pins closer than 0.8 mm.
+    fine: bool = false
+    /// chip (two ends), sot3, dual (two rows), quad or empty.
+    pack: str = ""
+}
+
+/// One page between the first and the last pages.
+struct Leaf {
+    title: str
+    refs: Vec<str>
+    note: str = ""
+    /// A page of the owner: its note replaces the texts of the parts.
+    owner: bool = false
+    /// The enlarged page of one part.
+    single: bool = false
+}
+
+fn h_esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// The pads of a part without the small drilled ones inside a large pad.
+fn leads(t: PartType) -> Vec<TypePad> {
+    let out = Vec.new<TypePad>()
+    for pad in t.pads {
+        if pad.drill == 0.0 {
+            out.push(pad.clone())
+        }
+    }
+    out
+}
+
+/// The large pad in the middle of a chip, if there is one.
+fn thermal_pad(t: PartType) -> Option<TypePad> {
+    let list = leads(t)
+    if list.len() < 5 {
+        return .None
+    }
+    let x = (t.x0 + t.x1) / 2.0
+    let y = (t.y0 + t.y1) / 2.0
+    for pad in list {
+        if pad.w > 1.2 && pad.h > 1.2 && std.f64.abs(pad.x - x) < 0.5 && std.f64.abs(pad.y - y) < 0.5 {
+            return .Some(pad.clone())
+        }
+    }
+    .None
+}
+
+fn fine_pitch(t: PartType) -> bool {
+    let list = leads(t)
+    for i in 0..list.len() {
+        for j in i + 1..list.len() {
+            let a = list[i].clone()
+            let b = list[j].clone()
+            let d = geom.dist(geom.Pt { x: a.x, y: a.y }, geom.Pt { x: b.x, y: b.y })
+            if a.pin != b.pin && d < 0.8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// chip, sot3, dual, quad or empty: the shape of a surface mount part.
+fn package(t: PartType) -> str {
+    let list = leads(t)
+    if list.len() == 2 {
+        return "chip"
+    }
+    if thermal_pad(t) is .None && list.len() < 3 {
+        return ""
+    }
+    let cx = (t.x0 + t.x1) / 2.0
+    let left: u64 = 0
+    let right: u64 = 0
+    let other: u64 = 0
+    for pad in list {
+        if pad.x < cx - 0.4 {
+            left += 1
+        } else if pad.x > cx + 0.4 {
+            right += 1
+        } else {
+            other += 1
+        }
+    }
+    if list.len() == 3 && (left == 1 && right == 2 || left == 2 && right == 1) {
+        return "sot3"
+    }
+    if thermal_pad(t) is .Some(_) {
+        other -= 1
+    }
+    if other == 0 && left == right { "dual" } else if left == right && other >= 4 { "quad" } else { "" }
+}
+
+/// The kind of a part: from its symbol (the same rules as the schematic), pin
+/// names, type, text and ref. Never from the count of pins.
+fn manual_kind(p: Part, t: PartType, family: str) -> str {
+    let names = Vec.new<str>()
+    let numbers = Vec.new<str>()
+    for info in pins_of(p) {
+        names.push(info.name.clone())
+        numbers.push(info.number.clone())
+    }
+    let text = "${p.kind} ${t.description} ${p.value}"
+    if p.kind.contains("BatteryHolder") || text.contains("holder") && p.ref.starts_with("BT") { return "HOLDER" }
+    if p.kind.contains("USB") || text.contains("USB Power") || p.ref.starts_with("J") && text.contains("USB") { return "USB" }
+    // Library jacks and plugs share the family of terminals for the schematic;
+    // only a screw terminal is bought as one.
+    if family.starts_with("Terminal") {
+        let about = "${t.description} ${p.kind}".lower()
+        return if is_builtin(p.origin) || about.contains("screw") || about.contains("terminal block") { "TERM" } else { "CONN" }
+    }
+    if family.starts_with("PinHeader") { return "HDR" }
+    if family.starts_with("PinSocket") { return "SOCK" }
+    if family.starts_with("Relay") { return "REL" }
+    if text.contains("DevKit") || text.contains("Module") || text.contains("module") || antenna_side(t) is .Some(_) { return "MOD" }
+    if "${text} ${p.kind} ${t.name}".lower().contains("buzzer") && !p.ref.starts_with("Q") && !p.ref.starts_with("J") { return "BUZ" }
+    let two = schematic.symbol_kind(schematic.Item { ref: p.ref.clone(), kind: family.clone(), value: p.value.clone(), pins: numbers.clone(), names: names.clone(), about: t.description.clone() })
+    if numbers.len() == 2 {
+        if two == "res" { return "R" }
+        if two == "cap" { return "C" }
+        if two == "capp" { return "CP" }
+        if two == "ind" { return "L" }
+        if two == "diode" { return "D" }
+        if two == "led" { return "LED" }
+        if two == "button" { return "BTN" }
+        if two == "switch" { return "SW" }
+        if two == "ldr" { return "LDR" }
+        if two == "xtal" { return "XTAL" }
+        if two == "fuse" { return "FUSE" }
+        if two == "bat" { return "HOLDER" }
+    }
+    if family.starts_with("Button") { return "BTN" }
+    if family.starts_with("DIP-") || text.contains("DIP-") { return "IC" }
+    // The real kind from the name in the library, before the letter of the ref.
+    let named = "${t.name} ${t.description} ${p.kind}".lower()
+    // A screw trimmer, else a potentiometer with a shaft for a knob.
+    if named.contains("trim") && (named.contains("potentiometer") || named.contains("trimpot")) { return "POT" }
+    if named.contains("potentiometer") { return "KNOB" }
+    if named.contains("switch") && !named.contains("button") { return "SW" }
+    if p.ref.starts_with("J") || p.ref.starts_with("P") && !p.ref.starts_with("PC") { return "CONN" }
+    if names.len() == 3 && (names.contains("G") && names.contains("D") && names.contains("S") || names.contains("B") && names.contains("C") && names.contains("E")) {
+        return "Q"
+    }
+    if names.contains("IN") && names.contains("OUT") || p.kind.starts_with("R-78") { return "REG" }
+    if t.name.contains("TO92") || t.name.contains("TO-92") || t.description.contains("TO-92") || p.kind.starts_with("TO92") {
+        // A TO92 with no names is a transistor by its ref.
+        return if p.ref.starts_with("Q") { "Q" } else { "case" }
+    }
+    if p.ref.starts_with("U") || p.ref.starts_with("IC") { return "IC" }
+    "OTHER"
+}
+
+/// The name of one part of this kind.
+fn kind_word(lang: str, x: Item) -> str {
+    if x.kind == "C" || x.kind == "CP" {
+        return cap_word(lang, cap_sort(x.p.kind, x.p.value).0)
+    }
+    word(lang, "one.${x.kind}")
+}
+
+/// The name of several parts of one kind.
+fn kinds_word(lang: str, group: Vec<Item>) -> str {
+    let kind = group[0].kind.clone()
+    if kind != "C" && kind != "CP" {
+        return word(lang, kind)
+    }
+    let sort = cap_sort(group[0].p.kind, group[0].p.value).0
+    for y in group {
+        if cap_sort(y.p.kind, y.p.value).0 != sort {
+            return word(lang, "C")
+        }
+    }
+    cap_words(lang, sort)
+}
+
+fn is_to92(x: Item) -> bool {
+    !x.smd && (x.p.kind.starts_with("TO92") || x.p.kind.contains("TO-92") || x.t.description.contains("TO-92") || x.t.name.contains("TO-92") || x.p.kind.starts_with("DS18"))
+}
+
+/// A pin name of a pad.
+fn pad_label(x: Item, pin: str) -> str {
+    for info in pins_of(x.p) {
+        if info.number == pin {
+            return info.name.clone()
+        }
+    }
+    ""
+}
+
+/// A temperature sensor in a transistor case: the description of its type, or
+/// the DS18 family by the value.
+fn is_sensor(x: Item) -> bool {
+    let about = x.t.description.lower()
+    x.kind == "case" && (x.p.value.starts_with("DS18") || about.contains("temperature sensor") || about.contains("thermometer"))
+}
+
+fn directed(x: Item) -> bool {
+    ["CP", "BUZ", "D", "LED", "Q", "case", "IC", "MOD", "REG", "TERM", "CONN", "HOLDER"].to_vec().contains(x.kind)
+}
+
+/// Is the pin order of a case known from a data sheet or a person?
+fn confirmed(x: Item) -> bool {
+    if x.kind != "Q" && x.kind != "case" {
+        return true
+    }
+    if is_builtin(x.p.origin) {
+        return !x.p.pins.is_empty() && !x.p.pins_source.is_empty()
+    }
+    for pad in x.t.pads {
+        if pad_label(x, pad.pin).is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+/// The pad that has this pin name, or an empty position.
+fn pad_named(x: Item, name: str) -> Option<TypePad> {
+    for pad in x.t.pads {
+        if pad_label(x, pad.pin) == name {
+            return .Some(pad.clone())
+        }
+    }
+    // Footprint libraries number a polarized capacitor: pin 1 is plus.
+    if x.kind == "CP" && polar_footprint(x.p.kind) {
+        let number: str = if name == "+" { "1" } else if name == "-" { "2" } else { "" }
+        for pad in x.t.pads {
+            if pad.pin == number {
+                return .Some(pad.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The stage of the work: 0 chips with a pad underneath or fine pins, 1 other
+/// small chips, 2 small surface parts, 3 low parts with wires, 4 tall parts,
+/// 5 connectors, 6 holders and modules.
+fn stage(x: Item) -> u64 {
+    if x.kind == "HOLDER" || x.kind == "MOD" { return 6 }
+    if x.smd {
+        if x.thermal || x.fine { return 0 }
+        if ["TERM", "HDR", "SOCK", "CONN", "USB"].to_vec().contains(x.kind) { return 5 }
+        return if ["Q", "IC", "REG", "OTHER"].to_vec().contains(x.kind) { 1 } else { 2 }
+    }
+    if ["TERM", "HDR", "SOCK", "CONN", "USB"].to_vec().contains(x.kind) { return 5 }
+    if x.kind == "CP" || x.kind == "REL" || x.t.height > 12.0 { return 4 }
+    3
+}
+
+/// Order of the steps.
+fn rank(x: Item) -> u64 {
+    let order = ["R", "D", "IC", "USB", "C", "case", "Q", "LED", "LDR", "XTAL", "FUSE", "L", "BTN", "SW", "POT", "KNOB", "BUZ", "OTHER", "REG", "CP", "REL", "HDR", "SOCK", "CONN", "TERM", "HOLDER", "MOD"]
+    for i: u64 in 0..25 {
+        if order[i] == x.kind {
+            return stage(x) * 100 + i
+        }
+    }
+    stage(x) * 100 + 99
+}
+
+fn group_key(x: Item) -> str {
+    if x.kind == "TERM" || x.kind == "HDR" || x.kind == "SOCK" {
+        "${x.kind}|${x.p.kind}"
+    } else {
+        "${x.kind}|${x.p.value}|${x.p.kind}"
+    }
+}
+
+fn items_of(f: BoardFile) -> Vec<Item> {
+    let families = with_families(f)
+    let out = Vec.new<Item>()
+    for i in 0..f.parts.len() {
+        let p = f.parts[i].clone()
+        p.value = real_value(p)
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        if t.pads.is_empty() {
+            continue
+        }
+        let block: u64 = 0
+        let found = false
+        for b in f.blocks {
+            if b.parts.contains(p.ref) {
+                found = true
+                break
+            }
+            block += 1
+        }
+        if !found {
+            block = f.blocks.len()
+        }
+        let kind = manual_kind(p, t, families.parts[i].kind)
+        let smd = !leads(t).is_empty()
+        out.push(Item { p: p, t: t, kind: kind, block: block, smd: smd, thermal: smd && thermal_pad(t) is .Some(_), fine: smd && (families.parts[i].kind.contains("USB") || p.kind.contains("USB") || fine_pitch(t)), pack: if smd { package(t) } else { "" } })
+    }
+    out
+}
+
+fn item(items: Vec<Item>, ref: str) -> Option<Item> {
+    for x in items {
+        if x.p.ref == ref {
+            return .Some(x.clone())
+        }
+    }
+    .None
+}
+
+/// Ohms as people read them: 4700 -> 4,7 kΩ.
+fn ohms(lang: str, v: f64) -> str {
+    let s = if v >= 1000000.0 { "${num(v / 1000000.0)} MΩ" } else if v >= 1000.0 { "${num(v / 1000.0)} kΩ" } else { "${num(v)} Ω" }
+    if lang == "en" { s } else { s.replace(".", ",") }
+}
+
+fn shown_value(lang: str, x: Item) -> str {
+    // The name of a capacitor already says "film" or "electrolytic".
+    let v: str = if x.kind == "C" || x.kind == "CP" { without_sort(x.p.value) } else { x.p.value.clone() }
+    if x.kind == "R" {
+        if value_of(v) is .Some(o) {
+            return ohms(lang, o)
+        }
+    }
+    if (x.kind == "C" || x.kind == "CP") && value_of(v) is .Some(_) {
+        let n = v.replace("F", "")
+        if n.ends_with("n") || n.ends_with("p") || n.ends_with("u") {
+            let unit = n[n.len() - 1..n.len()].clone()
+            return "${n[0..n.len() - 1]} ${unit.replace("u", "µ")}F"
+        }
+    }
+    if x.kind == "TERM" || x.kind == "HDR" || x.kind == "SOCK" {
+        return "${x.t.pads.len()} pin"
+    }
+    if x.kind == "LED" && lang == "pl" {
+        for pair in LED_COLOURS {
+            if v.lower() == pair.0 {
+                return "${pair.1}"
+            }
+        }
+    }
+    if x.kind == "BUZ" {
+        return v.replace("buzzer", "").replace("Buzzer", "").trim().clone()
+    }
+    if v == x.p.ref { "" } else { v }
+}
+
+const COLOURS: [str; 10] = ["#111111", "#7a4a1e", "#d52b1e", "#f28c00", "#f5d90a", "#2e9e3e", "#1f5fd0", "#8b3fb0", "#8a8a8a", "#ffffff"]
+const NAMES_PL: [str; 10] = ["czarny", "brązowy", "czerwony", "pomarańczowy", "żółty", "zielony", "niebieski", "fioletowy", "szary", "biały"]
+const NAMES_EN: [str; 10] = ["black", "brown", "red", "orange", "yellow", "green", "blue", "violet", "grey", "white"]
+
+/// The colour bands of a resistor with 4 or 5 bands: colour and name.
+fn bands(lang: str, value: f64, count: u64) -> Vec<(str, str)> {
+    let digits = count - 2
+    let low: f64 = if digits == 2 { 10.0 } else { 100.0 }
+    let v = value
+    let exp: i64 = 0
+    let out = Vec.new<(str, str)>()
+    if v <= 0.0 {
+        return out
+    }
+    while v >= low * 10.0 - 0.5 {
+        v /= 10.0
+        exp += 1
+    }
+    while v < low - 0.05 && exp > -2 {
+        v *= 10.0
+        exp -= 1
+    }
+    let n = std.f64.round(v).to_u64()
+    let list = if digits == 2 { [n / 10, n % 10].to_vec() } else { [n / 100, n / 10 % 10, n % 10].to_vec() }
+    for d in list {
+        if d < 10 {
+            out.push(("${COLOURS[d]}", if lang == "en" { "${NAMES_EN[d]}" } else { "${NAMES_PL[d]}" }))
+        }
+    }
+    let gold = ("#b8960c", if lang == "en" { "gold" } else { "złoty" })
+    if exp == -1 {
+        out.push(gold.clone())
+    } else if exp == -2 {
+        out.push(("#c0c0c0", if lang == "en" { "silver" } else { "srebrny" }))
+    } else if exp >= 0 && exp < 10 {
+        let e = exp.to_u64()
+        out.push(("${COLOURS[e]}", if lang == "en" { "${NAMES_EN[e]}" } else { "${NAMES_PL[e]}" }))
+    }
+    if count == 4 {
+        out.push(gold.clone())
+    } else {
+        out.push(("${COLOURS[1]}", if lang == "en" { "${NAMES_EN[1]}" } else { "${NAMES_PL[1]}" }))
+    }
+    out
+}
+
+/// The codes printed on a surface mount resistor: 4.7k is 472 or 4701.
+fn smd_codes(value: f64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if value <= 0.0 {
+        return out
+    }
+    for digits: u64 in 2..4 {
+        let low: f64 = if digits == 2 { 10.0 } else { 100.0 }
+        if value < low - 0.001 {
+            let tenths = std.f64.round(value * 10.0).to_u64()
+            if std.f64.abs(value * 10.0 - tenths.to_f64()) < 0.001 {
+                out.push("${tenths / 10}R${tenths % 10}")
+            }
+            continue
+        }
+        let v = value
+        let e: u64 = 0
+        while v >= low * 10.0 - 0.5 {
+            v /= 10.0
+            e += 1
+        }
+        let n = std.f64.round(v).to_u64()
+        if std.f64.abs(v - n.to_f64()) < 0.001 {
+            out.push("${n}${e}")
+        }
+    }
+    out
+}
+
+/// The code on a ceramic capacitor, for example 104 for 100n.
+fn cap_code(value: str) -> str {
+    let .Some(farad) = value_of(value) else {
+        return ""
+    }
+    let v = farad * 1e12
+    if v < 10.0 {
+        return num(v)
+    }
+    let e: u64 = 0
+    while v >= 99.5 {
+        v /= 10.0
+        e += 1
+    }
+    "${std.f64.round(v).to_u64()}${e}"
+}
+
+/// The steps: the field assembly, else groups of equal parts.
+fn leaves(f: BoardFile, lang: str, items: Vec<Item>, mut warnings: Vec<str>) -> Vec<Leaf> {
+    let out = Vec.new<Leaf>()
+    let named = Vec.new<str>()
+    if !f.assembly.is_empty() {
+        for a in f.assembly {
+            let refs = Vec.new<str>()
+            for r in a.parts {
+                if item(items, r) is .Some(_) {
+                    refs.push(r.clone())
+                    named.push(r.clone())
+                } else {
+                    warnings.push("assembly step '${a.title}' names ${r}, which is no part of the board")
+                }
+            }
+            out.push(Leaf { title: a.title.clone(), refs: refs, note: a.note.clone() })
+        }
+        let rest = Vec.new<str>()
+        for x in items {
+            if !named.contains(x.p.ref) {
+                rest.push(x.p.ref.clone())
+            }
+        }
+        if !rest.is_empty() {
+            warnings.push("no assembly step names ${std.text.join(rest, ", ")}; they are in the last step")
+            out.push(Leaf { title: word(lang, "rest"), refs: rest })
+        }
+        return out
+    }
+    let done = Vec.new<str>()
+    let ranks = Vec.new<u64>()
+    for x in items {
+        ranks.push(rank(x))
+    }
+    for r: u64 in 0..700 {
+        if !ranks.contains(r) {
+            continue
+        }
+        for block: u64 in 0..f.blocks.len() + 1 {
+            for first in items {
+                if rank(first) != r || first.block != block || done.contains(first.p.ref) {
+                    continue
+                }
+                let refs = Vec.new<str>()
+                for x in items {
+                    if group_key(x) == group_key(first) {
+                        refs.push(x.p.ref.clone())
+                        done.push(x.p.ref.clone())
+                    }
+                }
+                let group = Vec.new<Item>()
+                for x in items {
+                    if group_key(x) == group_key(first) {
+                        group.push(x.clone())
+                    }
+                }
+                let shown = shown_value(lang, first)
+                let sensor = refs.len() == 1 && is_sensor(first)
+                let head: str = if sensor { word(lang, "one.sensor") } else if refs.len() == 1 { kind_word(lang, first) } else { kinds_word(lang, group) }
+                // "Button button" says nothing twice.
+                let value: str = if shown.lower() == head.lower() { "" } else { shown }
+                let title = if first.kind == "TERM" || first.kind == "HDR" || first.kind == "SOCK" { "${head}, ${value}" } else { "${head} ${value}" }
+                let what = "${first.p.kind} ${first.p.value} ${first.p.origin}".lower()
+                if what.contains("ws2812") {
+                    title = if lang == "en" { "${refs.len()} colour lights" } else { "Kolorowe lampki: ${refs.len()}" }
+                } else if what.contains("usb_c") || what.contains("usb-c") {
+                    title = if lang == "en" { "USB-C socket" } else { "Gniazdo USB-C" }
+                }
+                out.push(Leaf { title: title.trim().clone(), refs: refs })
+            }
+        }
+    }
+    out
+}
+
+/// Add the pages of the owner and the enlarged pages of single parts.
+fn owner_leaves(f: BoardFile, items: Vec<Item>, base: Vec<Leaf>, alt: Vec<Leaf>, mut warnings: Vec<str>) -> Vec<Leaf> {
+    let out = Vec.new<Leaf>()
+    let used = Vec.new<u64>()
+    for k in 0..base.len() {
+        let leaf = base[k].clone()
+        out.push(leaf.clone())
+        for m in f.manual_parts {
+            if m.own_page && leaf.refs.contains(m.ref) && item(items, m.ref) is .Some(x) {
+                out.push(Leaf { title: "${m.ref} ${x.p.value}", refs: [m.ref.clone()].to_vec(), single: true })
+            }
+        }
+        for i in 0..f.manual_pages.len() {
+            let page = f.manual_pages[i].clone()
+            if page.after == leaf.title || page.after == alt[k].title || leaf.refs.contains(page.after) && !used.contains(i) {
+                used.push(i)
+                out.push(Leaf { title: page.title.clone(), refs: page.parts.clone(), note: page.text.clone(), owner: true })
+            }
+        }
+    }
+    for i in 0..f.manual_pages.len() {
+        if !used.contains(i) {
+            let page = f.manual_pages[i].clone()
+            if !page.after.is_empty() {
+                warnings.push("page '${page.title}': there is no step or part '${page.after}'; the page is after the steps")
+            }
+            out.push(Leaf { title: page.title.clone(), refs: page.parts.clone(), note: page.text.clone(), owner: true })
+        }
+    }
+    out
+}
+
+fn xy(a: geom.Pt) -> str {
+    "${num(a.x)},${num(a.y)}"
+}
+
+/// A polygon given in the coordinates of the part type.
+fn poly(p: Part, points: Vec<(f64, f64)>, style: str) -> str {
+    let out = Vec.new<str>()
+    for q in points {
+        out.push(xy(place(p, q.0, q.1)))
+    }
+    "<polygon points=\"${std.text.join(out, " ")}\" ${style}/>"
+}
+
+fn line_at(a: geom.Pt, b: geom.Pt, style: str) -> str {
+    "<line x1=\"${num(a.x)}\" y1=\"${num(a.y)}\" x2=\"${num(b.x)}\" y2=\"${num(b.y)}\" ${style}/>"
+}
+
+fn text_at(at: geom.Pt, size: f64, colour: str, text: str) -> str {
+    "<text x=\"${num(at.x)}\" y=\"${num(at.y + size * 0.36)}\" font-size=\"${num(size)}\" fill=\"${colour}\" text-anchor=\"middle\" font-weight=\"bold\">${h_esc(text)}</text>"
+}
+
+fn pad_svg(p: Part, pad: TypePad, fill: str, stroke: str) -> str {
+    let c = place(p, pad.x, pad.y)
+    let a = place(p, pad.x - pad.w / 2.0, pad.y - pad.h / 2.0)
+    let b = place(p, pad.x + pad.w / 2.0, pad.y + pad.h / 2.0)
+    let w = std.f64.abs(b.x - a.x)
+    let h = std.f64.abs(b.y - a.y)
+    let round = if pad.shape == "rect" { 0.0 } else { std.f64.min(w, h) / 2.0 }
+    let hole = if pad.drill > 0.0 { "<circle cx=\"${num(c.x)}\" cy=\"${num(c.y)}\" r=\"${num(pad.drill / 2.0)}\" fill=\"#fff\"/>" } else { "" }
+    "<rect x=\"${num(c.x - w / 2.0)}\" y=\"${num(c.y - h / 2.0)}\" width=\"${num(w)}\" height=\"${num(h)}\" rx=\"${num(round)}\" fill=\"${fill}\" stroke=\"${stroke}\" stroke-width=\"0.15\"/>${hole}"
+}
+
+/// A small glass diode: orange with a black band.
+fn glass(x: Item) -> bool {
+    for mark in ["4148", "4448", "BZX"] {
+        if x.p.value.contains(mark) || x.p.kind.contains(mark) {
+            return true
+        }
+    }
+    false
+}
+
+/// up, down, left or right of the picture, for a vector from the middle.
+fn way(dx: f64, dy: f64) -> str {
+    if std.f64.abs(dx) > std.f64.abs(dy) {
+        if dx < 0.0 { "left" } else { "right" }
+    } else {
+        if dy < 0.0 { "up" } else { "down" }
+    }
+}
+
+/// Where the notch of a chip points on the board picture.
+fn notch_way(lang: str, x: Item) -> str {
+    let t = x.t
+    if t.pads.len() < 4 {
+        return ""
+    }
+    let body = body_of(x.p, t)
+    let at = place(x.p, (t.pads[0].x + t.pads[t.pads.len() - 1].x) / 2.0, t.y0)
+    "${word(lang, "notch.at")} <b>${word(lang, "to.${way(at.x - (body.x0 + body.x1) / 2.0, at.y - (body.y0 + body.y1) / 2.0)}")}</b> ${word(lang, "notch.end")}"
+}
+
+/// Where the antenna end and pad 1 of a module point on the board picture.
+fn module_way(lang: str, x: Item) -> str {
+    let t = x.t
+    let body = body_of(x.p, t)
+    let mx = (body.x0 + body.x1) / 2.0
+    let my = (body.y0 + body.y1) / 2.0
+    let out = Vec.new<str>()
+    if antenna_side(t) is .Some(_) {
+        let a = place(x.p, (t.free[0] + t.free[2]) / 2.0, (t.free[1] + t.free[3]) / 2.0)
+        out.push("${word(lang, "antenna.at")} ${word(lang, way(a.x - mx, a.y - my))}.")
+    }
+    let one = place(x.p, t.pads[0].x, t.pads[0].y)
+    let square = if t.pads[0].shape == "rect" { " (${word(lang, "square")})" } else { "" }
+    let high = word(lang, if one.y < my { "up" } else { "down" })
+    let side = word(lang, if one.x < mx { "left" } else { "right" })
+    out.push("${word(lang, "pad.one")}${square} ${high} ${side}.")
+    std.text.join(out, " ")
+}
+
+/// An arrow with words to the direction mark of the large drawing, on the side
+/// of the drawing that is nearest to the mark. Returns the SVG and the box of
+/// the words.
+fn leader(lang: str, x: Item, b: Keep, size: f64) -> (str, Keep) {
+    let p = x.p
+    let t = x.t
+    let cx = (t.x0 + t.x1) / 2.0
+    let cy = (t.y0 + t.y1) / 2.0
+    let none = ("", b)
+    let key = ""
+    let at = place(p, cx, cy)
+    if !directed(x) {
+        return none
+    }
+    if x.smd && x.pack == "sot3" {
+        let mx = (t.x0 + t.x1) / 2.0
+        let lone: u64 = 0
+        let low: u64 = 0
+        for pad in t.pads {
+            if pad.x < mx {
+                low += 1
+            }
+        }
+        for pad in t.pads {
+            if (pad.x < mx) == (low == 1) {
+                at = place(p, pad.x, pad.y)
+                lone += 1
+            }
+        }
+        key = "at.single"
+    } else if x.kind == "D" || x.kind == "LED" || x.kind == "CP" || x.kind == "BUZ" {
+        let .Some(pad) = pad_named(x, if x.kind == "CP" || x.kind == "BUZ" { "+" } else { "K" }) else {
+            return none
+        }
+        at = place(p, pad.x, pad.y)
+        key = if x.kind == "CP" || x.kind == "BUZ" { "at.plus" } else if x.kind == "LED" || x.smd { "at.k" } else if glass(x) { "at.black" } else { "at.light" }
+        if x.kind == "D" {
+            let hw = (t.x1 - t.x0) / 2.0
+            let near: f64 = if pad.x < cx { t.x0 + hw * 0.37 } else { t.x1 - hw * 0.37 }
+            at = place(p, near, cy)
+        }
+    } else if x.kind == "Q" || x.kind == "case" {
+        let tab = t.name.contains("TO-220") || t.description.contains("TO-220")
+        key = if tab { "at.tab" } else if is_to92(x) { "at.flat" } else { "" }
+        at = place(p, cx, if tab { t.y0 + 0.6 } else { t.y1 })
+    } else if x.kind == "HOLDER" {
+        let .Some(pad) = pad_named(x, "+") else {
+            return none
+        }
+        at = place(p, pad.x, pad.y)
+        key = "at.plus"
+    } else if x.kind == "IC" || x.kind == "MOD" || x.kind == "REG" || x.kind == "CONN" || x.smd && x.kind == "Q" {
+        at = place(p, t.pads[0].x, t.pads[0].y)
+        key = "at.one"
+    } else if x.kind == "TERM" && !t.cable.is_empty() {
+        let d: (f64, f64) = if t.cable == "down" { (cx, t.y1) } else if t.cable == "up" { (cx, t.y0) } else if t.cable == "left" { (t.x0, cy) } else { (t.x1, cy) }
+        at = place(p, d.0, d.1)
+        key = "at.wire"
+    }
+    if key.is_empty() {
+        return none
+    }
+    let words = word(lang, key)
+    let long: f64 = 0.0
+    for _ in words.chars() {
+        long += size * 0.58
+    }
+    let gaps = [at.x - b.x0, b.x1 - at.x, at.y - b.y0, b.y1 - at.y]
+    let best: u64 = 0
+    for i: u64 in 1..4 {
+        if gaps[i] < gaps[best] {
+            best = i
+        }
+    }
+    let gap = 1.5 + size
+    let end = if best == 0 { geom.Pt { x: b.x0 - gap, y: at.y } } else if best == 1 { geom.Pt { x: b.x1 + gap, y: at.y } } else if best == 2 { geom.Pt { x: at.x, y: b.y0 - gap } } else { geom.Pt { x: at.x, y: b.y1 + gap } }
+    let mid = if best == 0 { geom.Pt { x: end.x - long / 2.0 - 0.3, y: end.y } } else if best == 1 { geom.Pt { x: end.x + long / 2.0 + 0.3, y: end.y } } else if best == 2 { geom.Pt { x: end.x, y: end.y - size * 0.8 } } else { geom.Pt { x: end.x, y: end.y + size * 0.8 } }
+    let len = std.f64.max(0.001, geom.dist(at, end))
+    let ux = (end.x - at.x) / len
+    let uy = (end.y - at.y) / len
+    let tip = geom.Pt { x: at.x + ux * 0.9, y: at.y + uy * 0.9 }
+    let base = geom.Pt { x: tip.x + ux * size * 0.7, y: tip.y + uy * size * 0.7 }
+    let w = size * 0.35
+    let svg = "${line_at(base, end, "stroke=\"#c00000\" stroke-width=\"0.2\"")}<polygon points=\"${xy(tip)} ${xy(geom.Pt { x: base.x - uy * w, y: base.y + ux * w })} ${xy(geom.Pt { x: base.x + uy * w, y: base.y - ux * w })}\" fill=\"#c00000\"/>${text_at(mid, size, "#c00000", words)}"
+    (svg, Keep { x0: mid.x - long / 2.0, y0: mid.y - size, x1: mid.x + long / 2.0, y1: mid.y + size })
+}
+
+/// The direction marks at the exact pads: +, bar, 1 or pin names; an arrow to
+/// the wire side of a terminal. `size` is the text height in mm.
+fn marks(x: Item, size: f64) -> str {
+    let s = ""
+    let red = "#c00000"
+    let body = body_of(x.p, x.t)
+    let mid = geom.Pt { x: (body.x0 + body.x1) / 2.0, y: (body.y0 + body.y1) / 2.0 }
+    if x.t.pads.is_empty() || !directed(x) {
+        return s
+    }
+    if x.kind == "CP" || x.kind == "BUZ" {
+        if pad_named(x, "+") is .Some(pad) {
+            let at = place(x.p, pad.x, pad.y)
+            s.push(text_at(at, size * 1.5, red, "+"))
+        }
+    } else if x.smd && (x.kind == "D" || x.kind == "LED") {
+        if pad_named(x, "K") is .Some(pad) {
+            s.push(text_at(place(x.p, pad.x, pad.y), size * 0.8, red, "K"))
+        }
+    } else if x.kind == "D" || x.kind == "LED" {
+        if pad_named(x, "K") is .Some(pad) {
+            let at = place(x.p, pad.x, pad.y)
+            let len = std.f64.max(0.001, geom.dist(at, mid))
+            let ux = (mid.x - at.x) / len
+            let uy = (mid.y - at.y) / len
+            let d = std.f64.max(pad.w, pad.h) / 2.0 + 0.3
+            let c = geom.Pt { x: at.x + ux * d, y: at.y + uy * d }
+            s.push(line_at(geom.Pt { x: c.x - uy * 1.3, y: c.y + ux * 1.3 }, geom.Pt { x: c.x + uy * 1.3, y: c.y - ux * 1.3 }, "stroke=\"${red}\" stroke-width=\"0.6\""))
+            s.push(text_at(at, size, red, "K"))
+        }
+    } else if (x.kind == "Q" || x.kind == "case" || x.kind == "REG") && !(x.smd && x.pack != "sot3") {
+        for pad in x.t.pads {
+            let name = if confirmed(x) { pad_label(x, pad.pin) } else { "?" }
+            let label = if x.kind == "REG" { pad.pin.clone() } else { name }
+            s.push(text_at(place(x.p, pad.x, pad.y), size * 0.8, red, label))
+        }
+    } else if x.kind == "HOLDER" {
+        for name in ["+", "-"] {
+            if pad_named(x, name) is .Some(pad) {
+                s.push(text_at(place(x.p, pad.x, pad.y), size * 1.5, red, name))
+            }
+        }
+    } else if x.kind == "IC" || x.kind == "MOD" || x.kind == "CONN" || x.smd && (x.kind == "Q" || x.kind == "REG") {
+        s.push(text_at(place(x.p, x.t.pads[0].x, x.t.pads[0].y), size, red, "1"))
+    } else if x.kind == "TERM" && !x.t.cable.is_empty() {
+        let d: (f64, f64) = if x.t.cable == "down" { (0.0, 1.0) } else if x.t.cable == "up" { (0.0, -1.0) } else if x.t.cable == "left" { (-1.0, 0.0) } else { (1.0, 0.0) }
+        let o = place(x.p, 0.0, 0.0)
+        let e = place(x.p, d.0, d.1)
+        let ux = e.x - o.x
+        let uy = e.y - o.y
+        let half: f64 = if std.f64.abs(ux) > 0.5 { (body.x1 - body.x0) / 2.0 } else { (body.y1 - body.y0) / 2.0 }
+        let a = geom.Pt { x: mid.x + ux * (half - 1.6), y: mid.y + uy * (half - 1.6) }
+        let b = geom.Pt { x: mid.x + ux * (half + 0.2), y: mid.y + uy * (half + 0.2) }
+        s.push(line_at(a, b, "stroke=\"${red}\" stroke-width=\"0.45\""))
+        s.push("<polygon points=\"${xy(geom.Pt { x: b.x + ux * 0.9, y: b.y + uy * 0.9 })} ${xy(geom.Pt { x: b.x - uy * 0.8, y: b.y + ux * 0.8 })} ${xy(geom.Pt { x: b.x + uy * 0.8, y: b.y - ux * 0.8 })}\" fill=\"${red}\"/>")
+    }
+    s
+}
+
+/// The ref of a connector beside its row of pads, where the body has more room.
+fn beside_pads(x: Item, b: Keep) -> str {
+    let first = place(x.p, x.t.pads[0].x, x.t.pads[0].y)
+    let last = place(x.p, x.t.pads[x.t.pads.len() - 1].x, x.t.pads[x.t.pads.len() - 1].y)
+    let half = std.f64.max(x.t.pads[0].w, x.t.pads[0].h) / 2.0 + 0.7
+    let at = geom.Pt { x: (first.x + last.x) / 2.0, y: (first.y + last.y) / 2.0 }
+    let flat = std.f64.abs(last.x - first.x) >= std.f64.abs(last.y - first.y)
+    let low: f64 = if flat { at.y - b.y0 } else { at.x - b.x0 }
+    let high: f64 = if flat { b.y1 - at.y } else { b.x1 - at.x }
+    let room = std.f64.max(low, high)
+    let shift = std.f64.max((room + half - 0.7) / 2.0, half)
+    let sign: f64 = if low > high { -1.0 } else { 1.0 }
+    if flat {
+        at.y += sign * shift
+        return text_at(at, 1.4, "#111", x.p.ref)
+    }
+    at.x += sign * shift
+    "<g transform=\"rotate(-90 ${num(at.x)} ${num(at.y)})\">${text_at(at, 1.4, "#111", x.p.ref)}</g>"
+}
+
+/// A part on the back as the person sees it with the board turned over (left
+/// to right): a front part at the mirrored place.
+fn turned_over(p: Part, width: f64) -> Part {
+    let q = p.clone()
+    q.side = "front"
+    q.x = width - p.x
+    q.rotation = 0.0 - p.rotation
+    q
+}
+
+/// The board from the top, and from below (the board turned over) for the parts
+/// on the back.
+fn board_svg(lang: str, f: BoardFile, items: Vec<Item>, now: Vec<str>, done: Vec<str>) -> str {
+    let front = false
+    let back = false
+    for x in items {
+        if now.is_empty() || now.contains(x.p.ref) {
+            if x.p.side == "back" { back = true } else { front = true }
+        }
+    }
+    let out = ""
+    if front || !back {
+        out.push(side_svg(f, items, now, done, false))
+    }
+    if back {
+        out.push("<p class=\"warn\">${word(lang, "view.below")}</p>")
+        out.push(side_svg(f, items, now, done, true))
+    }
+    out
+}
+
+/// One side: parts of this page orange, soldered grey, later dashed.
+fn side_svg(f: BoardFile, items: Vec<Item>, now: Vec<str>, done: Vec<str>, below: bool) -> str {
+    let s = "<svg class=\"board\" viewBox=\"-1 -1 ${num(f.width + 2.0)} ${num(f.height + 2.0)}\" font-family=\"Helvetica,Arial,sans-serif\"><path fill-rule=\"evenodd\" d=\"${board.svg_path(f.width, f.height, board.corner_radii(f.shape, f.width, f.height, std.f64.max(f.corner_radius, 1.0)), edges_of(f).view_of())}\" fill=\"#f4f7f4\" stroke=\"#1d7a3e\" stroke-width=\"0.6\"/>"
+    for p in f.parts {
+        if type_of(p) is .Some(t) && t.drill > 0.0 {
+            let hx = if below { f.width - p.x } else { p.x }
+            s.push("<circle cx=\"${num(hx)}\" cy=\"${num(p.y)}\" r=\"${num(t.drill / 2.0)}\" fill=\"#fff\" stroke=\"#888\" stroke-width=\"0.3\"/>")
+        }
+    }
+    let top = ""
+    // The names of the parts of this page, placed so that none is in doubt.
+    let boxes = Vec.new<(f64, f64, f64, f64)>()
+    let wanted = Vec.new<(u64, f64, f64)>()
+    let named = Vec.new<str>()
+    for x in items {
+        if !x.p.placed || (x.p.side == "back") != below {
+            continue
+        }
+        let p: Part = if below { turned_over(x.p, f.width) } else { x.p.clone() }
+        let b = body_of(p, x.t)
+        if now.contains(x.p.ref) {
+            wanted.push((boxes.len(), x.p.ref.len().to_f64() * 1.24, 2.0))
+            named.push(x.p.ref.clone())
+        }
+        boxes.push((b.x0, b.y0, b.x1, b.y1))
+    }
+    let spots = place_names(boxes, wanted, f.width, f.height)
+    for i in 0..spots.len() {
+        let spot = spots[i].clone()
+        let own = boxes[wanted[i].0]
+        if spot.line {
+            let near = geom.Pt { x: std.f64.max(own.0, std.f64.min(own.2, spot.x)), y: std.f64.max(own.1, std.f64.min(own.3, spot.y)) }
+            let half = named[i].len().to_f64() * 0.62
+            let to = geom.Pt { x: std.f64.max(spot.x - half, std.f64.min(spot.x + half, near.x)), y: std.f64.max(spot.y - 1.0, std.f64.min(spot.y + 1.0, near.y)) }
+            top.push(line_at(near, to, "stroke=\"#a04000\" stroke-width=\"0.25\""))
+        }
+        top.push("<g paint-order=\"stroke\" stroke=\"#fff\" stroke-width=\"0.6\">${text_at(geom.Pt { x: spot.x, y: spot.y }, 2.0, "#a04000", named[i])}</g>")
+    }
+    for x in items {
+        if !x.p.placed || (x.p.side == "back") != below {
+            continue
+        }
+        let x = x.clone()
+        if below {
+            x.p = turned_over(x.p, f.width)
+        }
+        let b = body_of(x.p, x.t)
+        let active = now.contains(x.p.ref)
+        let old = done.contains(x.p.ref)
+        let style = if active { "fill=\"#ffe9d2\" stroke=\"#e05a00\" stroke-width=\"0.8\"" } else if old { "fill=\"#bfc6c6\" stroke=\"#6d7878\" stroke-width=\"0.3\"" } else { "fill=\"none\" stroke=\"#aaa\" stroke-width=\"0.2\" stroke-dasharray=\"0.8 0.6\"" }
+        let g = "<rect x=\"${num(b.x0)}\" y=\"${num(b.y0)}\" width=\"${num(b.x1 - b.x0)}\" height=\"${num(b.y1 - b.y0)}\" rx=\"0.5\" ${style}/>"
+        for pad in x.t.pads {
+            g.push(pad_svg(x.p, pad, if active { "#f0a860" } else if old { "#8d9696" } else { "#ddd" }, if active { "#a04000" } else { "none" }))
+        }
+        let mid = geom.Pt { x: (b.x0 + b.x1) / 2.0, y: (b.y0 + b.y1) / 2.0 }
+        if x.kind == "R" && !x.smd && (active || old) && value_of(x.p.value) is .Some(v) {
+            let t = x.t
+            let list = bands("en", v, 4)
+            let w = (t.x1 - t.x0) * 0.09
+            for i in 0..list.len() {
+                let u = t.x0 + (t.x1 - t.x0) * (if i == 3 { 0.8 } else { 0.17 + i.to_f64() * 0.17 })
+                g.push(poly(x.p, [(u, t.y0), (u + w, t.y0), (u + w, t.y1), (u, t.y1)].to_vec(), "fill=\"${list[i].0}\""))
+            }
+        }
+        if active {
+            g.push(marks(x, if x.smd { 1.0 } else { 1.8 }))
+            if x.smd && std.f64.max(b.x1 - b.x0, b.y1 - b.y0) < 8.0 {
+                top.push("<circle cx=\"${num(mid.x)}\" cy=\"${num(mid.y)}\" r=\"5\" fill=\"none\" stroke=\"#e05a00\" stroke-width=\"0.5\"/>")
+            }
+        } else if old {
+            if x.kind == "TERM" || x.kind == "HDR" || x.kind == "SOCK" {
+                g.push(beside_pads(x, b))
+            } else {
+                g.push(text_at(mid, 1.4, "#333", x.p.ref))
+            }
+        }
+        s.push(g)
+    }
+    // The ground symbols, as the print of the board has them.
+    if !f.no_gnd_marks {
+        // The print goes around the vias of the routed board, as in the Gerber file.
+        let b = to_board(f)
+        b.vias = f.print_vias.clone()
+        for line in ground_strokes(f, b, below) {
+            let a = if below { geom.Pt { x: f.width - line.0.x, y: line.0.y } } else { line.0 }
+            let b = if below { geom.Pt { x: f.width - line.1.x, y: line.1.y } } else { line.1 }
+            top.push(line_at(a, b, "stroke=\"#222\" stroke-width=\"0.16\""))
+        }
+    }
+    "${s}${top}</svg>"
+}
+
+/// The large drawing: the real part, turned as it lies on the board.
+fn part_svg(lang: str, it: Item) -> str {
+    let x = it.clone()
+    if x.p.side == "back" {
+        x.p = turned_over(x.p, 0.0)
+    }
+    let p = x.p
+    let t = x.t
+    let b = body_of(p, t)
+    for pad in t.pads {
+        let c = place(p, pad.x, pad.y)
+        let r = std.f64.max(pad.w, pad.h) / 2.0
+        b.x0 = std.f64.min(b.x0, c.x - r)
+        b.y0 = std.f64.min(b.y0, c.y - r)
+        b.x1 = std.f64.max(b.x1, c.x + r)
+        b.y1 = std.f64.max(b.y1, c.y + r)
+    }
+    let long = std.f64.max(b.x1 - b.x0, b.y1 - b.y0)
+    let margin = long * 0.12 + 1.0
+    let size = std.f64.min(1.6, std.f64.max(0.8, long / 14.0))
+    size = std.f64.max(size, long / 28.0)
+    let note = leader(lang, x, b, size)
+    let x0 = std.f64.min(b.x0 - margin, note.1.x0 - 0.3)
+    let y0 = std.f64.min(b.y0 - margin, note.1.y0 - 0.3)
+    let x1 = std.f64.max(b.x1 + margin, note.1.x1 + 0.3)
+    let y1 = std.f64.max(b.y1 + margin, note.1.y1 + 0.3)
+    let s = "<svg class=\"part\" viewBox=\"${num(x0)} ${num(y0)} ${num(x1 - x0)} ${num(y1 - y0)}\" font-family=\"Helvetica,Arial,sans-serif\">"
+    let line = "stroke=\"#333\" stroke-width=\"0.2\""
+    let cx = (t.x0 + t.x1) / 2.0
+    let cy = (t.y0 + t.y1) / 2.0
+    let hw = (t.x1 - t.x0) / 2.0
+    let hh = (t.y1 - t.y0) / 2.0
+    let mid = place(p, cx, cy)
+    let box = [(t.x0, t.y0), (t.x1, t.y0), (t.x1, t.y1), (t.x0, t.y1)].to_vec()
+    let axial = !x.smd && (x.kind == "R" || x.kind == "D") && t.pads.len() == 2
+    if axial {
+        s.push(line_at(place(p, t.pads[0].x, t.pads[0].y), place(p, t.pads[1].x, t.pads[1].y), "stroke=\"#999\" stroke-width=\"0.6\""))
+    }
+    for pad in t.pads {
+        s.push(pad_svg(p, pad, "#e8b84b", "#8a6a10"))
+    }
+    if x.smd {
+        // The body between or over the pads: no legs, no flat side.
+        let chip = x.pack == "chip"
+        let inset: f64 = if chip { hw * 0.25 } else if x.pack == "dual" || x.pack == "sot3" { hw * 0.4 } else { 0.0 }
+        let body = [(t.x0 + inset, t.y0), (t.x1 - inset, t.y0), (t.x1 - inset, t.y1), (t.x0 + inset, t.y1)].to_vec()
+        let fill = if x.kind == "C" { "#b98a5a" } else if x.kind == "LED" { "#f4f4e8" } else if x.kind == "USB" || x.kind == "CONN" { "#bbb" } else { "#333" }
+        s.push(poly(p, body, "fill=\"${fill}\" fill-opacity=\"0.85\" ${line}"))
+        if x.kind == "R" {
+            if value_of(p.value) is .Some(v) && smd_codes(v).len() > 0 {
+                s.push(text_at(mid, size, "#fff", smd_codes(v)[0]))
+            }
+        }
+        if x.kind == "LED" || x.kind == "D" {
+            if pad_named(x, "K") is .Some(k) {
+                let side: f64 = if k.x < cx { -1.0 } else { 1.0 }
+                let at = cx + side * (hw - inset) * 0.6
+                s.push(line_at(place(p, at, t.y0), place(p, at, t.y1), "stroke=\"${if x.kind == "LED" { "#1a8f2a" } else { "#eee" }}\" stroke-width=\"0.3\""))
+            }
+        }
+        if (x.pack == "dual" || x.pack == "quad") && x.kind != "USB" && x.kind != "CONN" {
+            let one = t.pads[0].clone()
+            let dot = place(p, cx + (one.x - cx) * 0.3, cy + (one.y - cy) * 0.8)
+            s.push("<circle cx=\"${num(dot.x)}\" cy=\"${num(dot.y)}\" r=\"0.3\" fill=\"#fff\"/>")
+        }
+        if x.kind == "USB" || x.kind == "CONN" || x.pack == "" {
+            for pad in t.pads {
+                s.push(pad_svg(p, pad, "#e8b84b", "#8a6a10"))
+            }
+        }
+        if x.thermal {
+            if thermal_pad(t) is .Some(e) {
+                s.push(poly(p, [(e.x - e.w / 2.0, e.y - e.h / 2.0), (e.x + e.w / 2.0, e.y - e.h / 2.0), (e.x + e.w / 2.0, e.y + e.h / 2.0), (e.x - e.w / 2.0, e.y + e.h / 2.0)].to_vec(), "fill=\"none\" stroke=\"#f5d90a\" stroke-width=\"0.2\" stroke-dasharray=\"0.4 0.3\""))
+            }
+        }
+    } else if x.kind == "R" {
+        s.push(poly(p, box, "fill=\"#f1d9ae\" ${line}"))
+        if value_of(p.value) is .Some(v) {
+            let list = bands("en", v, 4)
+            for i in 0..list.len() {
+                let at = t.x0 + (t.x1 - t.x0) * (if i == 3 { 0.8 } else { 0.17 + i.to_f64() * 0.17 })
+                let w = (t.x1 - t.x0) * 0.09
+                s.push(poly(p, [(at, t.y0), (at + w, t.y0), (at + w, t.y1), (at, t.y1)].to_vec(), "fill=\"${list[i].0}\""))
+            }
+        }
+    } else if x.kind == "D" {
+        let body = if glass(x) { "#f28c28" } else { "#333" }
+        let band = if glass(x) { "#000" } else { "#ddd" }
+        s.push(poly(p, box, "fill=\"${body}\" ${line}"))
+        if pad_named(x, "K") is .Some(k) {
+            let near: f64 = if k.x < cx { t.x0 + hw * 0.2 } else { t.x1 - hw * 0.55 }
+            s.push(poly(p, [(near, t.y0), (near + hw * 0.35, t.y0), (near + hw * 0.35, t.y1), (near, t.y1)].to_vec(), "fill=\"${band}\""))
+        }
+    } else if x.kind == "CP" {
+        let r = std.f64.min(hw, hh)
+        s.push("<circle cx=\"${num(mid.x)}\" cy=\"${num(mid.y)}\" r=\"${num(r)}\" fill=\"#3a5a8a\" fill-opacity=\"0.75\" ${line}/>")
+        if pad_named(x, "-") is .Some(m) {
+            let side: f64 = if m.x < cx { -1.0 } else { 1.0 }
+            s.push(poly(p, [(cx + side * r * 0.55, cy - r * 0.7), (cx + side * r * 0.93, cy - r * 0.3), (cx + side * r * 0.93, cy + r * 0.3), (cx + side * r * 0.55, cy + r * 0.7)].to_vec(), "fill=\"#eee\""))
+        }
+    } else if x.kind == "LED" {
+        let r = std.f64.min(hw, hh)
+        s.push("<circle cx=\"${num(mid.x)}\" cy=\"${num(mid.y)}\" r=\"${num(r)}\" fill=\"#7ccf7c\" fill-opacity=\"0.6\" ${line}/>")
+        if pad_named(x, "K") is .Some(k) {
+            let side: f64 = if k.x < cx { -1.0 } else { 1.0 }
+            s.push(line_at(place(p, cx + side * r, cy - r * 0.7), place(p, cx + side * r, cy + r * 0.7), "stroke=\"#333\" stroke-width=\"0.5\""))
+        }
+    } else if x.kind == "C" {
+        s.push(poly(p, [(t.x0 + 0.6, t.y0), (t.x1 - 0.6, t.y0), (t.x1, cy), (t.x1 - 0.6, t.y1), (t.x0 + 0.6, t.y1), (t.x0, cy)].to_vec(), "fill=\"#e8a060\" fill-opacity=\"0.8\" ${line}"))
+        s.push(text_at(mid, size, "#222", cap_code(p.value)))
+    } else if is_to92(x) {
+        // TO-92: the flat side is at +y of the footprint.
+        let points = [(t.x0, t.y1), (t.x0, cy - hh * 0.3), (t.x0 + hw * 0.4, t.y0 + hh * 0.2), (cx, t.y0), (t.x1 - hw * 0.4, t.y0 + hh * 0.2), (t.x1, cy - hh * 0.3), (t.x1, t.y1)].to_vec()
+        s.push(poly(p, points, "fill=\"#555\" fill-opacity=\"0.55\" ${line}"))
+        s.push(line_at(place(p, t.x0, t.y1), place(p, t.x1, t.y1), "stroke=\"#000\" stroke-width=\"0.45\""))
+    } else {
+        s.push(poly(p, box, "fill=\"#9aa4ad\" fill-opacity=\"0.35\" ${line}"))
+        if t.name.contains("TO-220") || t.description.contains("TO-220") {
+            // The metal tab is at -y of the footprint.
+            s.push(poly(p, [(t.x0, t.y0), (t.x1, t.y0), (t.x1, t.y0 + 1.3), (t.x0, t.y0 + 1.3)].to_vec(), "fill=\"#666\""))
+        }
+        if x.kind == "IC" && t.pads.len() >= 4 {
+            let last = t.pads[t.pads.len() - 1].clone()
+            let nx = (t.pads[0].x + last.x) / 2.0
+            let notch = place(p, nx, t.y0 + 0.2)
+            s.push("<circle cx=\"${num(notch.x)}\" cy=\"${num(notch.y)}\" r=\"0.9\" fill=\"#fff\" ${line}/>")
+        }
+        if x.kind == "MOD" && antenna_side(t) is .Some(_) {
+            s.push(poly(p, [(t.free[0], t.free[1]), (t.free[2], t.free[1]), (t.free[2], t.free[3]), (t.free[0], t.free[3])].to_vec(), "fill=\"#f5d90a\" fill-opacity=\"0.5\" ${line}"))
+            s.push(text_at(place(p, (t.free[0] + t.free[2]) / 2.0, (t.free[1] + t.free[3]) / 2.0), size * 1.4, "#333", "ANT"))
+        }
+        if x.kind == "BTN" {
+            s.push("<circle cx=\"${num(mid.x)}\" cy=\"${num(mid.y)}\" r=\"${num(std.f64.min(hw, hh) * 0.55)}\" fill=\"#d33\" fill-opacity=\"0.6\" ${line}/>")
+        }
+        // The pads stay visible over the body.
+        for pad in t.pads {
+            s.push(pad_svg(p, pad, "#e8b84b", "#8a6a10"))
+        }
+    }
+    s.push(marks(x, size))
+    "${s}${note.0}</svg>"
+}
+
+/// The pins of a connector: number and net.
+fn pin_functions(f: BoardFile, x: Item) -> str {
+    let out = Vec.new<str>()
+    let seen = Vec.new<str>()
+    for pad in x.t.pads {
+        if seen.contains(pad.pin) {
+            continue
+        }
+        seen.push(pad.pin.clone())
+        let net = net_of(f, "${x.p.ref}.${pad.pin}")
+        let said = plug_word(f, x.t, x.p.ref, pad.pin)
+        let shown: str = if !said.is_empty() { said } else if net.is_empty() { "–" } else { net.clone() }
+        out.push("<b>${h_esc(pad.pin)}</b> ${h_esc(shown)}")
+    }
+    "<p><b>${h_esc(x.p.ref)}</b> ${h_esc(shown_words(f, x.p))}: ${std.text.join(out, " · ")}</p>"
+}
+
+fn owner_text(f: BoardFile, ref: str) -> str {
+    for m in f.manual_parts {
+        if m.ref == ref {
+            return m.text.clone()
+        }
+    }
+    ""
+}
+
+fn para(s: str) -> str {
+    let out = ""
+    for l in s.split("\n") {
+        if !l.trim().is_empty() {
+            out.push("<p>${h_esc(l.clone())}</p>")
+        }
+    }
+    out
+}
+
+fn warn_box(text: str) -> str {
+    "<p class=\"warn\">⚠ ${h_esc(text)}</p>"
+}
+
+/// The text for a surface mount part: only what the board file tells.
+fn smd_text(f: BoardFile, lang: str, group: Vec<Item>) -> str {
+    let x = group[0].clone()
+    let s = ""
+    if x.kind == "R" {
+        if value_of(x.p.value) is .Some(v) {
+            let codes = smd_codes(v)
+            if !codes.is_empty() {
+                s.push("<p>${word(lang, "smd.R")} <b>${std.text.join(codes, " / ")}</b></p>")
+            }
+            s.push("<p>${word(lang, "R.2")}: <b>${ohms(lang, v)}</b>.</p>")
+        }
+        s.push("<p>${word(lang, "R.1")}</p>")
+    } else if x.kind == "C" {
+        s.push("<p><b>${word(lang, "smd.C")}</b></p><p>${word(lang, "C.2")}</p>")
+    } else if x.kind == "LED" {
+        s.push("<p>${word(lang, "smd.LED")}</p>")
+    } else if x.kind == "D" {
+        s.push("<p>${word(lang, "smd.D")}</p>")
+    } else if x.kind == "CP" {
+        s.push("<p>${word(lang, "smd.CP")}</p>")
+    } else if x.kind == "USB" {
+        s.push("<p>${word(lang, "smd.USB")}</p>")
+    } else if x.pack == "sot3" {
+        let names = Vec.new<str>()
+        for pad in x.t.pads {
+            let name = pad_label(x, pad.pin)
+            names.push("${pad.pin} = ${if name.is_empty() { "?" } else { name.clone() }}")
+        }
+        s.push("<p>${word(lang, "smd.SOT3")} <b>${h_esc(std.text.join(names, ", "))}</b></p>")
+    } else if (x.pack == "dual" || x.pack == "quad") && !"${x.p.kind} ${x.p.origin}".lower().contains("ws2812") {
+        s.push("<p>${word(lang, "smd.dot")}</p>")
+    } else {
+        s.push("<p>${word(lang, "OTHER.1")}</p>")
+    }
+    if x.fine {
+        s.push("<p>${word(lang, "smd.fine")}</p>")
+    }
+    s
+}
+
+/// The automatic text of the kind of a group of parts.
+fn kind_text(f: BoardFile, lang: str, group: Vec<Item>) -> str {
+    let x = group[0].clone()
+    let s = ""
+    if x.smd {
+        return smd_text(f, lang, group)
+    }
+    if x.kind == "R" {
+        s.push("<p>${word(lang, "R.1")}</p>")
+        if value_of(x.p.value) is .Some(v) {
+            s.push("<p>${word(lang, "R.2")}: <b>${ohms(lang, v)}</b>.</p>")
+            for count: u64 in 4..6 {
+                let names = Vec.new<str>()
+                let chips = ""
+                for band in bands(lang, v, count) {
+                    names.push(band.1.clone())
+                    chips.push("<i style=\"background:${band.0}\"></i>")
+                }
+                let key = if count == 4 { "R.4" } else { "R.5" }
+                s.push("<p class=\"bands\"><b>${word(lang, key)}:</b> <span class=\"res\">${chips}</span><br>${std.text.join(names, ", ")}</p>")
+            }
+        }
+        return s
+    }
+    if x.kind == "C" {
+        let code = cap_code(x.p.value)
+        if !code.is_empty() {
+            s.push("<p>${word(lang, "C.1")}: <b>${code}</b>.</p>")
+        }
+        s.push("<p>${word(lang, "C.2")}</p>")
+        return s
+    }
+    if x.kind == "Q" || x.kind == "case" {
+        let tab = x.t.name.contains("TO-220") || x.t.description.contains("TO-220")
+        let names = Vec.new<str>()
+        for pad in x.t.pads {
+            let name = pad_label(x, pad.pin)
+            names.push("${pad.pin} = ${if name.is_empty() || !confirmed(x) { "?" } else { name.clone() }}")
+        }
+        s.push("<p>${word(lang, if tab { "Q.2" } else { "Q.1" })}: <b>${h_esc(std.text.join(names, ", "))}</b>.</p>")
+        return s
+    }
+    let key = if x.kind == "CP" { "CP.1" } else if x.kind == "D" { if glass(x) { "D.black" } else { "D.light" } } else if x.kind == "LED" { "LED.1" } else if x.kind == "IC" { "IC.1" } else if x.kind == "MOD" { "MOD.1" } else if x.kind == "REG" { "REG.1" } else if x.kind == "TERM" { "TERM.1" } else if x.kind == "HDR" { "HDR.1" } else if x.kind == "SOCK" { "SOCK.1" } else if x.kind == "BTN" { "BTN.1" } else if x.kind == "REL" { "REL.1" } else if x.kind == "HOLDER" { "HOLDER.1" } else if x.kind == "USB" { "USB.1" } else if x.kind == "CONN" { "CONN.1" } else if x.kind == "LDR" { "LDR.1" } else if x.kind == "SW" { if x.p.kind.starts_with("SW_Slide") { "SW.slide" } else { "SW.1" } } else if x.kind == "POT" { "POT.1" } else if x.kind == "KNOB" { "KNOB.1" } else if x.kind == "BUZ" { "BUZ.1" } else { "OTHER.1" }
+    s.push("<p>${word(lang, key)}</p>")
+    if x.kind == "IC" {
+        s.push("<p>${notch_way(lang, x)}</p><p>${word(lang, "IC.2")}</p>")
+    }
+    if x.kind == "MOD" {
+        if antenna_side(x.t) is .Some(_) {
+            s.push("<p>${word(lang, "MOD.2")}</p>")
+        }
+        let pads = Vec.new<str>()
+        for pad in x.t.pads {
+            let net = net_of(f, "${x.p.ref}.${pad.pin}")
+            if !net.is_empty() {
+                pads.push("<b>${h_esc(pad.pin)}</b> ${h_esc(net)}")
+            }
+        }
+        s.push("<p class=\"small\">${word(lang, "MOD.pads")}: ${std.text.join(pads, " · ")}</p>")
+    }
+    if x.kind == "REG" {
+        s.push(pin_functions(f, x))
+    }
+    if x.kind == "TERM" || x.kind == "HDR" || x.kind == "SOCK" || x.kind == "CONN" || x.kind == "HOLDER" {
+        s.push("<div class=\"small\"><p>${word(lang, "pins")}:</p>")
+        for y in group {
+            s.push(pin_functions(f, y))
+        }
+        s.push("</div>")
+    }
+    s
+}
+
+/// The warnings of one part: direction, pin order, look-alikes.
+fn part_warnings(lang: str, items: Vec<Item>, group: Vec<Item>) -> str {
+    let s = ""
+    let x = group[0].clone()
+    if directed(x) && !(x.kind == "TERM" && x.t.cable.is_empty()) {
+        s.push(warn_box(word(lang, "watch")))
+    }
+    if x.kind == "MOD" {
+        s.push("<p class=\"red\">${module_way(lang, x)}</p>")
+    }
+    if x.thermal {
+        let holes = false
+        if thermal_pad(x.t) is .Some(e) {
+            for pad in x.t.pads {
+                holes = holes || pad.drill > 0.0 && pad.pin == e.pin
+            }
+        }
+        s.push(warn_box(word(lang, if holes { "smd.holes" } else { "smd.hot" })))
+    }
+    for y in group {
+        if !confirmed(y) {
+            s.push(warn_box("${y.p.ref}: ${word(lang, "unconfirmed")}"))
+        }
+    }
+    if x.kind == "CP" && pad_named(x, "+") is .None {
+        s.push(warn_box(word(lang, "cp.unknown")))
+    }
+    if is_to92(x) || x.pack == "sot3" {
+        let same = Vec.new<str>()
+        let values = Vec.new<str>()
+        for y in items {
+            if is_to92(x) && is_to92(y) || x.pack == "sot3" && y.pack == "sot3" {
+                same.push("${y.p.ref} = ${y.p.value}")
+                if !values.contains(y.p.value) {
+                    values.push(y.p.value.clone())
+                }
+            }
+        }
+        if values.len() > 1 {
+            s.push(warn_box("${word(lang, "same")}: ${std.text.join(same, ", ")}."))
+        }
+    }
+    s
+}
+
+fn wide(f: BoardFile) -> str {
+    if f.width > f.height * 1.4 { " wide" } else { "" }
+}
+
+fn head(number: str, title: str, right: str) -> str {
+    "<header><span class=\"num\">${number}</span><h1>${h_esc(title)}</h1><span class=\"where\">${h_esc(right)}</span></header>"
+}
+
+fn legend(lang: str) -> str {
+    "<div class=\"legend\"><span><i class=\"l-now\"></i>${word(lang, "legend.now")}</span><span><i class=\"l-done\"></i>${word(lang, "legend.done")}</span><span><i class=\"l-later\"></i>${word(lang, "legend.later")}</span></div>"
+}
+
+fn step_page(f: BoardFile, lang: str, items: Vec<Item>, leaf: Leaf, done: Vec<str>, number: u64, total: u64) -> str {
+    let group = Vec.new<Item>()
+    for r in leaf.refs {
+        if item(items, r) is .Some(x) {
+            group.push(x)
+        }
+    }
+    let s = "<section class=\"page${if leaf.single { " single" } else { "" }}\">${head("${number}", leaf.title, "${f.name} · ${word(lang, "step")} ${number} ${word(lang, "of")} ${total}")}<div class=\"cols${wide(f)}\"><div>${board_svg(lang, f, items, leaf.refs, done)}<p class=\"small\">${word(lang, "view")}</p></div><div class=\"side\">"
+    if two_sided(items) {
+        for side in ["back", "front"] {
+            let has = false
+            for x in group {
+                has = has || (x.p.side == "back") == (side == "back")
+            }
+            let flat = false
+            let legs = false
+            for x in group {
+                if (x.p.side == "back") == (side == "back") {
+                    flat = flat || is_flat(x.p)
+                    legs = legs || !is_flat(x.p)
+                }
+            }
+            if legs { s.push("<p class=\"warn\">${word(lang, "side.put.${side}")}</p>") }
+            if flat { s.push("<p class=\"warn\">${word(lang, "side.flat.${side}")}</p>") }
+        }
+    }
+    for x in group {
+        if is_flat(x.p) {
+            s.push("<p class=\"warn\">${if lang == "en" { FLAT_EN } else { FLAT_PL }}</p>")
+            break
+        }
+    }
+    for x in group {
+        if "${x.p.kind} ${x.p.value} ${x.p.origin}".lower().contains("ws2812") {
+            s.push("<p class=\"warn\">${word(lang, "light.pin1")}</p>")
+            break
+        }
+    }
+    // One drawing for each different kind and value on the page.
+    let keys = Vec.new<str>()
+    for x in group {
+        if !keys.contains(group_key(x)) {
+            keys.push(group_key(x))
+        }
+    }
+    if leaf.owner {
+        s.push(para(leaf.note))
+    }
+    for key in keys {
+        let same = Vec.new<Item>()
+        let refs = Vec.new<str>()
+        for x in group {
+            if group_key(x) == key {
+                same.push(x.clone())
+                refs.push(x.p.ref.clone())
+            }
+        }
+        let x = same[0].clone()
+        s.push("<figure><figcaption>${h_esc(x.p.ref)} ${h_esc(shown_value(lang, x))}: ${word(lang, "large")}</figcaption>${part_svg(lang, x)}</figure><p><b>${word(lang, "pieces")}: ${same.len()}</b> — ${h_esc(std.text.join(refs, ", "))}</p>")
+        if !leaf.owner {
+            s.push("<p><b>${h_esc(todo_line(lang, same))}</b></p>")
+        }
+        s.push(part_warnings(lang, items, same))
+        if !leaf.owner {
+            // The text of the owner replaces the automatic text of its part.
+            let plain = Vec.new<Item>()
+            for y in same {
+                if owner_text(f, y.p.ref).is_empty() {
+                    plain.push(y.clone())
+                }
+            }
+            if !plain.is_empty() {
+                s.push(kind_text(f, lang, plain))
+            }
+            for y in same {
+                let text = owner_text(f, y.p.ref)
+                if !text.is_empty() {
+                    s.push("<div class=\"own\"><b>${h_esc(y.p.ref)}</b>${para(text)}</div>")
+                }
+            }
+        }
+    }
+    if !leaf.owner && !leaf.note.is_empty() {
+        s.push("<div class=\"own\">${para(leaf.note)}</div>")
+    }
+    "${s}${legend(lang)}</div></div></section>\n"
+}
+
+fn smd_tools(lang: str, items: Vec<Item>) -> str {
+    let smd = false
+    let hot = false
+    for x in items {
+        smd = smd || x.smd
+        hot = hot || x.thermal
+    }
+    "${if smd { " " } else { "" }}${if smd { word(lang, "tools.smd") } else { "" }}${if hot { " " } else { "" }}${if hot { word(lang, "tools.hot") } else { "" }}"
+}
+
+fn smd_page(f: BoardFile, lang: str) -> str {
+    let s = ""
+    for key in ["help.1", "help.2", "help.3", "help.4", "help.5", "help.6"] {
+        s.push("<li>${word(lang, key)}</li>")
+    }
+    "<section class=\"page\">${head("SMD", word(lang, "help"), f.name)}<ol class=\"ticks\">${s}</ol></section>\n"
+}
+
+fn two_sided(items: Vec<Item>) -> bool {
+    let back = false
+    let front = false
+    for x in items {
+        if x.p.side == "back" { back = true } else { front = true }
+    }
+    back && front
+}
+
+fn overview_page(f: BoardFile, lang: str, items: Vec<Item>, steps: Vec<Leaf>, pack: Pack) -> str {
+    let sides = ""
+    if two_sided(items) {
+        let first = ""
+        for leaf in steps {
+            for r in leaf.refs {
+                if first.is_empty() && item(items, r) is .Some(x) {
+                    first = if x.p.side == "back" { "sides.first.back" } else { "sides.first.front" }
+                }
+            }
+        }
+        if !first.is_empty() { sides = "<p class=\"warn\">${word(lang, first)}</p>" }
+    }
+    let order = ""
+    for line in order_steps(lang, f, f.width, f.height, zip_name(pack.name), pack.profile) {
+        order.push("<li>${h_esc(line)}</li>")
+    }
+    let s = "<section class=\"page parts\">${head("0", word(lang, "overview"), f.name)}<div class=\"cols${wide(f)}\"><div>${board_svg(lang, f, items, Vec.new<str>(), Vec.new<str>())}<p class=\"small\">${word(lang, "view")}</p><h2>${word(lang, "order")}</h2><ol>${order}</ol></div><div class=\"side\">${sides}<p>${word(lang, "tools")}${smd_tools(lang, hand_only(items))}</p>${factory_line(f, lang)}${program_tool(lang, items)}<h2>${word(lang, "buy.title")}</h2><table><tr><th>${word(lang, "buy.col")}</th><th>${word(lang, "count")}</th><th>${word(lang, "refs")}</th></tr>"
+    let more = ""
+    for r in buy_list(f, lang).rows {
+        if r.section == "solder" {
+            s.push("<tr><td><input type=\"checkbox\" data-k=\"p-${h_esc(r.line)}\"> ${manual_cell(lang, r)}</td><td>${r.qty}</td><td>${h_esc(std.text.join(r.refs, ", "))}</td></tr>")
+        } else {
+            let x: str = if r.qty > 1 { "${r.qty} x ${r.line}" } else { r.line.clone() }
+            more.push("<li><label><input type=\"checkbox\" data-k=\"b-${h_esc(x)}\"> ${h_esc(x)}</label></li>")
+        }
+    }
+    s.push("</table>")
+    if !more.is_empty() {
+        s.push("<h2>${word(lang, "also")}</h2><ul class=\"ticks\">${more}</ul>")
+    }
+    "${s}</div></div></section>\n"
+}
+
+/// The page that tells how the chip gets its program, and the page of the
+/// first power on. Their texts come from the agent.
+fn after_pages(f: BoardFile, lang: str, items: Vec<Item>) -> str {
+    let s = ""
+    if !f.manual_program.is_empty() {
+        let text = para(f.manual_program)
+        s.push("<section class=\"page parts\">${head("P", word(lang, "program"), f.name)}<div class=\"side ticks\">${text}</div></section>\n")
+    }
+    let names = control_names(f, lang, items)
+    let these = if names.is_empty() { "" } else { "<p>${if lang == "en" { "On this board" } else { "Na tej płytce" }}: ${h_esc(std.text.join(names, ", "))}.</p>" }
+    let text = if f.manual_first_power.is_empty() { these.clone() } else { para(f.manual_first_power) }
+    "${s}<section class=\"page parts\">${head("▶", word(lang, "first"), f.name)}<div class=\"side ticks\">${text}</div></section>\n"
+}
+
+fn direction_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
+    let list = Vec.new<str>()
+    let s = ""
+    for x in items {
+        if by_factory(x.p) || !directed(x) || x.kind == "TERM" && x.t.cable.is_empty() {
+            continue
+        }
+        list.push(x.p.ref.clone())
+        let flag = if confirmed(x) { "" } else { " — <span class=\"red\">${word(lang, "unconfirmed")}</span>" }
+        s.push("<li><label><input type=\"checkbox\" data-k=\"${h_esc(x.p.ref)}\"> <b>${h_esc(x.p.ref)}</b> ${h_esc(x.p.value)} (${word(lang, x.kind)})${flag}</label></li>")
+    }
+    if s.is_empty() {
+        s = "<li>${word(lang, "nodir")}</li>"
+    }
+    "<section class=\"page parts\">${head("✓", word(lang, "sticks"), f.name)}<div class=\"cols${wide(f)}\"><div>${board_svg(lang, f, items, list, Vec.new<str>())}</div><div class=\"side\"><p>${word(lang, "check.dir")}</p><ul class=\"ticks\">${s}</ul></div></div></section>\n"
+}
+
+/// A pin of a net that the meter reaches easily: a connector first.
+fn probe(items: Vec<Item>, pins: Vec<str>) -> str {
+    for want in [["TERM", "HDR", "CONN"].to_vec(), ["USB", "HOLDER"].to_vec(), ["SOCK", "MOD"].to_vec()] {
+        for pin in pins {
+            if item(items, pin.split(".")[0].clone()) is .Some(x) && want.contains(x.kind) {
+                return pin.clone()
+            }
+        }
+    }
+    if pins.is_empty() { "" } else { pins[0].clone() }
+}
+
+/// "J1, pad A9": the part and the pad where the meter goes.
+fn point(lang: str, items: Vec<Item>, pins: Vec<str>) -> str {
+    let pin = probe(items, pins)
+    let words = pin.split(".")
+    if words.len() == 2 { "${words[0]}, ${word(lang, "pad")} ${words[1]}" } else { pin.clone() }
+}
+
+fn tick(key: str, text: str) -> str {
+    "<li><label><input type=\"checkbox\" data-k=\"${h_esc(key)}\"> ${text}</label></li>"
+}
+
+/// True for a net that carries power: a supply name or the plus of a holder.
+fn powered(items: Vec<Item>, n: Net) -> bool {
+    if is_ground(n.name) {
+        return false
+    }
+    if is_supply(n.name) {
+        return true
+    }
+    for pin in n.pins {
+        let words = pin.split(".")
+        if item(items, words[0].clone()) is .Some(x) && x.kind == "HOLDER" && words.len() == 2 && pad_label(x, words[1].clone()) == "+" {
+            return true
+        }
+    }
+    false
+}
+
+fn power_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
+    let ground = ""
+    for n in f.nets {
+        if is_ground(n.name) && ground.is_empty() {
+            ground = "${n.name} (${point(lang, items, n.pins)})"
+        }
+    }
+    let holders = Vec.new<str>()
+    let modules = Vec.new<str>()
+    let sold = Vec.new<str>()
+    for x in items {
+        if x.kind == "HOLDER" {
+            holders.push(x.p.ref.clone())
+        }
+        if x.kind == "SOCK" && !x.p.value.is_empty() && !modules.contains(x.p.value) {
+            modules.push(x.p.value.clone())
+        }
+        if x.kind == "MOD" {
+            sold.push(x.p.ref.clone())
+        }
+    }
+    let s = ""
+    if !holders.is_empty() {
+        s.push("<p class=\"warn\">⚠ ${word(lang, "no.battery")}</p>")
+    }
+    s.push("<ol class=\"ticks\">")
+    s.push(tick("look", word(lang, "look")))
+    s.push(tick("dirs", word(lang, "dirs")))
+    let volts = ""
+    for n in f.nets {
+        if !powered(items, n) {
+            continue
+        }
+        let at = point(lang, items, n.pins)
+        s.push(tick("s-${n.name}", "${word(lang, "short")} <b>${h_esc(n.name)}</b> (${h_esc(at)}) ${word(lang, "and")} <b>${h_esc(ground)}</b>. ${word(lang, "short.zero")}"))
+
+        // Without a known value nobody can act on the measurement.
+        if volts_of(n.name) is .Some(v) {
+            volts.push(tick("v-${n.name}", "${word(lang, "volts")}: <b>${h_esc(n.name)}</b> (${h_esc(at)}): ${num(v)} V"))
+        }
+    }
+    s.push(volts)
+    if !sold.is_empty() {
+        s.push(tick("sold", "${word(lang, "module.sold")}: <b>${h_esc(std.text.join(sold, ", "))}</b>"))
+    }
+    if !modules.is_empty() {
+        s.push(tick("module", "${word(lang, "module.last")}: <b>${h_esc(std.text.join(modules, ", "))}</b>"))
+    }
+    if !holders.is_empty() {
+        s.push(tick("battery", "${word(lang, "battery.last")}: <b>${h_esc(std.text.join(holders, ", "))}</b>"))
+    }
+    "<section class=\"page parts\">${head("⚡", word(lang, "power"), f.name)}${s}</ol></section>\n"
+}
+
+const MANUAL_CSS: str = "*{box-sizing:border-box}body{margin:0;font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}.page{padding:16px 16px 90px;max-width:1300px;margin:0 auto}header{display:flex;align-items:center;gap:14px;margin-bottom:12px}.num{background:#e05a00;color:#fff;border-radius:50%;min-width:52px;height:52px;display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:bold}h1{font-size:28px;margin:0;flex:1}.where{color:#666}.cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:18px}.board{width:100%;max-height:74vh}.side{border:1px solid #ddd;border-radius:8px;padding:12px}.part{width:100%;height:260px}figure{margin:0 0 8px}figcaption{font-weight:bold;font-size:13px}p{margin:6px 0}.small{font-size:13px;color:#444}.helper{font-size:11px;color:#888}.warn{color:#c00000;font-weight:bold;border:2px solid #c00000;border-radius:6px;padding:6px 8px}.red{color:#c00000;font-weight:bold}.own{border-left:5px solid #e05a00;padding:2px 10px;background:#fff6ee;margin:8px 0}.res{display:inline-flex;gap:6px;background:#f1d9ae;padding:0 14px;border-radius:8px;border:1px solid #888;vertical-align:middle}.res i{width:7px;height:22px;display:block;outline:1px solid #0004}.legend{font-size:13px;margin-top:12px;display:flex;flex-direction:column;gap:4px}.legend i{display:inline-block;width:18px;height:12px;margin-right:6px;vertical-align:middle}.l-now{border:3px solid #e05a00;background:#ffe9d2}.l-done{background:#bfc6c6;border:1px solid #6d7878}.l-later{border:1px dashed #888}.single .cols{grid-template-columns:minmax(0,2fr) minmax(0,3fr)}.single .part{height:460px}.single .side{font-size:18px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #ddd;text-align:left;padding:3px 5px}.ticks{font-size:17px;line-height:1.5;padding-left:22px}.ticks li{margin:6px 0}input[type=checkbox]{width:20px;height:20px;vertical-align:middle}nav{position:fixed;bottom:0;left:0;right:0;display:flex;gap:12px;justify-content:center;align-items:center;padding:10px;background:#fffd;border-top:1px solid #ddd}nav button{font-size:20px;padding:12px 34px;border-radius:8px;border:2px solid #e05a00;background:#fff;cursor:pointer}div.lang{display:none}div.lang.on{display:block}nav span.lang{display:none}nav span.lang.on{display:contents}nav button.to{padding:8px 12px;font-size:15px}nav button.to.sel{background:#e05a00;color:#fff}.js .page{display:none}.js .page.on{display:block}@media screen and (max-width:800px){.cols,.single .cols{grid-template-columns:minmax(0,1fr)}h1{font-size:20px}.where{font-size:12px}nav button{padding:12px 14px;font-size:17px}nav{gap:6px}}.cols.wide,.single .cols.wide{grid-template-columns:minmax(0,1fr);gap:8px}.wide .board{max-height:50vh}.wide .warn,.wide .own{display:flow-root}.wide .side{display:flow-root}.wide figure{float:left;clear:left;width:40%;margin-right:20px}.wide .part{height:200px}@media screen and (max-width:800px){.wide figure{float:none;width:100%}}@page{size:A4 landscape;margin:7mm}@media print{nav{display:none}.page,.js .page{display:block;padding:0;break-after:page;break-inside:avoid;height:243mm;overflow:hidden;zoom:0.8}.cols,.single .cols{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}.board{max-height:170mm}.part{height:52mm}.single .part{height:100mm}h1{font-size:26px}.cols.wide,.single .cols.wide{grid-template-columns:minmax(0,1fr)}.page:has(.wide){zoom:0.9;height:214mm}.wide .board{max-height:105mm}.wide .part{height:36mm}.wide .side{font-size:13px}.wide table{font-size:10px}.page.parts,.js .page.parts{height:auto;overflow:visible;break-inside:auto}tr{break-inside:avoid}}"
+
+const MANUAL_JS: str = "(function(){var d=document,all=function(q){return [].slice.call(d.querySelectorAll(q))},i=0,L=d.documentElement.lang,K='veins-manual:'+d.body.dataset.board+':';function pages(){return all('div.lang[data-lang='+L+'] .page')}function show(n){var P=pages();i=Math.max(0,Math.min(P.length-1,n));all('.page').forEach(function(p){p.classList.remove('on')});P[i].classList.add('on');all('.at').forEach(function(a){a.textContent=(i+1)+' / '+P.length});history.replaceState(null,'','#'+(i+1));window.scrollTo(0,0)}function speak(l){L=l;d.documentElement.lang=l;all('.lang').forEach(function(e){e.classList.toggle('on',e.dataset.lang===l)});all('.to').forEach(function(b){b.classList.toggle('sel',b.dataset.to===l)});show(i)}d.documentElement.classList.add('js');all('.prev').forEach(function(b){b.onclick=function(){show(i-1)}});all('.next').forEach(function(b){b.onclick=function(){show(i+1)}});all('.to').forEach(function(b){b.onclick=function(){speak(b.dataset.to)}});d.addEventListener('keydown',function(e){if(e.key==='ArrowLeft')show(i-1);if(e.key==='ArrowRight')show(i+1)});all('input[data-k]').forEach(function(c){try{c.checked=localStorage.getItem(K+c.dataset.k)==='1'}catch(e){}c.onchange=function(){all('input[data-k]').forEach(function(o){if(o.dataset.k===c.dataset.k)o.checked=c.checked});try{localStorage.setItem(K+c.dataset.k,c.checked?'1':'0')}catch(e){}}});i=(parseInt(location.hash.slice(1),10)||1)-1;speak(L)})()"
+
+/// The pages of the manual in one language. `other` has the same steps in the
+/// other language, so that a page of the owner can name a title of either.
+fn manual_pages_in(f: BoardFile, lang: str, items: Vec<Item>, steps: Vec<Leaf>, pack: Pack) -> str {
+    let pages = overview_page(f, lang, items, steps, pack)
+    for x in items {
+        if x.smd {
+            pages.push(smd_page(f, lang))
+            break
+        }
+    }
+    let done = Vec.new<str>()
+    for i in 0..steps.len() {
+        let leaf = steps[i].clone()
+        let before = done.clone()
+        if leaf.single {
+            // The enlarged page follows its step: the others of the step stay grey.
+            let kept = Vec.new<str>()
+            for r in before {
+                if !leaf.refs.contains(r) {
+                    kept.push(r.clone())
+                }
+            }
+            before = kept
+        }
+        pages.push(step_page(f, lang, items, leaf, before, i + 1, steps.len()))
+        for r in leaf.refs {
+            done.push(r.clone())
+        }
+    }
+    pages.push(direction_page(f, lang, items))
+    pages.push(power_page(f, lang, items))
+    pages.push(connect_page(f, lang, items))
+    pages.push(test_page(f, lang, items))
+    pages.push(after_pages(f, lang, items))
+    pages
+}
+
+/// The manual as one HTML file with both languages (`lang` is shown first),
+/// its step titles and the warnings.
+pub fn manual_html(source: BoardFile, lang: str) -> (str, Vec<str>, Vec<str>) {
+    manual_packed(source, lang, Pack { name: source.name.clone(), profile: "jlcpcb" })
+}
+
+/// What the order steps need: the name of the files and the factory.
+struct Pack {
+    name: str
+    profile: str
+}
+
+fn manual_packed(source: BoardFile, lang: str, pack: Pack) -> (str, Vec<str>, Vec<str>) {
+    let f = resolved(source)
+    let warnings = Vec.new<str>()
+    let items = items_of(f)
+    for x in items {
+        if !x.p.placed {
+            warnings.push("${x.p.ref} is not placed; it is not in the board picture")
+        }
+        if !confirmed(x) {
+            warnings.push("${x.p.ref}: pin order not confirmed")
+        }
+    }
+    let other = if lang == "en" { "pl" } else { "en" }
+    // The steps are for the parts that a person solders.
+    let hand = Vec.new<Item>()
+    for x in items {
+        if !by_factory(x.p) {
+            hand.push(x.clone())
+        }
+    }
+    let first = leaves(f, lang, hand, mut warnings)
+    let again = Vec.new<str>()
+    let second = leaves(f, other, hand, mut again)
+    let body = ""
+    let nav = ""
+    let titles = Vec.new<str>()
+    for one in ["en", "pl"] {
+        let own = one == lang
+        let ignored = Vec.new<str>()
+        let base = if own { first.clone() } else { second.clone() }
+        let alt = if own { second.clone() } else { first.clone() }
+        let steps = if own { owner_leaves(f, hand, base, alt, mut warnings) } else { owner_leaves(f, hand, base, alt, mut ignored) }
+        if own {
+            for leaf in steps {
+                titles.push(leaf.title.clone())
+            }
+        }
+        let on = if own { " on" } else { "" }
+        body.push("<div class=\"lang${on}\" lang=\"${one}\" data-lang=\"${one}\">\n${manual_pages_in(f, one, items, steps, pack)}</div>\n")
+        nav.push("<span class=\"lang${on}\" data-lang=\"${one}\"><button class=\"prev\">← ${word(one, "prev")}</button><span class=\"at\"></span><button class=\"next\">${word(one, "next")} →</button></span>")
+    }
+    let html = "<!DOCTYPE html>\n<html lang=\"${lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${h_esc(f.name)}</title><style>${MANUAL_CSS}</style></head><body data-board=\"${h_esc(f.name)}\">\n${shared_shapes(body)}<nav>${nav}<button class=\"to\" data-to=\"en\">EN</button><button class=\"to\" data-to=\"pl\">PL</button></nav><script>${MANUAL_JS}</script></body></html>\n"
+    (html, titles, warnings)
+}
+
+/// MCP tool board_manual: write the HTML file.
+pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    let lang = arg_text(args, "lang") ?? "en"
+    if path.is_empty() || lang != "pl" && lang != "en" {
+        return tool_error("give file (the board file) and lang pl or en")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if !has_size(f) {
+        return tool_error("the board has no width and height yet; place the parts first")
+    }
+    let base = if path.ends_with(".board.json") { path[0..path.len() - ".board.json".len()].clone() } else { stem(path) }
+    let out = arg_text(args, "out") ?? "${base}.manual.html"
+    if !out.ends_with(".html") {
+        return tool_error("out must end in .html")
+    }
+    if read_routed("${run_base(path)}.routed.json") is .Some(r) && r.1 == input_hash(f) {
+        f.print_vias = r.0.vias.clone()
+    }
+    let profile = (read_maybe("${run_base(path)}.factory") ?? "jlcpcb").trim().clone()
+    let words = std.text.split(run_base(path), "/")
+    let made = manual_packed(f, lang, Pack { name: words[words.len() - 1].clone(), profile: profile })
+    try {
+        std.sys.Fs.write(out, bytes_of(made.0))?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot write ${out}"),
+    }
+    stamp(path, "manual", 0)
+    let need = needs_text(f)
+    let asks = Vec.new<str>()
+    let questions = manual_questions(f)
+    if !questions.is_empty() {
+        asks.push(questions)
+    }
+    if polish_notes(f) is .Some(pl) && pl != (lang == "pl") {
+        asks.push("Your notes are in ${if pl { "Polish" } else { "English" }} and the manual opens in ${if pl { "English" } else { "Polish" }}: write them in that language.")
+    }
+    let ask = if asks.is_empty() { "" } else { ", \"ask_for_the_manual\": ${std.json.encode(std.text.join(asks, " "))}" }
+    let hint = if has_use_text(f) { "" } else { ", \"use_text\": ${std.json.encode(use_hint(f))}" }
+    let zip = "${run_base(path)}-upload-to-factory.zip"
+    let written: Option<Vec<u8>> = try std.sys.Fs.read(zip)
+    let parts_of_zip = std.text.split(zip, "/")
+    let unwritten = if written is .Some(_) { "" } else { ", \"not_written\": ${std.json.encode("The manual names the file ${parts_of_zip[parts_of_zip.len() - 1]}, which is not written yet: run veins export ${path} before the order.")}" }
+    let gap = manual_gaps(f)
+    let gaps = if gap.is_empty() { "" } else { ", \"missing_texts\": ${std.json.encode(gap)}" }
+    let text = "{\"html\": ${std.json.encode(out)}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}}"
+    ToolOut { text: text, is_error: false, image: "" }
+}
+
+/// The parts where a text of the owner probably helps.
+fn needs_text(f: BoardFile) -> Vec<str> {
+    let need = Vec.new<str>()
+    for x in items_of(resolved(f)) {
+        if !by_factory(x.p) && (x.kind == "MOD" || x.kind == "TERM" || x.kind == "OTHER" || x.kind == "case" || x.kind == "CONN" || x.kind == "USB") && owner_text(f, x.p.ref).is_empty() && auto_thing(x).is_empty() {
+            need.push(x.p.ref.clone())
+        }
+    }
+    need
+}
+
+/// MCP tool manual_note: keep a text of the owner in overrides.manual.
+pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    // Many notes in one call: each one as its own call, the first fault stops.
+    if args.get_view("notes") is .Some(list) && !path.is_empty() {
+        let last = tool_error("notes is empty")
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            let body = std.json.encode(item.to_owned())
+            let got: Option<std.json.Value> = try { .Some(std.json.Value.parse("{\"file\":${std.json.encode(path)},${body[1..body.len()]}")?) } catch { std.json.Bad { .. } => .None }
+            let .Some(one) = got else { return tool_error("note ${i + 1} is not an object") }
+            last = manual_note(one)
+            if last.is_error {
+                return tool_error("note ${i + 1}: ${last.text}")
+            }
+        }
+        return last.clone()
+    }
+    // One text for many parts: refs "M1-M60" or a list.
+    let refs = ref_list(args)
+    let ref: str = if refs.is_empty() { "" } else { refs[0].clone() }
+    let title = arg_text(args, "title") ?? ""
+    let text = arg_text(args, "text") ?? ""
+    let also = args.get_view("also_buy") is .Some(_)
+    let first = arg_text(args, "first_power")
+    let program = arg_text(args, "program")
+    let general = also || first is .Some(_) || program is .Some(_)
+    if path.is_empty() || !ref.is_empty() && !title.is_empty() || ref.is_empty() && title.is_empty() && !general {
+        return tool_error("give file and ref (a part: text, buy), title (an own page), or also_buy, first_power, program")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let removed = false
+    let left_out = Vec.new<str>()
+    if also {
+        let split = not_on_board(f, also_of(args))
+        f.manual_buy = split.0
+        left_out = split.1
+        if f.manual_buy.is_empty() && !left_out.is_empty() {
+            f.manual_buy = [AlsoBuy { text: "nothing" }].to_vec()
+        }
+    }
+    if first is .Some(t) { f.manual_first_power = t.clone() }
+    if program is .Some(t) { f.manual_program = t.clone() }
+    for ref in refs.clone() {
+        let known = false
+        for p in f.parts {
+            known = known || p.ref == ref
+        }
+        if !known {
+            return tool_error("the board has no part ${ref}")
+        }
+        let own = match args.get_view("own_page") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        let keep = Vec.new<ManualPart>()
+        let buy = arg_text(args, "buy")
+        let words: str = text.clone()
+        let shop: str = if buy is .Some(b) { b.clone() } else { "" }
+        for m in f.manual_parts {
+            if m.ref != ref {
+                keep.push(m.clone())
+            } else {
+                // A call with only one of the two keeps the other.
+                if buy is .None { shop = m.buy.clone() }
+                if args.get_view("text") is .None && buy is .Some(_) {
+                    words = m.text.clone()
+                    own = own || m.own_page
+                }
+            }
+        }
+        removed = words.is_empty() && shop.is_empty() && !own
+        if !removed {
+            keep.push(ManualPart { ref: ref.clone(), text: words.clone(), own_page: own, buy: shop.clone() })
+        }
+        f.manual_parts = keep
+    }
+    if refs.is_empty() && !title.is_empty() {
+        let parts = texts(args, "parts")
+        let keep = Vec.new<ManualPage>()
+        for m in f.manual_pages {
+            if m.title != title {
+                keep.push(m.clone())
+            }
+        }
+        removed = text.is_empty() && parts.is_empty()
+        if !removed {
+            keep.push(ManualPage { title: title.clone(), text: text.clone(), parts: parts, after: arg_text(args, "after") ?? "" })
+        }
+        f.manual_pages = keep
+    }
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let dropped = if left_out.is_empty() { "" } else { ", \"left_out\": ${std.json.encode("already in the buy list from the board, not repeated: ${std.text.join(left_out, "; ")}")}" }
+    ToolOut { text: "{\"written\": true, \"removed\": ${if removed { "true" } else { "false" }}${dropped}}", is_error: false, image: "" }
+}
+
+/// One part on the picture of a step: its box in board millimetres.
+pub struct OutlineBox {
+    pub ref: str
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    /// The pad that shows the direction of the part and its short name ("1",
+    /// "+" or "K"); an empty name for a part that fits both ways.
+    pub mx: f64 = 0.0
+    pub my: f64 = 0.0
+    pub mark: str = ""
+    pub pads: Vec<OutlinePad> = []
+}
+
+/// A pad of a part, to show where its legs go.
+pub struct OutlinePad {
+    pub x: f64
+    pub y: f64
+    pub size: f64
+    pub hole: f64
+}
+
+/// One soldering step in plain text.
+pub struct OutlineStep {
+    pub title: str
+    pub refs: Vec<str>
+    /// What the part looks like and what to do, in plain words.
+    pub todo: str = ""
+    pub lines: Vec<str>
+}
+
+/// What the manual contains, for the page of the window.
+pub struct ManualOutline {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    /// The corner radii of the outline (0: a rectangle).
+    pub rx: f64 = 0.0
+    pub ry: f64 = 0.0
+    /// The loops of a board of any shape.
+    pub edges: Vec<Vec<geom.Pt>> = []
+    pub steps: Vec<OutlineStep> = []
+    pub boxes: Vec<OutlineBox> = []
+    /// The parts to buy, one line for each kind and value.
+    pub buy: Vec<str> = []
+}
+
+/// The text of a piece of the manual without its HTML, one line for each
+/// paragraph.
+fn plain_lines(html: str, mut out: Vec<str>) {
+    let marked: str = html.replace("</p>", "\n").replace("</figcaption>", "\n").replace("<br>", " ")
+    let text = ""
+    let tag = false
+    let from: u64 = 0
+    for i in 0..marked.len() {
+        let c = marked.byte(i)
+        if c == '<' && !tag {
+            text.push(marked[from..i].clone())
+            tag = true
+        } else if c == '>' && tag {
+            tag = false
+            from = i + 1
+        }
+    }
+    if !tag {
+        text.push(marked[from..].clone())
+    }
+    let clear: str = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+    for line in clear.split("\n") {
+        if !line.trim().is_empty() {
+            out.push(line.trim().clone())
+        }
+    }
+}
+
+/// What a person reads at one step: the warnings, the text of each kind and
+/// the texts of the owner.
+fn step_lines(f: BoardFile, lang: str, items: Vec<Item>, leaf: Leaf) -> Vec<str> {
+    let out = Vec.new<str>()
+    let group = Vec.new<Item>()
+    let keys = Vec.new<str>()
+    for r in leaf.refs {
+        if item(items, r) is .Some(x) {
+            if !keys.contains(group_key(x)) {
+                keys.push(group_key(x))
+            }
+            group.push(x)
+        }
+    }
+    for x in group {
+        if is_flat(x.p) {
+            out.push(if lang == "en" { FLAT_EN.clone() } else { FLAT_PL.clone() })
+            break
+        }
+    }
+    for key in keys {
+        let same = Vec.new<Item>()
+        for x in group {
+            if group_key(x) == key {
+                same.push(x.clone())
+            }
+        }
+        plain_lines(part_warnings(lang, items, same), mut out)
+        plain_lines(kind_text(f, lang, same), mut out)
+        for y in same {
+            plain_lines(para(owner_text(f, y.p.ref)), mut out)
+        }
+    }
+    plain_lines(para(leaf.note), mut out)
+    out
+}
+
+/// The pad that tells which way round the part goes.
+fn direction_pad(x: Item) -> (f64, f64, str) {
+    let none: (f64, f64, str) = (0.0, 0.0, "")
+    if x.t.pads.is_empty() || !directed(x) || x.kind == "TERM" {
+        return none
+    }
+    let name: str = if x.kind == "CP" || x.kind == "HOLDER" || x.kind == "BUZ" { "+" } else if x.kind == "D" || x.kind == "LED" { "K" } else { "" }
+    let pad: Option<TypePad> = if name.is_empty() { .Some(x.t.pads[0].clone()) } else { pad_named(x, name) }
+    if x.kind == "BUZ" && pad_named(x, "+") is .None {
+        return none
+    }
+    let .Some(found) = pad else {
+        return none
+    }
+    let at = place(x.p, found.x, found.y)
+    (at.x, at.y, if name.is_empty() { "1" } else { name })
+}
+
+/// One plain line for each kind on the step: what to put in, how to know it
+/// and what to do with it. Only what the board file tells.
+fn todo_line(lang: str, group: Vec<Item>) -> str {
+    if group.is_empty() {
+        return ""
+    }
+    let x = group[0].clone()
+    let one = group.len() == 1
+    let name: str = if "${x.p.kind}".lower().contains("thermistor") { if lang == "en" { "NTC temperature sensor" } else { "czujnik temperatury NTC" } } else if "${x.p.kind} ${x.p.value}".contains("WS2812") { if lang == "en" { "colour light" } else { "kolorowa lampka" } } else if one && is_sensor(x) { word(lang, "one.sensor") } else { if one { kind_word(lang, x) } else { kinds_word(lang, [x.clone()].to_vec()) } }
+    let shown = shown_value(lang, x)
+    let value: str = if shown.is_empty() || shown.lower() == name.lower() { "" } else { " ${shown}" }
+    let s = "${word(lang, "todo.put")} ${group.len()} × ${name}${value}."
+    if x.kind == "R" && !x.smd && value_of(x.p.value) is .Some(v) {
+        let colours = Vec.new<str>()
+        for band in bands(lang, v, 4) {
+            colours.push(band.1.clone())
+        }
+        if !colours.is_empty() {
+            s = "${s} ${word(lang, "todo.bands")}: ${std.text.join(colours, ", ")}."
+        }
+    }
+    let legs = ["R", "C", "CP", "D", "LED", "Q", "case", "L", "XTAL", "FUSE", "LDR"].to_vec().contains(x.kind)
+    s = "${s} ${word(lang, if x.smd { "todo.smd" } else if legs { "todo.legs" } else { "todo.pins" })}"
+    let mark = direction_pad(x).2
+    if !mark.is_empty() && x.kind != "HOLDER" {
+        s = "${s} ${word(lang, if mark == "+" { "todo.plus" } else if mark == "K" { "todo.k" } else { "todo.one" })}"
+    }
+    s
+}
+
+/// The plain lines of a step, one for each kind.
+fn step_todo(items: Vec<Item>, lang: str, leaf: Leaf) -> str {
+    let out = Vec.new<str>()
+    let done = Vec.new<str>()
+    for r in leaf.refs {
+        if item(items, r) is .Some(first) {
+            let key = group_key(first)
+            if done.contains(key) {
+                continue
+            }
+            done.push(key.clone())
+            let group = Vec.new<Item>()
+            for other in leaf.refs {
+                if item(items, other) is .Some(y) {
+                    if group_key(y) == key {
+                        group.push(y)
+                    }
+                }
+            }
+            out.push(todo_line(lang, group))
+        }
+    }
+    std.text.join(out, " ")
+}
+
+/// The title of a step in the window: it names its parts.
+fn step_title(leaf: Leaf) -> str {
+    if leaf.refs.is_empty() || leaf.single {
+        return leaf.title.clone()
+    }
+    let shown = Vec.new<str>()
+    for i in 0..leaf.refs.len() {
+        if i == 6 {
+            shown.push("…")
+            break
+        }
+        shown.push(leaf.refs[i].clone())
+    }
+    "${leaf.title} (${std.text.join(shown, ", ")})"
+}
+
+priv fn outline_pads(x: Item) -> Vec<OutlinePad> {
+    let out = Vec.new<OutlinePad>()
+    for pad in x.t.pads {
+        let at = place(x.p, pad.x, pad.y)
+        out.push(OutlinePad { x: at.x, y: at.y, size: std.f64.min(pad.w, pad.h), hole: pad.drill })
+    }
+    out
+}
+
+pub fn manual_outline(source: BoardFile, lang: str) -> ManualOutline {
+    let f = resolved(source)
+    let items = items_of(f)
+    let ignored = Vec.new<str>()
+    let radii = radii_of(f)
+    let out = ManualOutline { width: f.width, height: f.height, rx: radii.0, ry: radii.1, edges: edges_of(f) }
+    let hand = Vec.new<Item>()
+    for x in items {
+        if !by_factory(x.p) {
+            hand.push(x.clone())
+        }
+    }
+    for leaf in leaves(f, lang, hand, mut ignored) {
+        out.steps.push(OutlineStep { title: step_title(leaf), refs: leaf.refs.clone(), todo: step_todo(items, lang, leaf), lines: step_lines(f, lang, items, leaf) })
+    }
+    for x in items {
+        if x.p.placed {
+            let b = body_of(x.p, x.t)
+            out.boxes.push(OutlineBox { ref: x.p.ref.clone(), x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, mx: direction_pad(x).0, my: direction_pad(x).1, mark: direction_pad(x).2, pads: outline_pads(x) })
+        }
+    }
+    for r in buy_list(f, lang).rows {
+        if r.section == "solder" {
+            out.buy.push("${r.qty} × ${r.line} (${std.text.join(r.refs, ", ")})")
+        }
+    }
+    out
+}
+
+fn hand_only(items: Vec<Item>) -> Vec<Item> {
+    let out = Vec.new<Item>()
+    for x in items {
+        if !by_factory(x.p) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// One short line with the parts that the factory solders.
+fn factory_line(f: BoardFile, lang: str) -> str {
+    let refs = factory_refs(f)
+    if refs.is_empty() {
+        return ""
+    }
+    let head = if lang == "en" { "The factory solders these; do not buy or solder them" } else { "Te części lutuje fabryka; nie kupuj ich i nie lutuj" }
+    "<p><b>${head}:</b> ${h_esc(std.text.join(refs, ", "))}</p>"
+}

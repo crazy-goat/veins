@@ -1,0 +1,438 @@
+namespace desktop
+
+// The window: one top bar, then the left column, the text of the file (when
+// asked for), the board or the schematic, and the side panel.
+
+/// Height of a row of the frame and of the buttons, in points.
+const VIEWS_H: f64 = 46.0
+const ROW_H: f64 = 28.0
+priv struct Looks {
+    plain: ui.StyleId
+    strong: ui.StyleId
+    off: ui.StyleId
+    alarm: ui.StyleId
+    warn: ui.StyleId
+    text: ui.StyleId
+    dim: ui.StyleId
+    good: ui.StyleId
+    bad: ui.StyleId
+    note: ui.StyleId
+}
+
+priv fn button_look(mut v: ui.View<Msg>, bg: u32, hover: u32, color: u32) -> ui.StyleId {
+    v.style(ui.Style.plain().with_pad_xy(10.0, 3.0).with_radius(4.0).with_bg(ui.Color.from_rgb(bg, 1.0)).with_hover_bg(ui.Color.from_rgb(hover, 1.0)).with_color(ui.Color.from_rgb(color, 1.0)))
+}
+
+priv fn text_look(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
+    v.style(ui.Style.plain().with_pad_xy(6.0, 3.0).with_color(ui.Color.from_rgb(color, 1.0)))
+}
+
+priv fn looks(mut v: ui.View<Msg>, k: Colors) -> Looks {
+    Looks {
+        plain: button_look(mut v, k.button, k.button_hover, k.button_text),
+        strong: button_look(mut v, k.accent, k.accent_hover, k.on_accent),
+        off: button_look(mut v, k.off, k.off, k.off_text),
+        alarm: button_look(mut v, k.alarm, k.alarm, k.on_accent),
+        warn: button_look(mut v, k.attention, k.attention, k.on_accent),
+        text: text_look(mut v, k.text),
+        dim: text_look(mut v, k.muted),
+        good: text_look(mut v, k.ok),
+        bad: text_look(mut v, k.error),
+        note: text_look(mut v, k.warning),
+    }
+}
+
+priv fn row() -> ui.Box {
+    ui.Box { h: ui.Sizing.fixed(ROW_H.to_f32()), gap: 6.0, pad: ui.Insets { left: 10.0, right: 10.0 } }
+}
+
+/// The errors, the warnings and the hints: (text, kind 0, 1 or 2).
+pub fn all_notes(s: Viewer) -> Vec<(str, u8)> {
+    let out = Vec.new<(str, u8)>()
+    if s.broken {
+        out.push((s.message.clone(), 0u8))
+    } else if s.good is .Some(m) {
+        for e in m.errors {
+            out.push((e.clone(), 0u8))
+        }
+        for w in m.warnings {
+            out.push((w.clone(), 1u8))
+        }
+        for h in m.hints {
+            out.push((h.clone(), 2u8))
+        }
+    }
+    out
+}
+
+/// A click on a note of the panel: show the net or the part that it names.
+fn go_note(mut s: Viewer, at: u64) {
+    let notes = all_notes(s)
+    if at >= notes.len() {
+        return
+    }
+    let text = notes[at].0.clone()
+    let found = ""
+    if s.good is .Some(m) {
+        for n in m.nets {
+            if found.is_empty() && names_word(text, n.name) {
+                found = "net:${n.name}"
+            }
+        }
+        for p in m.info {
+            if found.is_empty() && names_word(text, p.r#ref) {
+                found = "part:${p.r#ref}"
+            }
+        }
+    }
+    if found.is_empty() {
+        s.notice = "this note names no place"
+    } else {
+        s.picked = if found.starts_with("part:") { found[5..].clone() } else { "" }
+        s.panel = found
+        // A note about the schematic stays there while the board is locked.
+        if locked(s, mcp.PLACEMENT).is_empty() {
+            choose_tab(mut s, false)
+        }
+        s.three.open = false
+    }
+}
+
+/// Draw the window. It reads only the state, so it has no effects.
+pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
+    let w = v.width().to_f64()
+    let h = v.height().to_f64()
+    let light = s.light
+    let k = colors(light)
+    let l = looks(mut v, k)
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, Msg.TabNew)
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, Msg.TabClose { at: s.row_at })
+    v.key(.Tab, ui.Mods { ctrl: true }, Msg.TabStep { by: 1 })
+    if !s.row.is_empty() {
+        v.key(.Tab, ui.Mods { ctrl: true, shift: true }, Msg.TabStep { by: s.row.len() - 1 })
+    }
+    for i in 0..std.num.min(s.row.len(), 9) {
+        v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods { cmd: true }, Msg.TabGo { at: i })
+    }
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, Msg.Save)
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, Msg.Reload)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, Msg.FindStart)
+    if s.finding {
+        v.key(.Enter, ui.Mods {}, Msg.FindGo)
+        v.key(.Escape, ui.Mods {}, Msg.FindStop)
+    }
+    // Plain letters would be lost for a text.
+    if s.edit.on && s.edit.typing {
+        v.key(.Enter, ui.Mods {}, Msg.PlaceAt)
+    }
+    if on_start(s) {
+        v.key(.Enter, ui.Mods { cmd: true }, Msg.Page { act: "create" })
+    }
+    if !s.show_code && !s.finding && !s.remark && !s.edit.typing && !on_start(s) {
+        if turning(s) {
+            v.key(.Space, ui.Mods {}, Msg.Turntable { on: false })
+            v.key(.Escape, ui.Mods {}, Msg.Turntable { on: false })
+        }
+        // The fields of a chosen part take digits: the first one must reach them.
+        let numbers = s.edit.on && !s.edit.sel.is_empty()
+        if !numbers {
+            v.key(.Char { ch: '1' }, ui.Mods {}, Msg.ToggleCode)
+            v.key(.Char { ch: '2' }, ui.Mods {}, Msg.Tab { schematic: true })
+            v.key(.Char { ch: '3' }, ui.Mods {}, Msg.Tab { schematic: false })
+            v.key(.Char { ch: '4' }, ui.Mods {}, Msg.ShowThree)
+            v.key(.Char { ch: '5' }, ui.Mods {}, Msg.ManualTab)
+        }
+        v.key(.Char { ch: '/' }, ui.Mods {}, Msg.FindStart)
+        // F turns the chosen part over while Edit is on; else it picks the view.
+        v.key(.Char { ch: 'f' }, ui.Mods {}, if s.edit.on && !s.edit.sel.is_empty() { Msg.FlipPart } else { Msg.Side { at: if s.back { 1 } else { 0 } } })
+        v.key(.Char { ch: 'b' }, ui.Mods {}, Msg.Side { at: if s.front { 2 } else { 0 } })
+        v.key(.Char { ch: 'g' }, ui.Mods {}, Msg.Gnd { at: (gnd_at(s.fill) + 1) % 4 })
+        v.key(.Char { ch: 'l' }, ui.Mods {}, Msg.ShowNames)
+        if s.edit.on {
+            v.key(.Escape, ui.Mods {}, Msg.EditEscape)
+            v.key(.Char { ch: 'r' }, ui.Mods {}, Msg.EditTurn)
+            v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, Msg.EditUndo { forward: false })
+            v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, Msg.EditUndo { forward: true })
+            for step in [(ui.Mods {}, 0.5f64), (ui.Mods { shift: true }, 0.1), (ui.Mods { opt: true }, 5.0)] {
+                // Left and right are those of the screen.
+                let right = if seen_from_back(s) { 0.0 - step.1 } else { step.1 }
+                v.key(.Left, step.0, Msg.Nudge { dx: 0.0 - right, dy: 0.0 })
+                v.key(.Right, step.0, Msg.Nudge { dx: right, dy: 0.0 })
+                v.key(.Up, step.0, Msg.Nudge { dx: 0.0, dy: 0.0 - step.1 })
+                v.key(.Down, step.0, Msg.Nudge { dx: 0.0, dy: step.1 })
+            }
+        } else {
+            v.key(.Escape, ui.Mods {}, Msg.Panel { what: "" })
+        }
+        let st = status_of(s)
+        if approving(s) {
+            v.key(.Enter, ui.Mods {}, if at_last(s) { Msg.Approve } else { Msg.NextBlock })
+        } else if st.act == "place" {
+            v.key(.Enter, ui.Mods {}, Msg.Clicked { button: .Place })
+        } else if st.act == "route" {
+            v.key(.Enter, ui.Mods {}, Msg.Clicked { button: .Route })
+        } else if st.act == "gerber" {
+            v.key(.Enter, ui.Mods {}, Msg.Gerber)
+        }
+    }
+    // A lost library is a quiet button beside the tabs.
+    let asks = !s.libs.asks.is_empty() && !s.libs.open
+    let top = top_rows(s) + if asks { ROW_H } else { 0.0 }
+    let ch = h - top
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("root", ui.Box { style: v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 1.0))), h: ui.Sizing.Fill }) { mut v =>
+    v.col("main", ui.Box { h: ui.Sizing.Fill, gap: 0.0 }) { mut v =>
+        draw_bar(mut v, s, k, w)
+        if asks {
+            v.row("asks", row()) { mut v =>
+                let said = "The agent asks for library ${std.text.join(s.libs.asks, ", ")}"
+                v.button_styled("ask", said, l.warn, Msg.Libraries)
+            }
+        }
+        if s.libs.open {
+            draw_libs(mut v, s.libs, h - TOP_PAD - ROW_H - 2.0 * LINE_H, k, l.strong, l.plain)
+        } else if s.good is .None && !s.broken && !s.show_code {
+            draw_start(mut v, s, k, w, ch)
+        } else {
+            let column = if w >= 1100.0 { COLUMN_W } else { COLUMN_NARROW }
+            let cw = w - column
+            // Nothing comes and goes above the picture: it does not jump with a run.
+            let inner_h = ch - VIEWS_H
+            v.row("mid", ui.Box { h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+                draw_column(mut v, s, k, column, ch)
+                v.col("right", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+                    let side = bar_side(s, cw, ch)
+                    v.col("views", ui.Box { h: ui.Sizing.fixed(VIEWS_H.to_f32()), pad: ui.Insets { left: side.to_f32(), right: side.to_f32(), top: 6.0 } }) { mut v =>
+                        draw_views_row(mut v, s, k, cw - 2.0 * side + 24.0)
+                    }
+                    let ch = inner_h
+                if s.show_code {
+                    draw_code(mut v, s.code, s.editor, s.selecting, cw, ch, k, s.follow_state.mark_lines)
+                } else if s.manual_tab {
+                    draw_manual(mut v, s, k, cw, ch)
+                } else {
+                match s.good {
+                    .Some(_) if s.three.open => v.col("area3", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+                        draw_three(mut v, s.three, cw, ch - ZOOM_H, l.strong, l.plain, if s.good is .Some(m) { m.color.clone() } else { "" })
+                        draw_zoom_row(mut v, s, k, cw, ch - ZOOM_H)
+                    },
+                    .Some(m) if !on_sheet(s) => v.stack("area", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+                        draw_board(mut v, s, m, l, k, cw, ch, clip)
+                        draw_strip(mut v, s, k, cw, ch)
+                    },
+                    .Some(m) => v.col("area2", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+                        draw_sheet(mut v, s, m, cw, ch - ZOOM_H, clip, k.agent)
+                        draw_zoom_row(mut v, s, k, cw, ch - ZOOM_H)
+                    },
+                    .None => v.rect("nothing", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()) }),
+                }
+                }
+                }
+            }
+        }
+    }
+    draw_menu(mut v, s, k, w)
+    }
+}
+
+priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors, cw: f64, ch: f64, clip: ui.StyleId) {
+    let light = s.light
+    v.col("panel", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+        let f = view_fit(fit(m.board.width, m.board.height, cw, ch - strip_h(cw), MARGIN), s.camera)
+        f.back = seen_from_back(s)
+        f.width = m.board.width
+        v.col("view", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), style: clip }) { mut v =>
+            v.stack("pages", ui.Box { h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+                // In Edit mode the person must see what to move.
+                let bare = s.parts_off && !s.edit.on
+                let prims = sides_of(if bare { copper_only(m.prims) } else { m.prims }, s.front, s.back)
+                // The router draws: its tracks and what is still open.
+                if s.live.on && optimizing(s) {
+                    for p in s.live.prims {
+                        prims.push(p.clone())
+                    }
+                } else if s.live.on {
+                    let kept = ground_of(s.live, m.board.width, m.board.height)
+                    for p in prims {
+                        if p.rgb != AIRWIRE_RGB {
+                            kept.push(p.clone())
+                        }
+                    }
+                    for p in s.live.prims {
+                        kept.push(p.clone())
+                    }
+                    for p in s.live.flash {
+                        kept.push(p.clone())
+                    }
+                    prims = kept
+                }
+                let moved = moved_parts(s)
+                if s.live.ghost {
+                    for p in dim_parts(m.board, s.live.moved) {
+                        prims.push(p.clone())
+                    }
+                    for ref in s.live.moved {
+                        if !moved.contains(ref) { moved.push(ref.clone()) }
+                    }
+                }
+                for ref in moved {
+                    for p in moved_frame(m.board, ref) {
+                        prims.push(p.clone())
+                    }
+                }
+                if !s.picked.is_empty() {
+                    for p in part_frame(m.board, s.picked) {
+                        prims.push(p.clone())
+                    }
+                }
+                let net = if s.panel.starts_with("net:") { s.panel[4..].clone() } else { "" }
+                if !net.is_empty() {
+                    for p in selection_net(m.board, net) {
+                        prims.push(p.clone())
+                    }
+                }
+                let changed = marked_parts(s)
+                let pages = page_starts(prims)
+                for k in 0..pages.len() {
+                    let from = pages[k]
+                    let to = if k + 1 < pages.len() { pages[k + 1] } else { prims.len() }
+                    v.canvas_static("p${k}-${bare}-${light}-${s.front}-${s.back}-${s.picked}-${net}-${s.chosen}-${changed.len()}-${moved.len()}-${s.live.ghost}-${s.live.n}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => paint_page(mut ctx, prims, from, to, f, light) })
+                }
+                if s.names {
+                    draw_labels(mut v, m, f, cw, ch, k, s.picked, s.panel)
+                }
+                // Edit is on: what can move, and the part under the pointer.
+                if s.edit.on {
+                    draw_places(mut v, m, f, cw, ch, k)
+                }
+                if s.edit.on && s.edit.drag is .None && !s.edit.hover.is_empty() {
+                    draw_part_marks(mut v, m.outline.boxes, [s.edit.hover.clone()].to_vec(), f, cw, ch, k.warning)
+                    if set_place(m, s.edit.hover) is .Some(_) {
+                        for bx in m.outline.boxes {
+                            if bx.ref == s.edit.hover {
+                                // A filled label beside the part, inside the view.
+                                let at = tip_at(f, bx, cw, ch)
+                                let tag = v.style(ui.Style.plain().with_pad_xy(8.0, 5.0).with_radius(6.0).with_bg(ui.Color.from_rgb(k.you, 1.0)).with_hover_bg(ui.Color.from_rgb(k.you, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.you_text, 1.0)))
+                                v.col("tip", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), pad: ui.Insets { left: at.0.to_f32(), top: at.1.to_f32() } }) { mut v =>
+                                    v.button_box("t", "Set place. Unlock to move", ui.Sizing.fixed(TIP_W.to_f32()), ui.Sizing.Hug, tag, Msg.Tick)
+                                }
+                            }
+                        }
+                    }
+                }
+                // Its own canvas: the board under it is not drawn again.
+                if s.edit.drag is .Some(d) && d.moved {
+                    let over = ghost(m.board, d)
+                    let pages = page_starts(over)
+                    for k in 0..pages.len() {
+                        let from = pages[k]
+                        let to = if k + 1 < pages.len() { pages[k + 1] } else { over.len() }
+                        v.canvas_static("g${k}-${light}-${d.ref}-${d.dx}-${d.dy}-${d.turn}-${f.scale}-${f.ox}-${f.oy}-${f.back}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => paint_page(mut ctx, over, from, to, f, light) })
+                    }
+                    // The words name the direction as the eye sees it.
+                    let seen = d.clone()
+                    if f.back { seen.dx = 0.0 - seen.dx }
+                    let words = move_words(seen)
+                    let why = bad_place(m.board, d)
+                    v.col("moved", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), pad: ui.Insets { left: (s.camera.hand_x + 16.0).to_f32(), top: (s.camera.hand_y + 8.0).to_f32() } }) { mut v =>
+                        block(mut v, "d", if why.is_empty() { words } else { "${words} — ${why}" }, 13.0, ui.FACE_SEMIBOLD, k.warning, 320.0)
+                    }
+                }
+                // The parts that the change touched: a frame, nothing is dimmed.
+                if !changed.is_empty() {
+                    draw_part_marks(mut v, m.outline.boxes, changed, f, cw, ch, k.agent)
+                }
+            }
+        }
+        let dragging = s.camera.dragging
+        let editing = s.edit.on
+        v.on_input({ move e =>
+            if editing {
+                edit_input(e, f, dragging)
+            } else if e.kind is .Down { clicks, .. } && clicks < 2u32 {
+                let x = e.x.to_f64()
+                let y = e.y.to_f64()
+                ui.Reply.Send(Msg.PressBoard { x: x, y: y, mx: mm_x(f, x), my: (y - f.oy) / f.scale })
+            } else {
+                mouse(e, dragging)
+            }
+        })
+    }
+}
+
+/// The camera that the sheet is shown with, and if it frames a block or the
+/// changes instead of the zoom of the person.
+pub fn sheet_camera(s: Viewer, m: Model, cw: f64, ch: f64) -> (Camera, bool) {
+    let base = fit(m.sheet.width, m.sheet.height, cw, ch, MARGIN)
+    let frame: Option<Area> = if approving(s) && s.on_block && !m.blocks.is_empty() { frame_of(m.sheet, m.blocks[block_now(s)]) } else { .None }
+    if frame is .Some(a) {
+        return (zoom_block(m.sheet.blocks, base, Camera {}, base.ox + (a.x0 + a.x1) / 2.0 * base.scale, base.oy + (a.y0 + a.y1) / 2.0 * base.scale, cw, ch), true)
+    }
+    let camera = s.camera
+    let changed = marked_parts(s)
+    if s.on_block && camera.zoom == 1.0 && camera.px == 0.0 && camera.py == 0.0 && !changed.is_empty() && changed_area(m, changed) is .Some(a) {
+        return (show_area(base, a, cw, ch), true)
+    }
+    (camera, false)
+}
+
+priv fn draw_sheet(mut v: ui.View<Msg>, s: Viewer, m: Model, cw: f64, ch: f64, clip: ui.StyleId, agent: u32) {
+    let light = s.light
+    let base = fit(m.sheet.width, m.sheet.height, cw, ch, MARGIN)
+    let (camera, framed) = sheet_camera(s, m, cw, ch)
+    let changed = marked_parts(s)
+    let f = view_fit(base, camera)
+    let sheet = lit_sheet(m.sheet, m.board, s.picked, s.panel)
+    // The colour of the sheet fills the whole area, also beside the sheet.
+    let paper_look = ui.Style.plain().with_bg(ui.Color.from_rgb(rgb_of(schematic.background(!light)), 1.0))
+    paper_look.clip_children = true
+    let paper = v.style(paper_look)
+    v.col("sheet", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), style: paper }) { mut v =>
+        v.stack("pages", ui.Box { h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
+            for k in 0..sheet.pages.len() {
+                let from = sheet.pages[k]
+                let to = if k + 1 < sheet.pages.len() { sheet.pages[k + 1] } else { sheet.prims.len() }
+                v.canvas_static("s${k}-${light}-${s.picked}-${s.panel}-${framed}-${block_now(s)}-${s.chosen}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => paint_page(mut ctx, sheet.prims, from, to, f, false) })
+            }
+            draw_notes(mut v, sheet, f, cw, ch)
+            draw_marks(mut v, sheet, changed, f, cw, ch, agent)
+        }
+    }
+    let dragging = s.camera.dragging
+    let now = camera
+    let blocks = m.sheet.blocks.clone()
+    v.on_input({ move e =>
+        // The first wheel or press takes over the frame of the block.
+        if framed && (e.kind is .Wheel { .. } || e.kind is .Down { .. }) {
+            ui.Reply.Send(Msg.View { camera: now })
+        } else if e.kind is .Down { clicks, .. } && clicks >= 2u32 {
+            ui.Reply.Send(Msg.View { camera: zoom_block(blocks, base, now, e.x.to_f64(), e.y.to_f64(), cw, ch) })
+        } else if e.kind is .Down { .. } {
+            let x = e.x.to_f64()
+            let y = e.y.to_f64()
+            ui.Reply.Send(Msg.PressBoard { x: x, y: y, mx: (x - f.ox) / f.scale, my: (y - f.oy) / f.scale })
+        } else {
+            mouse(e, dragging)
+        }
+    })
+}
+
+/// What the mouse does on the board while Edit is on.
+priv fn edit_input(e: ui.InputEvent, f: Fit, dragging: bool) -> ui.Reply<Msg> {
+    let x = e.x.to_f64()
+    let y = e.y.to_f64()
+    let mx = mm_x(f, x)
+    let my = (y - f.oy) / f.scale
+    match e.kind {
+        .Down { button, .. } => if button is .Right { .Send(Msg.EditTurn) } else { .Send(Msg.EditPress { x: x, y: y, mx: mx, my: my, scale: f.scale }) },
+        .Move => .Send(Msg.EditMove { x: x, y: y, mx: mx, my: my, scale: f.scale, shift: e.mods.shift, alt: e.mods.opt }),
+        .Up { button } => if button is .Right { .Pass } else { .Send(Msg.EditRelease) },
+        .Cancel => .Send(Msg.EditEscape),
+        _ => mouse(e, dragging),
+    }
+}
+
+/// The Board view shows only the back side: it is mirrored.
+pub fn seen_from_back(s: Viewer) -> bool {
+    s.back && !s.front
+}

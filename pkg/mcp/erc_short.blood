@@ -1,0 +1,231 @@
+namespace mcp
+
+// A way from the supply to ground over junctions (diode, base-emitter) and
+// switches only: nothing limits the current.
+
+/// One step from a net to the next one. `volts` is 0 for a switch.
+struct Way {
+    to: str
+    volts: f64
+    part: str
+    said: str
+    light: bool
+}
+
+fn is_clamp(text: str) -> bool {
+    for mark in ["zener", "tvs", "bzx", "1n47", "p6ke", "smaj", "smbj"] {
+        if text.contains(mark) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_switch(p: Part) -> bool {
+    p.kind.starts_with("Button") || p.kind.starts_with("SW") || p.kind.contains("Switch")
+}
+
+/// The steps that a current can take from `net` through one part.
+fn ways_from(f: BoardFile, net: str) -> Vec<Way> {
+    let out = Vec.new<Way>()
+    for p in f.parts {
+        let pins = pins_of(p)
+        if is_switch(p) {
+            // A change-over switch joins its middle pin with one end.
+            for info in pins {
+                if net_of(f, "${p.ref}.${info.number}") != net {
+                    continue
+                }
+                for other in pins {
+                    let to = net_of(f, "${p.ref}.${other.number}")
+                    let joins = pins.len() < 3 || info.number == "2" || other.number == "2"
+                    if !to.is_empty() && to != net && joins {
+                        out.push(Way { to: to.clone(), volts: 0.0, part: p.ref.clone(), said: "switch", light: false })
+                    }
+                }
+            }
+            continue
+        }
+        let text = fold_case("${p.kind} ${p.value} ${p.origin}")
+        if has_names(p, ["b", "c", "e"].to_vec()) {
+            let about: str = if type_of(p) is .Some(t) { t.description.clone() } else { "" }
+            let pnp = about.contains("PNP")
+            let from = named_net(f, p, if pnp { "e" } else { "b" })
+            let to = named_net(f, p, if pnp { "b" } else { "e" })
+            if from == net && !to.is_empty() && to != net {
+                out.push(Way { to: to.clone(), volts: 0.7, part: p.ref.clone(), said: "base-emitter", light: false })
+            }
+            continue
+        }
+        let led = p.kind.starts_with("LED")
+        if (led || p.kind.starts_with("D-") || p.kind.starts_with("D_")) && !is_clamp(text) {
+            // Pin 1 is the cathode.
+            let (k, a) = two_nets(f, p.ref)
+            if a == net && !k.is_empty() && k != net {
+                let volts: f64 = if !led { if text.contains("1n58") || text.contains("schottky") { 0.3 } else { 0.7 } } else if text.contains("blue") || text.contains("white") { 3.0 } else { 1.9 }
+                out.push(Way { to: k.clone(), volts: volts, part: p.ref.clone(), said: if led { "the light" } else { "the diode" }, light: led })
+            }
+        }
+    }
+    out
+}
+
+/// The volts of the supply at a net: from its name, else from the words of the
+/// plug or holder on it, else 5.
+fn supply_of(f: BoardFile, net: str) -> (f64, bool) {
+    let coin = false
+    for p in f.parts {
+        let text = fold_case("${p.kind} ${p.value}")
+        coin = coin || (is_connector(p.kind) || is_holder(p) || is_battery(p)) && (text.contains("cr2032") || text.contains("cr2025") || text.contains("coin"))
+    }
+    (said_volts(f, net) ?? 5.0, coin)
+}
+
+/// The volts that the file names for the supply at a net.
+fn said_volts(f: BoardFile, net: str) -> Option<f64> {
+    let volts = net_volts(f, net)
+    let said: Option<f64> = .None
+    for p in f.parts {
+        if !is_connector(p.kind) && !is_holder(p) && !is_battery(p) {
+            continue
+        }
+        let text = fold_case("${p.kind} ${p.value}")
+        for (mark, v) in [("cr2032", 3.0f64), ("cr2025", 3.0), ("2xaa", 3.0), ("3xaa", 4.5), ("4xaa", 6.0), ("9v", 9.0), ("12v", 12.0), ("5v", 5.0)] {
+            if said.is_none() && text.contains(mark) {
+                said = .Some(v)
+            }
+        }
+    }
+    if volts.is_some() { volts } else { said }
+}
+
+/// True for a net that a supply holds up: by its name, or the other pin of a
+/// two-pin plug or holder whose one pin is ground.
+fn is_source(f: BoardFile, net: str) -> bool {
+    if is_ground(net) {
+        return false
+    }
+    if is_supply(net) {
+        return true
+    }
+    for p in f.parts {
+        if (is_connector(p.kind) || is_holder(p)) && pins_of(p).len() == 2 {
+            let (a, b) = two_nets(f, p.ref)
+            let text = fold_case("${p.kind} ${p.value}")
+            let power = text.contains("v") && (text.contains("9v") || text.contains("5v") || text.contains("3v")) || text.contains("aa") || text.contains("batt") || text.contains("cr2")
+            if power && (a == net && is_ground(b) || b == net && is_ground(a)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The first way from `net` to ground, over at most six steps.
+fn way_down(f: BoardFile, net: str, seen: Vec<str>, path: Vec<Way>) -> Option<Vec<Way>> {
+    if path.len() >= 6 {
+        return .None
+    }
+    for w in ways_from(f, net) {
+        if has_ref(seen, w.to) {
+            continue
+        }
+        let next = path.clone()
+        next.push(w.clone())
+        if is_ground(w.to) {
+            let junction = false
+            let only_lights = true
+            for s in next {
+                if s.volts > 0.0 {
+                    junction = true
+                    only_lights = only_lights && s.light
+                }
+            }
+            // A light alone has its own rule; one diode from plus to minus too.
+            if junction && !only_lights && !(next.len() == 1 && next[0].said == "the diode") {
+                return .Some(next)
+            }
+            continue
+        }
+        if is_source(f, w.to) {
+            continue
+        }
+        let been = seen.clone()
+        been.push(w.to.clone())
+        if way_down(f, w.to, been, next) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+fn check_short(f: BoardFile, mut out: Vec<Finding>) {
+    let told = Vec.new<str>()
+    for n in f.nets {
+        if !is_source(f, n.name) {
+            continue
+        }
+        if way_down(f, n.name, [n.name.clone()].to_vec(), Vec.new<Way>()) is .Some(path) {
+            let supply = supply_of(f, n.name).0
+            let drop: f64 = 0.0
+            let pressed = Vec.new<str>()
+            let over = Vec.new<str>()
+            let first = ""
+            for w in path {
+                drop += w.volts
+                if w.volts == 0.0 {
+                    pressed.push(w.part.clone())
+                } else {
+                    over.push("${w.part} ${w.said} (${volts_text(w.volts)} V)")
+                    if first.is_empty() {
+                        first = w.part.clone()
+                    }
+                }
+            }
+            if drop >= supply || has_ref(told, first) {
+                continue
+            }
+            told.push(first.clone())
+            let when = if pressed.is_empty() { "the supply stands" } else { "${std.text.join(pressed, " and ")} closed: ${volts_text(supply)} V stands" }
+            found(mut out, "no-current-limit", "error", "part ${first}", "${when} across ${std.text.join(over, " and ")} with nothing that limits the current", "the part is destroyed at once", "Put a resistor in series.")
+        }
+    }
+}
+
+fn volts_text(v: f64) -> str {
+    let t = std.f64.round(v * 10.0).to_u64()
+    if t % 10 == 0 { "${t / 10}" } else { "${t / 10}.${t % 10}" }
+}
+
+test "a button that puts the supply across base-emitter is a short circuit" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "S1", kind: "Button-12mm", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "D1", kind: "D-7.62", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "D2", kind: "D-7.62", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "VCC", pins: ["S1.1"].to_vec() })
+    f.nets.push(Net { name: "A", pins: ["S1.2", "D1.2"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["D1.1", "D2.2"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["D2.1"].to_vec() })
+    let out = Vec.new<Finding>()
+    check_short(f, mut out)
+    assert out.len() == 1 && out[0].what.contains("S1 closed")
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 })
+    f.nets[1].pins = ["S1.2", "R1.1"].to_vec()
+    f.nets.push(Net { name: "C", pins: ["R1.2", "D1.2"].to_vec() })
+    let none = Vec.new<Finding>()
+    check_short(f, mut none)
+    assert none.is_empty()
+}
+
+test "a light straight on a coin cell is a warning only" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "BT1", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0, value: "CR2032" })
+    f.parts.push(Part { ref: "D1", kind: "LED-5mm", x: 0.0, y: 0.0, value: "white" })
+    f.nets.push(Net { name: "VCC", pins: ["BT1.1", "D1.2"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["BT1.2", "D1.1"].to_vec() })
+    let said = ""
+    for x in electrical(f) {
+        said = "${said}${x.rule} ${x.severity};"
+    }
+    assert said.contains("led-no-resistor warning") && !said.contains("no-current-limit")
+}

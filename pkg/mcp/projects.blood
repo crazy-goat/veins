@@ -1,0 +1,563 @@
+namespace mcp
+
+// The registry of projects: the person, the agents and the window talk by the
+// id or the name of a project. One file in the state directory of the user, one
+// JSON object for each line. Each change is made under a lock and written with
+// a rename, so that several processes lose nothing. The folder of a project has
+// veins.project with its id, so that a moved folder gets its old id again.
+
+@derive(std.Json)
+pub struct Project {
+    /// "p-7k2m": made once, never changed, never used again.
+    id: str
+    name: str = ""
+    folder: str = ""
+    /// The board file.
+    board: str = ""
+    description: str = ""
+    /// Seconds since 1970.
+    created: u64 = 0
+    used: u64 = 0
+    /// Forgotten by the person: only the id stays taken.
+    gone: bool = false
+}
+
+@derive(std.Json)
+struct ProjectMark {
+    id: str
+    name: str = ""
+    description: str = ""
+}
+
+/// The letters of an id: no 0, o, 1, l and i.
+const LETTERS: str = "23456789abcdefghjkmnpqrstuvwxyz"
+
+/// True inside `blood test`: it sets this variable for its test programs.
+pub fn under_test() -> bool needs { std.sys.Env } {
+    !(std.sys.Env.var_non_empty("BLOOD_WS_TEST_DB") ?? "").is_empty()
+}
+
+/// The home of the person's files (registry, tabs, theme, projects). A test
+/// never sees the real one.
+pub fn user_home() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    if under_test() { "${home}/tmp/veins-test-run" } else { home }
+}
+
+/// The directory for the state of the program, "" without a home.
+pub fn state_dir() -> str needs { std.sys.Env } {
+    let state = if under_test() { "" } else { std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "" }
+    if !state.is_empty() {
+        return "$state/veins"
+    }
+    let home = user_home()
+    if home == "." { "" } else { "${home}/.local/state/veins" }
+}
+
+/// Where a new project goes when the person chooses no other folder.
+pub fn projects_home() -> str needs { std.sys.Env } {
+    "${user_home()}/Documents/Veins"
+}
+
+/// Letters with marks and the plain letters for them.
+const PLAIN: [(str, str); 27] = [
+    ("à á â ã ä å ā ă ą À Á Â Ã Ä Å Ā Ă Ą", "a"),
+    ("ç ć ĉ ċ č Ç Ć Ĉ Ċ Č", "c"),
+    ("ď đ ð Ď Đ Ð", "d"),
+    ("è é ê ë ē ĕ ė ę ě È É Ê Ë Ē Ĕ Ė Ę Ě", "e"),
+    ("ĝ ğ ġ ģ Ĝ Ğ Ġ Ģ", "g"),
+    ("ĥ ħ Ĥ Ħ", "h"),
+    ("ì í î ï ĩ ī ĭ į ı Ì Í Î Ï Ĩ Ī Ĭ Į İ", "i"),
+    ("ĵ Ĵ", "j"),
+    ("ķ Ķ", "k"),
+    ("ĺ ļ ľ ŀ ł Ĺ Ļ Ľ Ŀ Ł", "l"),
+    ("ñ ń ņ ň Ñ Ń Ņ Ň", "n"),
+    ("ò ó ô õ ö ø ō ŏ ő Ò Ó Ô Õ Ö Ø Ō Ŏ Ő", "o"),
+    ("ŕ ŗ ř Ŕ Ŗ Ř", "r"),
+    ("ś ŝ ş š ș Ś Ŝ Ş Š Ș", "s"),
+    ("ţ ť ŧ ț Ţ Ť Ŧ Ț", "t"),
+    ("ù ú û ü ũ ū ŭ ů ű ų Ù Ú Û Ü Ũ Ū Ŭ Ů Ű Ų", "u"),
+    ("ŵ Ŵ", "w"),
+    ("ý ÿ ŷ Ý Ÿ Ŷ", "y"),
+    ("ź ż ž Ź Ż Ž", "z"),
+    ("ß ẞ", "ss"),
+    ("æ Æ", "ae"),
+    ("œ Œ", "oe"),
+    ("þ Þ", "th"),
+    ("\u{0300} \u{0301} \u{0302} \u{0303} \u{0304} \u{0306}", ""),
+    ("\u{0307} \u{0308} \u{030A} \u{030B} \u{030C}", ""),
+    ("\u{0326} \u{0327} \u{0328}", ""),
+    ("’ '", ""),
+]
+
+/// The text in small letters without marks.
+pub fn plain_letters(text: str) -> str {
+    let t: str = text.clone()
+    for (marked, plain) in PLAIN {
+        for letter in std.text.split(marked, " ") {
+            t = t.replace(letter, plain)
+        }
+    }
+    t.lower()
+}
+
+/// True when the text has letters with no plain form (Greek, Cyrillic,
+/// Hebrew, Arabic, Chinese and so on).
+pub fn foreign_letters(text: str) -> bool {
+    let found = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        found = found || c >= 0xCE && c <= 0xDF || c >= 0xE3 && c <= 0xED
+    }
+    found
+}
+
+/// A name that is safe as a folder: a-z, 0-9 and "-", whole words up to 40
+/// letters.
+pub fn safe_name(text: str) -> str {
+    let t = plain_letters(text)
+    let out = ""
+    let word = ""
+    for i in 0..t.len() + 1 {
+        let c: u8 = if i < t.len() { t.byte(i) } else { 0 }
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+            word = "${word}${t[i..i + 1]}"
+        } else if !word.is_empty() {
+            let next: str = if out.is_empty() { word.clone() } else { "$out-$word" }
+            if next.len() > 40 {
+                return if out.is_empty() { next[..40].clone() } else { out }
+            }
+            out = next
+            word = ""
+        }
+    }
+    out
+}
+
+/// The folder name for a word of the person: "project-1" when nothing of it
+/// has a plain form.
+pub fn folder_name(text: str) -> str {
+    let out = safe_name(text)
+    if out.is_empty() && foreign_letters(text) { "project-1" } else { out }
+}
+
+/// The name number `n` when the name is taken.
+pub fn next_name(want: str, n: u64) -> str {
+    if want == "project-1" { "project-$n" } else { "$want-$n" }
+}
+
+const CUT_WORDS: [str; 17] = ["with", "before", "when", "if", "that", "which", "who", "so", "because", "until", "while", "gdy", "kiedy", "jesli", "zeby", "aby", "ktory"]
+const QUIET_WORDS: [str; 74] = ["a", "an", "the", "my", "our", "i", "we", "want", "need", "make", "build", "show", "small", "new", "board", "please", "me", "to", "of", "some", "one", "two", "and", "have", "would", "like", "chce", "chcialbym", "chcialabym", "zrob", "zbuduj", "potrzebuje", "prosze", "mi", "mnie", "moj", "moja", "moje", "w", "we", "na", "do", "z", "ze", "dla", "o", "u", "po", "jest", "ma", "maly", "mala", "male", "nowy", "plytke", "ich", "will", "mochte", "brauche", "baue", "ein", "eine", "einen", "der", "das", "mein", "meine", "bitte", "je", "veux", "un", "une", "le", "la"]
+
+/// The first words of a sentence that can name a thing.
+priv fn name_words(sentence: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for word in std.text.split(sentence, " ") {
+        if word == "from" || CUT_WORDS.to_vec().contains(word.clone()) {
+            break
+        }
+        let number = !word.is_empty() && word.byte(0) >= '0' && word.byte(0) <= '9'
+        if !word.is_empty() && !number && !QUIET_WORDS.to_vec().contains(word.clone()) {
+            out.push(word.clone())
+        }
+    }
+    out
+}
+
+/// A name from the description: "A bell for my garden gate." gives
+/// garden-gate-bell; "my-board" without words, "project-1" for words with no
+/// plain letters.
+pub fn name_from(words: str) -> str {
+    let low = plain_letters(words)
+    let first = ""
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if c == '.' || c == '!' || c == '?' || c == '\n' {
+            break
+        }
+        first = if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { "${first}${low[i..i + 1]}" } else { "${first} " }
+    }
+    if foreign_letters(words) {
+        return "project-1"
+    }
+    let parts = std.text.split(first, " for ")
+    let found = name_words(parts[0].clone())
+    if parts.len() > 1 {
+        let after = name_words(parts[1].clone())
+        for w in found {
+            after.push(w.clone())
+        }
+        found = after
+    }
+    let out = ""
+    for i in 0..std.num.min(found.len(), 3) {
+        let next: str = if out.is_empty() { found[i].clone() } else { "$out-${found[i]}" }
+        if next.len() <= 24 {
+            out = next
+        }
+    }
+    if out.is_empty() { "my-board" } else { out }
+}
+
+pub fn file_there(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+priv fn folder_of_file(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' {
+        cut -= 1
+    }
+    if cut > 1 { path[0..cut - 1].clone() } else { "." }
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn project_mark(folder: str) -> Option<ProjectMark> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${folder}/veins.project") else { return .None }
+    try {
+        .Some(std.json.decode<ProjectMark>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn parse_line(line: str) -> Option<Project> {
+    try {
+        .Some(std.json.decode<Project>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn registry_file() -> str needs { std.sys.Env } {
+    "${state_dir()}/registry"
+}
+
+/// True when a line of the registry cannot be read.
+pub fn registry_damaged() -> bool needs { std.sys.Fs, std.sys.Env } {
+    for line in std.text.split(read_maybe(registry_file()) ?? "", "\n") {
+        if !line.trim().is_empty() && parse_line(line) is .None {
+            return true
+        }
+    }
+    false
+}
+
+/// All entries, also the forgotten ids. A damaged file is made again from the
+/// lines that can be read and the folders in Documents/Veins.
+priv fn registry_lines() -> Vec<Project> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Project>()
+    for line in std.text.split(read_maybe(registry_file()) ?? "", "\n") {
+        if parse_line(line) is .Some(p) {
+            out.push(p)
+        }
+    }
+    if !registry_damaged() {
+        return out
+    }
+    let folders = try {
+        std.sys.Fs.list(projects_home())?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    for e in folders {
+        let folder = "${projects_home()}/${e.name}"
+        if project_mark(folder) is .Some(m) {
+            let known = false
+            for p in out {
+                known = known || p.id == m.id
+            }
+            if !known {
+                out.push(Project { id: m.id.clone(), name: m.name.clone(), folder: folder.clone(), board: "${folder}/${e.name}.board.json", description: m.description.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// The projects, the last used first.
+pub fn projects() -> Vec<Project> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Project>()
+    for p in registry_lines() {
+        if !p.gone {
+            let at: u64 = 0
+            while at < out.len() && out[at].used >= p.used {
+                at += 1
+            }
+            out.push(p.clone())
+            let k = out.len() - 1
+            while k > at {
+                out[k] = out[k - 1].clone()
+                k -= 1
+            }
+            out[at] = p.clone()
+        }
+    }
+    out
+}
+
+/// The project with this id or name.
+pub fn find_project(word: str) -> Option<Project> needs { std.sys.Fs, std.sys.Env } {
+    let all = projects()
+    for p in all {
+        if p.id == word {
+            return .Some(p.clone())
+        }
+    }
+    for p in all {
+        if p.name == word {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn project_of(board: str) -> Option<Project> needs { std.sys.Fs, std.sys.Env } {
+    for p in projects() {
+        if p.board == board {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn save_list(list: Vec<Project>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let text = ""
+    for p in list {
+        text = "${text}${std.json.encode(p)}\n"
+    }
+    write_whole(registry_file(), text)
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let now = std.time.wall_ns() / 1000000000
+    if now < 0 { 0u64 } else { now.to_u64() }
+}
+
+priv fn new_id(taken: Vec<Project>) -> str needs { std.sys.Clock, std.sys.Process } {
+    let seed: u64 = (std.time.wall_ns().to_u64() / 1000) % 1000000007 + std.sys.Process.pid().to_u64() * 7919
+    loop {
+        let n = seed
+        let id = "p-"
+        for _ in 0..4u64 {
+            let at = n % LETTERS.len()
+            id = "${id}${LETTERS[at..at + 1]}"
+            n /= LETTERS.len()
+        }
+        let used = false
+        for p in taken {
+            used = used || p.id == id
+        }
+        if !used {
+            return id
+        }
+        seed += 104729
+    }
+}
+
+priv fn free_name(list: Vec<Project>, want: str, id: str) -> str {
+    let out = want.clone()
+    let n: u64 = 1
+    loop {
+        let taken = false
+        for p in list {
+            taken = taken || !p.gone && p.name == out && p.id != id
+        }
+        if !taken {
+            return out
+        }
+        n += 1
+        out = next_name(want, n)
+    }
+}
+
+/// Enter a board file, or say again that it is used. A folder that was moved
+/// keeps its id. None when the registry cannot be written.
+pub fn register_project(name: str, board: str, description: str) -> Option<Project> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let folder = folder_of_file(board)
+    let done: Option<Project> = try {
+        std.sys.Fs.make_dir_all(state_dir())?
+        let lock = std.sys.Fs.lock_path("${registry_file()}.lock")?
+        let list = registry_lines()
+        let mark = project_mark(folder)
+        let found: Option<u64> = .None
+        for i in 0..list.len() {
+            if !list[i].gone && list[i].board == board {
+                found = .Some(i)
+            }
+        }
+        if found is .None && mark is .Some(m) {
+            for i in 0..list.len() {
+                if list[i].id == m.id && !file_there(list[i].folder) && last_part(list[i].board) == last_part(board) {
+                    found = .Some(i)
+                }
+            }
+        }
+        let p = if found is .Some(i) {
+            let old = list[i].clone()
+            old.folder = folder.clone()
+            old.board = board.clone()
+            old.used = now_seconds()
+            if !description.is_empty() {
+                old.description = description.clone()
+            }
+            list[i] = old.clone()
+            old
+        } else {
+            // A folder of the registry that was lost keeps its id.
+            let id: str = match mark {
+                .Some(m) => m.id.clone(),
+                .None => new_id(list),
+            }
+            for x in list {
+                if x.id == id {
+                    id = new_id(list)
+                }
+            }
+            let now = now_seconds()
+            let made = Project { id: id.clone(), name: free_name(list, if name.is_empty() { "project-1" } else { name.clone() }, id), folder: folder.clone(), board: board.clone(), description: description.clone(), created: now, used: now }
+            list.push(made.clone())
+            made
+        }
+        let ok = save_list(list)
+        if ok && (mark is .None || mark is .Some(m) && m.id == p.id) {
+            let _ = write_whole("${folder}/veins.project", std.json.encode(ProjectMark { id: p.id.clone(), name: p.name.clone(), description: p.description.clone() }))
+        }
+        std.sys.Fs.Lock.release(move lock)
+        if ok { .Some(p) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    done
+}
+
+/// Change the name of a project ("" to forget it). The reason when not done.
+pub fn change_project(id: str, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let want = folder_name(name)
+    if want.is_empty() && !name.is_empty() {
+        return "give a name with letters or digits"
+    }
+    try {
+        std.sys.Fs.make_dir_all(state_dir())?
+        let lock = std.sys.Fs.lock_path("${registry_file()}.lock")?
+        let list = registry_lines()
+        let why: str = "there is no project ${id}"
+        for i in 0..list.len() {
+            if list[i].id == id && !list[i].gone {
+                let p = list[i].clone()
+                if name.is_empty() {
+                    p.gone = true
+                    why = ""
+                } else if free_name(list, want, id) != want {
+                    why = "a project with the name ${want} is there"
+                } else {
+                    p.name = want.clone()
+                    why = ""
+                    if project_mark(p.folder) is .Some(m) && m.id == id {
+                        let _ = write_whole("${p.folder}/veins.project", std.json.encode(ProjectMark { id: id.clone(), name: want.clone(), description: p.description.clone() }))
+                    }
+                }
+                list[i] = p
+            }
+        }
+        if why.is_empty() && !save_list(list) {
+            why = "cannot write the registry"
+        }
+        std.sys.Fs.Lock.release(move lock)
+        why
+    } catch {
+        std.sys.IoError { .. } => "cannot write the registry",
+    }
+}
+
+/// True for a word that can be an id or a name of a project: no path, no file.
+pub fn bare_name(word: str) -> bool {
+    !word.is_empty() && !word.contains("/") && !word.starts_with("-") && !word.ends_with(".lua") && !word.ends_with(".json")
+}
+
+/// The board file that a word means. A path or a file of the present
+/// directory wins; else the board of the project; else the word.
+pub fn resolve_board(word: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !bare_name(word) {
+        return word.clone()
+    }
+    // Inside the folder of the project the name is that of the board file.
+    if file_there("${word}.board.json") {
+        return "${word}.board.json"
+    }
+    // A file of that name wins; the folder of a project does not.
+    if file_there(word) && !file_there("${word}/veins.project") {
+        return word.clone()
+    }
+    match find_project(word) {
+        .Some(p) => p.board.clone(),
+        .None => word.clone(),
+    }
+}
+
+/// The projects and how to make one, for an unknown id or name.
+pub fn projects_hint() -> str needs { std.sys.Fs, std.sys.Env } {
+    let names = Vec.new<str>()
+    for p in projects() {
+        names.push("${p.name} (${p.id})")
+    }
+    let known: str = if names.is_empty() { "there is no project yet" } else { "projects: ${std.text.join(names, ", ")}" }
+    "${known}; make one with: veins new <name>"
+}
+
+priv fn project_stage(p: Project) -> str needs { std.sys.Fs } {
+    let stem: str = if p.board.ends_with(".board.json") { p.board[0..p.board.len() - 11].clone() } else { p.board.clone() }
+    if file_there("${stem}-gerber") { "factory files" } else if file_there("${stem}.routed.json") { "tracks" } else if file_there(p.board) { "board" } else { "no board yet" }
+}
+
+priv fn project_state(p: Project) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !file_there(p.folder) {
+        "not found"
+    } else if activity(p.board) is .Some(a) && a.state == "running" { "working" } else { "quiet" }
+}
+
+priv fn changed_of(p: Project) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let st = try std.sys.Fs.stat(p.board)
+    match st {
+        .Ok(s) => {
+            let age = (std.time.wall_ns() - s.modified.ns) / 60000000000
+            if age < 60 { "${std.num.max(age, 0)} min ago" } else if age < 2880 { "${age / 60} h ago" } else { "${age / 1440} days ago" }
+        }
+        .Err(_) => "-",
+    }
+}
+
+@derive(std.Json)
+struct ProjectRow {
+    id: str
+    name: str
+    stage: str
+    state: str
+    last_change: str
+    folder: str
+}
+
+/// The list of the projects, as text lines or as JSON.
+pub fn projects_text(json: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let rows = Vec.new<str>()
+    for p in projects() {
+        let r = ProjectRow { id: p.id.clone(), name: p.name.clone(), stage: project_stage(p), state: project_state(p), last_change: changed_of(p), folder: p.folder.clone() }
+        rows.push(if json { std.json.encode(r) } else { "${r.id}  ${r.name}  ${r.stage}  ${r.state}  ${r.last_change}  ${r.folder}" })
+    }
+    if json {
+        "[${std.text.join(rows, ",")}]"
+    } else if rows.is_empty() {
+        projects_hint()
+    } else {
+        std.text.join(rows, "\n")
+    }
+}
+
+/// The board file of a folder that carries the name of its project.
+pub fn project_board_in(folder: str) -> str {
+    "${folder}/${last_part(folder)}.board.json"
+}

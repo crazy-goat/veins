@@ -1,0 +1,350 @@
+namespace route
+
+/// Settings of the blocker search. The search only selects blockers. It lays no copper.
+pub struct BlockerConfig {
+    /// Grid cell size (mm).
+    cell: f64 = 0.5
+    /// Cost, in cell steps, of entering a route of another net. It is paid once for
+    /// each other-net route that the path enters from a cell without that route.
+    cross_cost: f64 = 30.0
+    /// Cost, in cell steps, of one layer change.
+    via_cost: f64 = 8.0
+    /// Expansion budget. The search returns found = false when it is used up.
+    max_expansions: u64 = 400000
+}
+
+/// One other-net route that the blocker path enters.
+pub struct Blocker {
+    /// Index of the route in board.routes.
+    route: u64
+    net: str
+    layer: str
+    /// Number of path cells inside the clearance zone of the route.
+    cells: u64
+}
+
+/// The cheapest path of one connection, where copper of other nets may be entered at a cost.
+pub struct BlockerPath {
+    found: bool
+    cost: f64
+    /// Other-net routes on the path, in order of first contact from the source.
+    blockers: Vec<Blocker>
+    /// Layer changes on the path.
+    vias: u64
+    expansions: u64
+}
+
+/// Layer index of a route layer name: 0 is top, 1 is bottom.
+fn blk_layer_index(name: str) -> u64 {
+    if name == "top" { 0 } else { 1 }
+}
+
+fn blk_contains(xs: [u64], v: u64) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+/// Sample a piece of a route into points at most step apart (mm).
+fn blk_sample(mut out: Vec<geom.Pt>, p: board.Piece, step: f64) {
+    if p.kind == "line" {
+        let a = geom.Pt { x: p.x0, y: p.y0 }
+        let c = geom.Pt { x: p.x1, y: p.y1 }
+        let nf = std.f64.ceil(geom.dist(a, c) / step)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            let t = i.to_f64() / n.to_f64()
+            out.push(geom.Pt { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t })
+        }
+    } else if p.kind == "arc" {
+        // Arc angles are in degrees.
+        let arc_len = std.f64.abs(p.sweep) * std.f64.abs(p.r) * 0.017453292519943295
+        let nf = std.f64.ceil(arc_len / step)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            let ang = p.a0 + p.sweep * i.to_f64() / n.to_f64()
+            out.push(geom.arc_pt(p.cx, p.cy, p.r, ang))
+        }
+    } else if p.kind == "bezier" {
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        let hull = geom.dist(p0, p1) + geom.dist(p1, p2) + geom.dist(p2, p3)
+        let nf = std.f64.ceil(hull / step)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            let t = i.to_f64() / n.to_f64()
+            out.push(geom.bez_pt(p0, p1, p2, p3, t))
+        }
+    }
+}
+
+/// Index of the unblocked cell whose centre is nearest to (px, py), searched in the
+/// 9 x 9 cells around it. Ties go to the lower index. .None when no cell is free.
+fn blk_cell_near(px: f64, py: f64, blocked: Vec<bool>, nx: u64, ny: u64, cell: f64) -> Option<u64> {
+    let fx = std.f64.floor(px / cell)
+    let fy = std.f64.floor(py / cell)
+    let cx = if fx < 4.0 { 0u64 } else { fx.to_u64() - 4 }
+    let cy = if fy < 4.0 { 0u64 } else { fy.to_u64() - 4 }
+    let best: Option<u64> = .None
+    let best_d = INF
+    for iy in cy..(cy + 9) {
+        if iy >= ny { break }
+        for ix in cx..(cx + 9) {
+            if ix >= nx { break }
+            let idx = iy * nx + ix
+            if blocked[idx] { continue }
+            let c = geom.Pt { x: (ix.to_f64() + 0.5) * cell, y: (iy.to_f64() + 0.5) * cell }
+            let d = geom.dist(geom.Pt { x: px, y: py }, c)
+            if d < best_d - EPS {
+                best_d = d
+                best = .Some(idx)
+            }
+        }
+    }
+    best
+}
+
+/// One side of the board without its routes: pads and vias only.
+fn without_tracks(b: board.Board, l: u64) -> board.Board {
+    let v = board.layer_view(b, layer_name(l))
+    v.routes = Vec.new<board.Route>()
+    v
+}
+
+/// Mark, for each cell, the other-net routes whose clearance zone covers the cell.
+/// The result is indexed by layer * n + cell, where n = nx * ny.
+fn blk_owners(b: board.Board, net: str, width: f64, cell: f64, nx: u64, ny: u64) -> Vec<Vec<u64>> {
+    let n = nx * ny
+    let owners = Vec.new<Vec<u64>>()
+    for _ in 0..(2 * n) {
+        owners.push(Vec.new<u64>())
+    }
+    let own_margin = board.net_clearance(b, net) + width / 2.0
+    for ri in 0..b.routes.len() {
+        let r = b.routes[ri]
+        if r.net == net { continue }
+        let layer = blk_layer_index(board.route_layer(b, r))
+        let rad = own_margin + r.width / 2.0 + extra_clearance(b, net, r.net)
+        let pts = Vec.new<geom.Pt>()
+        for p in r.pieces {
+            blk_sample(mut pts, p, 0.25)
+        }
+        let fxmax = nx.to_f64() - 1.0
+        let fymax = ny.to_f64() - 1.0
+        for q in pts {
+            let x0 = std.f64.floor((q.x - rad) / cell)
+            let y0 = std.f64.floor((q.y - rad) / cell)
+            let x1 = std.f64.min(std.f64.floor((q.x + rad) / cell), fxmax)
+            let y1 = std.f64.min(std.f64.floor((q.y + rad) / cell), fymax)
+            let ix0 = if x0 < 0.0 { 0u64 } else { x0.to_u64() }
+            let iy0 = if y0 < 0.0 { 0u64 } else { y0.to_u64() }
+            if x1 < 0.0 || y1 < 0.0 { continue }
+            let ix1 = x1.to_u64()
+            let iy1 = y1.to_u64()
+            for iy in iy0..(iy1 + 1) {
+                for ix in ix0..(ix1 + 1) {
+                    let c = geom.Pt { x: (ix.to_f64() + 0.5) * cell, y: (iy.to_f64() + 0.5) * cell }
+                    if geom.dist(c, q) <= rad {
+                        let idx = layer * n + iy * nx + ix
+                        if !blk_contains(owners[idx].view_of(), ri) {
+                            owners[idx].push(ri)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    owners
+}
+
+/// Heuristic: octile distance in cell steps between two cells.
+fn blk_octile(ix: u64, iy: u64, gx: u64, gy: u64) -> f64 {
+    let dx = if ix > gx { (ix - gx).to_f64() } else { (gx - ix).to_f64() }
+    let dy = if iy > gy { (iy - gy).to_f64() } else { (gy - iy).to_f64() }
+    std.f64.max(dx, dy) + (SQRT2 - 1.0) * std.f64.min(dx, dy)
+}
+
+/// Find the cheapest path of one connection over both copper layers. Copper of other
+/// nets can be entered at cross_cost per route. Pads, vias, keepouts and the board
+/// edge are hard obstacles, with the clearance of the net. Routes in banned can not be
+/// entered at all, which gives the second-best choice.
+///
+/// The blockers are the other-net routes on the path. The search lays no copper.
+pub fn find_blocker_path(b: board.Board, net: str, sources: [Terminal], to: Terminal, width: f64, config: BlockerConfig, banned: [u64]) -> BlockerPath {
+    let w = if width > 0.0 { width } else { board.net_width(b, net) }
+    let cell = if config.cell > 0.0 { config.cell } else { 0.5 }
+    let grid = Config { cell: cell, max_expansions: config.max_expansions }
+
+    // Hard obstacles per layer: pads, vias, keepouts and the edge. Routes are left out.
+    let prep = Vec.new<Prepared>()
+    for l in 0..2u64 {
+        prep.push(prepare(without_tracks(b, l), net, w, grid))
+    }
+    let nx_f = std.f64.ceil(b.width / cell)
+    let ny_f = std.f64.ceil(b.height / cell)
+    let nx = if nx_f < 1.0 { 1u64 } else { nx_f.to_u64() }
+    let ny = if ny_f < 1.0 { 1u64 } else { ny_f.to_u64() }
+    let n = nx * ny
+    let n2 = 2 * n
+    let owners = blk_owners(b, net, w, cell, nx, ny)
+    // A via needs more room than a track: its own cells and its own owners.
+    let vt = prepare(without_tracks(b, 0), net, b.via_d, grid)
+    let vb = prepare(without_tracks(b, 1), net, b.via_d, grid)
+    let via_at = Vec.filled<bool>(n, false)
+    for i in 0..n {
+        via_at[i] = !vt.blocked[i] && !vb.blocked[i]
+    }
+    via_free(b, net, b.via_d, nx, ny, cell, 0.0, 0.0, mut via_at)
+    let via_owners = blk_owners(b, net, b.via_d, cell, nx, ny)
+
+    let g = Vec.filled<f64>(n2, INF)
+    let parent = Vec.filled<u64>(n2, n2)
+    let closed = Vec.filled<bool>(n2, false)
+    let is_target = Vec.filled<bool>(n2, false)
+    let open = Vec.new<HeapItem>()
+
+    let tfx = std.f64.floor(to.x / cell)
+    let tfy = std.f64.floor(to.y / cell)
+    let tx = if tfx < 0.0 { 0u64 } else { tfx.to_u64() }
+    let ty = if tfy < 0.0 { 0u64 } else { tfy.to_u64() }
+    for l in 0..2u64 {
+        if on_layer(to, l) {
+            if blk_cell_near(to.x, to.y, prep[l].blocked.clone(), nx, ny, cell) is .Some(c) {
+                is_target[l * n + c] = true
+            }
+        }
+    }
+    for s in sources {
+        for l in 0..2u64 {
+            if on_layer(s, l) {
+                if blk_cell_near(s.x, s.y, prep[l].blocked.clone(), nx, ny, cell) is .Some(c) {
+                    let st = l * n + c
+                    g[st] = 0.0
+                    let h = blk_octile(c % nx, c / nx, tx, ty)
+                    heap_push(mut open, HeapItem { f: h, h: h, idx: st })
+                }
+            }
+        }
+    }
+
+    let expansions: u64 = 0
+    let found: i64 = -1
+    loop {
+        let .Some(cur) = heap_pop(mut open) else { break }
+        let st = cur.idx
+        if closed[st] { continue }
+        closed[st] = true
+        if is_target[st] {
+            found = st.to_i64()
+            break
+        }
+        expansions = expansions + 1
+        if expansions > config.max_expansions { break }
+        let l = st / n
+        let c = st % n
+        let cx = c % nx
+        let cy = c / nx
+        for dyi in 0..3u64 {
+            for dxi in 0..3u64 {
+                if dxi == 1 && dyi == 1 { continue }
+                if (dxi == 0 && cx == 0) || (dyi == 0 && cy == 0) { continue }
+                let nxi = if dxi == 0 { cx - 1 } else { cx + dxi - 1 }
+                let nyi = if dyi == 0 { cy - 1 } else { cy + dyi - 1 }
+                if nxi >= nx || nyi >= ny { continue }
+                let nc = nyi * nx + nxi
+                if prep[l].blocked[nc] { continue }
+                let nst = l * n + nc
+                let banned_hit = false
+                let extra = 0.0
+                for o in owners[nst] {
+                    if blk_contains(banned, o) {
+                        banned_hit = true
+                    } else if !blk_contains(owners[st].view_of(), o) {
+                        extra = extra + config.cross_cost
+                    }
+                }
+                if banned_hit { continue }
+                let diag = dxi != 1 && dyi != 1
+                let step = if diag { SQRT2 } else { 1.0 }
+                let ng = g[st] + step + extra
+                if ng < g[nst] - EPS {
+                    g[nst] = ng
+                    parent[nst] = st
+                    let h = blk_octile(nxi, nyi, tx, ty)
+                    heap_push(mut open, HeapItem { f: ng + h, h: h, idx: nst })
+                }
+            }
+        }
+        // Layer change where a via fits; each route under the via costs a crossing.
+        let oc = (1 - l) * n + c
+        if via_at[c] && !prep[1 - l].blocked[c] {
+            let banned_hit = false
+            let extra = 0.0
+            for layer in [st, oc] {
+                for o in via_owners[layer] {
+                    if blk_contains(banned, o) {
+                        banned_hit = true
+                    } else if !blk_contains(owners[st].view_of(), o) {
+                        extra = extra + config.cross_cost
+                    }
+                }
+            }
+            let ng = g[st] + config.via_cost + extra
+            if !banned_hit && ng < g[oc] - EPS {
+                g[oc] = ng
+                parent[oc] = st
+                let h = blk_octile(cx, cy, tx, ty)
+                heap_push(mut open, HeapItem { f: ng + h, h: h, idx: oc })
+            }
+        }
+    }
+
+    let out = BlockerPath { found: false, cost: INF, blockers: Vec.new<Blocker>(), vias: 0, expansions: expansions }
+    if found < 0 { return out }
+    let goal = found.to_u64()
+    out.found = true
+    out.cost = g[goal]
+
+    // Walk back from the goal to the source. path[0] is the goal.
+    let path = Vec.new<u64>()
+    let cur_st = goal
+    loop {
+        path.push(cur_st)
+        if parent[cur_st] == n2 { break }
+        cur_st = parent[cur_st]
+    }
+    for i in 1..path.len() {
+        if path[i] / n != path[i - 1] / n {
+            out.vias = out.vias + 1
+        }
+    }
+    // Read the blockers from the source end, so the order is the order of first contact.
+    let k = path.len()
+    for j in 0..k {
+        let st = path[k - 1 - j]
+        let crossed = owners[st].clone()
+        // The routes under a via are in the way too.
+        if (j + 1 < k && path[k - 2 - j] / n != st / n) || (j > 0 && path[k - j] / n != st / n) {
+            for o in via_owners[st] {
+                if !blk_contains(crossed.view_of(), o) { crossed.push(o) }
+            }
+        }
+        for o in crossed {
+            let pos: i64 = -1
+            for q in 0..out.blockers.len() {
+                if out.blockers[q].route == o { pos = q.to_i64() }
+            }
+            if pos < 0 {
+                let r = b.routes[o]
+                out.blockers.push(Blocker { route: o, net: r.net.clone(), layer: board.route_layer(b, r), cells: 1 })
+            } else {
+                let pu = pos.to_u64()
+                out.blockers[pu].cells = out.blockers[pu].cells + 1
+            }
+        }
+    }
+    out
+}

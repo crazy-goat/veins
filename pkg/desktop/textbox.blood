@@ -1,0 +1,230 @@
+namespace desktop
+
+// A text box of several lines for the start page: it wraps, takes typing, a
+// click, the arrows, copy and paste. The text is an Editor.
+
+const BOX_PAD: f64 = 10.0
+
+/// The letters of the box and what it says while it is empty.
+pub struct BoxLooks {
+    pt: f32
+    lh: f64
+    hint: str
+    hint_color: u32
+}
+
+/// The width of a text, as the sum of its letters. The window knows the width of
+/// a new string only some frames later and guesses until then: lines of whole
+/// strings would move for seconds. The single letters are soon all known.
+pub fn wide_of(mut v: ui.View<Msg>, text: str, font: ui.Font) -> f64 {
+    let sum = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = at + 1
+        while next < text.len() && text.byte(next).to_u64() >= 128 && text.byte(next).to_u64() < 192 {
+            next += 1
+        }
+        sum += if text.byte(at) == ' ' { v.measure_text("a a", font).to_f64() - v.measure_text("aa", font).to_f64() } else { v.measure_text(text[at..next].clone(), font).to_f64() }
+        at = next
+    }
+    sum
+}
+
+/// One shown line: its bytes in the text and the x of each place for the caret.
+struct Row {
+    from: u64
+    stops: Vec<(u64, f64)>
+}
+
+priv fn x_of(r: Row, at: u64) -> f64 {
+    let x = 0.0
+    for s in r.stops {
+        if s.0 <= at {
+            x = s.1
+        }
+    }
+    x
+}
+
+priv fn byte_near(r: Row, x: f64) -> u64 {
+    let best = r.from
+    let far = 1.0e9
+    for s in r.stops {
+        let d = std.f64.abs(s.1 - x)
+        if d < far {
+            far = d
+            best = s.0
+        }
+    }
+    best
+}
+
+priv fn rows_of(mut v: ui.View<Msg>, text: str, pt: f32, width: f64) -> Vec<Row> {
+    let font = ui.Font.sized(pt, ui.FACE_REGULAR)
+    let rows = Vec.new<Row>()
+    let from: u64 = 0
+    let stops: Vec<(u64, f64)> = [(0u64, 0.0f64)].to_vec()
+    // The place after the last space, where a line can end.
+    let space: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = at + 1
+        while next < text.len() && text.byte(next).to_u64() >= 128 && text.byte(next).to_u64() < 192 {
+            next += 1
+        }
+        if text.byte(at) == '\n' {
+            rows.push(Row { from: from, stops: stops.clone() })
+            from = next
+            stops = [(next, 0.0f64)].to_vec()
+            space = 0
+            at = next
+            continue
+        }
+        let one: str = text[at..next].clone()
+        let x = stops[stops.len() - 1].1 + wide_of(mut v, one, font)
+        if x > width && at > from {
+            let cut = if space > from { space } else { at }
+            let kept = Vec.new<(u64, f64)>()
+            for s in stops {
+                if s.0 <= cut {
+                    kept.push(s)
+                }
+            }
+            rows.push(Row { from: from, stops: kept })
+            from = cut
+            stops = [(cut, 0.0f64)].to_vec()
+            space = 0
+            at = cut
+            continue
+        }
+        stops.push((next, x))
+        if text.byte(at) == ' ' {
+            space = next
+        }
+        at = next
+    }
+    rows.push(Row { from: from, stops: stops.clone() })
+    rows
+}
+
+priv fn row_at(rows: Vec<Row>, at: u64) -> u64 {
+    let row: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].from <= at {
+            row = i
+        }
+    }
+    row
+}
+
+/// The first line after a turn of the wheel: one line at least.
+pub fn scrolled(top: u64, lines: f64, most: u64) -> u64 {
+    if lines > 0.0 {
+        std.num.min(top + std.num.max((lines + 0.5).to_u64(), 1), most)
+    } else if lines < 0.0 {
+        let back = std.num.max((0.5 - lines).to_u64(), 1)
+        if top > back { top - back } else { 0 }
+    } else {
+        top
+    }
+}
+
+/// The height that the text wants, between `low` and `high`.
+pub fn box_height(mut v: ui.View<Msg>, text: str, width: f64, pt: f32, lh: f64, low: f64, high: f64) -> f64 {
+    let rows = rows_of(mut v, text, pt, width - 2.0 * BOX_PAD)
+    std.f64.max(std.f64.min(rows.len().to_f64() * lh + 2.0 * BOX_PAD, high), low)
+}
+
+fn draw_text_box(mut v: ui.View<Msg>, e: Editor, focus: bool, dragging: bool, w: f64, h: f64, k: Colors, looks: BoxLooks, scroll: f64, wheeled: bool) {
+    let lh = looks.lh
+    let rows = rows_of(mut v, e.text, looks.pt, w - 2.0 * BOX_PAD)
+    let shown = std.num.max(((h - 2.0 * BOX_PAD) / lh).to_u64(), 1)
+    let caret = row_at(rows, e.caret)
+    let most: u64 = if rows.len() > shown { rows.len() - shown } else { 0 }
+    let kept = std.num.min((std.f64.max(scroll, 0.0) / lh + 0.5).to_u64(), most)
+    // While the person types, the line of the cursor stays in sight.
+    let low: u64 = if caret + 1 > shown { caret + 1 - shown } else { 0 }
+    let top = if wheeled { kept } else { std.num.min(std.num.max(kept, low), caret) }
+    let back = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(if focus { k.column } else { k.back }, 1.0)).with_radius(9.0))
+    let faint = v.style(ui.Style.plain().with_font(ui.Font.sized(looks.pt, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(looks.hint_color, 1.0)))
+    let words = v.style(ui.Style.plain().with_font(ui.Font.sized(looks.pt, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let blue = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(k.selection, 1.0)) })
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(k.you_mark, 1.0)) })
+    let low = std.num.min(e.anchor, e.caret)
+    let high = std.num.max(e.anchor, e.caret)
+    v.stack("box", ui.Box { style: back, w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()) }) { mut v =>
+        if e.text.is_empty() {
+            v.col("hint", ui.Box { pad: ui.Insets { left: BOX_PAD.to_f32(), top: (BOX_PAD + 2.0).to_f32() } }) { mut v =>
+                v.text("t", looks.hint.clone(), faint)
+            }
+        }
+        for i in top..std.num.min(rows.len(), top + shown) {
+            let y = BOX_PAD + (i - top).to_f64() * lh
+            let end = if i + 1 < rows.len() { rows[i + 1].from } else { e.text.len() }
+            let from = rows[i].from
+            if low < high && high > from && low < end {
+                let a = x_of(rows[i], std.num.max(low, from))
+                let b = x_of(rows[i], std.num.min(high, end))
+                v.col("s$i", ui.Box { pad: ui.Insets { left: (BOX_PAD + a).to_f32(), top: y.to_f32() } }) { mut v =>
+                    v.rect("r", ui.Box { style: blue, w: ui.Sizing.fixed((b - a).to_f32()), h: ui.Sizing.fixed(lh.to_f32()) })
+                }
+            }
+            let part: str = e.text[from..end].clone()
+            let line: str = part.replace("\n", "")
+            v.col("l$i", ui.Box { pad: ui.Insets { left: BOX_PAD.to_f32(), top: (y + 2.0).to_f32() } }) { mut v =>
+                v.text("t", line, words)
+            }
+            if focus && i == caret {
+                v.col("caret", ui.Box { pad: ui.Insets { left: (BOX_PAD + x_of(rows[i], e.caret)).to_f32(), top: (y + 1.0).to_f32() } }) { mut v =>
+                    v.rect("c", ui.Box { style: bar, w: ui.Sizing.fixed(1.5), h: ui.Sizing.fixed((lh - 2.0).to_f32()) })
+                }
+            }
+        }
+        if most > 0 {
+            // How much of the text is in sight, and where.
+            let thumb = std.f64.max((h - 12.0) * shown.to_f64() / rows.len().to_f64(), 20.0)
+            let down = 6.0 + (h - 12.0 - thumb) * top.to_f64() / most.to_f64()
+            let mark = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.muted, 0.6)).with_radius(2.0))
+            v.col("thumb", ui.Box { pad: ui.Insets { left: (w - 7.0).to_f32(), top: down.to_f32() } }) { mut v =>
+                v.rect("r", ui.Box { style: mark, w: ui.Sizing.fixed(4.0), h: ui.Sizing.fixed(thumb.to_f32()) })
+            }
+        }
+    }
+    let at = e.caret
+    v.on_input({ move ev => box_input(ev, rows, top, at, dragging, lh, most) })
+}
+
+priv fn box_input(ev: ui.InputEvent, rows: Vec<Row>, top: u64, at: u64, dragging: bool, lh: f64, most: u64) -> ui.Reply<Msg> {
+    let x = ev.x.to_f64() - BOX_PAD
+    let line = top + (std.f64.max(ev.y.to_f64() - BOX_PAD, 0.0) / lh).to_u64()
+    let row = std.num.min(line, rows.len() - 1)
+    match ev.kind {
+        .Move => if dragging { .Send(Msg.IdeaAt { at: byte_near(rows[row], x), extend: true }) } else { .Pass },
+        .Up { .. } => if dragging { .Send(Msg.IdeaUp) } else { .Pass },
+        .Cancel => if dragging { .Send(Msg.IdeaUp) } else { .Pass },
+        .Focus => .Send(Msg.IdeaFocus { on: true }),
+        .Blur => .Send(Msg.IdeaFocus { on: false }),
+        .Down { .. } => .Send(Msg.IdeaDown { at: byte_near(rows[row], x), extend: ev.mods.shift, top: top.to_f64() * lh }),
+        .Wheel { dy, precise, .. } => {
+            let lines = if precise { dy.to_f64() / lh } else { dy.to_f64() * 3.0 }
+            .Send(Msg.PageScroll { letter: false, px: scrolled(top, lines, most).to_f64() * lh })
+        }
+        .Text { text } => .Send(Msg.IdeaText { text: text.clone() }),
+        .Key { key, .. } => {
+            let now = row_at(rows, at)
+            if key is .Up {
+                .Send(Msg.IdeaAt { at: if now == 0 { 0u64 } else { byte_near(rows[now - 1], x_of(rows[now], at)) }, extend: ev.mods.shift })
+            } else if key is .Down {
+                let last = rows[rows.len() - 1].stops
+                .Send(Msg.IdeaAt { at: if now + 1 < rows.len() { byte_near(rows[now + 1], x_of(rows[now], at)) } else { last[last.len() - 1].0 }, extend: ev.mods.shift })
+            } else if key is .Enter && ev.mods.cmd {
+                .Send(Msg.Page { act: "create" })
+            } else if key is .Enter || key is .Space || !(ui.edit_key(key, ev.mods) is .Pass) {
+                .Send(Msg.IdeaKey { key: key, mods: ev.mods })
+            } else {
+                .Pass
+            }
+        }
+        _ => .Pass,
+    }
+}

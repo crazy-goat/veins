@@ -1,0 +1,795 @@
+namespace mcp
+
+/// Smallest gap between the copper of two pads, in mm.
+const CLEARANCE: f64 = 0.2
+/// Smallest gap between copper and the board edge, in mm.
+const EDGE_CLEARANCE: f64 = 0.5
+
+/// One problem of the board file. It names the place, the reason and a fix.
+pub struct Problem {
+    location: str
+    reason: str
+    hint: str
+}
+
+/// Points of a circle of radius r around (cx, cy), 48 sides.
+/// Corner k of a polygon of n sides outside the circle, as the KiCad import
+/// makes it: the polygon covers the whole circle.
+fn corner_of(cx: f64, cy: f64, r: f64, k: u64, n: u64) -> geom.Pt {
+    let out = r / std.f64.cos(std.f64.PI / n.to_f64())
+    let a = 2.0 * std.f64.PI * k.to_f64() / n.to_f64()
+    geom.Pt { x: std.f64.round((cx + out * std.f64.cos(a)) * 10000.0) / 10000.0, y: std.f64.round((cy + out * std.f64.sin(a)) * 10000.0) / 10000.0 }
+}
+
+fn circle(cx: f64, cy: f64, r: f64) -> Vec<geom.Pt> {
+    let pts = Vec.new<geom.Pt>()
+    for k: u64 in 0..48 {
+        pts.push(corner_of(cx, cy, r, k, 48))
+    }
+    pts
+}
+
+/// One pad of a part on the board.
+pub struct PlacedPad {
+    part: str
+    /// Pin name in the board file, for example SW1.1.
+    pin: str
+    /// Unique pad name on the board: SW1.1, then SW1.1#2 for the same pin.
+    id: str
+    at: geom.Pt
+    /// Size on the board, after the rotation.
+    w: f64
+    h: f64
+    drill: f64
+    /// Length of a slot (0: round).
+    slot: f64
+    shape: str
+    group: u64
+    /// Copper side: through, or top/bottom for a surface mount pad.
+    side: str
+}
+
+/// Number of quarter turns (0 to 3) of a rotation, or None when it is not a
+/// multiple of 90 degrees.
+pub fn quarter(rotation: f64) -> Option<u64> {
+    let q = rotation / 90.0
+    let n = std.f64.floor(q + 0.5)
+    if !(std.f64.abs(q - n) < 1e-9) {
+        return .None
+    }
+    let m = n - 4.0 * std.f64.floor(n / 4.0)
+    for k: u64 in 0..4 {
+        if m == k.to_f64() {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// All pads of all placed parts, with the pin names REF.1, REF.2 and so on.
+pub fn placed_pads(f: BoardFile) -> Vec<PlacedPad> {
+    let r = resolved(f)
+    let parts = Vec.new<Part>()
+    for p in r.parts {
+        if p.placed {
+            parts.push(p.clone())
+        }
+    }
+    pads_of(parts)
+}
+
+/// The pads of the given parts. For the logic of pins (nets, connections) the
+/// position does not matter, so parts that are not placed count too.
+fn pads_of(parts: Vec<Part>) -> Vec<PlacedPad> {
+    let out = Vec.new<PlacedPad>()
+    for p in parts {
+        match type_of(p) {
+            .Some(t) => {
+                let turned = (quarter(p.rotation) ?? 0) % 2 == 1
+                for i in 0..t.pads.len() {
+                    let q = t.pads[i].clone()
+                    let nth: u64 = 1
+                    for j in 0..i {
+                        if t.pads[j].pin == q.pin {
+                            nth += 1
+                        }
+                    }
+                    let pin = "${p.ref}.${q.pin}"
+                    let id = if nth == 1 { pin.clone() } else { "${pin}#${nth}" }
+                    let w = if turned { q.h } else { q.w }
+                    let h = if turned { q.w } else { q.h }
+                    out.push(PlacedPad { part: p.ref.clone(), pin: pin, id: id, at: place(p, q.x, q.y), w: w, h: h, drill: q.drill, slot: q.slot, shape: q.shape.clone(), group: q.group, side: if q.drill > 0.0 { "through" } else if p.side == "back" { "bottom" } else { "top" } })
+                }
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+/// A pad as a rounded box: a core rectangle of half sizes a and b, and all
+/// points within r of it. Exact for rect, round and oval pads.
+@derive(Copy)
+struct RBox {
+    c: geom.Pt
+    a: f64
+    b: f64
+    r: f64
+}
+
+fn rbox(p: PlacedPad) -> RBox {
+    let hw = p.w / 2.0
+    let hh = p.h / 2.0
+    let r = if p.shape == "rect" { 0.0 } else { std.f64.min(hw, hh) }
+    RBox { c: p.at, a: hw - r, b: hh - r, r: r }
+}
+
+/// Gap between the copper of two rounded boxes, in mm. Zero or below: overlap.
+fn gap(p: RBox, q: RBox) -> f64 {
+    let dx = std.f64.max(0.0, std.f64.abs(p.c.x - q.c.x) - p.a - q.a)
+    let dy = std.f64.max(0.0, std.f64.abs(p.c.y - q.c.y) - p.b - q.b)
+    geom.dist(geom.Pt { x: 0.0, y: 0.0 }, geom.Pt { x: dx, y: dy }) - p.r - q.r
+}
+
+/// Gap between a pad and a point, for example the centre of a hole.
+fn gap_to_point(p: RBox, at: geom.Pt) -> f64 {
+    gap(p, RBox { c: at, a: 0.0, b: 0.0, r: 0.0 })
+}
+
+/// True when the point is inside the polygon (even-odd rule).
+fn inside(pts: Vec<geom.Pt>, p: geom.Pt) -> bool {
+    let odd = false
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) {
+            odd = !odd
+        }
+    }
+    odd
+}
+
+/// True when the copper of a pad touches or enters the polygon.
+fn pad_in_zone(p: RBox, pts: Vec<geom.Pt>) -> bool {
+    if inside(pts, p.c) {
+        return true
+    }
+    let c0 = geom.Pt { x: p.c.x - p.a, y: p.c.y - p.b }
+    let c1 = geom.Pt { x: p.c.x + p.a, y: p.c.y - p.b }
+    let c2 = geom.Pt { x: p.c.x + p.a, y: p.c.y + p.b }
+    let c3 = geom.Pt { x: p.c.x - p.a, y: p.c.y + p.b }
+    let sides = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len()]
+        if gap_to_point(p, a) <= 1e-9 {
+            return true
+        }
+        for s in sides {
+            if geom.seg_seg_dist(a, b, s.0, s.1) <= p.r + 1e-9 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Outline of a free pad with the clearance around it, for the router: the
+/// same shapes as the KiCad import.
+fn pad_zone(p: PlacedPad) -> Vec<geom.Pt> {
+    let pts = Vec.new<geom.Pt>()
+    if p.shape != "rect" && std.f64.abs(p.w - p.h) < 1e-6 {
+        for k: u64 in 0..16 {
+            pts.push(corner_of(p.at.x, p.at.y, std.f64.max(p.w, p.drill) / 2.0 + CLEARANCE, k, 16))
+        }
+    } else {
+        let hw = p.w / 2.0 + CLEARANCE
+        let hh = p.h / 2.0 + CLEARANCE
+        for c in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] {
+            pts.push(geom.Pt { x: p.at.x + c.0, y: p.at.y + c.1 })
+        }
+    }
+    pts
+}
+
+/// A leg of a part comes through the board: no body of a part on the other
+/// side may be there.
+fn check_sides(f: BoardFile, mut out: Vec<Problem>) {
+    let pads = placed_pads(f)
+    for p in f.parts {
+        if !p.placed || !has_pads(p) { continue }
+        let .Some(box) = body_box(p) else {
+            continue
+        }
+        for q in pads {
+            if q.drill <= 0.0 || q.part == p.ref { continue }
+            let other = if p.side == "back" { "front" } else { "back" }
+            let across = false
+            for o in f.parts {
+                across = across || o.ref == q.part && (o.side == "back") != (p.side == "back")
+            }
+            if across && q.at.x + q.w / 2.0 > box.0.x && q.at.x - q.w / 2.0 < box.1.x && q.at.y + q.h / 2.0 > box.0.y && q.at.y - q.h / 2.0 < box.1.y {
+                out.push(Problem { location: "parts ${q.part} and ${p.ref}", reason: "the leg ${q.pin} of ${q.part} (${other} side) comes through the board under ${p.ref} (${if p.side == "back" { "back" } else { "front" }} side)", hint: "Move one of the two parts (part_move), or call board_place." })
+                break
+            }
+        }
+    }
+}
+
+/// Body box of a part on the board, as (top left, bottom right), or None for a
+/// part without a body.
+fn body_box(p: Part) -> Option<(geom.Pt, geom.Pt)> {
+    match type_of(p) {
+        .Some(t) => {
+            if !(t.x1 > t.x0 && t.y1 > t.y0) {
+                return .None
+            }
+            let a = place(p, t.x0, t.y0)
+            let b = place(p, t.x1, t.y1)
+            .Some((geom.Pt { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y) }, geom.Pt { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y) }))
+        }
+        .None => .None,
+    }
+}
+
+/// Name of the net of a pin, or "" when no net has it.
+pub fn net_of(f: BoardFile, pin: str) -> str {
+    for n in f.nets {
+        for p in n.pins {
+            if p == pin {
+                return n.name.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Connections that need copper: for each net, the shortest tree over its pads.
+pub fn airwires(f: BoardFile) -> Vec<(geom.Pt, geom.Pt)> {
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
+    let pads = placed_pads(f)
+    for n in f.nets {
+        let open = Vec.new<geom.Pt>()
+        for p in pads {
+            for name in n.pins {
+                if name == p.pin {
+                    open.push(p.at)
+                    break
+                }
+            }
+        }
+        if open.is_empty() {
+            continue
+        }
+        let done = Vec.new<geom.Pt>()
+        done.push(open[0])
+        let used = Vec.new<bool>()
+        for i in 0..open.len() {
+            used.push(i == 0)
+        }
+        for _ in 1..open.len() {
+            let best = 1e30
+            let from = done[0]
+            let to: u64 = 0
+            for i in 0..open.len() {
+                if used[i] {
+                    continue
+                }
+                for a in done {
+                    let d = geom.dist(a, open[i])
+                    if d < best {
+                        best = d
+                        from = a
+                        to = i
+                    }
+                }
+            }
+            used[to] = true
+            done.push(open[to])
+            out.push((from, open[to]))
+        }
+    }
+    out
+}
+
+/// Derive the board structure of pkg/board from the file. Unknown part types
+/// give nothing. Each mounting hole, and each pad without a net, has its
+/// copper-free zone as a keepout.
+/// The corner radii of the outline of a file.
+pub fn radii_of(f: BoardFile) -> (f64, f64) {
+    board.corner_radii(f.shape, f.width, f.height, f.corner_radius)
+}
+
+pub fn to_board(source: BoardFile) -> board.Board {
+    let f = resolved(source)
+    let holes = Vec.new<board.Hole>()
+    let keepouts = Vec.new<Vec<geom.Pt>>()
+    for p in f.parts {
+        if !p.placed {
+            continue
+        }
+        match type_of(p) {
+            .Some(t) => {
+                if t.free.len() == 4 {
+                    keepouts.push([place(p, t.free[0], t.free[1]), place(p, t.free[2], t.free[1]), place(p, t.free[2], t.free[3]), place(p, t.free[0], t.free[3])].to_vec())
+                }
+                for h in t.holes {
+                    let at = place(p, h.x, h.y)
+                    let long = std.f64.max(std.f64.max(h.w, h.h), h.drill)
+                    let oval = long > h.drill
+                    let upright = (h.h > h.w) != ((quarter(p.rotation) ?? 0) % 2 == 1)
+                    holes.push(board.Hole { x: at.x, y: at.y, drill: h.drill, ref: p.ref.clone(), slot: if oval { .Some(long) } else { .None }, upright: if oval { .Some(upright) } else { .None } })
+                    keepouts.push(circle(at.x, at.y, long / 2.0 + CLEARANCE))
+                }
+                if t.drill <= 0.0 {
+                    continue
+                }
+                holes.push(board.Hole { x: p.x, y: p.y, drill: t.drill, keepout: t.keepout, ref: p.ref.clone() })
+                if t.keepout > 0.0 {
+                    keepouts.push(circle(p.x, p.y, t.keepout))
+                }
+            }
+            .None => (),
+        }
+    }
+    let pads = Vec.new<board.Pad>()
+    let nonet = Vec.new<board.Pad>()
+    for q in placed_pads(f) {
+        let net = net_of(f, q.pin)
+        let free = net.is_empty()
+        let pad = board.Pad { id: q.id.clone(), x: q.at.x, y: q.at.y, w: q.w, h: q.h, shape: q.shape.clone(), side: q.side.clone(), net: net, hole: q.drill, slot: if q.slot > 0.0 { .Some(q.slot) } else { .None } }
+        if free {
+            keepouts.push(pad_zone(q))
+            nonet.push(pad)
+        } else {
+            pads.push(pad)
+        }
+    }
+    for z in f.zones {
+        if z.points.len() >= 3 {
+            keepouts.push(z.points.clone())
+        }
+    }
+    let edges = edges_of(f)
+    let cut = if edges.is_empty() { board.outline_zones(f.width, f.height, radii_of(f), EDGE_CLEARANCE) } else { board.edge_zones(f.width, f.height, edges.view_of(), EDGE_CLEARANCE) }
+    for z in cut {
+        keepouts.push(z.clone())
+    }
+    let nets = Vec.new<str>()
+    let rules = Vec.new<board.NetRule>()
+    for n in f.nets {
+        nets.push(n.name.clone())
+        let width = net_width_of(f, n)
+        let clearance = net_clearance_of(f, n)
+        if width > 0.0 || clearance > 0.0 {
+            let w = if width > 0.0 { width } else if f.track_width > 0.0 { f.track_width } else { 0.3 }
+            rules.push(board.NetRule { net: n.name.clone(), width: w, clearance: if clearance > 0.0 { clearance } else { CLEARANCE }, neck: neck_width(f, n, w) })
+        }
+    }
+    let b = board.Board {
+        name: f.name.clone(),
+        width: f.width,
+        height: f.height,
+        pads: pads,
+        nonet_pads: nonet,
+        clearance: CLEARANCE,
+        edge_clearance: EDGE_CLEARANCE,
+        nets: nets,
+        routes: f.locked.clone(),
+        vias: f.locked_vias.clone(),
+        keepouts: keepouts,
+        holes: holes,
+        net_rules: rules,
+        shape: f.shape.clone(),
+        clean_side: f.clean_side.clone(),
+        corner_radius: f.corner_radius,
+        edges: edges,
+    }
+    if f.track_width > 0.0 {
+        b.track_width = f.track_width
+    }
+    if find_type(f, "default") is .Some(t) && t.width > 0.0 {
+        b.track_width = t.width
+    }
+    b
+}
+
+fn has_ref(refs: Vec<str>, ref: str) -> bool {
+    // refs is a read borrow: the caller keeps it.
+    for r in refs {
+        if r == ref {
+            return true
+        }
+    }
+    false
+}
+
+/// Check the board file. An empty list means no problem.
+pub fn check(source: BoardFile) -> Vec<Problem> {
+    let f = resolved(source)
+    let out = Vec.new<Problem>()
+    if f.name.is_empty() {
+        out.push(Problem { location: "board", reason: "the name is empty", hint: "Set name to the board name, for example demo." })
+    }
+    if f.width < 0.0 {
+        out.push(Problem { location: "board", reason: "width is ${num(f.width)} mm; it must be above 0", hint: "Set width to the board width in mm, for example 100." })
+    }
+    if f.height < 0.0 {
+        out.push(Problem { location: "board", reason: "height is ${num(f.height)} mm; it must be above 0", hint: "Set height to the board height in mm, for example 61." })
+    }
+
+    if f.track_width < 0.0 {
+        out.push(Problem { location: "board", reason: "track_width is ${num(f.track_width)} mm; it must be above 0", hint: "Set it with board_set, for example 0.2." })
+    }
+
+    if color_problem(f.color, f.silk_color) is .Some(m) {
+        out.push(Problem { location: "board", reason: m.clone(), hint: "Set color and silk_color with board_set." })
+    }
+
+    let refs = Vec.new<str>()
+    let waiting = Vec.new<str>()
+    for p in f.parts {
+        let loc = if p.placed { "part ${p.ref} at x ${num(p.x)} mm, y ${num(p.y)} mm" } else { "part ${p.ref}" }
+        if !p.placed {
+            waiting.push(p.ref.clone())
+        }
+        if p.ref.is_empty() {
+            out.push(Problem { location: loc.clone(), reason: "the ref is empty", hint: "Give the part a unique ref, for example H1." })
+        } else if has_ref(refs, p.ref) {
+            out.push(Problem { location: loc.clone(), reason: "ref ${p.ref} is used by more than one part", hint: "Give each part its own ref, or delete one of the parts from the file." })
+        }
+        refs.push(p.ref.clone())
+        if type_of(p) is .Some(t) && !t.faults.is_empty() {
+            out.push(Problem { location: loc.clone(), reason: "incomplete part: ${std.text.join(t.faults, "; ")}", hint: COMPLETE_HINT })
+        }
+        if thin_ring(p) is .Some(r) {
+            out.push(Problem { location: loc.clone(), reason: "thin copper ring: ${num(std.f64.floor(r.0 * 1000.0 + 0.5) / 1000.0)} mm, the factory limit is ${num(r.1)} mm", hint: "Use the same part with another footprint: part_remove, then part_add with another type (part_search)." })
+        }
+        if type_of(p) is .None && !is_builtin(p.origin) {
+            let why = missing_element(p)
+            out.push(Problem { location: loc.clone(), reason: why.0, hint: why.1 })
+        } else if type_of(p) is .None {
+            if !p.find.is_empty() {
+                out.push(Problem { location: loc.clone(), reason: "no part chosen for '${p.find}'", hint: if p.choices.is_empty() { "No part fits these words: use other words." } else { "Choose one and write it in the place of \"find\": ${p.choices}." } })
+                continue
+            }
+            out.push(Problem { location: loc.clone(), reason: "unknown type '${p.kind}'; did you mean ${nearest_type(p.kind)}?", hint: "Set type right; the known types are: ${known_types_text()}. A footprint of a library is not a type: write \"from\": \"kicad:Library:Name\"." })
+        }
+        if pad_side(p.side).is_empty() {
+            out.push(Problem { location: loc.clone(), reason: "side '${p.side}' is not front, back or both", hint: "Set side to front, back or both." })
+        }
+        if !p.corner.is_empty() && !is_corner(p.corner) {
+            out.push(Problem { location: loc.clone(), reason: "corner '${p.corner}' is not top-left, top-right, bottom-left or bottom-right", hint: "Set corner to one of these with part_set." })
+        }
+        if quarter(p.rotation) is .None {
+            out.push(Problem { location: loc.clone(), reason: "the rotation ${num(p.rotation)} is not a multiple of 90 degrees", hint: "Set rotation to 0, 90, 180 or -90." })
+        }
+        if has_size(f) && p.placed && !board.inside_outline(f.width, f.height, radii_of(f), edges_of(f).view_of(), p.x, p.y, 0.0) {
+            out.push(Problem { location: loc.clone(), reason: "the position of the part is outside the board", hint: "Move the part inside the board: x from 0 to ${num(f.width)} mm, y from 0 to ${num(f.height)} mm." })
+        }
+    }
+
+    if !f.clean_side.is_empty() && f.clean_side != "front" && f.clean_side != "back" {
+        out.push(Problem { location: "board", reason: "clean_side '${f.clean_side}' is not known", hint: "Set clean_side to \"front\" or \"back\", or leave it out." })
+    }
+    for m in f.outline_faults {
+        out.push(Problem { location: "board", reason: m.clone(), hint: "Change \"outline\" or \"cutouts\"; see help json shape." })
+    }
+
+    if !f.shape.is_empty() && f.shape != "round" {
+        out.push(Problem { location: "board", reason: "shape '${f.shape}' is not known", hint: "Set shape to \"round\", or leave it out for a rectangle." })
+    }
+
+    if !waiting.is_empty() {
+        out.push(Problem { location: "parts ${std.text.join(waiting, ", ")}", reason: "not placed: the parts have no position", hint: "Call board_place to place them, or give a position with part_move." })
+    }
+    for o in f.overrides {
+        if !has_ref(refs, o.ref) {
+            out.push(Problem { location: "overrides.placement ${o.ref}", reason: "there is no part ${o.ref}", hint: "Delete this entry from the file, or add the part." })
+        }
+    }
+
+    check_groups(f, mut out)
+    check_cover(f, mut out)
+    check_modules(f, mut out)
+    for x in collisions(f) {
+        out.push(Problem { location: x.0.clone(), reason: x.1.clone(), hint: "Move one of the parts (part_move), or call board_place. Look with board_show view 3d." })
+    }
+    check_near(f, mut out)
+    for fault in f.file_faults {
+        out.push(Problem { location: "file", reason: fault.clone(), hint: "See: veins help json place." })
+    }
+    for fault in f.circle_faults {
+        out.push(Problem { location: "circles", reason: fault.clone(), hint: "Write {\"refs\":\"D1-D12\",\"cx\":40,\"cy\":40,\"radius\":30} with refs of parts of the board." })
+    }
+    check_sides(f, mut out)
+
+    let b = to_board(f)
+    // A locked track is never moved: its faults are for the person.
+    for text in loose_locks(f) {
+        out.push(Problem { location: "locked", reason: text.clone(), hint: "Move the part back, or unlock the net (veins unlock <board> <net>)." })
+    }
+    if !f.locked.is_empty() || !f.locked_vias.is_empty() {
+        for v in board.drc(b) {
+            let mine = v.rule.clone()
+            out.push(Problem { location: "locked track", reason: "${mine}: ${v.a} and ${v.b}, gap ${num(v.gap)} mm", hint: "Unlock the net (veins unlock <board> <net>) or move the part or zone away; the program does not move a locked track." })
+        }
+    }
+    for h in b.holes {
+        let loc = "part ${h.ref} at x ${num(h.x)} mm, y ${num(h.y)} mm"
+        let off = !f.shape.is_empty() || f.corner_radius > 0.0 || !b.edges.is_empty()
+        if has_size(f) && (h.x - h.keepout < 0.0 || h.x + h.keepout > f.width || h.y - h.keepout < 0.0 || h.y + h.keepout > f.height || off && !board.inside_outline(f.width, f.height, radii_of(f), b.edges.view_of(), h.x, h.y, h.keepout)) {
+            out.push(Problem { location: loc, reason: "the copper-free zone (radius ${num(h.keepout)} mm) is outside the board", hint: "Move the hole at least ${num(h.keepout)} mm away from each edge." })
+        }
+    }
+    for i in 0..b.holes.len() {
+        for j in i + 1..b.holes.len() {
+            let d = geom.dist(geom.Pt { x: b.holes[i].x, y: b.holes[i].y }, geom.Pt { x: b.holes[j].x, y: b.holes[j].y })
+            let need = (board.hole_long(b.holes[i]) + board.hole_long(b.holes[j])) / 2.0
+            if d < need {
+                out.push(Problem { location: "parts ${b.holes[i].ref} and ${b.holes[j].ref}", reason: "the holes overlap: the centres are ${num(d)} mm apart, they must be at least ${num(need)} mm apart", hint: "Move one of the two parts so that the drills do not touch." })
+            }
+        }
+    }
+    let pads = placed_pads(f)
+    check_pads(f, b, pads, mut out)
+    check_nets(f, pads_of(f.parts), mut out)
+    check_nc(f, pads_of(f.parts), mut out)
+    check_bodies(f, mut out)
+    check_zones(f, pads, mut out)
+    for p in geometry(f).0 {
+        out.push(p.clone())
+    }
+    for p in dimension_errors(f) {
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Pads against the edge, the mounting holes and the pads of other parts.
+fn check_pads(f: BoardFile, b: board.Board, pads: Vec<PlacedPad>, mut out: Vec<Problem>) {
+    for p in pads {
+        let loc = "pin ${p.id} at x ${num(p.at.x)} mm, y ${num(p.at.y)} mm"
+        let rx = p.w / 2.0 + EDGE_CLEARANCE
+        let ry = p.h / 2.0 + EDGE_CLEARANCE
+        let radii = radii_of(f)
+        let cut = false
+        if radii.0 > 0.0 || !b.edges.is_empty() {
+            // A round or oval pad is its end circles, not its box.
+            let r = if p.shape == "rect" { 0.0 } else { std.f64.min(p.w, p.h) / 2.0 }
+            for i in 0..4u64 {
+                let x = p.at.x + (if i % 2 == 0 { -1.0 } else { 1.0 }) * (p.w / 2.0 - r)
+                let y = p.at.y + (if i < 2 { -1.0 } else { 1.0 }) * (p.h / 2.0 - r)
+                if !board.inside_outline(f.width, f.height, radii, b.edges.view_of(), x, y, EDGE_CLEARANCE + r) { cut = true }
+            }
+            // A narrow slot can pass between the end circles.
+            let lo = geom.Pt { x: p.at.x - p.w / 2.0, y: p.at.y - p.h / 2.0 }
+            let hi = geom.Pt { x: p.at.x + p.w / 2.0, y: p.at.y + p.h / 2.0 }
+            if !b.edges.is_empty() && !board.box_inside(f.width, f.height, radii, b.edges.view_of(), lo, hi, 0.0) { cut = true }
+        }
+        if has_size(f) && (cut || p.at.x < rx - 1e-9 || p.at.x > f.width - rx + 1e-9 || p.at.y < ry - 1e-9 || p.at.y > f.height - ry + 1e-9) {
+            out.push(Problem { location: loc.clone(), reason: "the pad is too near the board edge or outside the board", hint: "Move or rotate part ${p.part}. The pad copper must be at least ${num(EDGE_CLEARANCE)} mm from each edge." })
+        }
+        for h in b.holes {
+            let d = gap_to_point(rbox(p), geom.Pt { x: h.x, y: h.y })
+            if d < h.keepout - 1e-9 {
+                out.push(Problem { location: loc.clone(), reason: "the pad is in the copper-free zone of hole ${h.ref}: its copper is ${num(d)} mm from the hole centre, it must be at least ${num(h.keepout)} mm", hint: "Move part ${p.part} or hole ${h.ref}." })
+            }
+        }
+    }
+    for i in 0..pads.len() {
+        for j in i + 1..pads.len() {
+            if pads[i].part == pads[j].part || pads[i].side != "through" && pads[j].side != "through" && pads[i].side != pads[j].side {
+                continue
+            }
+            let d = gap(rbox(pads[i]), rbox(pads[j]))
+            if d < CLEARANCE - 1e-9 {
+                let shown = std.f64.max(d, 0.0)
+                out.push(Problem { location: "pins ${pads[i].id} and ${pads[j].id}", reason: "the pads are too near: the gap is ${num(shown)} mm, it must be at least ${num(CLEARANCE)} mm", hint: "Move part ${pads[j].part} or part ${pads[i].part} at least ${num(std.f64.ceil((CLEARANCE - d) * 2.0) / 2.0)} mm apart (part_move)." })
+            }
+        }
+    }
+}
+
+/// How to move the second part of an overlap, with numbers.
+fn apart_hint(p: Part, ox: f64, oy: f64, a: (geom.Pt, geom.Pt), b: (geom.Pt, geom.Pt)) -> str {
+    let along_x = ox <= oy
+    let step = std.f64.ceil((if along_x { ox } else { oy }) * 2.0 + 1.0) / 2.0
+    let after = if along_x { b.0.x + b.1.x >= a.0.x + a.1.x } else { b.0.y + b.1.y >= a.0.y + a.1.y }
+    let word = if along_x { if after { "to the right" } else { "to the left" } } else if after { "down" } else { "up" }
+    let x = if along_x { if after { p.x + step } else { p.x - step } } else { p.x }
+    let y = if along_x { p.y } else if after { p.y + step } else { p.y - step }
+    "Move ${p.ref} at least ${num(step)} mm ${word}: part_move ref ${p.ref}, x ${num(x)}, y ${num(y)}."
+}
+
+fn has_pads(p: Part) -> bool {
+    type_of(p) is .Some(t) && !t.pads.is_empty()
+}
+
+/// Bodies of two parts on the same side must not overlap.
+fn check_bodies(f: BoardFile, mut out: Vec<Problem>) {
+    for i in 0..f.parts.len() {
+        for j in i + 1..f.parts.len() {
+            if !f.parts[i].placed || !f.parts[j].placed {
+                continue
+            }
+            // Parts of the two sides may lie over each other: check_sides
+            // looks at their legs. A hole takes both sides.
+            if (f.parts[i].side == "back") != (f.parts[j].side == "back") && has_pads(f.parts[i]) && has_pads(f.parts[j]) {
+                continue
+            }
+            if may_cover(f, f.parts[i], f.parts[j]) || may_cover(f, f.parts[j], f.parts[i]) {
+                continue
+            }
+            if body_box(f.parts[i]) is .Some(a) {
+                if body_box(f.parts[j]) is .Some(b) {
+                    let ox = std.f64.min(a.1.x, b.1.x) - std.f64.max(a.0.x, b.0.x)
+                    let oy = std.f64.min(a.1.y, b.1.y) - std.f64.max(a.0.y, b.0.y)
+                    if ox > 1e-6 && oy > 1e-6 {
+                        out.push(Problem { location: "parts ${f.parts[i].ref} and ${f.parts[j].ref}", reason: "the part bodies overlap by ${num(ox)} x ${num(oy)} mm", hint: apart_hint(f.parts[j], ox, oy, a, b) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Groups: one pose for each part, the parts exist, and they stand as the group
+/// says.
+fn check_groups(f: BoardFile, mut out: Vec<Problem>) {
+    for g in f.groups {
+        let loc = "group ${g.name}"
+        if g.at.len() != g.parts.len() {
+            out.push(Problem { location: loc, reason: "the group has ${g.parts.len()} parts and ${g.at.len()} poses", hint: "Give one [dx, dy, rotation] for each part with group_add." })
+            continue
+        }
+        let origin: Option<(geom.Pt, u64)> = .None
+        for k in 0..g.parts.len() {
+            let found = false
+            for p in f.parts {
+                if p.ref != g.parts[k] {
+                    continue
+                }
+                found = true
+                if !p.placed {
+                    continue
+                }
+                let here = origin_from(g, k, p.x, p.y, p.rotation)
+                match origin {
+                    .Some(o) => if geom.dist(o.0, here.0) > 0.01 || o.1 != here.1 {
+                        out.push(Problem { location: "group ${g.name}, part ${p.ref}", reason: "the parts of the group do not stand as the group says", hint: "Call part_move for one part of the group: all parts follow." })
+                    },
+                    .None => origin = .Some(here),
+                }
+            }
+            if !found {
+                out.push(Problem { location: "group ${g.name}", reason: "there is no part ${g.parts[k]}", hint: "Add the part, or change the group with group_add." })
+            }
+        }
+    }
+}
+
+/// Zones: a name, 3 points or more, inside the board, and no pad in them.
+fn check_zones(f: BoardFile, pads: Vec<PlacedPad>, mut out: Vec<Problem>) {
+    let names = Vec.new<str>()
+    for z in f.zones {
+        let loc = "zone ${z.name}"
+        if z.points.len() >= 3 && no_area(z.points) {
+            out.push(Problem { location: loc.clone(), reason: "the zone has no area", hint: "Give points that enclose an area." })
+        }
+        if z.name.is_empty() {
+            out.push(Problem { location: loc.clone(), reason: "the zone has no name", hint: "Give the zone a name, for example antenna." })
+        } else if has_ref(names, z.name) {
+            out.push(Problem { location: loc.clone(), reason: "two zones have the name ${z.name}", hint: "Rename one of the zones." })
+        }
+        names.push(z.name.clone())
+        if z.points.len() < 3 {
+            out.push(Problem { location: loc.clone(), reason: "the zone has ${z.points.len()} points; it must have at least 3", hint: "Give the points as [[x,y], ...]." })
+            continue
+        }
+        for p in z.points {
+            if has_size(f) && (p.x < 0.0 || p.x > f.width || p.y < 0.0 || p.y > f.height) && !owner_at_edge(f, z, p) {
+                out.push(Problem { location: loc.clone(), reason: "the point x ${num(p.x)} mm, y ${num(p.y)} mm is outside the board", hint: "Keep x from 0 to ${num(f.width)} mm, y from 0 to ${num(f.height)} mm." })
+            }
+        }
+        for p in pads {
+            if pad_in_zone(rbox(p), z.points) {
+                out.push(Problem { location: "pin ${p.id} at x ${num(p.at.x)} mm, y ${num(p.at.y)} mm", reason: "the pad is in zone ${z.name}", hint: "Move part ${p.part} or change the zone." })
+            }
+        }
+    }
+}
+
+fn has_pin(pads: Vec<PlacedPad>, pin: str) -> bool {
+    for p in pads {
+        if p.pin == pin {
+            return true
+        }
+    }
+    false
+}
+
+/// Net names, and pins that do not exist or that have two nets.
+fn check_nets(f: BoardFile, pads: Vec<PlacedPad>, mut out: Vec<Problem>) {
+    let names = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let owner = Vec.new<str>()
+    for n in f.nets {
+        let loc = "net ${n.name}"
+        if n.name.is_empty() {
+            out.push(Problem { location: loc.clone(), reason: "the net has no name", hint: "Give the net a name, for example GND." })
+        } else if has_ref(names, n.name) {
+            out.push(Problem { location: loc.clone(), reason: "two nets have the name ${n.name}", hint: "Put all pins in one net, or rename one of them." })
+        }
+        names.push(n.name.clone())
+        if n.width < 0.0 {
+            out.push(Problem { location: loc.clone(), reason: "the width ${num(n.width)} mm is below 0", hint: "Give a width above 0, or remove it." })
+        }
+        if n.pins.len() < 2 {
+            out.push(Problem { location: loc.clone(), reason: "the net has ${n.pins.len()} pins; it must have at least 2", hint: "Add the other pins with net_add." })
+        }
+        for pin in n.pins {
+            if !has_pin(pads, pin) {
+                out.push(Problem { location: loc.clone(), reason: missing_pin(f, pin), hint: "Use REF.NUMBER of a part on the board, for example R1.2, or add the part first." })
+            }
+            for i in 0..seen.len() {
+                if seen[i] == pin {
+                    out.push(Problem { location: loc.clone(), reason: "pin ${pin} is already in net ${owner[i]}", hint: "A pin has one net. Remove the pin from one of the nets." })
+                    break
+                }
+            }
+            seen.push(pin.clone())
+            owner.push(n.name.clone())
+        }
+    }
+}
+
+/// Marked pins must exist and must be in no net.
+fn check_nc(f: BoardFile, pads: Vec<PlacedPad>, mut out: Vec<Problem>) {
+    for pin in f.nc {
+        let net = net_of(f, pin)
+        if !has_pin(pads, pin) {
+            out.push(Problem { location: "nc ${pin}", reason: "pin ${pin} does not exist", hint: "Remove it with pin_nc (remove: true)." })
+        } else if !net.is_empty() {
+            out.push(Problem { location: "nc ${pin}", reason: "pin ${pin} is in net ${net} and also marked as not connected", hint: "Remove the mark with pin_nc (remove: true), or remove the pin from the net." })
+        }
+    }
+}
+
+/// The fields of the check result, without the enclosing braces.
+pub fn problems_fields(ps: Vec<Problem>) -> str {
+    let ok = if ps.is_empty() { "true" } else { "false" }
+    let s = "\"ok\": ${ok}, \"error_count\": ${ps.len()}, \"errors\": ["
+    if ps.is_empty() {
+        s.push("]")
+        return s
+    }
+    s.push("\n")
+    let last = ps.len() - 1
+    let i: u64 = 0
+    for p in ps {
+        let comma = if i < last { "," } else { "" }
+        s.push("  {\"n\": ${i + 1}, \"location\": ${std.json.encode(p.location)}, \"reason\": ${std.json.encode(p.reason)}, \"hint\": ${std.json.encode(p.hint)}}${comma}\n")
+        i += 1
+    }
+    s.push("]")
+    s
+}
+
+/// True when no two part bodies lie on each other.
+fn bodies_free(f: BoardFile) -> bool {
+    let out = Vec.new<Problem>()
+    check_bodies(resolved(f), mut out)
+    out.is_empty()
+}
+
+/// Why the colours of a board are not right. "" is the default.
+fn color_problem(color: str, silk: str) -> Option<str> {
+    if !color.is_empty() && !view3d.mask_names().contains(color) {
+        return .Some("unknown color '${color}'; use one of: ${std.text.join(view3d.mask_names(), ", ")}")
+    }
+    if !silk.is_empty() && silk != "white" && silk != "black" {
+        return .Some("unknown silk_color '${silk}'; use white or black")
+    }
+    .None
+}

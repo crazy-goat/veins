@@ -1,0 +1,71 @@
+namespace desktop
+
+// The drawing of the tabs, in the title row beside the buttons of the window.
+
+/// Room for the close, minimize and zoom buttons of macOS.
+const LIGHTS_W: f64 = 72.0
+
+pub fn draw_tabs(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64) {
+    let on = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 1.0)).with_radius(7.0))
+    let off = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.card, 1.0)).with_radius(7.0))
+    let name_on = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_SEMIBOLD)).with_pad_xy(4.0, 4.0).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_hover_bg(ui.Color.from_rgb(k.back, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let name_off = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_pad_xy(4.0, 4.0).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let cross = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_pad_xy(4.0, 4.0).with_radius(5.0).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let count = std.num.max(s.row.len(), 1)
+    let each = std.f64.max(std.f64.min((w - LIGHTS_W - 260.0) / count.to_f64() - 4.0, 180.0), 54.0)
+    v.row("tabs", ui.Box { h: ui.Sizing.fixed(TOP_PAD.to_f32()), gap: 4.0, pad: ui.Insets { left: LIGHTS_W.to_f32(), top: 3.0 } }) { mut v =>
+        for i in 0..s.row.len() {
+            let here = i == s.row_at
+            let color = if s.row[i].state == TAB_WORKS { k.agent } else if s.row[i].state == TAB_YOU { k.you_mark } else if s.row[i].state == TAB_DONE { k.ok } else { k.muted }
+            let fit = lines_of(mut v, s.row[i].name, 12.0, ui.FACE_REGULAR, each)
+            let letters = std.num.max(((each - 46.0) / 7.5).to_u64(), 2)
+            let name: str = if s.row[i].name.len() > letters { "${s.row[i].name[0..letters - 1]}…" } else { fit[0].clone() }
+            v.row("tab$i", ui.Box { style: if here { on } else { off }, w: ui.Sizing.fixed(each.to_f32()), h: ui.Sizing.fixed(23.0), gap: 2.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+                let state = s.row[i].state
+                v.col("d", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 6.0 } }) { mut v =>
+                    v.canvas_static("sign-$state-$color", ui.Size { w: 12.0, h: 12.0 }, { ctx => draw_sign(mut ctx, state, color) })
+                }
+                v.button_styled("n", name, if here { name_on } else { name_off }, Msg.TabGo { at: i })
+                if s.tab_hover == i + 1 {
+                    v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+                    v.button_styled("x", "×", cross, Msg.TabClose { at: i })
+                }
+            }
+            let hovered = s.tab_hover == i + 1
+            v.on_input({ move e =>
+                match e.kind {
+                    .Move => if hovered { ui.Reply.Pass } else { ui.Reply.Send(Msg.TabHover { at: i + 1 }) },
+                    .Leave => ui.Reply.Send(Msg.TabHover { at: 0 }),
+                    _ => ui.Reply.Pass,
+                }
+            })
+        }
+        v.button_styled("plus", "+", cross, Msg.TabNew)
+        v.rect("rest", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.fixed(23.0) })
+        v.on_input({ move e => title_input(e) })
+        {
+            let more = v.style(ui.Style.plain().with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)).with_pad_xy(8.0, 1.0).with_radius(7.0).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+            if s.libs.missing && s.libs.pid == 0 && !s.libs.open {
+                v.button_styled("lib", if w >= 1100.0 { "● Get the part library (40 MB)" } else { "● Part library" }, cross, Msg.Libraries)
+            }
+            v.button_styled("more", "⋯", more, Msg.Menu { what: "more" })
+            v.spacer("edge", ui.Sizing.fixed(8.0), ui.Sizing.fixed(1.0))
+        }
+    }
+}
+
+/// The sign of a tab: a ring while it waits, a hexagon while the agent works, a
+/// tick when done, a disc when the person has to act.
+priv fn draw_sign(mut ctx: ui.canvas.Ctx, state: u8, color: u32) {
+    if state == TAB_WORKS {
+        stroke_path(mut ctx, "M6 1L10.3 3.5V8.5L6 11L1.7 8.5V3.5Z", 0.0, 0.0, 1.0, 1.5, color)
+        stroke_circle(mut ctx, 6.0, 6.0, 1.8, 3.0, color)
+    } else if state == TAB_DONE {
+        stroke_circle(mut ctx, 6.0, 6.0, 2.6, 5.2, color)
+        stroke_path(mut ctx, "M3.3 6.2L5.2 8L8.7 4.4", 0.0, 0.0, 1.0, 1.5, 0x0d1413)
+    } else if state == TAB_YOU {
+        stroke_circle(mut ctx, 6.0, 6.0, 2.2, 4.4, color)
+    } else {
+        stroke_circle(mut ctx, 6.0, 6.0, 4.0, 1.7, color)
+    }
+}

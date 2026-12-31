@@ -1,0 +1,199 @@
+namespace mcp
+
+// The board size, when the file gives none: place the parts on some boards of
+// several sizes and shapes and keep the best. The result is generated data:
+// overrides.board in the file.
+
+/// Above this side the cheap price of the factories ends, in mm.
+const CHEAP_SIDE: f64 = 100.0
+/// Shapes (width / height) that are tried.
+const RATIOS: [f64; 7] = [1.0, 1.3333, 0.75, 1.5, 0.6667, 2.0, 0.5]
+/// Board area for each mm2 of parts.
+const ROOMS: [f64; 6] = [1.3, 1.5, 1.8, 2.2, 2.7, 3.3]
+/// Fewer annealing moves than for the last placement: this only compares.
+const TRY_STEPS: u64 = 40000
+
+/// One size that was tried and holds all parts.
+pub struct Offer {
+    width: f64
+    height: f64
+    airwire_mm: f64
+    crossings: u64
+    cost: f64
+}
+
+/// True when board_place has to find the width or the height.
+pub fn size_open(f: BoardFile) -> bool {
+    !has_size(f) || (f.auto_w > 0.0 && f.width == f.auto_w) || (f.auto_h > 0.0 && f.height == f.auto_h)
+}
+
+fn round5(v: f64) -> f64 {
+    std.f64.ceil(v / 5.0 - 1e-9) * 5.0
+}
+
+fn turn_of(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Crossings of the airwires.
+fn crossing_count(f: BoardFile) -> u64 {
+    let w = airwires(f)
+    let n: u64 = 0
+    for i in 0..w.len() {
+        for j in i + 1..w.len() {
+            let (a, b) = w[i]
+            let (c, d) = w[j]
+            if turn_of(a, b, c) * turn_of(a, b, d) < -1e-9 && turn_of(c, d, a) * turn_of(c, d, b) < -1e-9 {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+/// The file with mounting holes that have no position put in free corners.
+fn holes_to_corners(f: BoardFile) -> BoardFile {
+    let out = f.clone()
+    let next: u64 = 0
+    for i in 0..out.parts.len() {
+        let hole = match type_of(out.parts[i]) {
+            .Some(t) => t.drill > 0.0 && t.pads.is_empty(),
+            .None => false,
+        }
+        if hole && !out.parts[i].placed && out.parts[i].corner.is_empty() {
+            out.parts[i].corner = CORNERS[next % 4].clone()
+            next += 1
+        }
+    }
+    out
+}
+
+/// The sizes to try, smallest area first.
+fn sizes(f: BoardFile) -> Vec<(f64, f64)> {
+    let area = 0.0
+    let longest = 0.0
+    // The largest short side of a part.
+    let across = 0.0
+    for p in f.parts {
+        if type_of(p) is .Some(t) {
+            let b = shape_of(f, p, t, 0, Vec.new<str>()).box
+            area += (b.x1 - b.x0 + 1.5) * (b.y1 - b.y0 + 1.5)
+            longest = std.f64.max(longest, std.f64.max(b.x1 - b.x0, b.y1 - b.y0))
+            across = std.f64.max(across, std.f64.min(b.x1 - b.x0, b.y1 - b.y0))
+        }
+    }
+    let fixed_w = if f.width > 0.0 && f.width != f.auto_w { f.width } else { 0.0 }
+    let fixed_h = if f.height > 0.0 && f.height != f.auto_h { f.height } else { 0.0 }
+    let out = Vec.new<(f64, f64)>()
+    let rooms: Vec<f64> = ROOMS.to_vec()
+    if under_on(f) { rooms = [1.2f64, 1.5, 1.8, 2.2, 2.7].to_vec() }
+    for room in rooms {
+        for k in 0..7u64 {
+            let ratio = if f.aspect > 0.0 { f.aspect } else { RATIOS[k] }
+            let first = if fixed_w > 0.0 { fixed_w } else if fixed_h > 0.0 { round5(area * room / fixed_h) } else { round5(std.f64.sqrt(area * room * ratio)) }
+            // One large part (a battery holder) sets one side only.
+            let w: f64 = if fixed_w <= 0.0 && fixed_h <= 0.0 && ratio >= 1.0 { std.f64.max(first, round5(longest + 2.0)) } else { first }
+            let low = if fixed_h > 0.0 { fixed_h } else { round5(area * room / w) }
+            let h = if fixed_w <= 0.0 && fixed_h <= 0.0 && ratio < 1.0 { std.f64.max(low, round5(longest + 2.0)) } else { low }
+            if fixed_w <= 0.0 && fixed_h <= 0.0 && ratio < 1.0 { w = std.f64.max(round5(area * room / h), round5(across + 2.0)) }
+            if std.f64.max(w, h) < longest + 1.0 || std.f64.min(w, h) < across + 1.0 || (f.max_w > 0.0 && w > f.max_w) || (f.max_h > 0.0 && h > f.max_h) {
+                continue
+            }
+            let seen = false
+            for s in out {
+                if s.0 == w && s.1 == h { seen = true }
+            }
+            if !seen { out.push((w, h)) }
+        }
+    }
+    for i in 0..out.len() {
+        for j in i + 1..out.len() {
+            if out[j].0 * out[j].1 < out[i].0 * out[i].1 {
+                let a = out[i]
+                out[i] = out[j]
+                out[j] = a
+            }
+        }
+    }
+    out
+}
+
+/// Every size that holds all parts, the best first.
+pub fn offers(f: BoardFile, all: bool) -> Vec<Offer> needs { std.tasks.Tasks } {
+    let base = holes_to_corners(f)
+    let out = Vec.new<Offer>()
+    let tried = sizes(base)
+    // A shape that already has three rooms that work needs no larger one.
+    for s in tried {
+        if out.len() >= 6 { break }
+        let g = base.clone()
+        g.width = s.0
+        g.height = s.1
+        let done = place_with(g, all, TRY_STEPS)
+        if !done.unplaced.is_empty() || !bodies_free(done.file) {
+            continue
+        }
+        let crossings = crossing_count(resolved(done.file))
+        let long = std.f64.max(s.0, s.1)
+        let cost = s.0 * s.1 + done.after_mm + 10.0 * crossings.to_f64() + if long > CHEAP_SIDE { 3000.0 } else { 0.0 }
+        out.push(Offer { width: s.0, height: s.1, airwire_mm: done.after_mm, crossings: crossings, cost: cost })
+    }
+    // Sort by cost.
+    for i in 0..out.len() {
+        for j in i + 1..out.len() {
+            if out[j].cost < out[i].cost {
+                let a = Offer { width: out[i].width, height: out[i].height, airwire_mm: out[i].airwire_mm, crossings: out[i].crossings, cost: out[i].cost }
+                out[i] = Offer { width: out[j].width, height: out[j].height, airwire_mm: out[j].airwire_mm, crossings: out[j].crossings, cost: out[j].cost }
+                out[j] = a
+            }
+        }
+    }
+    out
+}
+
+fn offer_json(o: Offer) -> str {
+    "{\"width\": ${num(o.width)}, \"height\": ${num(o.height)}, \"area_mm2\": ${num(o.width * o.height)}, \"airwire_mm\": ${num(o.airwire_mm)}, \"crossings\": ${o.crossings}}"
+}
+
+/// The file with the best size, and the note for the answer. None: no tried
+/// size holds the parts.
+pub fn proposed(f: BoardFile, all: bool) -> Option<(BoardFile, str)> needs { std.tasks.Tasks } {
+    let list = offers(f, all)
+    if list.is_empty() {
+        return .None
+    }
+    let out = holes_to_corners(f)
+    let w = list[0].width
+    let h = list[0].height
+    if !(out.width > 0.0) || out.width == out.auto_w {
+        out.width = w
+        out.auto_w = w
+    }
+    if !(out.height > 0.0) || out.height == out.auto_h {
+        out.height = h
+        out.auto_h = h
+    }
+    let others = Vec.new<str>()
+    for i in 1..list.len() {
+        if others.len() < 2 { others.push(offer_json(list[i])) }
+    }
+    // With parts under parts, say also what the board is without; without,
+    // say what it could be. Only when a part or a group has free height.
+    let other = f.clone()
+    other.place_under = if under_on(f) { "off" } else { "auto" }
+    let extra = ""
+    let free = false
+    for p in f.parts {
+        if p.under > 0.0 { free = true }
+    }
+    if free {
+        let alt = offers(other, all)
+        if !alt.is_empty() && under_on(f) {
+            extra = ", \"without_parts_below\": ${offer_json(alt[0])}"
+        } else if !alt.is_empty() && alt[0].width * alt[0].height < w * h {
+            extra = ", \"hint\": \"with place_under auto the board could be ${num(alt[0].width)} x ${num(alt[0].height)} mm\""
+        }
+    }
+    let note = "\"board\": {\"note\": \"size proposed by the placement; board_set takes another one\", \"proposal\": ${offer_json(list[0])}, \"alternatives\": [${std.text.join(others, ", ")}]${extra}}, "
+    .Some((out, note))
+}

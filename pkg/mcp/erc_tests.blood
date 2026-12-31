@@ -1,0 +1,38 @@
+namespace mcp
+
+fn rules_of(f: BoardFile) -> str {
+    let out = Vec.new<str>()
+    for x in electrical(f) {
+        out.push("${x.rule}@${x.at}")
+    }
+    std.text.join(out, " ")
+}
+
+test "erc: faults in a relay and LED circuit are found, the right circuit passes" {
+    let f = new_file("t", 50.0, 40.0)
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "K1", kind: "Relay-SRD", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "D1", kind: "D-7.62", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "D2", kind: "LED-5mm", x: 0.0, y: 0.0 })
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 })
+    f.nets.push(Net { name: "+5V", pins: ["J1.1", "K1.5", "D1.1", "R1.1"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["J1.2", "D2.1"].to_vec() })
+    f.nets.push(Net { name: "SW", pins: ["K1.2", "D1.2"].to_vec() })
+    f.nets.push(Net { name: "L", pins: ["R1.2", "D2.2"].to_vec() })
+    assert rules_of(f) == ""
+    f.nets[0].pins = ["K1.5", "D1.2", "R1.1", "D2.2"].to_vec()
+    f.nets[2].pins = ["K1.2", "D1.1"].to_vec()
+    f.nets[3].pins = ["R1.2", "J1.1"].to_vec()
+    let all = rules_of(f)
+    assert all.contains("supply-no-source@net +5V") && all.contains("diode-reversed@part D1") && all.contains("led-no-resistor@part D2")
+}
+
+test "erc: a warning can be accepted, names that differ a little" {
+    let f = new_file("t", 50.0, 40.0)
+    f.nets.push(Net { name: "5V", pins: ["A.1"].to_vec() })
+    f.nets.push(Net { name: "+5v", pins: ["B.1"].to_vec() })
+    assert rules_of(f).contains("near-net-names@net +5v")
+    f.accepted.push(Accepted { rule: "near-net-names", at: "net +5v", reason: "test" })
+    assert !rules_of(f).contains("near-net-names")
+    assert format(f).contains("\"accepted\": [") && format(f).contains("\"where\": \"net +5v\"")
+}

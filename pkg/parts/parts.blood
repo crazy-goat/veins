@@ -1,0 +1,192 @@
+/// Components: a footprint, a schematic symbol and the origin of both. One
+/// component is one readable file `<name>.part.json`.
+namespace parts
+
+/// One pad. Position from the anchor of the footprint, in mm, y down.
+@derive(std.Json) pub struct CPad {
+    pub number: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    /// 0: a surface mount pad.
+    pub drill: f64 = 0.0
+    /// rect, round or oval.
+    pub shape: str = "round"
+    /// front, back or both.
+    pub side: str = "both"
+    /// Long side of a slot hole (0: the hole is round). The slot runs
+    /// along the longer side of the pad.
+    pub slot: f64 = 0.0
+}
+
+/// A hole without copper.
+@derive(std.Json) pub struct CHole {
+    pub x: f64
+    pub y: f64
+    pub drill: f64
+    /// Size of an oval hole along x and y (0: round). `drill` is the small one.
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+/// A rectangle. All zero: not known.
+@derive(std.Json) pub struct Box {
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+}
+
+@derive(std.Json) pub struct Footprint {
+    pub pads: Vec<CPad> = []
+    pub holes: Vec<CHole> = []
+    /// The side where the cable goes in, at rotation 0: down, right, up,
+    /// left, or empty.
+    pub cable: str = ""
+    pub body: Box = Box { }
+    pub courtyard: Box = Box { }
+    /// Rough height above the board in mm (0: not known).
+    pub height: f64 = 0.0
+    /// Free height under the part, in mm (0: it sits on the board).
+    pub under: f64 = 0.0
+    /// What the conversion could not keep, for the person.
+    pub notes: Vec<str> = []
+    /// Copper-free area, for example under an antenna.
+    pub keepout: Box = Box { }
+    /// Version of the KiCad conversion (0: older than 2, or not converted).
+    pub converter: u64 = 0
+}
+
+/// One simple shape of the 3D body, in mm from the footprint anchor; z up
+/// from the board. x, y, z is the middle of the bottom face. size: box
+/// [width, depth, height], cylinder [diameter, height]; rotation in degrees
+/// about z. A cylinder with rotation_x 90 lies flat.
+@derive(std.Json) pub struct Solid {
+    pub shape: str
+    pub x: f64
+    pub y: f64
+    pub z: f64 = 0.0
+    pub size: Vec<f64>
+    pub rotation: f64 = 0.0
+    pub rotation_x: f64 = 0.0
+    pub colour: str = "#202020"
+}
+
+@derive(std.Json) pub struct Param {
+    pub name: str
+    pub value: str
+}
+
+/// An optional mesh beside the component file. Empty file: none.
+@derive(std.Json) pub struct Stl {
+    pub file: str = ""
+    pub scale: f64 = 1.0
+    pub offset: Vec<f64> = []
+    pub rotation: f64 = 0.0
+    pub colour: str = "#808080"
+}
+
+/// One pin of a symbol. Symbol coordinates are in mm, y up (as KiCad has them).
+@derive(std.Json) pub struct SymPin {
+    pub number: str
+    pub name: str = ""
+    /// input, output, passive, power_in and the other KiCad words.
+    pub electrical: str = "passive"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// Direction from the connection point to the body, in degrees.
+    pub angle: f64 = 0.0
+    pub length: f64 = 0.0
+    pub hidden: bool = false
+}
+
+/// line: x, y pairs. rect: x0 y0 x1 y1. circle: cx cy r. arc: start, middle, end.
+@derive(std.Json) pub struct Shape {
+    pub kind: str
+    pub points: Vec<f64>
+}
+
+@derive(std.Json) pub struct Unit {
+    /// 0: drawn in all units.
+    pub unit: u64
+    pub pins: Vec<SymPin> = []
+    pub shapes: Vec<Shape> = []
+}
+
+@derive(std.Json) pub struct Symbol {
+    pub units: Vec<Unit> = []
+}
+
+@derive(std.Json) pub struct Origin {
+    /// builtin, kicad or own.
+    pub source: str = "own"
+    pub library: str = ""
+    pub version: str = ""
+    /// Name of the element in the library.
+    pub element: str = ""
+    pub licence: str = ""
+    pub licence_url: str = ""
+    /// What was done to the data, for example "converted to the Veins format".
+    pub changes: str = ""
+}
+
+@derive(std.Json) pub struct Component {
+    pub name: str
+    pub description: str = ""
+    pub footprint: Footprint = Footprint { }
+    pub symbol: Symbol = Symbol { }
+    pub origin: Origin = Origin { }
+    /// From where the dimensions come: a data sheet, or "measured by the person".
+    pub source: str = ""
+    /// datasheet or estimated.
+    pub confidence: str = ""
+    pub model: Vec<Solid> = []
+    pub stl: Stl = Stl { }
+    /// Data sheet link, "" when none.
+    pub datasheet: str = ""
+    pub keywords: str = ""
+    /// Values with units, for example ("Vds_max", "60 V").
+    pub params: Vec<Param> = []
+    pub params_source: str = ""
+    pub lcsc: str = ""
+    /// diode, led, capacitor or "": the symbol of two pins.
+    pub polarity: str = ""
+    /// Other footprints (Library:Name) that fit the symbol, the used one first.
+    pub footprints: Vec<str> = []
+    /// True: the height is a guess from the name of the part.
+    pub height_estimated: bool = false
+}
+
+/// Version of the conversion. 2: oval holes without copper and keepouts.
+pub const CONVERTER: u64 = 2
+
+/// A part of an older conversion with holes without copper: they may be wrong.
+pub fn stale(c: Component) -> bool {
+    c.origin.source == "kicad" && !c.footprint.holes.is_empty() && c.footprint.converter < CONVERTER
+}
+
+/// True when a name can be a part of a file name: no directory and no "..".
+pub fn safe_name(name: str) -> bool {
+    !name.is_empty() && !name.contains("/") && !name.contains("\\") && !name.starts_with(".")
+}
+
+/// Number of different pad numbers, or of symbol pins when there are no pads.
+pub fn pin_count(c: Component) -> u64 {
+    let seen = Vec.new<str>()
+    for p in c.footprint.pads {
+        if !seen.contains(p.number) {
+            seen.push(p.number.clone())
+        }
+    }
+    if seen.is_empty() {
+        for u in c.symbol.units {
+            for p in u.pins {
+                if !seen.contains(p.number) {
+                    seen.push(p.number.clone())
+                }
+            }
+        }
+    }
+    seen.len()
+}

@@ -1,0 +1,129 @@
+namespace mcp
+
+// Who solders a part. The factory makes the bare board only and the person
+// solders every part, unless the file says "solder": "factory".
+
+/// True when the factory solders this part.
+pub fn by_factory(p: Part) -> bool {
+    p.solder == "factory"
+}
+
+/// True when the part has no legs: it sits flat on its pads.
+pub fn is_flat(p: Part) -> bool {
+    match type_of(p) {
+        .Some(t) => {
+            let legs = false
+            for pad in t.pads {
+                legs = legs || pad.drill > 0.0
+            }
+            !t.pads.is_empty() && !legs
+        }
+        .None => false,
+    }
+}
+
+/// True when a pin of the part is soldered flat: an SMD part, also a socket
+/// whose shield has legs.
+pub fn is_smd(p: Part) -> bool {
+    match type_of(p) {
+        .Some(t) => {
+            let flat = false
+            for pad in t.pads {
+                flat = flat || !(pad.drill > 0.0) && !pad.pin.is_empty()
+            }
+            flat
+        }
+        .None => false,
+    }
+}
+
+/// What the person reads beside each flat part.
+const FLAT_EN: str = "small flat part: solder paste or hot air helps"
+const FLAT_PL: str = "mała płaska część: pomaga pasta lutownicza albo gorące powietrze"
+
+/// The refs of the parts that the factory solders.
+pub fn factory_refs(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in f.parts {
+        if by_factory(p) {
+            out.push(p.ref.clone())
+        }
+    }
+    out
+}
+
+/// The one hint about assembly, as a JSON field with a comma before it.
+fn assembly_field(path: str) -> str needs { std.sys.Fs } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return "",
+    }
+    let refs = factory_refs(f)
+    if refs.is_empty() {
+        return ""
+    }
+    let shown: str = if refs.len() > 6 { "${std.text.join(refs[0..6].to_vec(), ", ")} and ${refs.len() - 6} more" } else { std.text.join(refs, ", ") }
+    ", \"assembly\": ${std.json.encode("${refs.len()} parts are for the factory to solder (${shown}): because the file says solder factory. If the person solders them: part_set {\"file\":...,\"refs\":\"M1-M60\",\"solder\":\"hand\"}")}"
+}
+
+/// "M1-M60" and single names, from the arguments ref and refs.
+fn ref_list(args: std.json.Value) -> Vec<str> {
+    let given = texts(args, "refs")
+    if arg_text(args, "refs") is .Some(one) {
+        given = std.text.split(one, ",")
+    }
+    if arg_text(args, "ref") is .Some(one) {
+        given.push(one.clone())
+    }
+    let out = Vec.new<str>()
+    for word in given {
+        let w = word.trim().clone()
+        let ends = std.text.split(w, "-")
+        if ends.len() == 2 {
+            let a = split_ref(ends[0])
+            let b = split_ref(ends[1])
+            if a.0 == b.0 && !a.0.is_empty() && a.1 <= b.1 && b.1 - a.1 < 500 {
+                for n in a.1..b.1 + 1 {
+                    out.push("${a.0}${n}")
+                }
+                continue
+            }
+        }
+        if !w.is_empty() {
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// "M12" -> ("M", 12).
+fn split_ref(r: str) -> (str, u64) {
+    let at = r.len()
+    let n: u64 = 0
+    let step: u64 = 1
+    while at > 0 && r.byte(at - 1) >= 48 && r.byte(at - 1) <= 57 {
+        n += (r.byte(at - 1) - 48).to_u64() * step
+        step *= 10
+        at -= 1
+    }
+    if at == r.len() {
+        return ("", 0)
+    }
+    (r[0..at].clone(), n)
+}
+
+/// The factory parts without a number of the factory's shop, one line, or "".
+fn not_ready(f: BoardFile) -> str {
+    let bad = Vec.new<str>()
+    for p in f.parts {
+        if by_factory(p) && p.lcsc.is_empty() {
+            let name: str = if p.value.is_empty() { p.kind.clone() } else { p.value.clone() }
+            bad.push("${p.ref} (${name})")
+        }
+    }
+    if bad.is_empty() {
+        return ""
+    }
+    "NOT READY TO ORDER: ${bad.len()} factory parts have no JLCPCB number: ${std.text.join(bad, ", ")}. For each: veins find NAME ; write \"lcsc\": \"C...\" in the part; export again. Or remove \"solder\": \"factory\" and solder them by hand."
+}

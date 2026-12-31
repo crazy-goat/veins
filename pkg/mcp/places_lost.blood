@@ -1,0 +1,89 @@
+namespace mcp
+
+// A board file written again by hand often replaces "overrides": every place of
+// the program is gone. The history of the board still has them.
+
+const LOST: str = "the places are gone from \"overrides\"; veins place <file> --restore (MCP: board_place restore true) brings them back"
+
+/// The ref of each part of a board text and what its body is.
+fn bodies(text: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let got: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(root) = got else { return out }
+    for p in list_of(root, "parts") {
+        out.push((text_or(p, "ref", ""), "${text_or(p, "type", "")}|${text_or(p, "from", "")}|${text_or(p, "footprint", "")}"))
+    }
+    out
+}
+
+/// The last places of the parts that are still there with the same body, and
+/// the size that the placement chose then. None: the file has places, or the
+/// history has none for these parts.
+fn places_before(path: str) -> Option<(Vec<Placement>, f64, f64)> needs { std.sys.Fs } {
+    let .Some(now) = read_maybe(path) else { return .None }
+    let got: Option<std.json.Value> = try { .Some(std.json.Value.parse(now)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(root) = got else { return .None }
+    if !placements(root).is_empty() {
+        return .None
+    }
+    let parts = bodies(now)
+    let kept = history(path)
+    for i in 0..kept.len() {
+        let id = kept[kept.len() - 1 - i].id
+        let .Some(old) = read_maybe("${run_base(path)}.history/${id}.board.json") else { continue }
+        let was: Option<std.json.Value> = try { .Some(std.json.Value.parse(old)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(before) = was else { continue }
+        let places = placements(before)
+        if places.is_empty() {
+            continue
+        }
+        let old_parts = bodies(old)
+        let same = Vec.new<Placement>()
+        for o in places {
+            for p in parts {
+                for q in old_parts {
+                    if p.0 == o.ref && q.0 == o.ref && p.1 == q.1 {
+                        same.push(o.clone())
+                    }
+                }
+            }
+        }
+        if same.is_empty() {
+            return .None
+        }
+        return .Some((same.clone(), generated(before, "width"), generated(before, "height")))
+    }
+    .None
+}
+
+/// The one line for check, route and export, or "".
+pub fn lost_line(path: str) -> str needs { std.sys.Fs } {
+    if places_before(path).is_some() { LOST } else { "" }
+}
+
+/// Write the last places back into the file. Empty: done, else why not.
+fn restore_places(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Some(found) = places_before(path) else {
+        return "nothing to restore: the file has places, or its history has none for these parts"
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return message,
+    }
+    f.overrides = found.0.clone()
+    if f.width == 0.0 && found.1 > 0.0 {
+        f.width = found.1
+        f.auto_w = found.1
+    }
+    if f.height == 0.0 && found.2 > 0.0 {
+        f.height = found.2
+        f.auto_h = found.2
+    }
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return message,
+    }
+    ""
+}

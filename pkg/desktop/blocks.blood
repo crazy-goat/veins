@@ -1,0 +1,356 @@
+namespace desktop
+
+// The approval of the schematic, block by block: what each block does, what
+// only the person can know, the wires, the checks and the notes to the agent.
+
+/// What the window shows about one block.
+pub struct BlockInfo {
+    name: str
+    parts: Vec<str>
+    about: str = ""
+    ask: Vec<str> = []
+    /// The lines of "Your wires": ref (first line of a connector), screw, words.
+    wires: Vec<(str, str, str)> = []
+    warnings: Vec<str> = []
+    /// A change of the block makes the person read it again.
+    key: str = ""
+}
+
+priv fn wire_words(kind: str, net: str) -> str {
+    if kind == "ground" {
+        "ground (minus)"
+    } else if kind == "supply" {
+        if net.starts_with("+") {
+            let shown: str = "${net.replace("V", " V")}"
+            shown
+        } else {
+            net.clone()
+        }
+    } else if kind == "signal" {
+        "signal ${net}"
+    } else {
+        "not connected"
+    }
+}
+
+/// The minus side of a load: a signal beside a supply on the same terminal,
+/// switched by the drain or the collector of a transistor. "": not that.
+priv fn switched_by(f: mcp.BoardFile, net: str) -> str {
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let cut = std.text.split(pin, ".")
+            if cut.len() != 2 {
+                continue
+            }
+            for p in f.parts {
+                if p.ref != cut[0] {
+                    continue
+                }
+                for info in mcp.pins_of(p) {
+                    if info.number == cut[1] && (info.name == "D" || info.name == "C") {
+                        return p.ref.clone()
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn block_info(f: mcp.BoardFile, wires: Vec<mcp.Wire>, findings: Vec<mcp.Finding>, name: str, parts: Vec<str>, about: str, ask: Vec<str>) -> BlockInfo {
+    let info = BlockInfo { name: name.clone(), parts: parts.clone(), about: about.clone(), ask: ask.clone() }
+    let last = ""
+    for w in wires {
+        if !parts.contains(w.part) {
+            continue
+        }
+        let part: str = if w.part == last { "" } else { w.part.clone() }
+        last = w.part.clone()
+        let words = wire_words(w.kind, w.net)
+        let by = if w.kind == "signal" { switched_by(f, w.net) } else { "" }
+        if !by.is_empty() {
+            for other in wires {
+                if other.part == w.part && other.kind == "supply" {
+                    let load: str = std.text.split(w.value, "(")[0].trim().clone()
+                    let shown: str = if load.is_empty() { "the load" } else { load }
+                    words = "minus of ${shown}, switched by ${by}"
+                }
+            }
+        }
+        info.wires.push((part, "screw ${w.screw}", words))
+    }
+    for x in findings {
+        let named = false
+        for p in parts {
+            named = named || names_word(x.at, p)
+        }
+        if named {
+            info.warnings.push("${x.at}: ${x.what}")
+        }
+    }
+    info.key = "${name}|${std.text.join(parts, ",")}|${about}|${std.text.join(ask, "|")}"
+    info
+}
+
+/// The blocks of a board file, then one for each frame of the sheet that holds
+/// no block of the agent: the person must see each part once.
+pub fn block_infos(f: mcp.BoardFile, sheet: Sheet) -> Vec<BlockInfo> {
+    let out = Vec.new<BlockInfo>()
+    if f.blocks.is_empty() {
+        return out
+    }
+    let wires = mcp.your_wires(f)
+    let findings = mcp.electrical(f)
+    let listed = Vec.new<str>()
+    for b in f.blocks {
+        out.push(block_info(f, wires, findings, b.name, b.parts, b.about, b.ask))
+        for p in b.parts {
+            listed.push(p.clone())
+        }
+    }
+    for a in sheet.blocks {
+        let parts = Vec.new<str>()
+        for sp in sheet.spots {
+            let x = (sp.1.x0 + sp.1.x1) / 2.0
+            let y = (sp.1.y0 + sp.1.y1) / 2.0
+            if x >= a.x0 && x <= a.x1 && y >= a.y0 && y <= a.y1 && !listed.contains(sp.0) {
+                parts.push(sp.0.clone())
+                listed.push(sp.0.clone())
+            }
+        }
+        if !parts.is_empty() {
+            let name = std.text.join(parts, ", ")
+            for p in f.parts {
+                if parts.len() == 1 && p.ref == parts[0] {
+                    name = "${p.ref} ${p.kind}"
+                }
+            }
+            out.push(block_info(f, wires, findings, name, parts, "", Vec.new<str>()))
+        }
+    }
+    out
+}
+
+/// True while the person goes through the schematic.
+pub fn approving(s: Viewer) -> bool {
+    s.walking && s.panel.is_empty() && s.good is .Some(m) && !m.blocks.is_empty()
+}
+
+/// The block that the column shows, inside the list.
+pub fn block_now(s: Viewer) -> u64 {
+    match s.good {
+        .Some(m) => if m.blocks.is_empty() { 0u64 } else if s.block < m.blocks.len() { s.block } else { m.blocks.len() - 1 },
+        .None => 0,
+    }
+}
+
+priv fn seen_count(s: Viewer, m: Model) -> u64 {
+    let n: u64 = 0
+    for b in m.blocks {
+        if s.seen_blocks.contains(b.key) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// True when a note of the person waits for the agent.
+pub fn open_note(s: Viewer) -> bool {
+    for n in s.notes {
+        if !n.read {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the yellow button of the foot approves, not goes on.
+pub fn at_last(s: Viewer) -> bool {
+    match s.good {
+        .Some(m) => {
+            let seen = seen_count(s, m)
+            let here = block_now(s)
+            seen >= m.blocks.len() || (seen + 1 >= m.blocks.len() && here < m.blocks.len() && !s.seen_blocks.contains(m.blocks[here].key) && !open_note(s))
+        }
+        .None => false,
+    }
+}
+
+priv struct Tone {
+    title: ui.StyleId
+    head: ui.StyleId
+    text: ui.StyleId
+    quiet: ui.StyleId
+    ok: ui.StyleId
+    warn: ui.StyleId
+    dot: ui.StyleId
+    link: ui.StyleId
+    quiet_button: ui.StyleId
+    done: ui.StyleId
+    noted: ui.StyleId
+    input: ui.StyleId
+    yellow: ui.StyleId
+}
+
+priv fn words_look(size: f32, face: u8, color: u32) -> ui.Style {
+    ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(ui.Color.from_rgb(color, 1.0))
+}
+
+priv fn tones(mut v: ui.View<Msg>, k: Colors, light: bool) -> Tone {
+    let button = ui.Style.plain().with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, 9.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0))
+    let yellow = ui.Style.plain().with_font(ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)).with_pad_xy(14.0, 10.0).with_radius(9.0).with_bg(ui.Color.from_rgb(k.you, 1.0)).with_hover_bg(ui.Color.from_rgb(k.you_hover, 1.0)).with_color(ui.Color.from_rgb(k.you_text, 1.0))
+    Tone {
+        title: v.style(words_look(20.0, ui.FACE_SEMIBOLD, k.text)),
+        head: v.style(words_look(13.0, ui.FACE_BOLD, k.text)),
+        text: v.style(words_look(13.0, ui.FACE_REGULAR, k.text)),
+        quiet: v.style(words_look(13.0, ui.FACE_REGULAR, k.muted)),
+        ok: v.style(words_look(13.0, ui.FACE_BOLD, k.ok)),
+        warn: v.style(words_look(13.0, ui.FACE_REGULAR, k.warning)),
+        dot: v.style(words_look(13.0, ui.FACE_BOLD, k.agent)),
+        link: v.style(ui.Style.plain().with_pad_xy(4.0, 4.0).with_radius(6.0).with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.muted, 1.0))),
+        quiet_button: v.style(button),
+        noted: v.style(ui.Style.plain().with_pad_xy(4.0, 4.0).with_radius(6.0).with_font(ui.Font.aligned(13.0, ui.FACE_BOLD, ui.TextAlign.Center)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.agent, 1.0))),
+        done: v.style(ui.Style.plain().with_pad_xy(4.0, 4.0).with_radius(6.0).with_font(ui.Font.aligned(13.0, ui.FACE_BOLD, ui.TextAlign.Center)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.ok, 1.0))),
+        input: v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_pad_xy(10.0, 8.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.muted, 1.0)).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0))),
+        yellow: v.style(if light { yellow.with_border(1.0, ui.Color.from_rgb(k.you_border, 1.0)) } else { yellow }),
+    }
+}
+
+priv fn para(mut v: ui.View<Msg>, key: str, text: str, look: ui.StyleId, width: f64) {
+    let parts = lines_of(mut v, text, 13.0, ui.FACE_REGULAR, width)
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..parts.len() {
+            v.text("l${i}", parts[i].clone(), look)
+        }
+    }
+}
+
+/// A line with a mark at its left.
+priv fn marked(mut v: ui.View<Msg>, key: str, mark: str, mark_look: ui.StyleId, text: str, look: ui.StyleId, width: f64) {
+    v.row(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.col("m", ui.Box { w: ui.Sizing.fixed(16.0) }) { mut v => v.text("t", mark, mark_look) }
+        para(mut v, "p", text, look, width - 24.0)
+    }
+}
+
+/// The pads of the blocks: done, the present one, later, or a note.
+priv fn pads_row(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone) {
+    let here = block_now(s)
+    v.row("pads", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..m.blocks.len() {
+            let noted = false
+            for n in s.notes {
+                noted = noted || (n.block == m.blocks[i].name && !n.read)
+            }
+            let done = s.seen_blocks.contains(m.blocks[i].key)
+            let mark: str = if i == here { "◉" } else if noted || done { "●" } else { "○" }
+            v.button_styled("b${i}", mark, if noted { t.noted } else if done { t.done } else { t.link }, Msg.Block { at: i })
+        }
+        v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+        v.col("n", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 4.0 } }) { mut v => v.text("t", "${here + 1} of ${m.blocks.len()}", t.quiet) }
+    }
+}
+
+priv fn block_text(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone, width: f64) {
+    let b = m.blocks[block_now(s)].clone()
+    para(mut v, "name", b.name.clone(), t.title, width)
+    if b.about.is_empty() {
+        para(mut v, "about", if b.parts.len() == 1 { "The agent wrote no text for this block. It has one part: ${b.parts[0]}." } else { "The agent wrote no text for this block. It has ${b.parts.len()} parts: ${std.text.join(b.parts, ", ")}." }, t.quiet, width)
+        v.button_box("ask", "Ask for a text", ui.Sizing.fixed(width.to_f32()), ui.Sizing.Hug, t.quiet_button, Msg.AskText)
+    } else {
+        para(mut v, "about", b.about.clone(), t.text, width)
+    }
+    if !b.ask.is_empty() {
+        v.text("only", "Only you can know this", t.head)
+        for i in 0..b.ask.len() {
+            marked(mut v, "a${i}", "•", t.text, b.ask[i].clone(), t.text, width)
+        }
+    }
+    if !b.wires.is_empty() {
+        v.text("wh", "Your wires", t.head)
+        for i in 0..b.wires.len() {
+            let w = b.wires[i].clone()
+            v.row("w${i}", ui.Box { gap: 8.0 }) { mut v =>
+                v.col("p", ui.Box { w: ui.Sizing.fixed(28.0) }) { mut v => v.text("t", w.0.clone(), t.head) }
+                v.col("s", ui.Box { w: ui.Sizing.fixed(60.0) }) { mut v => v.text("t", w.1.clone(), t.quiet) }
+                v.text("v", w.2.clone(), t.text)
+            }
+        }
+    }
+    v.text("pc", "The program checked this", t.head)
+    let connected: str = if m.open > 0 { "${m.open} pins on the board are open." } else if b.parts.len() == 1 { "The part is connected." } else { "All ${b.parts.len()} parts are connected." }
+    marked(mut v, "c", if m.open > 0 { "!" } else { "✓" }, if m.open > 0 { t.warn } else { t.ok }, connected, t.text, width)
+    if b.warnings.is_empty() {
+        marked(mut v, "nw", "✓", t.ok, "No warnings.", t.text, width)
+    }
+    for i in 0..b.warnings.len() {
+        marked(mut v, "w!${i}", "!", t.warn, b.warnings[i].clone(), t.text, width)
+    }
+    for i in 0..s.notes.len() {
+        let n = s.notes[i].clone()
+        if n.block == b.name {
+            marked(mut v, "note${i}", "●", t.dot, n.text.clone(), t.text, width)
+            v.text("state${i}", if n.read { "Your note. The agent read it." } else { "Your note. The agent did not read it yet." }, t.quiet)
+        }
+    }
+}
+
+priv fn foot(mut v: ui.View<Msg>, s: Viewer, t: Tone, width: f64) {
+    let wide = ui.Sizing.fixed(width.to_f32())
+    if s.remark {
+        v.text("q", "What is wrong?", t.head)
+        v.text_field("note", "Write it here", s.note, ui.FieldSpec { w: wide, h: ui.Sizing.fixed(34.0), style: t.input }, { move change => Msg.NoteEdit { change: change } })
+        para(mut v, "hint", "The agent gets your text with its next answer from Veins.", t.quiet, width)
+        v.button_box("send", "Send to the agent", wide, ui.Sizing.Hug, t.yellow, Msg.NoteSend)
+        v.button_box("cancel", "Cancel", wide, ui.Sizing.Hug, t.quiet_button, Msg.Remark { on: false })
+    } else {
+        let last = at_last(s)
+        if last {
+            v.button_box("ok", "Done", wide, ui.Sizing.Hug, t.yellow, Msg.Approve)
+        } else {
+            v.button_box("next", "Correct, next block", wide, ui.Sizing.Hug, t.yellow, Msg.NextBlock)
+        }
+        v.button_box("wrong", "Something is wrong", wide, ui.Sizing.Hug, t.quiet_button, Msg.Remark { on: true })
+        if open_note(s) {
+            v.button_box("copy", "Copy the text for your chat", wide, ui.Sizing.Hug, t.quiet_button, Msg.CopyNote)
+        }
+        if !last {
+            v.button_box("close", "Close", wide, ui.Sizing.Hug, t.link, Msg.Walk { on: false })
+        }
+    }
+}
+
+/// Height of the foot of the column.
+const FOOT_H: f64 = 150.0
+
+/// The approval in the column, under its sentence; `h` is the free height.
+pub fn draw_blocks(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64) {
+    let .Some(m) = s.good else { return }
+    let t = tones(mut v, k, s.light)
+    let foot_h = if s.remark { 190.0 } else { FOOT_H }
+    let body = std.f64.max(h - foot_h - 34.0, 120.0)
+    pads_row(mut v, s, m, t)
+    v.scroll("block", ui.Box { h: ui.Sizing.fixed(body.to_f32()), gap: 7.0 }) { mut v => block_text(mut v, s, m, t, width) }
+    v.col("foot", ui.Box { gap: 6.0 }) { mut v => foot(mut v, s, t, width) }
+}
+
+/// The frame of the block on the sheet: the one that holds its first part.
+pub fn frame_of(sheet: Sheet, b: BlockInfo) -> Option<Area> {
+    for part in b.parts {
+        for sp in sheet.spots {
+            if sp.0 == part {
+                let x = (sp.1.x0 + sp.1.x1) / 2.0
+                let y = (sp.1.y0 + sp.1.y1) / 2.0
+                for a in sheet.blocks {
+                    if x >= a.x0 && x <= a.x1 && y >= a.y0 && y <= a.y1 {
+                        return .Some(a)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}

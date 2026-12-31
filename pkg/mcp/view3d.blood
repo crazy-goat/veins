@@ -1,0 +1,537 @@
+namespace mcp
+
+// The 3D view of a board: the plate, the copper of the seen side, the holes
+// and the bodies of the parts.
+
+/// Thickness of the board plate, in mm.
+const BOARD_MM: f64 = 1.6
+const COPPER: u64 = 0xd8a83a
+const HOLE: u64 = 0x0b0f16
+const LEAD: u64 = 0xc0c4cc
+
+/// The simple shapes of a built-in type: the template of its family.
+fn model_of_type(t: PartType) -> Vec<parts.Solid> {
+    let name = t.name
+    let params = ""
+    let template = ""
+    if name == "R-7.62" {
+        template = "axial"
+        params = "{\"pitch\":7.62,\"diameter\":2.5,\"length\":6.3}"
+    } else if name == "D-7.62" {
+        template = "axial"
+        params = "{\"pitch\":7.62,\"diameter\":2.0,\"length\":4.0}"
+    } else if name == "CP-6.3" {
+        template = "radial"
+        params = "{\"pitch\":2.5,\"diameter\":6.3,\"height\":11}"
+    } else if name == "LED-5mm" {
+        template = "radial"
+        params = "{\"pitch\":2.54,\"diameter\":5.0,\"height\":8.6}"
+    } else if name == "TO92-Wide" {
+        template = "to92"
+        params = "{}"
+    } else if name.starts_with("DIP-") {
+        template = "dip"
+        params = "{\"pins\":${name[4..]}}"
+    } else if name.starts_with("PinHeader-1x") {
+        template = "header"
+        params = "{\"cols\":${name[12..]}}"
+    } else if name.starts_with("PinSocket-1x") {
+        template = "socket"
+        params = "{\"cols\":${name[12..]}}"
+    } else if name.starts_with("Terminal-3.5-1x") {
+        template = "terminal"
+        params = "{\"pins\":${name[15..]}}"
+    }
+    if !template.is_empty() {
+        let p = std.json.Value.parse(params) catch { _ => std.json.object().finish() }
+        if parts.template(template, p) is .Ok(made) {
+            if name != "LED-5mm" {
+                return made.model.clone()
+            }
+            let model = made.model.clone()
+            for i in 0..model.len() {
+                model[i].colour = "#d32f2f"
+            }
+            return model
+        }
+    }
+    let c = component_of_type(t)
+    parts.default_model(c)
+}
+
+fn model_of(t: PartType) -> Vec<parts.Solid> {
+    if !t.model.is_empty() {
+        return t.model.clone()
+    }
+    model_of_type(t)
+}
+
+/// A point of the footprint of a part, in the 3D space.
+fn world(p: Part, x: f64, y: f64, z: f64) -> view3d.V3 {
+    let at = place(p, x, y)
+    let up = if p.side == "back" { -BOARD_MM - z } else { z }
+    view3d.v3(at.x, -at.y, up)
+}
+
+/// One solid of a part as two faces: low and high.
+fn faces(p: Part, s: parts.Solid) -> (Vec<view3d.V3>, Vec<view3d.V3>) {
+    let low = Vec.new<view3d.V3>()
+    let high = Vec.new<view3d.V3>()
+    if s.shape == "cylinder" && s.size.len() == 2 {
+        let r = s.size[0] / 2.0
+        let h = s.size[1]
+        if s.rotation_x != 0.0 {
+            // Lying: the axis goes along x (rotation 90) or y.
+            let along = std.f64.abs(std.f64.cos(geom.rad(s.rotation))) < 0.5
+            for k in 0..20u64 {
+                let a = 2.0 * std.f64.PI * k.to_f64() / 20.0
+                let side = r * std.f64.cos(a)
+                let z = s.z + r * std.f64.sin(a)
+                if along {
+                    low.push(world(p, s.x - h / 2.0, s.y + side, z))
+                    high.push(world(p, s.x + h / 2.0, s.y + side, z))
+                } else {
+                    low.push(world(p, s.x + side, s.y - h / 2.0, z))
+                    high.push(world(p, s.x + side, s.y + h / 2.0, z))
+                }
+            }
+        } else {
+            for c in view3d.circle(s.x, s.y, r, 24) {
+                low.push(world(p, c.0, c.1, s.z))
+                high.push(world(p, c.0, c.1, s.z + h))
+            }
+        }
+    } else if s.size.len() == 3 {
+        let a = geom.rad(s.rotation)
+        let ca = std.f64.cos(a)
+        let sa = std.f64.sin(a)
+        for corner in [(-0.5f64, -0.5f64), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+            let dx = corner.0 * s.size[0]
+            let dy = corner.1 * s.size[1]
+            let x = s.x + dx * ca + dy * sa
+            let y = s.y - dx * sa + dy * ca
+            low.push(world(p, x, y, s.z))
+            high.push(world(p, x, y, s.z + s.size[2]))
+        }
+    }
+    (low, high)
+}
+
+/// The mesh of the STL of a part, when it can be read.
+fn add_mesh(mut scene: view3d.Scene, p: Part, stl: parts.Stl, dir: str) -> bool needs { std.sys.Fs } {
+    if stl.file.is_empty() || !parts.safe_name(stl.file) {
+        return false
+    }
+    let data: Option<Vec<u8>> = try std.sys.Fs.read("${dir}/parts/${stl.file}")
+    let .Some(bytes) = data else {
+        return false
+    }
+    let .Ok(t) = parts.stl_triangles(bytes) else {
+        return false
+    }
+    let off = stl.offset
+    let ox = if off.len() > 0 { off[0] } else { 0.0 }
+    let oy = if off.len() > 1 { off[1] } else { 0.0 }
+    let oz = if off.len() > 2 { off[2] } else { 0.0 }
+    let a = geom.rad(stl.rotation)
+    let ca = std.f64.cos(a)
+    let sa = std.f64.sin(a)
+    let i: u64 = 0
+    while i + 9 <= t.len() {
+        let v = Vec.new<view3d.V3>()
+        for k: u64 in 0..3 {
+            let x = t[i + 3 * k] * stl.scale
+            let y = t[i + 3 * k + 1] * stl.scale
+            // The mesh has y up on the board plane, the footprint y down.
+            v.push(world(p, ox + x * ca - y * sa, oy - x * sa - y * ca, oz + t[i + 3 * k + 2] * stl.scale))
+        }
+        view3d.triangle(mut scene, v[0], v[1], v[2], view3d.colour_of(stl.colour))
+        i += 9
+    }
+    true
+}
+
+fn disc(mut scene: view3d.Scene, x: f64, y: f64, r: f64, z0: f64, z1: f64, colour: u64) {
+    view3d.slab(mut scene, view3d.circle(x, -y, r, 20), z0, z1, colour)
+}
+
+/// A curve with fewer points: each point left out is at most 0.05 mm beside the
+/// new line. A picture needs no more, and the drops have thousands.
+fn coarse(pts: [geom.Pt]) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    if pts.is_empty() { return out }
+    out.push(pts[0])
+    let from: u64 = 0
+    for i in 2..pts.len() {
+        for k in from + 1..i {
+            if geom.pt_seg_dist(pts[k], pts[from], pts[i]) > 0.05 {
+                out.push(pts[i - 1])
+                from = i - 1
+                break
+            }
+        }
+    }
+    if pts.len() > 1 { out.push(pts[pts.len() - 1]) }
+    out
+}
+
+/// True when the round joint at point `i` of a track shows: an end of the track,
+/// or a bend that would leave a notch of more than 0.05 mm.
+fn joint_shows(pts: [geom.Pt], i: u64, half: f64) -> bool {
+    if i == 0 || i + 1 == pts.len() { return true }
+    let ux = pts[i].x - pts[i - 1].x
+    let uy = pts[i].y - pts[i - 1].y
+    let vx = pts[i + 1].x - pts[i].x
+    let vy = pts[i + 1].y - pts[i].y
+    let long = std.f64.max(0.000001, std.f64.hypot(ux, uy) * std.f64.hypot(vx, vy))
+    ux * vx + uy * vy < 0.0 || half * std.f64.abs(ux * vy - uy * vx) / long > 0.05
+}
+
+/// The scene of a board. `copper` is the routed board, when there is one.
+fn scene_of(source: BoardFile, copper: board.Board, path: str, under: bool) -> view3d.Scene needs { std.sys.Fs } {
+    let f = resolved(source)
+    let dir = dir_of(path)
+    let scene = view3d.Scene { }
+    let (plate, track) = view3d.mask_rgb(f.color)
+    let w = copper.width
+    let h = copper.height
+    let outline = Vec.new<(f64, f64)>()
+    for p in board.outline_points(w, h, radii_of(f)) { outline.push((p.x, -p.y)) }
+    if copper.edges.is_empty() {
+        view3d.slab(mut scene, outline, -BOARD_MM, 0.0, plate)
+    } else {
+        let holes = Vec.new<Vec<geom.Pt>>()
+        for i in 1..copper.edges.len() { holes.push(copper.edges[i].clone()) }
+        add_area(mut scene, copper.edges[0].clone(), holes.clone(), 0.0, plate)
+        add_area(mut scene, copper.edges[0].clone(), holes, -BOARD_MM, plate)
+        for ring in copper.edges {
+            for i in 0..ring.len() {
+                let a = ring[i]
+                let b = ring[(i + 1) % ring.len()]
+                view3d.slab(mut scene, [(a.x, -a.y), (b.x, -b.y), (b.x + 0.001, -b.y), (a.x + 0.001, -a.y)].to_vec(), -BOARD_MM, 0.0, plate)
+            }
+        }
+    }
+    // Copper a little above the face that the camera sees.
+    let z0 = if under { -BOARD_MM - 0.04 } else { 0.0 }
+    let z1 = z0 + 0.04
+    let layer = if under { "bottom" } else { "top" }
+    for r in copper.routes {
+        if board.route_layer(copper, r) != layer {
+            continue
+        }
+        let pts = coarse(smooth.sample(r.pieces).view_of())
+        for i in 1..pts.len() {
+            let a = pts[i - 1]
+            let b = pts[i]
+            let len = geom.dist(a, b)
+            if len < 1e-6 {
+                continue
+            }
+            let nx = (b.y - a.y) / len * r.width / 2.0
+            let ny = (a.x - b.x) / len * r.width / 2.0
+            view3d.slab(mut scene, [(a.x + nx, -a.y - ny), (b.x + nx, -b.y - ny), (b.x - nx, -b.y + ny), (a.x - nx, -a.y + ny)].to_vec(), z0, z1, track)
+        }
+        for i in 0..pts.len() {
+            if joint_shows(pts.view_of(), i, r.width / 2.0) {
+                view3d.slab(mut scene, view3d.circle(pts[i].x, -pts[i].y, r.width / 2.0, if r.width < 1.0 { 8u64 } else { 16u64 }), z0, z1, track)
+            }
+        }
+    }
+    for area in copper.fills {
+        if area.side == layer {
+            add_area(mut scene, area.outline, area.holes, z0 + 0.02, track)
+        }
+    }
+    let all = copper.pads.clone()
+    for p in copper.nonet_pads {
+        all.push(p.clone())
+    }
+    for p in all {
+        if !board.pad_on(p.side, layer) {
+            continue
+        }
+        if p.shape == "rect" {
+            view3d.slab(mut scene, [(p.x - p.w / 2.0, -p.y - p.h / 2.0), (p.x + p.w / 2.0, -p.y - p.h / 2.0), (p.x + p.w / 2.0, -p.y + p.h / 2.0), (p.x - p.w / 2.0, -p.y + p.h / 2.0)].to_vec(), z0, z0 + 0.07, COPPER)
+        } else {
+            disc(mut scene, p.x, p.y, std.f64.min(p.w, p.h) / 2.0, z0, z0 + 0.07, COPPER)
+        }
+        if p.hole > 0.0 {
+            // A slot is drawn as discs along its path.
+            let e = board.drill_ends(p)
+            for i in 0..9 {
+                let t = i.to_f64() / 8.0
+                disc(mut scene, e.0.x + (e.1.x - e.0.x) * t, e.0.y + (e.1.y - e.0.y) * t, p.hole / 2.0, z0 - 0.02, z0 + 0.09, HOLE)
+                if p.slot is .None { break }
+            }
+        }
+    }
+    for v in copper.vias {
+        disc(mut scene, v.x, v.y, v.d / 2.0, z0, z0 + 0.06, COPPER)
+        disc(mut scene, v.x, v.y, v.drill / 2.0, z0 - 0.02, z0 + 0.08, HOLE)
+    }
+    for hole in copper.holes {
+        let e = board.hole_ends(hole)
+        for i in 0..9 {
+            let t = i.to_f64() / 8.0
+            disc(mut scene, e.0.x + (e.1.x - e.0.x) * t, e.0.y + (e.1.y - e.0.y) * t, hole.drill / 2.0, -BOARD_MM - 0.05, 0.05, HOLE)
+            if hole.slot is .None { break }
+        }
+    }
+    add_silk(mut scene, f, copper, view3d.silk_rgb(view3d.silk_name(f.color, f.silk_color)), under)
+    for p in f.parts {
+        if !p.placed {
+            continue
+        }
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        // Leads of the through pads show on the other side.
+        for q in t.pads {
+            if q.drill > 0.0 {
+                let at = place(p, q.x, q.y)
+                let back = p.side == "back"
+                disc(mut scene, at.x, at.y, q.drill * 0.3, if back { -BOARD_MM - 0.1 } else { -BOARD_MM - 1.4 }, if back { 1.4 } else { 0.1 }, LEAD)
+            }
+        }
+        // The module as a flat box above its header.
+        if module_box(p, t) is .Some(c) {
+            let back = p.side == "back"
+            view3d.slab(mut scene, [(c.x0, -c.y1), (c.x1, -c.y1), (c.x1, -c.y0), (c.x0, -c.y0)].to_vec(), if back { -BOARD_MM - 11.5 } else { 10.0 }, if back { -BOARD_MM - 10.0 } else { 11.5 }, 0x3a5f8a)
+        }
+        if add_mesh(mut scene, p, t.stl, dir) {
+            continue
+        }
+        for s in model_of(t) {
+            let (low, high) = faces(p, s)
+            let colour = if t.name.starts_with("LED") { led_colour(p.value) } else { view3d.colour_of(s.colour) }
+            view3d.prism(mut scene, low, high, colour)
+        }
+    }
+    scene
+}
+
+/// The colour of the body of an LED: the one that its value names, else neutral.
+priv fn led_colour(value: str) -> u64 {
+    let v = std.text.lower(value)
+    let colours: [(str, u64); 5] = [("red", 0xd32f2f), ("green", 0x2e9d45), ("blue", 0x2a62d6), ("yellow", 0xe0b820), ("white", 0xeef0ee)]
+    for c in colours {
+        if v.contains(c.0) {
+            return c.1
+        }
+    }
+    0xb8bcc0
+}
+
+/// Rows of the flat strips that show a copper area, in mm.
+const ROW: f64 = 0.25
+const PIECE: f64 = 1.5
+
+/// A flat polygon with holes at height z, as horizontal strips: in each row the
+/// parts that are inside at its middle line.
+priv fn add_area(mut scene: view3d.Scene, outline: Vec<geom.Pt>, holes: Vec<Vec<geom.Pt>>, z: f64, colour: u64) {
+    if outline.len() < 3 {
+        return
+    }
+    let low = outline[0].y
+    let high = outline[0].y
+    for p in outline {
+        low = std.f64.min(low, p.y)
+        high = std.f64.max(high, p.y)
+    }
+    let rings = holes.clone()
+    rings.push(outline.clone())
+    let rows = std.f64.ceil((high - low) / ROW).to_u64()
+    for row in 0..rows {
+        let top = low + row.to_f64() * ROW
+        let mid = top + ROW / 2.0
+        let xs = Vec.new<f64>()
+        for ring in rings {
+            for i in 0..ring.len() {
+                let a = ring[i]
+                let b = ring[(i + 1) % ring.len()]
+                if (a.y <= mid) != (b.y <= mid) {
+                    let x = a.x + (b.x - a.x) * (mid - a.y) / (b.y - a.y)
+                    xs.push(x)
+                    let k = xs.len() - 1
+                    while k > 0 && xs[k - 1] > x {
+                        xs[k] = xs[k - 1]
+                        k -= 1
+                    }
+                    xs[k] = x
+                }
+            }
+        }
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            // Short pieces: a long thin triangle on a slant is slow to draw.
+            let n = std.f64.ceil((xs[k + 1] - xs[k]) / PIECE).to_u64()
+            for i in 0..n {
+                let x0 = xs[k] + i.to_f64() * PIECE
+                let x1 = std.f64.min(x0 + PIECE, xs[k + 1])
+                let a = view3d.v3(x0, -top, z)
+                let b = view3d.v3(x1, -top, z)
+                let c = view3d.v3(x1, -top - ROW, z)
+                let d = view3d.v3(x0, -top - ROW, z)
+                view3d.triangle(mut scene, a, b, c, colour)
+                view3d.triangle(mut scene, a, c, d, colour)
+            }
+            k += 2
+        }
+    }
+}
+
+/// The front silkscreen as thin strips, from the strokes of the Gerber file.
+fn add_silk(mut scene: view3d.Scene, f: BoardFile, b: board.Board, colour: u64, under: bool) {
+    let text = if under {
+        match back_silkscreen(f, b, 0.0, 0.0) {
+            .Some(s) => s.0,
+            .None => return,
+        }
+    } else {
+        silkscreen(f, b, 0.0, 0.0).0
+    }
+    let from = (0.0f64, 0.0f64)
+    for line in text.split("\n") {
+        if !line.starts_with("X") {
+            continue
+        }
+        let body: str = line[1..line.len() - 4].clone()
+        let xy = body.split("Y")
+        if xy.len() != 2 {
+            continue
+        }
+        let x = (std.num.parse_f64(xy[0]) ?? 0.0) / 1000000.0
+        let y = (std.num.parse_f64(xy[1]) ?? 0.0) / 1000000.0 - b.height
+        if line.ends_with("D01*") {
+            let len = std.f64.hypot(x - from.0, y - from.1)
+            if len > 1e-6 {
+                let nx = (from.1 - y) / len * 0.08
+                let ny = (x - from.0) / len * 0.08
+                view3d.slab(mut scene, [(from.0 + nx, from.1 + ny), (x + nx, y + ny), (x - nx, y - ny), (from.0 - nx, from.1 - ny)].to_vec(), if under { -BOARD_MM - 0.09 } else { 0.04 }, if under { -BOARD_MM - 0.04 } else { 0.09 }, colour)
+            }
+        }
+        from = (x, y)
+    }
+}
+
+/// The 3D scene of a board file. `bottom` shows the copper of the back side.
+pub fn scene_3d(f: BoardFile, path: str, bottom: bool) -> view3d.Scene needs { std.sys.Fs } {
+    let copper = to_board(f)
+    if read_routed("${run_base(path)}.routed.json") is .Some(r) && r.1 == input_hash(f) {
+        copper = with_copper(f, r.0)
+        add_fill(f, path, mut copper)
+    }
+    scene_of(f, copper, path, bottom)
+}
+
+/// The 3D picture of a board file, `width` pixels wide. The angle is one of
+/// view3d.angles().
+pub fn image_3d(f: BoardFile, path: str, angle: str, width: u64) -> view3d.Image needs { std.sys.Fs } {
+    view3d.render(scene_3d(f, path, angle == "bottom"), angle, width)
+}
+
+/// The same picture as PNG bytes.
+pub fn picture_3d(f: BoardFile, path: str, angle: str) -> Vec<u8> needs { std.sys.Fs } {
+    view3d.png(image_3d(f, path, angle, 1400))
+}
+
+/// board_show with view 3d: writes <name>.3d-<angle>.png beside the board.
+pub fn show_3d(args: std.json.Value, path: str, f: BoardFile) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let angle = arg_text(args, "angle") ?? "top-left"
+    if !view3d.angles().contains(angle) {
+        return tool_error("angle must be one of: ${std.text.join(view3d.angles(), ", ")}")
+    }
+    let target = "${stem(path)}.3d-${angle}.png"
+    try {
+        std.sys.Fs.write(target, picture_3d(f, path, angle))?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot write ${target}"),
+    }
+    let image = png_base64(target) catch { _ => "" }
+    ToolOut { text: "{${names_note(f)}${problems_fields(errors_of(f))}, \"png\": ${std.json.encode(target)}}", is_error: false, image: image }
+}
+
+/// Bodies that only touch do not count, in mm.
+const SPACE_GAP: f64 = 0.15
+
+/// The box around one solid of a part.
+struct Bound {
+    x0: f64
+    y0: f64
+    z0: f64
+    x1: f64
+    y1: f64
+    z1: f64
+}
+
+fn bounds_of(p: Part, t: PartType) -> Vec<Bound> {
+    let out = Vec.new<Bound>()
+    for s in model_of(t) {
+        let (low, high) = faces(p, s)
+        let b = Bound { x0: 1e30, y0: 1e30, z0: 1e30, x1: -1e30, y1: -1e30, z1: -1e30 }
+        for list in [low, high] {
+            for v in list {
+                b.x0 = std.f64.min(b.x0, v.x)
+                b.x1 = std.f64.max(b.x1, v.x)
+                b.y0 = std.f64.min(b.y0, v.y)
+                b.y1 = std.f64.max(b.y1, v.y)
+                b.z0 = std.f64.min(b.z0, v.z)
+                b.z1 = std.f64.max(b.z1, v.z)
+            }
+        }
+        if b.x1 > b.x0 {
+            out.push(b)
+        }
+    }
+    out
+}
+
+fn cuts(a: Bound, b: Bound) -> bool {
+    std.f64.min(a.x1, b.x1) - std.f64.max(a.x0, b.x0) > SPACE_GAP && std.f64.min(a.y1, b.y1) - std.f64.max(a.y0, b.y0) > SPACE_GAP && std.f64.min(a.z1, b.z1) - std.f64.max(a.z0, b.z0) > SPACE_GAP
+}
+
+/// Collisions of the bodies in space: two parts that cut each other, and a
+/// body over the board edge (terminals and USB sockets may stand out).
+/// The parts have their resolved positions.
+pub fn collisions(f: BoardFile) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let refs = Vec.new<str>()
+    let all = Vec.new<Vec<Bound>>()
+    for p in f.parts {
+        if !p.placed || quarter(p.rotation) is .None {
+            continue
+        }
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        let own = bounds_of(p, t)
+        // A module with an antenna: the check of the body (geometry) knows which
+        // end may stand out.
+        let may_stand_out = t.name.starts_with("Terminal") || t.name.contains("USB") || antenna_side(t) is .Some(_)
+        if has_size(f) && !may_stand_out {
+            for b in own {
+                // y of the space is minus y of the board.
+                let over = std.f64.max(std.f64.max(-b.x0, b.x1 - f.width), std.f64.max(b.y1, -b.y0 - f.height))
+                if over > SPACE_GAP {
+                    out.push(("part ${p.ref}", "3D: the body of ${p.ref} stands ${num(std.f64.floor(over * 10.0 + 0.5) / 10.0)} mm over the board edge"))
+                    break
+                }
+            }
+        }
+        for i in 0..all.len() {
+            let found = false
+            for a in all[i] {
+                for b in own {
+                    if !found && cuts(a, b) {
+                        found = true
+                        out.push(("parts ${refs[i]} and ${p.ref}", "3D: the bodies of ${refs[i]} and ${p.ref} cut each other (heights ${num(a.z0)} to ${num(a.z1)} mm and ${num(b.z0)} to ${num(b.z1)} mm)"))
+                    }
+                }
+            }
+        }
+        refs.push(p.ref.clone())
+        all.push(own)
+    }
+    out
+}

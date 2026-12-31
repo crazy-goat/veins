@@ -1,0 +1,31 @@
+namespace mcp
+
+test "silkscreen keeps off the pads, and the parts list groups equal parts" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 5.0, y: 5.0, value: "1k" })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 5.0, y: 12.0, value: "1k" })
+    let out = silkscreen(f, to_board(f), 0.15, 1.0)
+    assert out.0.contains("TF.GenerationSoftware,Veins,gerber")
+    assert out.0.contains("TF.FileFunction,Legend,Top")
+    assert out.1.is_empty()
+    // The centre of pad 1 of R1 (y is turned in a Gerber file).
+    assert !out.0.contains("X5000000Y15000000D0")
+    // No part has a code or a data sheet: no columns for them.
+    assert parts_csv(f).starts_with("ref,value,footprint,quantity,what_to_buy") && parts_csv(f).contains("R1 R2,1k,R-7.62,2,\"Resistor")
+    assert positions_csv(f).contains("R1,1k,R-7.62,5,5,front,0\nR2,1k,R-7.62,5,12,front,0")
+    assert back_silkscreen(f, to_board(f), 0.15, 1.0) is .None
+    f.parts[0].side = "back"
+    let under = back_silkscreen(f, to_board(f), 0.15, 1.0) ?? ("", Vec.new<str>())
+    assert under.0.contains("TF.FileFunction,Legend,Bot")
+}
+
+test "a text of the person keeps its size, moved to a free place" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 5.0, y: 10.0, value: "1k" })
+    f.silk_texts.push(SilkText { text: "HANIA", x: 8.0, y: 10.0, size: 3.0 })
+    let out = silkscreen(f, to_board(f), 0.15, 1.0)
+    assert std.text.join(out.1, "\n").contains("text HANIA: no room for 3 mm at x 8, y 10; printed at full size at")
+    f.silk_texts[0].size = 40.0
+    let none = silkscreen(f, to_board(f), 0.15, 1.0)
+    assert std.text.join(none.1, "\n").contains("text HANIA: asked 40 mm")
+}

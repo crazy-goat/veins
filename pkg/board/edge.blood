@@ -1,0 +1,126 @@
+namespace board
+
+// A board of any shape. `edges` is a list of closed loops: the outline first,
+// then the cutouts. It is empty for a rectangle and a round board without
+// cutouts; those are answered from the radii.
+
+/// True when p is on the board: inside the outline and in no cutout.
+pub fn on_board(edges: [Vec<geom.Pt>], p: geom.Pt) -> bool {
+    if edges.len() == 0 || !point_in_poly(p, edges[0]) { return false }
+    for i in 1..edges.len() {
+        if point_in_poly(p, edges[i]) { return false }
+    }
+    true
+}
+
+/// The distance from p to the nearest edge; negative off the board.
+pub fn edge_room(edges: [Vec<geom.Pt>], p: geom.Pt) -> f64 {
+    let best = 1e30
+    for ring in edges {
+        let n = ring.len()
+        for i in 0..n {
+            best = std.f64.min(best, geom.pt_seg_dist(p, ring[i], ring[(i + 1) % n]))
+        }
+    }
+    if on_board(edges, p) { best } else { -best }
+}
+
+/// True when the box lo..hi is at least `inset` inside the board, cutouts too.
+pub fn box_inside(w: f64, h: f64, radii: (f64, f64), edges: [Vec<geom.Pt>], lo: geom.Pt, hi: geom.Pt, inset: f64) -> bool {
+    for p in [lo, geom.Pt { x: hi.x, y: lo.y }, hi, geom.Pt { x: lo.x, y: hi.y }] {
+        if !inside_outline(w, h, radii, edges, p.x, p.y, inset) { return false }
+    }
+    // No edge may run through the box, and no whole cutout may be in it.
+    let a = geom.Pt { x: lo.x - inset + 1e-6, y: lo.y - inset + 1e-6 }
+    let c = geom.Pt { x: hi.x + inset - 1e-6, y: hi.y + inset - 1e-6 }
+    let sides = [a, geom.Pt { x: c.x, y: a.y }, c, geom.Pt { x: a.x, y: c.y }]
+    for ring in edges {
+        let n = ring.len()
+        for i in 0..n {
+            let p = ring[i]
+            let q = ring[(i + 1) % n]
+            if p.x > a.x && p.x < c.x && p.y > a.y && p.y < c.y { return false }
+            for k in 0..4u64 {
+                if geom.seg_intersect(sides[k], sides[(k + 1) % 4], p, q) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// The areas where no copper may be on a board of any shape, as polygons (the
+/// keepouts): all outside the outline, each cutout, and a band of `inset` along
+/// each edge that is not a side of the rectangle w x h.
+pub fn edge_zones(w: f64, h: f64, edges: [Vec<geom.Pt>], inset: f64) -> Vec<Vec<geom.Pt>> {
+    let out = Vec.new<Vec<geom.Pt>>()
+    if edges.len() == 0 { return out }
+    // Outside the outline: a rectangle with the outline as its hole, joined by
+    // a slit at the highest point.
+    let outline = edges[0]
+    let n = outline.len()
+    let top: u64 = 0
+    for i in 1..n {
+        if outline[i].y < outline[top].y { top = i }
+    }
+    let entry = geom.Pt { x: outline[top].x, y: -1.0 }
+    let outside = [entry, geom.Pt { x: w + 1.0, y: -1.0 }, geom.Pt { x: w + 1.0, y: h + 1.0 }, geom.Pt { x: -1.0, y: h + 1.0 }, geom.Pt { x: -1.0, y: -1.0 }, entry].to_vec()
+    for i in 0..n + 1 {
+        outside.push(outline[(top + i) % n])
+    }
+    out.push(outside)
+    for i in 1..edges.len() {
+        out.push(edges[i].clone())
+    }
+    for ring in edges {
+        let m = ring.len()
+        for i in 0..m {
+            let p = ring[i]
+            let q = ring[(i + 1) % m]
+            if on_side(p, q, w, h) || geom.dist(p, q) < 1e-9 { continue }
+            out.push(band(p, q, inset))
+        }
+    }
+    out
+}
+
+/// True when p-q lies on a side of the rectangle: the rectangle rule covers it.
+priv fn on_side(p: geom.Pt, q: geom.Pt, w: f64, h: f64) -> bool {
+    near(p.x, q.x, 0.0) || near(p.x, q.x, w) || near(p.y, q.y, 0.0) || near(p.y, q.y, h)
+}
+
+priv fn near(a: f64, b: f64, side: f64) -> bool {
+    std.f64.abs(a - side) < 1e-6 && std.f64.abs(b - side) < 1e-6
+}
+
+/// All points at most r from p-q, as a polygon that is never smaller.
+priv fn band(p: geom.Pt, q: geom.Pt, r: f64) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    let along = std.f64.atan2(q.y - p.y, q.x - p.x)
+    let quarter = std.f64.PI / 2.0
+    let step = std.f64.PI / 4.0
+    let far = r / std.f64.cos(step / 2.0)
+    for end in [(q, along - quarter), (p, along + quarter)] {
+        out.push(geom.arc_pt(end.0.x, end.0.y, r, end.1 * 180.0 / std.f64.PI))
+        for k in 0..4u64 {
+            let a = end.1 + (k.to_f64() + 0.5) * step
+            out.push(geom.arc_pt(end.0.x, end.0.y, far, a * 180.0 / std.f64.PI))
+        }
+        out.push(geom.arc_pt(end.0.x, end.0.y, r, (end.1 + std.f64.PI) * 180.0 / std.f64.PI))
+    }
+    out
+}
+
+/// The outline of a board as an SVG path, cutouts too (fill-rule evenodd).
+pub fn svg_path(w: f64, h: f64, radii: (f64, f64), edges: [Vec<geom.Pt>]) -> str {
+    if edges.len() == 0 { return outline_path(w, h, radii) }
+    let s = ""
+    for ring in edges {
+        for i in 0..ring.len() {
+            let x = std.f64.round(ring[i].x * 1000.0) / 1000.0
+            let y = std.f64.round(ring[i].y * 1000.0) / 1000.0
+            s.push(if i == 0 { "M${x} ${y}" } else { "L${x} ${y}" })
+        }
+        s.push("Z")
+    }
+    s
+}

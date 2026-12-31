@@ -1,0 +1,258 @@
+namespace mcp
+
+/// Every answer ends with this line: the answers are about the plan only.
+const PLAN_NOTE: str = "This is about the planned nets of the board file, not about copper on the board."
+
+/// One end of a question: a pin, a part or a net, with the nets that it touches.
+struct End {
+    name: str
+    /// "pin", "part" or "net".
+    kind: str
+    nets: Vec<str>
+}
+
+/// The pins of the parts of the board, each one time.
+fn board_pins(pads: Vec<PlacedPad>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in pads {
+        if !has_ref(out, p.pin) {
+            out.push(p.pin.clone())
+        }
+    }
+    out
+}
+
+fn net_pins(f: BoardFile, name: str) -> Vec<str> {
+    for n in f.nets {
+        if n.name == name {
+            return n.pins.clone()
+        }
+    }
+    Vec.new<str>()
+}
+
+/// The pins of one part, in the order of its pads.
+fn part_pins(pads: Vec<PlacedPad>, ref: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in pads {
+        if p.part == ref && !has_ref(out, p.pin) {
+            out.push(p.pin.clone())
+        }
+    }
+    out
+}
+
+/// Find a name: first a pin, then a part, then a net.
+fn resolve(f: BoardFile, pads: Vec<PlacedPad>, name: str) -> Option<End> {
+    let nets = Vec.new<str>()
+    if has_pin(pads, name) {
+        let n = net_of(f, name)
+        if !n.is_empty() {
+            nets.push(n)
+        }
+        return .Some(End { name: name.clone(), kind: "pin", nets: nets })
+    }
+    let pins = part_pins(pads, name)
+    if !pins.is_empty() {
+        for pin in pins {
+            let n = net_of(f, pin)
+            if !n.is_empty() && !has_ref(nets, n) {
+                nets.push(n)
+            }
+        }
+        return .Some(End { name: name.clone(), kind: "part", nets: nets })
+    }
+    for n in f.nets {
+        if n.name == name {
+            nets.push(n.name.clone())
+            return .Some(End { name: name.clone(), kind: "net", nets: nets })
+        }
+    }
+    .None
+}
+
+fn unknown_name(f: BoardFile, name: str) -> str {
+    let parts = Vec.new<str>()
+    for p in f.parts {
+        parts.push(p.ref.clone())
+    }
+    let nets = Vec.new<str>()
+    for n in f.nets {
+        nets.push(n.name.clone())
+    }
+    "unknown name '${name}'. Give a pin (R1.2), a part (R1) or a net (GND); names are case sensitive. Parts: ${std.text.join(parts, ", ")}. Nets: ${std.text.join(nets, ", ")}."
+}
+
+/// One line about a pin: its net and the other pins on it.
+fn pin_line(f: BoardFile, pin: str) -> str {
+    let net = net_of(f, pin)
+    if net.is_empty() {
+        return "${pin} is on no net."
+    }
+    let others = Vec.new<str>()
+    for p in net_pins(f, net) {
+        if p != pin {
+            others.push(p.clone())
+        }
+    }
+    let list = if others.is_empty() { "none" } else { std.text.join(others, ", ") }
+    "${pin} is on net ${net}. Other pins on ${net}: ${list}."
+}
+
+fn describe(f: BoardFile, pads: Vec<PlacedPad>, e: End) -> str {
+    if e.kind == "pin" {
+        return pin_line(f, e.name)
+    }
+    if e.kind == "net" {
+        let pins = net_pins(f, e.name)
+        return "Net ${e.name} has ${pins.len()} pins: ${std.text.join(pins, ", ")}."
+    }
+    let lines = Vec.new<str>()
+    let free = Vec.new<str>()
+    for pin in part_pins(pads, e.name) {
+        if net_of(f, pin).is_empty() {
+            free.push(pin.clone())
+        } else {
+            lines.push(pin_line(f, pin))
+        }
+    }
+    let rest = if free.is_empty() { "none" } else { std.text.join(free, ", ") }
+    lines.push("Free pins of ${e.name}: ${rest}.")
+    std.text.join(lines, "\n")
+}
+
+/// One step of a path: from the net before, through a part, to a net.
+struct Step {
+    net: str
+    before: str
+    part: str
+    pin_in: str
+    pin_out: str
+}
+
+/// The nets that one part away from the net: a resistor, a capacitor, a switch
+/// and the like join their pins. A connector or a chip does not.
+fn steps_from(f: BoardFile, pads: Vec<PlacedPad>, net: str) -> Vec<Step> {
+    let out = Vec.new<Step>()
+    for p in pads {
+        if p.group == 0 || net_of(f, p.pin) != net {
+            continue
+        }
+        for q in pads {
+            if q.part != p.part || q.group != p.group {
+                continue
+            }
+            let other = net_of(f, q.pin)
+            if !other.is_empty() && other != net {
+                out.push(Step { net: other, before: net.clone(), part: p.part.clone(), pin_in: p.pin.clone(), pin_out: q.pin.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// The shortest path through parts from one of the start nets to one of the goal
+/// nets: the steps in order, or an empty list when there is no path.
+fn shortest_path(f: BoardFile, pads: Vec<PlacedPad>, from: Vec<str>, to: Vec<str>) -> Vec<Step> {
+    let seen = from.clone()
+    let found = Vec.new<Step>()
+    let open = from.clone()
+    let at: u64 = 0
+    while at < open.len() {
+        let net = open[at].clone()
+        at += 1
+        for s in steps_from(f, pads, net) {
+            if has_ref(seen, s.net) {
+                continue
+            }
+            seen.push(s.net.clone())
+            open.push(s.net.clone())
+            found.push(s.clone())
+            if has_ref(to, s.net) {
+                return back_trace(found, from, s.net)
+            }
+        }
+    }
+    Vec.new<Step>()
+}
+
+fn back_trace(found: Vec<Step>, from: Vec<str>, end: str) -> Vec<Step> {
+    let back = Vec.new<Step>()
+    let net = end.clone()
+    while !has_ref(from, net) {
+        for s in found {
+            if s.net == net {
+                back.push(s.clone())
+                break
+            }
+        }
+        net = back[back.len() - 1].before.clone()
+    }
+    back.reverse()
+    back
+}
+
+fn compare(f: BoardFile, pads: Vec<PlacedPad>, a: End, b: End) -> str {
+    let shared = Vec.new<str>()
+    for n in a.nets {
+        if has_ref(b.nets, n) {
+            shared.push(n.clone())
+        }
+    }
+    if !shared.is_empty() {
+        return "Yes: ${a.name} and ${b.name} are directly on the same net: ${std.text.join(shared, ", ")}."
+    }
+    let head = "No: ${a.name} and ${b.name} are not directly on the same net."
+    if a.nets.is_empty() || b.nets.is_empty() {
+        let lone = if a.nets.is_empty() { a.name.clone() } else { b.name.clone() }
+        return "${head} ${lone} is on no net."
+    }
+    let path = shortest_path(f, pads, a.nets, b.nets)
+    if path.is_empty() {
+        return "${head} There is also no path through parts. Connectors and chips do not count as a path."
+    }
+    let chain = path[0].before.clone()
+    let detail = Vec.new<str>()
+    for s in path {
+        chain.push(" -> ${s.part} -> ${s.net}")
+        detail.push("${s.pin_in} is on ${s.before}, ${s.pin_out} is on ${s.net}")
+    }
+    "${head}\nShortest path through parts: ${chain} (${std.text.join(detail, "; ")}).\nA path through a part is not a direct connection. Connectors and chips do not count as a path."
+}
+
+/// Answer a question about the planned connections. Only reads the file.
+pub fn connections(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    // Models also say pin, part or net.
+    let given = arg_text(args, "from")
+    for key in ["pin", "part", "net"] {
+        if given is .None {
+            given = arg_text(args, key)
+        }
+    }
+    let from = match given {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: from (a pin R1.2, a part R1 or a net GND)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let pads = pads_of(f.parts)
+    let a = match resolve(f, pads, from) {
+        .Some(e) => e,
+        .None => return tool_error(unknown_name(f, from)),
+    }
+    let answer = match arg_text(args, "to") {
+        .Some(to) => match resolve(f, pads, to) {
+            .Some(b) => compare(f, pads, a, b),
+            .None => return tool_error(unknown_name(f, to)),
+        },
+        .None => describe(f, pads, a),
+    }
+    ToolOut { text: "${answer}\n${PLAN_NOTE}", is_error: false, image: "" }
+}

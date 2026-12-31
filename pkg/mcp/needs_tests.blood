@@ -1,0 +1,84 @@
+namespace mcp
+
+test "one search answers many needs with the parts and their pins" {
+    provide { std.sys.Host } {
+        let text = find_text(["screw terminal 3", "push button", "red light", "coin cell holder"].to_vec())
+        assert text.contains("Terminal-3.5-1x3")
+        assert text.contains("\"type\": \"Button-12mm\"")
+        assert text.contains("\"type\": \"LED-5mm\", \"value\": \"red\"")
+        assert text.contains("pins: K (1), A (2)")
+    }
+}
+
+test "a pin name with a slash is found by each of its names" {
+    assert name_parts("XTAL1/PB6").contains("XTAL1")
+    assert name_parts("XTAL1/PB6").contains("PB6")
+    assert name_parts("~{RESET}/PC6").contains("RESET")
+}
+
+test "parts pins takes several parts; near takes a pin name; export tells the person" {
+    provide { std.sys.Host } {
+        let answer = pins_text(["M3", "R-7.62", "nothing-like-this"].to_vec())
+        assert answer.1 && answer.0.contains("\"type\": \"M3\"") && answer.0.contains("\"type\": \"R-7.62\"") && answer.0.contains("nothing-like-this: not found")
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/near-name-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/n.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\":\"n\",\"parts\":[{\"ref\":\"D1\",\"type\":\"LED-5mm\"},{\"ref\":\"R1\",\"type\":\"R-7.62\",\"near\":{\"pin\":\"D1.A\",\"max\":8}}],\"nets\":[]}"))
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert f.parts[1].near == "D1.2"
+        let told = tell_person(f)
+        assert told.contains("Tell the person") && told.contains("solder all 2 parts by hand")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "a line of parts gets its own near pins; a part not placed yet is not called without room" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/range-near-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/r.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\":\"r\",\"parts\":[{\"ref\":\"D1-D2\",\"type\":\"LED-5mm\"},{\"ref\":\"C1-C2\",\"type\":\"C-5.0\",\"near\":{\"pin\":\"D1-D2.A\",\"max\":8}}],\"nets\":[]}"))
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert f.parts.len() == 4 && f.parts[2].near == "D1.2" && f.parts[3].near == "D2.2"
+        assert !robot_call(path, "board_check", "{\"file\":${std.json.encode(path)}}").contains("no free spot")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
+
+test "open pins: a ring part is never moved, a wider ring is proposed" {
+    let f = new_file("r", 80.0, 80.0)
+    for i in 0..8 {
+        let angle = 45.0 * i.to_f64() * 3.14159265358979 / 180.0
+        f.parts.push(Part { ref: "D${i + 1}", kind: "LED-5mm", x: 40.0 + 20.0 * std.f64.cos(angle) - 1.27, y: 40.0 + 20.0 * std.f64.sin(angle), placed: true, fixed: true })
+    }
+    let said = wider_ring(f, "D3")
+    assert said.contains("radius") && said.contains("8 parts on a ring")
+    assert !stays_why(f, 0).is_empty()
+}
+
+test "a size in the words is compared with the size in the part name" {
+    assert sizes_in("LED-5mm") == [5.0f64].to_vec()
+    assert wanted_size("red LED 3 mm") == .Some(3.0)
+    assert wanted_size("header 2.54mm") is .None
+}
+
+test "pushbutton and tactile lead to the big button first" {
+    provide { std.sys.Host } {
+        for word in ["pushbutton", "push button", "tact switch", "tactile"] {
+            let text = find_text([word.clone()].to_vec())
+            assert text.contains("Button-12mm")
+        }
+    }
+}
+
+test "a need with a voltage still finds its part" {
+    provide { std.sys.Host } {
+        assert !find_parts("usb socket 5V").is_empty()
+        assert find_parts("water pump 5V")[0].from == "Terminal-3.5-1x2"
+        assert without_ratings("water pump 5V 500mA") == "water pump"
+    }
+}

@@ -1,0 +1,51 @@
+namespace parts
+
+test "a generic symbol becomes one component for each fitting footprint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-libs/tests/${std.sys.Process.pid()}/migrate"
+        try std.sys.Fs.make_dir_all("${dir}/Res.pretty")
+        let pad = "(pad \"1\" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers \"*.Cu\")) (pad \"2\" thru_hole circle (at 7.62 0) (size 1.6 1.6) (drill 0.8) (layers \"*.Cu\")) (fp_rect (start 0.6 -1.2) (end 7 1.2) (layer \"F.Fab\")))"
+        for name in ["R_Axial_L6.3mm_D2.5mm_P7.62mm_Horizontal", "R_Other"] {
+            try std.sys.Fs.write("${dir}/Res.pretty/${name}.kicad_mod", std.bytes.of_str("(footprint \"${name}\" ${pad}"))
+        }
+        let pin = "(pin passive line (at 0 0 0) (length 1) (name \"~\") (number"
+        try std.sys.Fs.write("${dir}/Device.kicad_sym", std.bytes.of_str("(kicad_symbol_lib (version 1) (symbol \"R\" (property \"Datasheet\" \"~\") (property \"ki_keywords\" \"resistor\") (property \"ki_fp_filters\" \"R_*\") (symbol \"R_1_1\" ${pin} \"1\")) ${pin} \"2\")))) (symbol \"Odd\" (symbol \"Odd_1_1\" ${pin} \"1\")))))"))
+        let found: Option<Imported> = try { .Some(migrate(dir)?) } catch { _ => .None }
+        let got = found ?? Imported { }
+        assert got.made == 2
+        assert got.failed.len() == 1
+        let hits = search_index(dir, ["resistor"].to_vec(), 10)
+        assert hits.len() == 2
+        let .Some(c) = component_named(dir, hits[0].name) else {
+            return assert(false)
+        }
+        assert c.keywords == "resistor" && faults(c).is_empty()
+        assert encode(c).split("\n").len() <= 30
+        assert footprint_named(dir, "Res", "R_Other") is .Some(_)
+    }
+}
+
+test "a slot hole makes a footprint incomplete, a custom pad leaves a note" {
+    let text = "(footprint \"S\" (pad \"1\" thru_hole oval (at 0 0) (size 3 3) (drill oval 1 2) (layers \"*.Cu\")) (pad \"2\" smd custom (at 4 0) (size 1 1) (layers \"F.Cu\")))"
+    let .Some(c) = footprint_of(text, "L") else {
+        return assert(false)
+    }
+    let .Some(again) = decode(encode(c)) else {
+        return assert(false)
+    }
+    assert(again.footprint.pads[0].slot == 2.0 && again.footprint.notes.len() == 1)
+    assert(faults(again)[0].starts_with("pad 1 needs a slot"))
+}
+
+test "an oval hole without copper stays a slot, and a keepout zone is kept" {
+    let text = "(footprint \"S\" (pad \"\" np_thru_hole oval (at 1 2 90) (size 1 3) (drill oval 1 3) (layers \"*.Cu\")) (zone (keepout (tracks not_allowed) (copperpour not_allowed)) (polygon (pts (xy -5 -9) (xy 5 -9) (xy 5 -3) (xy -5 -3)))))"
+    let .Some(c) = footprint_of(text, "L") else {
+        return assert(false)
+    }
+    let .Some(again) = decode(encode(c)) else {
+        return assert(false)
+    }
+    assert(again.footprint.holes[0].w == 3.0 && again.footprint.holes[0].h == 1.0)
+    assert(again.footprint.keepout.x0 == -5.0 && again.footprint.keepout.y1 == -3.0)
+}

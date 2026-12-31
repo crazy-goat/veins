@@ -1,0 +1,120 @@
+namespace mcp
+
+// Modules with an antenna: the antenna end is at a board edge and has no
+// copper. Also which parts are hot and which measure the temperature.
+
+/// Length of the copper-free antenna end of a known module, in mm.
+const ANTENNA_MM: f64 = 6.0
+
+/// The antenna zone of a known module without one in its component file: x0,
+/// y0, x1, y1 from pin 1, at the top end of the body. Empty: not known.
+fn known_antenna(name: str, x0: f64, y0: f64, x1: f64) -> Vec<f64> {
+    if name.starts_with("ESP32") && (name.contains("DevKit") || name.contains("WROOM") || name.contains("MINI")) {
+        [x0, y0, x1, y0 + ANTENNA_MM].to_vec()
+    } else {
+        Vec.new<f64>()
+    }
+}
+
+/// The body side of the antenna at rotation 0: 0 down, 1 right, 2 up, 3 left.
+fn antenna_side(t: PartType) -> Option<u64> {
+    if t.free.len() != 4 {
+        return .None
+    }
+    if t.free[1] <= t.y0 + 0.5 {
+        .Some(2)
+    } else if t.free[3] >= t.y1 - 0.5 {
+        .Some(0)
+    } else if t.free[0] <= t.x0 + 0.5 {
+        .Some(3)
+    } else if t.free[2] >= t.x1 - 0.5 {
+        .Some(1)
+    } else {
+        .None
+    }
+}
+
+/// A warning for each placed module whose antenna end is not at an edge.
+pub fn antenna_warnings(source: BoardFile) -> Vec<Problem> {
+    let f = resolved(source)
+    let out = Vec.new<Problem>()
+    for p in f.parts {
+        if !p.placed || !has_size(f) {
+            continue
+        }
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        if antenna_side(t) is .None {
+            continue
+        }
+        let a = place(p, t.free[0], t.free[1])
+        let b = place(p, t.free[2], t.free[3])
+        let gap = std.f64.min(std.f64.min(std.f64.min(a.x, b.x), f.width - std.f64.max(a.x, b.x)), std.f64.min(std.f64.min(a.y, b.y), f.height - std.f64.max(a.y, b.y)))
+        if gap > 2.0 {
+            out.push(Problem { location: "part ${p.ref}", reason: "its antenna end is ${num(std.f64.round(gap * 10.0) / 10.0)} mm inside the board; radio range suffers", hint: "Put the antenna end at a board edge: board_place with all true, or part_move." })
+        }
+    }
+    out
+}
+
+fn is_heat_source(p: Part) -> bool {
+    for s in ["7805", "78L", "R-78", "AMS1117", "LM317", "IRL", "IRF", "TIP1", "ESP32"] {
+        if p.value.contains(s) || p.kind.contains(s) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_heat_sensor(p: Part) -> bool {
+    for s in ["DS18", "DHT", "BME", "BMP", "LM35", "TMP", "AM2302", "SHT"] {
+        if p.value.contains(s) || p.kind.contains(s) {
+            return true
+        }
+    }
+    false
+}
+
+/// Why a track cannot reach a pin: the net is wider than the pads of a part
+/// allow. One text for each such net, as a JSON list.
+fn width_hints(f: BoardFile, status: str) -> str {
+    let out = Vec.new<str>()
+    for n in f.nets {
+        if !status.contains("\"net\":\"${n.name}\"") && !status.contains("\"net\": \"${n.name}\"") {
+            continue
+        }
+        let own = net_width_of(f, n)
+        let width = if own > 0.0 { own } else { f.track_width }
+        let limit: f64 = 1e30
+        let at = ""
+        let pitch: f64 = 0.0
+        for p in f.parts {
+            let .Some(t) = type_of(p) else {
+                continue
+            }
+            for a in t.pads {
+                if net_of(f, "${p.ref}.${a.pin}") != n.name {
+                    continue
+                }
+                for b in t.pads {
+                    if b.pin == a.pin {
+                        continue
+                    }
+                    let d = geom.dist(geom.Pt { x: a.x, y: a.y }, geom.Pt { x: b.x, y: b.y })
+                    let most = 2.0 * (d - std.f64.min(b.w, b.h) / 2.0 - CLEARANCE)
+                    if most < limit {
+                        limit = most
+                        at = "${p.ref}.${a.pin}"
+                        pitch = d
+                    }
+                }
+            }
+        }
+        if width > limit + 1e-9 {
+            let most = std.f64.floor(limit * 20.0) / 20.0
+            out.push(std.json.encode("net ${n.name} is ${num(width)} mm wide, but at pin ${at} the next pad is ${num(std.f64.round(pitch * 100.0) / 100.0)} mm away: at most ${num(most)} mm fits there. Use net_set with a smaller width, or a part with a wider pad pitch."))
+        }
+    }
+    "[${std.text.join(out, ", ")}]"
+}

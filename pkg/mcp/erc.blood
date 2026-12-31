@@ -1,0 +1,511 @@
+namespace mcp
+
+// Electrical rules. An error blocks the approval of the schematic and all that
+// needs it. A warning is shown with the schematic; a person or the model can
+// accept one with a reason (field accepted of the board file).
+
+/// One broken rule. `at` is a part, a pin or a net.
+pub struct Finding {
+    pub rule: str
+    /// error or warning.
+    pub severity: str
+    pub at: str
+    pub what: str
+    pub why: str
+    pub fix: str
+}
+
+fn is_ground(net: str) -> bool {
+    net.starts_with("GND") || net == "AGND" || net == "DGND" || net == "PGND" || net == "0V"
+}
+
+/// VCC, VIN, V5, +5V, +3V3, 5V, 3V3, 12V.
+fn is_supply(net: str) -> bool {
+    if net.starts_with("+") || net.starts_with("V") {
+        return !net.starts_with("VREF")
+    }
+    let digits = false
+    let volt = false
+    for i in 0..net.len() {
+        let c = net.byte(i)
+        if c >= 48 && c <= 57 {
+            digits = true
+        } else if c == 86 && digits && !volt {
+            volt = true
+        } else {
+            return false
+        }
+    }
+    volt
+}
+
+fn found(mut out: Vec<Finding>, rule: str, severity: str, at: str, what: str, why: str, fix: str) {
+    out.push(Finding { rule: rule.clone(), severity: severity.clone(), at: at.clone(), what: what.clone(), why: why.clone(), fix: fix.clone() })
+}
+
+/// The nets of the two pins "1" and "2" of a part.
+fn two_nets(f: BoardFile, part: str) -> (str, str) {
+    (net_of(f, "${part}.1"), net_of(f, "${part}.2"))
+}
+
+/// True when a part whose type starts with `start` has a pin in the net.
+fn has_kind_on(f: BoardFile, net: str, start: str) -> bool {
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let part = pin.split(".")[0].clone()
+            for p in f.parts {
+                if p.ref == part && p.kind.starts_with(start) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A part of the type between the two nets, as (ref, net of pin 1).
+fn between(f: BoardFile, a: str, b: str, start: str) -> Option<(str, str)> {
+    for p in f.parts {
+        if !p.kind.starts_with(start) {
+            continue
+        }
+        let n = two_nets(f, p.ref)
+        if (n.0 == a && n.1 == b) || (n.0 == b && n.1 == a) {
+            return .Some((p.ref.clone(), n.0.clone()))
+        }
+    }
+    .None
+}
+
+/// True when the net is ground (or supply), directly or through one resistor
+/// that is in series: the net joins only that resistor and the part `own`.
+fn through(f: BoardFile, own: str, net: str, ground: bool) -> bool {
+    if ground && is_ground(net) || !ground && is_supply(net) {
+        return true
+    }
+    for n in f.nets {
+        if n.name != net || n.pins.len() != 2 {
+            continue
+        }
+        for pin in n.pins {
+            let bits = pin.split(".")
+            if bits.len() < 2 || bits[0] == own {
+                continue
+            }
+            for p in f.parts {
+                if p.ref == bits[0] && p.kind.starts_with("R-") {
+                    let other = net_of(f, "${p.ref}.${if bits[1] == "1" { "2" } else { "1" }}")
+                    if ground && is_ground(other) || !ground && is_supply(other) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn simple_name(net: str) -> str {
+    let out = ""
+    for i in 0..net.len() {
+        let c = net.byte(i)
+        if c != 43 && c != 95 && c != 45 && c != 32 {
+            let up = if c >= 97 && c <= 122 { c - 32 } else { c }
+            out = "${out}|${up}"
+        }
+    }
+    out
+}
+
+fn check_supply_nets(f: BoardFile, mut out: Vec<Finding>) {
+    for i in 0..f.nets.len() {
+        for k in i + 1..f.nets.len() {
+            if simple_name(f.nets[i].name) == simple_name(f.nets[k].name) {
+                found(mut out, "near-net-names", "warning", "net ${f.nets[k].name}", "the nets ${f.nets[i].name} and ${f.nets[k].name} have nearly the same name", "they are two nets and are not joined", "Put all pins in one net, or give a clearly different name.")
+            }
+        }
+    }
+}
+
+fn check_outputs(f: BoardFile, mut out: Vec<Finding>) {
+    for n in f.nets {
+        let drivers = Vec.new<str>()
+        for pin in n.pins {
+            let words = pin.split(".")
+            for p in f.parts {
+                if words.len() != 2 || p.ref != words[0] {
+                    continue
+                }
+                for info in pins_of(p) {
+                    if info.number == words[1] && (info.kind == "output" || info.kind == "power_out") && !has_ref(drivers, "${p.ref} ${info.name}") {
+                        drivers.push("${p.ref} ${info.name}")
+                    }
+                }
+            }
+        }
+        if drivers.len() > 1 {
+            found(mut out, "outputs-joined", "error", "net ${n.name}", "the outputs of ${std.text.join(drivers, " and ")} are joined", "two outputs work against each other", "Leave one output in the net.")
+        }
+    }
+}
+
+fn check_part(f: BoardFile, p: Part, mut out: Vec<Finding>) {
+    let pins = pins_of(p)
+    if pins.is_empty() {
+        return
+    }
+    let at = "part ${p.ref}"
+    if !is_connector(p.kind) && is_builtin(p.origin) {
+        let nc: u64 = 0
+        for info in pins {
+            if has_ref(f.nc, "${p.ref}.${info.number}") {
+                nc += 1
+            }
+        }
+        if nc == pins.len() {
+            found(mut out, "all-nc", "error", at, "all its pins are marked as not connected", "the part does nothing", "Connect its pins with net_add, or remove the part.")
+            return
+        }
+    }
+    let n = two_nets(f, p.ref)
+    let a = n.0
+    let b = n.1
+    if is_connector(p.kind) && pins.len() == 2 && a == b && (is_ground(a) || is_supply(a)) {
+        found(mut out, "supply-connector-shorted", "error", at, "both pins are in net ${a}", "one pin of a supply connector goes to the supply, the other to ground", "Move one pin to the other net.")
+    }
+    // Pin 1 of a diode or an LED is the cathode.
+    // Two LEDs against each other are on purpose.
+    let paired = false
+    for q in f.parts {
+        let m = two_nets(f, q.ref)
+        paired = paired || q.ref != p.ref && q.kind.starts_with("LED") && m.0 == b && m.1 == a
+    }
+    if p.kind.starts_with("LED") && !paired && !a.is_empty() && !b.is_empty() && (through(f, p.ref, b, true) && !a.starts_with("-") || through(f, p.ref, a, false)) {
+        found(mut out, "diode-reversed", "error", at, "the LED is the wrong way round: cathode ${a}, anode ${b}", "current cannot flow from the anode to the cathode", "Swap its two pins (D.A to the plus side, D.K to the minus side).")
+    }
+    if p.kind.starts_with("D-") && is_ground(a) && is_supply(b) {
+        found(mut out, "diode-reversed", "error", at, "anode on ${b} and cathode on ${a}", "the diode short-circuits the supply", "Swap its two pins.")
+    }
+    if p.kind.starts_with("LED") && !a.is_empty() && !b.is_empty() {
+        let inner = (!is_ground(a) && !is_supply(a) && has_kind_on(f, a, "R-")) || (!is_ground(b) && !is_supply(b) && has_kind_on(f, b, "R-"))
+        if !inner {
+            found(mut out, "led-no-resistor", if supply_of(f, a).1 { "warning" } else { "error" }, at, "no resistor is in series with the LED", "the current has no limit and the LED or its driver burns", "Add a resistor between the LED and its net.")
+        }
+    }
+    if p.kind.starts_with("CP-") && !a.is_empty() && !b.is_empty() && (is_ground(a) && !is_ground(b) || is_supply(b) && !is_supply(a)) {
+        found(mut out, "capacitor-reversed", "error", at, "plus (pin 1) is on ${a} and minus on ${b}", "a reversed electrolytic capacitor can burst", "Swap its two pins.")
+    }
+    if p.kind.starts_with("Relay") {
+        let low = net_of(f, "${p.ref}.2")
+        let high = net_of(f, "${p.ref}.5")
+        if !low.is_empty() && !high.is_empty() && low != high {
+            match between(f, low, high, "D-") {
+                .None => found(mut out, "no-flyback-diode", "error", at, "no diode is across the coil (nets ${low} and ${high})", "the voltage peak at switch-off destroys the driver", "Add a diode: cathode on the supply side of the coil, anode on the switched side."),
+                .Some(diode) => {
+                    let cathode = diode.1
+                    let other = if cathode == low { high.clone() } else { low.clone() }
+                    if is_ground(cathode) && !is_ground(other) || is_supply(other) && !is_supply(cathode) {
+                        found(mut out, "diode-reversed", "error", "part ${diode.0}", "the flyback diode of ${p.ref} is reversed (cathode on ${cathode})", "it short-circuits the coil drive", "Swap its two pins: cathode on the supply side.")
+                    }
+                }
+            }
+        }
+    }
+    if is_builtin(p.origin) && is_case(p.kind) {
+        check_case(f, p, pins, mut out)
+    }
+    check_ic(f, p, pins, mut out)
+}
+
+/// A part in a case: its pin order must be confirmed; the transistor rules
+/// work only with known names.
+fn check_case(f: BoardFile, p: Part, pins: Vec<PinInfo>, mut out: Vec<Finding>) {
+    if p.pins.is_empty() || p.pins_source.is_empty() || vague_source(p.pins_source) {
+        found(mut out, "pin-order-unconfirmed", "warning", "part ${p.ref}", "pin order of ${p.ref} is not confirmed", "a case has no fixed pin order, so a wrong board can look correct", confirm_text(p))
+    }
+    let low = ""
+    let high = ""
+    for info in pins {
+        let pin = "${p.ref}.${info.number}"
+        if info.kind == "emitter" {
+            low = net_of(f, pin)
+        }
+        if info.kind == "collector" {
+            high = net_of(f, pin)
+        }
+        if (info.kind == "emitter" || info.kind == "base" || info.kind == "collector") && has_ref(f.nc, pin) {
+            found(mut out, "transistor-pin-open", "error", "pin ${pin}", "the ${info.name} pin of the transistor is marked as not connected", "the transistor cannot work", "Connect it with net_add ${p.ref}.${info.name}.")
+        }
+    }
+    if is_ground(high) && !low.is_empty() && !is_ground(low) && !is_supply(low) {
+        found(mut out, "transistor-reversed", "warning", "part ${p.ref}", "the collector or drain is on ${high} and the emitter or source on ${low}", "a low-side switch has the emitter or source on ground", "Swap these two pins.")
+    }
+}
+
+/// An IC needs a supply, a ground and a capacitor between them.
+fn check_ic(f: BoardFile, p: Part, pins: Vec<PinInfo>, mut out: Vec<Finding>) {
+    let power = false
+    for info in pins {
+        if info.kind == "power_in" {
+            power = true
+        }
+    }
+    let ic = p.kind.starts_with("DIP-") || power && is_builtin(p.origin)
+    if !(ic || power) || is_connector(p.kind) {
+        return
+    }
+    let supply = ""
+    let ground = false
+    for info in pins {
+        let net = net_of(f, "${p.ref}.${info.number}")
+        if is_ground(net) {
+            ground = true
+        } else if is_supply(net) {
+            supply = net.clone()
+        }
+    }
+    // Before all pins are decided, a missing connection is only "to do".
+    for info in pins {
+        let pin = "${p.ref}.${info.number}"
+        if net_of(f, pin).is_empty() && !has_ref(f.nc, pin) {
+            return
+        }
+    }
+    if supply.is_empty() || !ground {
+        found(mut out, "ic-supply", "error", "part ${p.ref}", "it has no ${if ground { "supply" } else { "ground" }} connection", "the chip cannot work", "Connect its power pins with net_add.")
+        return
+    }
+    if ic && between(f, supply, "GND", "C-") is .None {
+        found(mut out, "ic-no-decoupling", "warning", "part ${p.ref}", "no capacitor is between ${supply} and GND", "a chip needs a decoupling capacitor at its supply pin", "Add a 100n capacitor and give it near with the supply pin.")
+    }
+}
+
+/// True when a resistor joins the net with a supply net.
+fn pulled_up(f: BoardFile, net: str) -> bool {
+    for p in f.parts {
+        if !p.kind.starts_with("R-") {
+            continue
+        }
+        let n = two_nets(f, p.ref)
+        if n.0 == net && is_supply(n.1) || n.1 == net && is_supply(n.0) {
+            return true
+        }
+    }
+    false
+}
+
+/// A net name of a 1-Wire or I2C line.
+fn bus_name(net: str) -> bool {
+    let n = std.text.replace(std.text.replace(fold_case(net), "_", ""), "-", "")
+    n == "onewire" || n == "1wire" || n == "sda" || n == "scl" || n == "i2csda" || n == "i2cscl"
+}
+
+/// Warnings that need no guess: a bus without a pull-up, a transistor with
+/// base and collector swapped, a terminal whose text names another pin order.
+fn check_hints(f: BoardFile, mut out: Vec<Finding>) {
+    for n in f.nets {
+        // A module or a chip may have its own pull-up, so only a bus that
+        // leaves the board or is named as one is reported.
+        if bus_name(n.name) && !pulled_up(f, n.name) {
+            found(mut out, "bus-no-pullup", "warning", "net ${n.name}", "no resistor joins this bus line to a supply", "a 1-Wire or I2C line needs a pull-up", "Add a resistor (for example 4.7k) between the line and the supply, or accept it when a module has its own.")
+        }
+    }
+    for p in f.parts {
+        if p.kind.starts_with("Terminal") {
+            check_label(f, p, mut out)
+        }
+        if p.pins.is_empty() || p.pins_source.is_empty() || vague_source(p.pins_source) {
+            continue
+        }
+        let base = ""
+        let collector = ""
+        for info in pins_of(p) {
+            if info.kind == "base" {
+                base = net_of(f, "${p.ref}.${info.number}")
+            }
+            if info.kind == "collector" {
+                collector = net_of(f, "${p.ref}.${info.number}")
+            }
+        }
+        if !base.is_empty() && !collector.is_empty() && !has_kind_on(f, base, "R-") && has_kind_on(f, collector, "R-") && (has_kind_on(f, base, "Relay") || has_kind_on(f, base, "LED")) {
+            found(mut out, "base-collector-swapped", "warning", "part ${p.ref}", "the base net ${base} has a load and no resistor; the collector net ${collector} has the resistor", "base and collector look swapped", "Check the pins of ${p.ref}: the drive resistor goes to the base, the load to the collector.")
+        }
+    }
+}
+
+/// The list of pin names in the text of a terminal, and whether it is an
+/// explicit list. "PUMP1 (+,-)": the brackets; "SOIL1 GND,3V3,SIG": the last
+/// word; "5V GND OUT": all words. The words before a list are the title.
+fn pin_list_of(value: str) -> (Vec<str>, bool) {
+    if value.contains("(") {
+        let inner = value.split("(")[1].split(")")[0].clone()
+        return (trimmed(inner.split(",")), true)
+    }
+    let words = value.split(" ")
+    let last = words[words.len() - 1].clone()
+    if last.contains(",") {
+        return (trimmed(last.split(",")), true)
+    }
+    (words, false)
+}
+
+fn trimmed(items: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in items {
+        out.push("${x.trim()}")
+    }
+    out
+}
+
+/// A terminal whose list of pin names does not agree with its nets. "+" is a
+/// supply net, "-" is ground or a switched line. In doubt there is no warning.
+fn check_label(f: BoardFile, p: Part, mut out: Vec<Finding>) {
+    let (items, listed) = pin_list_of(p.value)
+    let count = pins_of(p).len()
+    if items.len() != count || count < 2 {
+        return
+    }
+    let nets = Vec.new<str>()
+    for i in 0..count {
+        nets.push(net_of(f, "${p.ref}.${i + 1}"))
+    }
+    let wrong: Option<(u64, str)> = .None
+    for i in 0..count {
+        let item = items[i].clone()
+        if nets[i].is_empty() {
+            return
+        }
+        if item == "+" {
+            for j in 0..count {
+                if !is_supply(nets[i]) && is_supply(nets[j]) && items[j] != "+" {
+                    wrong = .Some((i, "that pin has no supply, pin ${j + 1} has it"))
+                }
+            }
+        } else if item == "-" {
+            if is_supply(nets[i]) {
+                wrong = .Some((i, "that pin is on the supply net ${nets[i]}"))
+            }
+        } else {
+            let word = simple_name(item)
+            let at: Option<u64> = .None
+            for j in 0..count {
+                if simple_name(nets[j]) == word {
+                    at = .Some(j)
+                }
+            }
+            if at is .Some(j) {
+                if simple_name(nets[i]) != word {
+                    wrong = .Some((i, "that net is on pin ${j + 1}"))
+                }
+            } else if !listed {
+                return
+            }
+        }
+    }
+    if wrong is .Some(w) {
+        found(mut out, "terminal-text-order", "warning", "part ${p.ref}", "the text '${p.value}' names pin ${w.0 + 1} '${items[w.0]}', but ${w.1}", "a person wires the cable as the text says", "Change the pins of ${p.ref} or its value.")
+    }
+}
+
+/// All findings of the schematic, errors first.
+pub fn electrical(raw: BoardFile) -> Vec<Finding> {
+    let f = with_families(raw)
+    let all = Vec.new<Finding>()
+    check_supply_nets(f, mut all)
+    check_outputs(f, mut all)
+    check_drive(f, mut all)
+    check_short(f, mut all)
+    check_supply_reach(f, mut all)
+    check_works_once(f, mut all)
+    check_into_output(f, mut all)
+    check_clock(f, mut all)
+    check_circuit(f, mut all)
+    check_source(f, mut all)
+    check_values(f, mut all)
+    check_led_current(f, mut all)
+    check_capacitors(f, mut all)
+    for p in f.parts {
+        check_part(f, p, mut all)
+    }
+    check_hints(f, mut all)
+    check_power(f, mut all)
+    check_supply_pins(f, mut all)
+    check_protection(f, mut all)
+    check_usb_c(f, mut all)
+    check_dividers(f, mut all)
+    let out = Vec.new<Finding>()
+    for severity in ["error", "warning"] {
+        for x in all {
+            if x.severity == severity && !(severity == "warning" && is_accepted(f, x)) {
+                out.push(x.clone())
+            }
+        }
+    }
+    out
+}
+
+fn is_accepted(f: BoardFile, x: Finding) -> bool {
+    for a in f.accepted {
+        if a.rule == x.rule && a.at == x.at {
+            return true
+        }
+    }
+    false
+}
+
+fn finding_text(x: Finding) -> str {
+    "${x.severity} ${x.rule} at ${x.at}: ${x.what}; ${x.why}. ${x.fix}"
+}
+
+/// The errors as one text each.
+fn electrical_errors(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in electrical(f) {
+        if x.severity == "error" {
+            out.push(finding_text(x))
+        }
+    }
+    out
+}
+
+/// The fields "electrical" and "accepted" of an answer.
+fn electrical_fields(f: BoardFile) -> str {
+    let rows = Vec.new<str>()
+    for x in electrical(f) {
+        rows.push("{\"rule\": ${std.json.encode(x.rule)}, \"severity\": ${std.json.encode(x.severity)}, \"where\": ${std.json.encode(x.at)}, \"what\": ${std.json.encode(x.what)}, \"why\": ${std.json.encode(x.why)}, \"do\": ${std.json.encode(x.fix)}}")
+    }
+    let accepted = Vec.new<str>()
+    for a in f.accepted {
+        accepted.push("{\"rule\": ${std.json.encode(a.rule)}, \"where\": ${std.json.encode(a.at)}, \"reason\": ${std.json.encode(a.reason)}}")
+    }
+    "\"electrical\": [${std.text.join(rows, ", ")}], \"accepted\": [${std.text.join(accepted, ", ")}]"
+}
+
+/// Keep the decision that one warning is all right.
+pub fn erc_accept(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    let rule = arg_text(args, "rule") ?? ""
+    let at = arg_text(args, "where") ?? ""
+    let reason = arg_text(args, "reason") ?? ""
+    if path.is_empty() || rule.is_empty() || at.is_empty() || reason.is_empty() {
+        return tool_error("give file, rule, where (as in the warning) and reason")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    for x in electrical(f) {
+        if x.rule == rule && x.at == at {
+            if x.severity == "error" {
+                return tool_error("${rule} at ${at} is an error; an error cannot be accepted. ${x.fix}")
+            }
+            f.accepted.push(Accepted { rule: rule.clone(), at: at.clone(), reason: reason.clone() })
+            return write_and_check(path, f)
+        }
+    }
+    tool_error("there is no warning ${rule} at ${at}")
+}

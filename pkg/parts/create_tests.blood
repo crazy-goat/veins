@@ -1,0 +1,23 @@
+namespace parts
+
+test "templates give footprints that pass validation" {
+    let cases = [("dip", "{\"pins\":14}"), ("header", "{\"rows\":2,\"cols\":5}"), ("socket", "{\"cols\":19}"), ("terminal", "{\"pins\":3}"), ("axial", "{\"pitch\":10.16,\"diameter\":2.5}"), ("radial", "{\"pitch\":2.5,\"diameter\":6.3}"), ("to92", "{}"), ("to220", "{}"), ("soic", "{\"pins\":8}"), ("chip", "{\"size\":\"0805\"}"), ("sot23", "{}"), ("module", "{\"pins_per_row\":19,\"row\":25.4,\"body\":{\"x0\":-1.5,\"y0\":-8,\"x1\":27,\"y1\":48}}")].to_vec()
+    for case in cases {
+        let p = std.json.Value.parse(case.1) catch { _ => std.json.object().finish() }
+        let .Ok(made) = template(case.0, p) else {
+            return assert(false)
+        }
+        let pins = Vec.new<SymPin>()
+        for pad in made.footprint.pads {
+            pins.push(SymPin { number: pad.number.clone(), name: "P" })
+        }
+        let c = Component { name: "t", footprint: made.footprint.clone(), symbol: symbol_from(pins, "") }
+        assert(validate(c).errors.is_empty() && !made.model.is_empty())
+    }
+}
+
+test "a text STL gives its size and other data is refused" {
+    let text = "solid a\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 4 0\nendloop\nendfacet\nendsolid a\n"
+    assert(stl_size(std.bytes.of_str(text)) is .Ok(_))
+    assert(stl_size(std.bytes.of_str("not a mesh")) is .Err(_))
+}

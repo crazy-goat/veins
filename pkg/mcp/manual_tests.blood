@@ -1,0 +1,51 @@
+namespace mcp
+
+const MANUAL_BOARD: str = """
+{"name": "m<1>", "width": 40, "height": 30,
+ "parts": [{"ref": "R1", "type": "R-7.62", "value": "4.7k", "x": 5, "y": 5},
+  {"ref": "D1", "type": "D-7.62", "value": "1N4148", "x": 5, "y": 15},
+  {"ref": "Q1", "type": "TO92-Wide", "value": "BC337", "x": 20, "y": 20}],
+ "assembly": [{"title": "First", "parts": ["R1"]}],
+ "overrides": {"manual": {"parts": {"D1": {"text": "a <b> c", "own_page": true}}, "pages": [{"title": "Case", "text": "close it", "after": "First"}]}}}
+"""
+
+fn manual_board() -> BoardFile fails { FileError } {
+    parse(MANUAL_BOARD)?
+}
+
+test "the manual fields survive a write of the board file" {
+    let ok = try {
+        let again = parse(format(manual_board()?))?
+        again.assembly.len() == 1 && again.manual_parts.len() == 1 && again.manual_parts[0].own_page && again.manual_pages.len() == 1
+    } catch {
+        FileError { .. } => false,
+    }
+    assert ok
+}
+
+test "the manual warns of the direction and escapes the text of the owner" {
+    let ok = try {
+        let made = manual_html(manual_board()?, "en")
+        made.0.contains("WATCH the direction") && made.0.contains("UWAGA na kierunek") && made.0.contains("<html lang=\"en\">") && made.0.contains("a &lt;b&gt; c") && made.0.contains("pin order is NOT confirmed") && made.0.contains("4.7 kΩ") && made.1.len() == 4
+    } catch {
+        FileError { .. } => false,
+    }
+    assert ok
+}
+
+test "resistor codes of surface parts, bands of parts with wires" {
+    let ok = try {
+        let board = parse("{\"name\": \"s\", \"width\": 20, \"height\": 20, \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\", \"value\": \"100k\", \"x\": 5, \"y\": 5}]}")?
+        manual_html(board, "en").0.contains("5 bands") && smd_codes(4700.0).len() == 2 && smd_codes(4700.0)[0] == "472" && smd_codes(4700.0)[1] == "4701" && smd_codes(100000.0)[0] == "104" && smd_codes(100000.0)[1] == "1003"
+    } catch {
+        FileError { .. } => false,
+    }
+    assert ok
+}
+
+test "the manual writes a repeated shape once and points to it" {
+    let dot = "<circle cx=\"1\" cy=\"2\" r=\"0.45\" fill=\"#ffffff\" stroke=\"none\"/>"
+    let out = shared_shapes("<svg>${dot}</svg><svg>${dot}</svg>")
+    assert(out.split(dot).len() == 2)
+    assert(out.split("<use href=\"#r0\"/>").len() == 3)
+}

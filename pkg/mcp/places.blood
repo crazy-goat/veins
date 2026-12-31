@@ -1,0 +1,997 @@
+namespace mcp
+
+// The LLM looks at the routed board and tries better places: places_look shows
+// the picture and the movable parts, places_try moves parts on a copy, routes
+// the copy and keeps it only when it is better.
+
+/// Rounds after which the program no longer proposes to try places.
+const TRY_ROUNDS: u64 = 6
+/// The list of places_look stays about this short.
+const LOOK_CHARS: u64 = 6000
+/// The farthest free place that a refusal looks for, mm.
+const FREE_REACH: u64 = 40
+/// Full checks that the search for a free place may use.
+const FREE_CHECKS: u64 = 80
+
+/// Why part i must stay, or "" when places_try may move it.
+fn stays_why(f: BoardFile, i: u64) -> str {
+    let p = f.parts[i].clone()
+    let .Some(t) = type_of(p) else {
+        return "has no component"
+    }
+    if t.drill > 0.0 || !p.corner.is_empty() { return "is a mounting hole" }
+    if p.fixed { return "has a set place (fixed)" }
+    if p.placed || (p.autoplace is .Some(v) && !v) { return "has a set place in the file" }
+    for g in f.groups {
+        if has_ref(g.parts, p.ref) { return "is part of group ${g.name}" }
+    }
+    let auto = p.autoplace is .Some(_)
+    if !auto && (p.ref.starts_with("J") || p.kind.starts_with("Terminal-") || p.kind.starts_with("PinHeader-1x") || !t.cable.is_empty() || is_usb(t) || antenna_side(t) is .Some(_)) {
+        return "is a connector and stays at its edge"
+    }
+    for o in f.overrides {
+        if o.ref == p.ref {
+            return if o.by_hand { "was moved by a person" } else { "" }
+        }
+    }
+    "has no place yet"
+}
+
+fn movable_count(f: BoardFile) -> u64 {
+    let n: u64 = 0
+    for i in 0..f.parts.len() {
+        if stays_why(f, i).is_empty() { n += 1 }
+    }
+    n
+}
+
+/// What one routing costs: 1000 per open connection, 20 per via, the mm.
+struct TryCost {
+    open: u64
+    wrong: u64
+    vias: u64
+    mm: f64
+    /// The mm without the GND net.
+    signal_mm: f64
+    plane: bool
+}
+
+fn try_cost(f: BoardFile, routed: board.Board) -> TryCost {
+    let b = with_copper(f, routed)
+    let m = measure("", 0.0, b)
+    let signal = 0.0
+    for r in b.routes {
+        if r.net != "GND" { signal += board.route_len(r) }
+    }
+    TryCost { open: open_total(m.missing), wrong: m.verify_errors.len(), vias: m.vias, mm: m.copper_mm, signal_mm: signal, plane: !b.fills.is_empty() }
+}
+
+/// Is `now` better than `was`, and the answer for it.
+fn judge(was: TryCost, now: TryCost) -> (bool, str) {
+    let other = was.plane != now.plane
+    let a = if other { was.signal_mm } else { was.mm }
+    let z = if other { now.signal_mm } else { now.mm }
+    let price_was = 1000.0 * was.open.to_f64() + 20.0 * was.vias.to_f64() + a
+    let price_now = 1000.0 * now.open.to_f64() + 20.0 * now.vias.to_f64() + z
+    let better = now.wrong <= was.wrong && price_now < price_was - 1.0
+    let open = if was.open + now.open > 0 { "open ${was.open} -> ${now.open}, " } else { "" }
+    let said = "${if better { "KEPT (better)" } else { "THROWN AWAY (not better), the board is as it was" }}: ${open}vias ${was.vias} -> ${now.vias}, mm ${whole_mm(a)} -> ${whole_mm(z)}."
+    if other {
+        said.push("\nOne uses the GND plane, the other GND tracks: mm counted without GND.")
+    }
+    (better, said)
+}
+
+fn whole_mm(v: f64) -> str {
+    num(std.f64.floor(v + 0.5))
+}
+
+/// Box of part i of the resolved file at a turn, from its own place.
+fn own_box(f: BoardFile, p: Part, turn: u64) -> Option<place.Rect> {
+    match type_of(p) {
+        .Some(t) => .Some(shape_of(f, p, t, turn, Vec.new<str>()).box),
+        .None => .None,
+    }
+}
+
+/// The text names the part.
+fn names_part(text: str, ref: str) -> bool {
+    for word in text.split(" ") {
+        let w = std.text.replace(std.text.replace(word, ",", ""), ":", "")
+        if w == ref || w.starts_with("${ref}.") { return true }
+    }
+    false
+}
+
+/// The errors of `m` that the file `before` did not have.
+fn new_errors(before: Vec<Problem>, m: BoardFile) -> Vec<Problem> {
+    let out = Vec.new<Problem>()
+    for p in check(m) {
+        let old = false
+        for q in before {
+            old = old || q.location == p.location && q.reason == p.reason
+        }
+        if !old { out.push(p.clone()) }
+    }
+    out
+}
+
+/// The free place nearest to the wanted place of part i in `m`: x, y, turn.
+fn free_place(before: Vec<Problem>, m: BoardFile, i: u64) -> Option<(f64, f64, u64)> {
+    let now = resolved(m)
+    let p = now.parts[i].clone()
+    let turn = quarter(p.rotation) ?? 0
+    let taken = Vec.new<place.Rect>()
+    for j in 0..now.parts.len() {
+        let q = now.parts[j].clone()
+        if j == i || !q.placed || q.side != p.side && q.side != "both" && p.side != "both" { continue }
+        if own_box(now, q, quarter(q.rotation) ?? 0) is .Some(b) {
+            taken.push(place.Rect { x0: q.x + b.x0, y0: q.y + b.y0, x1: q.x + b.x1, y1: q.y + b.y1 })
+        }
+    }
+    // Candidates whose body box is free, the nearest first.
+    let found = Vec.new<(f64, f64, f64, u64)>()
+    let reach = FREE_REACH.to_f64()
+    for k: u64 in 0..4 {
+        let t = (turn + k) % 4
+        let .Some(b) = own_box(now, p, t) else {
+            return .None
+        }
+        for ix: u64 in 0..2 * FREE_REACH + 1 {
+            for iy: u64 in 0..2 * FREE_REACH + 1 {
+                let dx = ix.to_f64() - reach
+                let dy = iy.to_f64() - reach
+                let x = std.f64.floor(p.x + dx + 0.5)
+                let y = std.f64.floor(p.y + dy + 0.5)
+                if x + b.x0 < 0.5 || y + b.y0 < 0.5 || x + b.x1 > now.width - 0.5 || y + b.y1 > now.height - 0.5 { continue }
+                let free = true
+                for r in taken {
+                    if x + b.x0 < r.x1 + 0.2 && r.x0 < x + b.x1 + 0.2 && y + b.y0 < r.y1 + 0.2 && r.y0 < y + b.y1 + 0.2 {
+                        free = false
+                        break
+                    }
+                }
+                // Another turn counts as 2 mm farther.
+                if free { found.push((std.f64.hypot(x - p.x, y - p.y) + (if k == 0 { 0.0 } else { 2.0 }), x, y, t)) }
+            }
+        }
+    }
+    found.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } }
+    let checks: u64 = 0
+    for c in found {
+        if checks >= FREE_CHECKS { break }
+        checks += 1
+        let tried = with_place(m, i, c.1, c.2, c.3)
+        let bad = false
+        for e in new_errors(before, tried) {
+            bad = bad || names_part(e.location, p.ref) || names_part(e.reason, p.ref)
+        }
+        if !bad { return .Some((c.1, c.2, c.3)) }
+    }
+    .None
+}
+
+fn turn_degrees(turn: u64) -> str {
+    if turn % 4 == 3 { "-90" } else { "${(turn % 4) * 90}" }
+}
+
+/// The file with the moves, or why they are refused (with a free place).
+fn moved_file(f: BoardFile, moves: Vec<std.json.Value>) -> Result<BoardFile, str> {
+    if moves.is_empty() {
+        return .Err("moves is empty. Example: [{\"ref\":\"R1\",\"dx\":-5,\"dy\":2},{\"ref\":\"C2\",\"x\":30,\"y\":40,\"rotation\":90}]")
+    }
+    let now = resolved(f)
+    let out = f.clone()
+    let moved = Vec.new<u64>()
+    for m in moves {
+        let ref = text_or(m, "ref", "")
+        let found: Option<u64> = .None
+        for i in 0..f.parts.len() {
+            if f.parts[i].ref == ref { found = .Some(i) }
+        }
+        let .Some(i) = found else {
+            return .Err("refused: there is no part '${ref}'")
+        }
+        let why = stays_why(f, i)
+        if !why.is_empty() {
+            return .Err("refused: ${ref} ${why}; it cannot move. Move another part.")
+        }
+        let p = now.parts[i].clone()
+        let turn = quarter(p.rotation) ?? 0
+        if arg_num(m, "rotation") is .Some(r) {
+            let .Some(t) = quarter(r) else {
+                return .Err("refused: ${ref}: the rotation ${num(r)} is not 0, 90, 180 or -90")
+            }
+            turn = t
+        }
+        let x = (arg_num(m, "x") ?? p.x) + (arg_num(m, "dx") ?? 0.0)
+        let y = (arg_num(m, "y") ?? p.y) + (arg_num(m, "dy") ?? 0.0)
+        out = with_place(out, i, x, y, turn)
+        moved.push(i)
+    }
+    let before = check(f)
+    let errors = new_errors(before, out)
+    if errors.is_empty() { return .Ok(out) }
+    let said = Vec.new<str>()
+    for i in moved {
+        let ref = f.parts[i].ref.clone()
+        let mine: Option<Problem> = .None
+        for e in errors {
+            if mine.is_none() && (names_part(e.location, ref) || names_part(e.reason, ref)) { mine = .Some(e.clone()) }
+        }
+        let .Some(e) = mine else {
+            continue
+        }
+        let others = Vec.new<str>()
+        for x in errors {
+            if !names_part(x.location, ref) { continue }
+            for q in f.parts {
+                if q.ref != ref && names_part(x.location, q.ref) && !others.contains(q.ref) { others.push(q.ref.clone()) }
+            }
+        }
+        let what = if others.is_empty() { "${ref}: ${e.reason}" } else { "${ref} hits ${std.text.join(others, ", ")}" }
+        let free = match free_place(before, out, i) {
+            .Some(c) => "free: x ${num(c.0)}, y ${num(c.1)}, rotation ${turn_degrees(c.2)}",
+            .None => "no free place within ${FREE_REACH} mm",
+        }
+        said.push("${what}; ${free}")
+        if said.len() >= 3 { break }
+    }
+    if said.is_empty() {
+        said.push("${errors[0].location}: ${errors[0].reason}")
+    }
+    .Err("refused, nothing changed: ${std.text.join(said, "\n")}")
+}
+
+/// The files of a copy go away.
+fn drop_copy(copy: str) needs { std.sys.Fs } {
+    let base = run_base(copy)
+    for end in [".board.json", ".routed.json", ".straight.routed.json", ".route-status.json", ".route-before.json", ".route.log", ".progress", ".activity.json", ".history", ".live.json", ".live.try.json"] {
+        let _ = remove_file("${base}${end}")
+    }
+    // The lock files are hidden, beside the board.
+    let parts = base.split("/")
+    let name = parts[parts.len() - 1].clone()
+    for lock in [".route.lock", ".history.lock"] {
+        let _ = remove_file("${base[..base.len() - name.len()]}.${name}${lock}")
+    }
+    let dir = history_dir(copy)
+    for e in read_history(copy) {
+        let _ = remove_file("${dir}/${e.id}.board.json")
+        let _ = remove_file("${dir}/${e.id}.routed.json")
+    }
+    let _ = remove_file("${dir}/index.json")
+    let _ = try std.sys.Fs.remove(dir)
+}
+
+/// The files of a run that the window follows.
+fn mirror(from: str, to: str, mut status: RunStatus) needs { std.sys.Fs, std.sys.Process } {
+    for end in [".live.json", ".live.try.json", ".progress"] {
+        if read_maybe("${from}${end}") is .Some(text) {
+            let _ = write_whole("${to}${end}", text)
+        }
+    }
+    if read_status(from) is .Some(s) {
+        if !s.stage.is_empty() && s.stage != status.stage {
+            status.stage = s.stage.clone()
+            status.stage_started = s.stage_started
+            write_status(to, status)
+        }
+    }
+}
+
+/// Route the copy as board_route does, and wait; the window sees it as the
+/// run of the board `base`. Returns why not, or "".
+fn route_copy(copy: str, base: str, mut status: RunStatus) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let program = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return "cannot find the path of the program",
+    }
+    let started = start_run(copy, "full", program, START_WAIT_MS)
+    if started.is_error { return started.text.clone() }
+    let cb = run_base(copy)
+    std.sys.Clock.sleep(std.time.millis(200))
+    while run_active(cb) {
+        mirror(cb, base, mut status)
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    match read_status(cb) {
+        .Some(s) => if s.state == "done" { "" } else { "the routing ${s.state}: ${s.reason}" },
+        .None => "the routing left no result",
+    }
+}
+
+fn plain_answer(text: str) -> ToolOut {
+    ToolOut { text: text.clone(), is_error: false, image: "" }
+}
+
+fn copy_of(path: str) -> str {
+    "${path[..path.len() - ".board.json".len()]}.try.board.json"
+}
+
+/// route_stop of a try: the routing of the copy stops too.
+fn stop_try(path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !path.ends_with(".board.json") { return }
+    let copy = copy_of(path)
+    if run_active(run_base(copy)) {
+        if read_status(run_base(copy)) is .Some(s) {
+            let _ = try std.sys.Process.kill(s.pid, 9)
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+        drop_copy(copy)
+    }
+}
+
+/// The present tracks of the board, when they fit it.
+fn current_tracks(f: BoardFile, base: str) -> Option<board.Board> needs { std.sys.Fs } {
+    if read_routed("${base}.straight.routed.json") is .Some(r) {
+        if r.1 == input_hash(f) { return .Some(r.0.clone()) }
+    }
+    .None
+}
+
+fn places_try(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = arg_path(args)
+    if !path.ends_with(".board.json") {
+        return tool_error("missing argument: file (the path of the board file, <name>.board.json)")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let base = run_base(path)
+    if run_active(base) {
+        return tool_error("a run is active for this board. Wait (route_status), then try.")
+    }
+    let moves = list_of(args, "moves")
+    if moved_file(f, moves) is .Err(why) {
+        add_try(path, "r")
+        return tool_error(why.clone())
+    }
+    if current_tracks(f, base).is_none() {
+        return tool_error("there are no current tracks to compare with, nothing changed. First call board_route {\"file\":${std.json.encode(path)}} (shell: veins route), then places_try.")
+    }
+    let rows = Vec.new<str>()
+    for m in moves {
+        rows.push(std.json.Value.encode(m.clone()))
+    }
+    if !write_whole("${base}.try-moves.json", "{\"moves\":[${std.text.join(rows, ",")}]}") {
+        return tool_error("cannot write beside ${path}")
+    }
+    let program = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot find the path of the program"),
+    }
+    let started = start_run(path, "try", program, START_WAIT_MS)
+    if started.is_error { return started.clone() }
+    plain_answer("Started: a copy with the moves is routed (about a minute). The answer: call route_status {\"file\":${std.json.encode(path)},\"wait\":50} until the run is over.")
+}
+
+fn status_text(text: str) -> Option<RunStatus> {
+    try {
+        .Some(std.json.decode<RunStatus>(text)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// The work of the run "try", in the worker. The status of the last routing
+/// comes back at the end (or the one of the kept copy), with the answer in
+/// `reason` as "try: ...".
+fn try_work(path: str, mut status: RunStatus) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = run_base(path)
+    let before = status_text(read_maybe("${base}.route-before.json") ?? "")
+    if before is .Some(s) {
+        status.hash = s.hash.clone()
+    }
+    status.stage = "route"
+    write_status(base, status)
+    let (said, kept) = try_moves(path, base, mut status)
+    let out: RunStatus = match kept {
+        .Some(s) => s.clone(),
+        .None => match before {
+            .Some(s) => s.clone(),
+            .None => status.clone(),
+        },
+    }
+    out.pid = status.pid
+    out.state = "done"
+    out.stage = ""
+    out.reason = "try: ${said}"
+    let _ = remove_file("${base}.try-moves.json")
+    write_status(base, out)
+}
+
+/// The answer, and the status of the copy when it is kept.
+fn try_moves(path: str, base: str, mut status: RunStatus) -> (str, Option<RunStatus>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return ("nothing changed: ${message}", .None),
+    }
+    let asked: std.json.Value = match try std.json.Value.parse(read_maybe("${base}.try-moves.json") ?? "") {
+        .Ok(v) => v,
+        .Err(_) => return ("nothing changed: the moves are gone", .None),
+    }
+    let moves = list_of(asked, "moves")
+    let refs = Vec.new<str>()
+    for m in moves {
+        refs.push(text_or(m, "ref", ""))
+    }
+    let out = match moved_file(f, moves) {
+        .Ok(v) => v,
+        .Err(why) => return (why.clone(), .None),
+    }
+    let .Some(old) = current_tracks(f, base) else {
+        return ("nothing changed: there are no current tracks; call board_route first", .None)
+    }
+    let was = try_cost(f, old)
+    let copy = copy_of(path)
+    let cb = run_base(copy)
+    drop_copy(copy)
+    try {
+        save(copy, out)?
+    } catch {
+        FileError { message } => return ("nothing changed: ${message}", .None),
+    }
+    // The window shows the new places while the tracks of the copy are laid.
+    let _ = write_whole("${base}.live.board.json", format(out))
+    let why = route_copy(copy, base, mut status)
+    let _ = remove_file("${base}.live.board.json")
+    if !why.is_empty() {
+        drop_copy(copy)
+        return ("nothing changed: ${why}", .None)
+    }
+    // The routing may have moved further parts of the copy.
+    let done = try {
+        load(copy)?
+    } catch {
+        FileError { message } => return ("nothing changed: ${message}", .None),
+    }
+    let routed = read_maybe("${cb}.routed.json") ?? ""
+    let straight = read_maybe("${cb}.straight.routed.json") ?? ""
+    let after = status_text(read_maybe("${cb}.route-status.json") ?? "")
+    let got = read_routed("${cb}.straight.routed.json")
+    drop_copy(copy)
+    let .Some(r) = got else {
+        return ("nothing changed: the routing left no tracks", .None)
+    }
+    let now = try_cost(done, r.0)
+    let (better, said) = judge(was, now)
+    add_try(path, "t")
+    if !better { return (said, .None) }
+    if !save_moved(path, f, done) {
+        return ("nothing kept: the board changed during the try", .None)
+    }
+    if !write_whole("${base}.routed.json", routed) || !write_whole("${base}.straight.routed.json", straight) {
+        return ("cannot write the tracks of ${path}", .None)
+    }
+    let _ = history_record(path, "agent", "${if refs.len() == 1 { "${refs[0]} moved" } else { "${refs.len()} parts moved" }}, vias ${was.vias}→${now.vias}")
+    (said, after)
+}
+
+/// Nothing was tried or refused yet, a part may move and the tracks are not
+/// bent: trying places is the next step.
+fn places_first(path: str, f: BoardFile) -> bool needs { std.sys.Fs } {
+    if !(read_maybe("${run_base(path)}.tries") ?? "").is_empty() || movable_count(f) == 0 {
+        return false
+    }
+    if read_status(run_base(path)) is .Some(s) {
+        for stage in s.stages {
+            if stage == "flow" { return false }
+        }
+    }
+    true
+}
+
+fn add_try(path: str, mark: str) needs { std.sys.Fs, std.sys.Process } {
+    let tries = "${run_base(path)}.tries"
+    let _ = write_whole(tries, "${read_maybe(tries) ?? ""}${mark}")
+}
+
+/// Links longer than this say that a part stands badly, mm.
+const LONG_LINK_MM: f64 = 10.0
+
+/// The movable parts with long links, the most to win first: the sum of the
+/// long links, the number of them and the part.
+fn worst_links(f: BoardFile, b: board.Board) -> Vec<(f64, u64, u64)> {
+    let rows = Vec.new<(f64, u64, u64)>()
+    for i in 0..f.parts.len() {
+        if !stays_why(f, i).is_empty() { continue }
+        let n: u64 = 0
+        let mm = 0.0
+        for w in wires_of(b, f.parts[i].ref) {
+            if w.mm > LONG_LINK_MM {
+                n += 1
+                mm += w.mm
+            }
+        }
+        if n > 0 { rows.push((mm, n, i)) }
+    }
+    rows.sort_by { x, y => if x.0 > y.0 { Ordering.Less } else if x.0 < y.0 { Ordering.Greater } else { Ordering.Equal } }
+    rows
+}
+
+/// All links of a part, mm.
+fn link_sum(b: board.Board, ref: str) -> f64 {
+    let mm = 0.0
+    for w in wires_of(b, ref) {
+        mm += w.mm
+    }
+    mm
+}
+
+/// A free place for part i near the centre of the other ends of its links, at
+/// the turn with the shortest links: the file with it, and the links after.
+fn nearer_place(before: Vec<Problem>, f: BoardFile, b: board.Board, i: u64) -> Option<(BoardFile, f64)> {
+    let now = resolved(f)
+    let p = now.parts[i].clone()
+    let wires = wires_of(b, p.ref)
+    if wires.is_empty() { return .None }
+    let cx = 0.0
+    let cy = 0.0
+    for w in wires {
+        cx += w.x / wires.len().to_f64()
+        cy += w.y / wires.len().to_f64()
+    }
+    let best: Option<(BoardFile, f64)> = .None
+    let least = 0.8 * link_sum(b, p.ref)
+    for t: u64 in 0..4 {
+        let off = body_off(now, p, t)
+        let wanted = with_place(f, i, cx - off.x, cy - off.y, t)
+        let .Some(c) = free_place(before, wanted, i) else {
+            continue
+        }
+        let there = with_place(f, i, c.0, c.1, c.2)
+        let after = to_board(there)
+        after.fills = b.fills.clone()
+        let mm = link_sum(after, p.ref)
+        if mm < least {
+            least = mm
+            best = .Some((there.clone(), mm))
+        }
+    }
+    best
+}
+
+/// One line for each of the 3 worst parts, and the proposed moves as JSON
+/// items. The places are free also when all are taken together.
+fn worst_said(f: BoardFile, base: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    let moves = Vec.new<str>()
+    let .Some(tracks) = current_tracks(f, base) else {
+        return (lines, moves)
+    }
+    let b = with_copper(f, tracks)
+    let (open_lines, open_moves) = open_advice(f, b)
+    for x in open_lines {
+        lines.push(x.clone())
+    }
+    for x in open_moves {
+        moves.push(x.clone())
+    }
+    let before = check(f)
+    let cur = f.clone()
+    for row in worst_links(f, b) {
+        if lines.len() >= 3 { break }
+        let ref = f.parts[row.2].ref.clone()
+        let line = "${ref}: ${row.1} of its tracks ${if row.1 > 1 { "are" } else { "is" }} long, ${whole_mm(row.0)} mm (it works; nothing must be done)"
+        let at = to_board(cur)
+        at.fills = b.fills.clone()
+        if nearer_place(before, cur, at, row.2) is .Some(n) {
+            let p = resolved(n.0).parts[row.2].clone()
+            let turn = turn_degrees(quarter(p.rotation) ?? 0)
+            line.push("; free place x ${half(p.x)}, y ${half(p.y)}, rotation ${turn}: links ${whole_mm(link_sum(at, ref))} -> ${whole_mm(n.1)} mm")
+            moves.push("{\"ref\":${std.json.encode(ref)},\"x\":${half(p.x)},\"y\":${half(p.y)},\"rotation\":${turn}}")
+            cur = n.0.clone()
+        }
+        lines.push(line)
+    }
+    (lines, moves)
+}
+
+/// No round was tried and a movable part has long links.
+pub fn places_unseen(path: str) -> bool needs { std.sys.Fs } {
+    if (read_maybe("${run_base(path)}.tries") ?? "").contains("t") { return false }
+    let .Ok(f) = try load(path) else {
+        return false
+    }
+    let .Some(tracks) = current_tracks(f, run_base(path)) else {
+        return false
+    }
+    !worst_links(f, with_copper(f, tracks)).is_empty()
+}
+
+/// Bend, and on the first bend of a board where nobody looked at the places
+/// say after it which places may be better.
+fn bend_and_say(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let note = bend_note(args)
+    let done = board_bend(args)
+    if note.is_empty() || done.is_error || !done.text.starts_with("{") {
+        return done
+    }
+    add_try(arg_path(args), "b")
+    ToolOut { text: "{\"places\": ${std.json.encode(note)}, ${done.text[1..done.text.len()]}", is_error: false, image: "" }
+}
+
+fn bend_note(args: std.json.Value) -> str needs { std.sys.Fs } {
+    let path = arg_path(args)
+    if !path.ends_with(".board.json") { return "" }
+    let base = run_base(path)
+    let tries = read_maybe("${base}.tries") ?? ""
+    if tries.contains("t") || tries.contains("b") || run_active(base) || !places_unseen(path) { return "" }
+    let .Ok(f) = try load(path) else {
+        return ""
+    }
+    let (lines, moves) = worst_said(f, base)
+    if lines.is_empty() { return "" }
+    let asked: str = if moves.is_empty() { "[{\"ref\":\"R1\",\"dx\":-5,\"dy\":2}]" } else { "[${std.text.join(moves, ",")}]" }
+    "The bending runs. Places that may be better (a proposal):\n${std.text.join(lines, "\n")}\nTo try them: veins try ${path} '${asked}' (MCP: places_try). A kept try needs veins bend again."
+}
+
+/// The one line after a routing, or "". At first it is the next step, after a
+/// try or a refusal a proposal.
+pub fn places_line(path: str) -> str needs { std.sys.Fs } {
+    let open = open_said(path)
+    if !open.is_empty() {
+        return open
+    }
+    let .Ok(f) = try load(path) else {
+        return ""
+    }
+    let rounds = std.text.replace(std.text.replace(read_maybe("${run_base(path)}.tries") ?? "", "r", ""), "b", "").len()
+    if rounds >= TRY_ROUNDS || movable_count(f) == 0 {
+        return ""
+    }
+    let (lines, moves) = worst_said(f, run_base(path))
+    let worst: str = if lines.is_empty() { "" } else { "\nWorst: ${std.text.join(lines, "\n")}" }
+    if !moves.is_empty() {
+        worst.push("\nAs moves: [${std.text.join(moves, ",")}]")
+    }
+    if places_first(path, f) {
+        return "Next: look at the picture and try better places (1-3 rounds, about 30 s each, kept only if better): veins try ${path} (MCP: places_look, then places_try).${worst}"
+    }
+    "You may try more places: veins try ${path} (MCP: places_look, places_try), or go on: veins bend ${path}.${worst}"
+}
+
+/// One pin of a part and the nearest other pin of its net.
+struct LookLink {
+    pin: str
+    to: str
+    x: f64
+    y: f64
+    mm: f64
+}
+
+fn wires_of(b: board.Board, ref: str) -> Vec<LookLink> {
+    let out = Vec.new<LookLink>()
+    let prefix = "${ref}."
+    for p in b.pads {
+        if !p.id.starts_with(prefix) || !b.fills.is_empty() && p.net == "GND" { continue }
+        let best: Option<LookLink> = .None
+        let mm = 1.0e30
+        for q in b.pads {
+            if q.net != p.net || q.id.starts_with(prefix) { continue }
+            let d = std.f64.hypot(p.x - q.x, p.y - q.y)
+            if d < mm {
+                mm = d
+                best = .Some(LookLink { pin: p.id[prefix.len()..].clone(), to: q.id.clone(), x: q.x, y: q.y, mm: d })
+            }
+        }
+        if best is .Some(w) { out.push(w.clone()) }
+    }
+    out.sort_by { x, y => if x.mm > y.mm { Ordering.Less } else if x.mm < y.mm { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+/// "M12" is ("M", 12); a ref without a number has 0.
+fn ref_parts(ref: str) -> (str, u64) {
+    let end = ref.len()
+    while end > 0 && ref.byte(end - 1) >= 48 && ref.byte(end - 1) <= 57 {
+        end -= 1
+    }
+    (ref[..end].clone(), (std.num.parse_u64(ref[end..].clone()) ?? 0))
+}
+
+fn half(v: f64) -> str {
+    num(std.f64.floor(v * 10.0 + 0.5) / 10.0)
+}
+
+/// Fixed parts as obstacles; a row of equal parts is one entry.
+fn fixed_list(f: BoardFile, now: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    let n = f.parts.len()
+    while i < n {
+        let p = now.parts[i].clone()
+        if stays_why(f, i).is_empty() || !p.placed {
+            i += 1
+            continue
+        }
+        let box = place.Rect { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 }
+        let name = ref_parts(p.ref)
+        let j = i
+        let last = p.ref.clone()
+        while j < n {
+            let q = now.parts[j].clone()
+            if j > i && (q.kind != p.kind || ref_parts(q.ref).0 != name.0 || stays_why(f, j).is_empty() || !q.placed) { break }
+            if own_box(now, q, quarter(q.rotation) ?? 0) is .Some(b) {
+                box = union(box, q.x + b.x0, q.y + b.y0, q.x + b.x1, q.y + b.y1)
+            }
+            last = q.ref.clone()
+            j += 1
+        }
+        let who: str = if j - i > 2 { "${p.ref}..${last}" } else { p.ref.clone() }
+        if j - i <= 2 { j = i + 1 }
+        out.push("${who} ${whole_mm(box.x0)},${whole_mm(box.y0)}-${whole_mm(box.x1)},${whole_mm(box.y1)}")
+        i = j
+    }
+    out
+}
+
+/// The list for places_look: movable parts, longest connection first.
+fn look_text(f: BoardFile, b: board.Board) -> str {
+    let now = resolved(f)
+    let rows = Vec.new<(f64, str, Vec<str>)>()
+    for i in 0..f.parts.len() {
+        if !stays_why(f, i).is_empty() { continue }
+        let p = now.parts[i].clone()
+        let turn = quarter(p.rotation) ?? 0
+        let .Some(box) = own_box(now, p, turn) else {
+            continue
+        }
+        let value: str = if p.value.is_empty() { "" } else { " ${p.value}" }
+        let side: str = if p.side == "back" { " back" } else { "" }
+        let near: str = if p.near.is_empty() { "" } else { " near ${p.near} max ${num(if p.near_max > 0.0 { p.near_max } else { NEAR_MM })}" }
+        let head = "${p.ref}${value} x ${half(p.x)} y ${half(p.y)} r ${turn_degrees(turn)} size ${half(box.x1 - box.x0)}x${half(box.y1 - box.y0)}${side}${near}"
+        let wires = wires_of(b, p.ref)
+        let longest = if wires.is_empty() { 0.0 } else { wires[0].mm }
+        let said = Vec.new<str>()
+        for w in wires {
+            said.push("${w.pin}>${w.to}@${whole_mm(w.x)},${whole_mm(w.y)}:${whole_mm(w.mm)}")
+        }
+        rows.push((longest, head, said))
+    }
+    rows.sort_by { x, y => if x.0 > y.0 { Ordering.Less } else if x.0 < y.0 { Ordering.Greater } else { Ordering.Equal } }
+    let fixed = "Fixed, never move (box x0,y0-x1,y1): ${std.text.join(fixed_list(f, now), "; ")}"
+    let out = ""
+    // Fewer connections per part until the list is short enough.
+    for k in [5u64, 3, 2, 1] {
+        let lines = Vec.new<str>()
+        for r in rows {
+            let some = Vec.new<str>()
+            for w in r.2 {
+                if some.len() < k { some.push(w.clone()) }
+            }
+            lines.push("${r.1} | ${std.text.join(some, " ")}")
+        }
+        out = "Movable parts (x,y = pin 1; pin>other@x,y:mm, longest first):\n${std.text.join(lines, "\n")}\n${fixed}"
+        if out.len() <= LOOK_CHARS { break }
+    }
+    out
+}
+
+/// A grid with mm numbers and, at the movable pads, pin number and net.
+fn look_svg(f: BoardFile, b: board.Board, routed: Option<board.Board>) -> str {
+    let svg = picture(resolved(f), routed)
+    let s = svg[0..svg.len() - "</svg>".len()].clone()
+    let step: u64 = 0
+    while (step.to_f64()) <= f.width || (step.to_f64()) <= f.height {
+        let v = step.to_f64()
+        if v <= f.width {
+            s.push("<line x1=\"${num(v)}\" y1=\"0\" x2=\"${num(v)}\" y2=\"${num(f.height)}\" stroke=\"#ffffff\" stroke-opacity=\"0.18\" stroke-width=\"0.1\"/><text x=\"${num(v)}\" y=\"-0.8\" font-size=\"1.8\" text-anchor=\"middle\" fill=\"#ffffff\">${step}</text>")
+        }
+        if v <= f.height {
+            s.push("<line x1=\"0\" y1=\"${num(v)}\" x2=\"${num(f.width)}\" y2=\"${num(v)}\" stroke=\"#ffffff\" stroke-opacity=\"0.18\" stroke-width=\"0.1\"/><text x=\"-0.4\" y=\"${num(v + 0.6)}\" font-size=\"1.6\" text-anchor=\"end\" fill=\"#ffffff\">${step}</text>")
+        }
+        step += 10
+    }
+    for i in 0..f.parts.len() {
+        if !stays_why(f, i).is_empty() { continue }
+        let prefix = "${f.parts[i].ref}."
+        for p in b.pads {
+            if !p.id.starts_with(prefix) { continue }
+            s.push("<text x=\"${render.fmt3(p.x)}\" y=\"${render.fmt3(p.y + 0.25)}\" font-size=\"0.7\" text-anchor=\"middle\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"0.15\" paint-order=\"stroke\">${p.id[prefix.len()..]} ${esc(p.net)}</text>")
+        }
+    }
+    s.push("</svg>")
+    std.text.replace(s, "width=\"1100\"", "width=\"1600\"")
+}
+
+fn places_look(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if !has_size(f) {
+        return tool_error("the board has no size and no places yet: board_set, board_place, board_route first")
+    }
+    if movable_count(f) == 0 {
+        return plain_answer("No part may move: all places are set by the file or a person.")
+    }
+    let routed: Option<board.Board> = .None
+    let b = to_board(f)
+    if read_routed("${run_base(path)}.routed.json") is .Some(r) {
+        if r.1 == input_hash(f) {
+            let copper = with_copper(f, r.0)
+            b = copper.clone()
+            routed = .Some(copper)
+        }
+    }
+    let svg_path = "${run_base(path)}.look.svg"
+    let png_path = "${run_base(path)}.look.png"
+    if !write_whole(svg_path, look_svg(f, b, routed)) {
+        return tool_error("cannot write ${svg_path}")
+    }
+    let image = ""
+    let shown: str = svg_path.clone()
+    if render_png(svg_path, png_path).is_empty() {
+        image = try {
+            png_base64(png_path)?
+        } catch {
+            std.sys.IoError { .. } => "",
+        }
+        shown = png_path
+    }
+    let head = "Picture: ${shown}\nBoard ${num(f.width)} x ${num(f.height)} mm, x right, y down.${if routed is .None { " No tracks yet." } else { "" }}"
+    let how = "Try: veins try ${path} '[{\"ref\":\"R1\",\"dx\":-5,\"dy\":2},{\"ref\":\"C2\",\"x\":30,\"y\":40,\"rotation\":90}]' (MCP: places_try); kept only if better."
+    ToolOut { text: "${head}\n${look_text(f, b)}\n${how}", is_error: false, image: image }
+}
+
+/// For each open net: the pins that are not joined, the part that stands
+/// nearest to the first of them and a move of 4 mm away from the pin.
+pub fn open_advice(f: BoardFile, b: board.Board) -> (Vec<str>, Vec<str>) {
+    let lines = Vec.new<str>()
+    let moves = Vec.new<str>()
+    let measured = measure("open", 0.0, b)
+    let now = resolved(f)
+    for m in measured.missing {
+        if lines.len() >= 3 || m.pins.is_empty() {
+            continue
+        }
+        let id = m.pins.split(" ")[0].clone()
+        let at = geom.Pt { x: 0.0, y: 0.0 }
+        for pad in b.pads {
+            if pad.id == id {
+                at = geom.Pt { x: pad.x, y: pad.y }
+            }
+        }
+        let own = id.split(".")[0].clone()
+        let best = 1e30
+        let near = ""
+        let to = geom.Pt { x: 0.0, y: 0.0 }
+        for k in 0..now.parts.len() {
+            let p = now.parts[k].clone()
+            // Only a part that may move: never one of a ring, with a set
+            // place, a hole or a connector.
+            if p.ref == own || !p.placed || !stays_why(f, k).is_empty() {
+                continue
+            }
+            let mid = centre_offset(p, p.rotation)
+            let d = geom.dist(at, geom.Pt { x: p.x + mid.x, y: p.y + mid.y })
+            if d < best {
+                best = d
+                near = p.ref.clone()
+                to = geom.Pt { x: p.x + mid.x, y: p.y + mid.y }
+            }
+        }
+        let line = "open: ${m.pins}"
+        if !near.is_empty() {
+            let dx: f64 = if to.x >= at.x { 4.0 } else { -4.0 }
+            let dy: f64 = if to.y >= at.y { 4.0 } else { -4.0 }
+            line.push("; ${near} stands ${whole_mm(best)} mm beside ${id}: move it away (or give ${own} more room)")
+            moves.push("{\"ref\":${std.json.encode(near)},\"dx\":${num(dx)},\"dy\":${num(dy)}}")
+        }
+        if near.is_empty() || best > 8.0 {
+            line = "open: ${m.pins}"
+            moves = without_last(moves, !near.is_empty())
+            let wider = wider_ring(f, own)
+            if !wider.is_empty() {
+                line.push("; ${wider}")
+            } else {
+                line.push("; no part near ${id} may move: make the board larger or move a set part yourself")
+            }
+        }
+        lines.push(line)
+    }
+    (lines, moves)
+}
+
+fn without_last(list: Vec<str>, drop: bool) -> Vec<str> {
+    if !drop || list.is_empty() {
+        return list.clone()
+    }
+    list.slice(0, list.len() - 1)
+}
+
+/// `ref` stands on a ring of equal parts: a larger radius that still fits in
+/// the board and brings no new fault, as a sentence. "": no ring or no room.
+fn wider_ring(f: BoardFile, ref: str) -> str {
+    let now = resolved(f)
+    let kind = ""
+    for p in now.parts {
+        if p.ref == ref {
+            kind = "${p.kind} ${p.origin}"
+        }
+    }
+    let ring = Vec.new<u64>()
+    let at = Vec.new<geom.Pt>()
+    let cx = 0.0
+    let cy = 0.0
+    for i in 0..now.parts.len() {
+        let p = now.parts[i].clone()
+        if p.placed && "${p.kind} ${p.origin}" == kind && !kind.is_empty() {
+            let off = centre_offset(p, p.rotation)
+            ring.push(i)
+            at.push(geom.Pt { x: p.x + off.x, y: p.y + off.y })
+            cx += p.x + off.x
+            cy += p.y + off.y
+        }
+    }
+    if ring.len() < 6 {
+        return ""
+    }
+    cx /= ring.len().to_f64()
+    cy /= ring.len().to_f64()
+    let radius = 0.0
+    for q in at {
+        radius += geom.dist(q, geom.Pt { x: cx, y: cy })
+    }
+    radius /= ring.len().to_f64()
+    for q in at {
+        if std.f64.abs(geom.dist(q, geom.Pt { x: cx, y: cy }) - radius) > 0.6 {
+            return ""
+        }
+    }
+    let before = ring_faults(f)
+    for more in [1.0f64, 2.0] {
+        let wide = now.clone()
+        for k in 0..ring.len() {
+            let i = ring[k]
+            wide.parts[i].x += (at[k].x - cx) * more / radius
+            wide.parts[i].y += (at[k].y - cy) * more / radius
+            wide.parts[i].placed = true
+        }
+        if ring_faults(wide) <= before {
+            let old = num(std.f64.round(radius * 10.0) / 10.0)
+            let new = num(std.f64.round((radius + more) * 10.0) / 10.0)
+            return "${ref} is one of ${ring.len()} parts on a ring: give the ring more room, radius ${old} -> ${new} (\"radius\": ${new} in \"circles\", or in your script), then place and route again"
+        }
+    }
+    ""
+}
+
+/// The faults of the places, not counting parts without a place.
+fn ring_faults(f: BoardFile) -> u64 {
+    let n: u64 = 0
+    for p in check(f) {
+        if !p.reason.starts_with("not placed") {
+            n += 1
+        }
+    }
+    n
+}
+
+/// What to say after a routing that left open nets, or "".
+pub fn open_said(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(f) = try load(path) else {
+        return ""
+    }
+    let .Some(tracks) = current_tracks(f, run_base(path)) else {
+        return ""
+    }
+    let (lines, moves) = open_advice(f, with_copper(f, tracks))
+    if lines.is_empty() {
+        return ""
+    }
+    let way = if moves.is_empty() { "" } else { "\nTry: veins try ${path} '[${std.text.join(moves, ",")}]' (MCP: places_try)." }
+    "Next: ${lines.len()} open:\n${std.text.join(lines, "\n")}${way}"
+}

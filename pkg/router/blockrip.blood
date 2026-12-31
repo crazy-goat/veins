@@ -1,0 +1,498 @@
+namespace router
+
+/// Passes of rip_missing over all incomplete nets.
+const RIP_PASSES: u64 = 2
+/// Blocker choices tried by one rip_reroute call.
+const RIP_CHOICES: u64 = 4
+/// Tolerance (mm) for two copper items that touch.
+const TOUCH_TOL: f64 = 0.01
+
+/// One blocker choice, laid in one order.
+pub struct RipChoice {
+    /// The blocker search found a path for this choice.
+    found: bool
+    /// Blocking routes removed, as "route <index> net <name> layer <side>".
+    blockers: Vec<str>
+    /// Cost of the blocker path, in cell steps.
+    blocker_cost: f64
+    /// Lay order: "net first" (the blocked net, then the removed nets) or "blockers first".
+    order: str
+    /// Groups that could not be joined after the reroute, as "net <id> at (x, y)".
+    failed: Vec<str>
+    /// Missing connections on the whole board after the reroute.
+    missing_after: u64
+    /// This candidate is the best so far and is kept.
+    accepted: bool
+}
+
+/// Result of rip_reroute. `out` is the input board unless `accepted` is true.
+pub struct RipResult {
+    out: board.Board
+    accepted: bool
+    choices: Vec<RipChoice>
+    before: Score
+    after: Score
+}
+
+/// One missing connection: the terminal of the smallest group and the terminals of the other groups.
+struct Join {
+    target: route.Terminal
+    sources: Vec<route.Terminal>
+}
+
+/// The missing connection of a net, or .None when the net has one group or fewer terminals.
+fn join_task(b: board.Board, net: str) -> Option<Join> {
+    let terms = net_terms(b, net)
+    if terms.len() < 2 { return Option.None }
+    let labels = net_labels(b, net)
+    // Size of the group of each terminal. The target is in the smallest group.
+    let sizes = Vec.new<u64>()
+    for i in 0..terms.len() {
+        let n: u64 = 0
+        for j in 0..terms.len() {
+            if labels.terms[j] == labels.terms[i] { n = n + 1 }
+        }
+        sizes.push(n)
+    }
+    let ti: u64 = 0
+    let found = false
+    for i in 0..terms.len() {
+        if sizes[i] >= terms.len() { continue }
+        if !found || sizes[i] < sizes[ti] {
+            ti = i
+            found = true
+        }
+    }
+    if !found { return Option.None }
+    let sources = Vec.new<route.Terminal>()
+    for j in 0..terms.len() {
+        if labels.terms[j] != labels.terms[ti] {
+            sources.push(route.Terminal { x: terms[j].pt.x, y: terms[j].pt.y, layer: side_layer(terms[j].side) })
+        }
+    }
+    let target = route.Terminal { x: terms[ti].pt.x, y: terms[ti].pt.y, layer: side_layer(terms[ti].side) }
+    Option.Some(Join { target: target, sources: sources })
+}
+
+/// Terminals of a net that are not in its largest group, as "net <id> at (x, y)".
+fn unjoined_terms(b: board.Board, net: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let terms = net_terms(b, net)
+    if terms.len() < 2 { return out }
+    let labels = net_labels(b, net)
+    let main: u64 = 0
+    let best: u64 = 0
+    for i in 0..terms.len() {
+        let n: u64 = 0
+        for j in 0..terms.len() {
+            if labels.terms[j] == labels.terms[i] { n = n + 1 }
+        }
+        if n > best {
+            best = n
+            main = labels.terms[i]
+        }
+    }
+    for i in 0..terms.len() {
+        if labels.terms[i] != main {
+            out.push("net ${net} ${terms[i].id} at (${terms[i].pt.x}, ${terms[i].pt.y})")
+        }
+    }
+    out
+}
+
+/// The board without the routes at the given indices. Vias and pads stay.
+fn without_routes(b: board.Board, drop: Vec<u64>) -> board.Board {
+    let routes = Vec.new<board.Route>()
+    for i in 0..b.routes.len() {
+        if !contains_u64(drop.view_of(), i) {
+            routes.push(b.routes[i].clone())
+        }
+    }
+    with_copper(b, move routes, b.vias.clone())
+}
+
+/// Lay the blocked net and the removed nets again, without vias first and then with vias.
+/// target_first: the blocked net is laid first. Otherwise the removed nets are laid first.
+fn lay_removed(b: board.Board, net: str, drop: Vec<u64>, blocker_nets: [str], target_first: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let cand = without_routes(b, drop)
+    let plain = Mode { vias: false, policy: POLICY }
+    let with_vias = Mode { vias: true, policy: POLICY }
+    let clk = route.unlimited()
+    for pass in 0..2u64 {
+        let mode = if pass == 0 { plain } else { with_vias }
+        if target_first { fill_net(mut cand, net, mode, mut clk, false) }
+        for bn in blocker_nets {
+            fill_net(mut cand, bn, mode, mut clk, false)
+        }
+        if !target_first { fill_net(mut cand, net, mode, mut clk, false) }
+    }
+    cand
+}
+
+/// Try to join one missing connection of net by removing the routes that block it. For
+/// each choice (up to max_choices) the removed nets are laid in two orders. The best
+/// candidate of all is kept, and only when its score is better than the input score.
+/// Choice k bans the first blocker of the choices before it. Each candidate works on a
+/// copy. The search has no clock: the limits are the search budgets and max_choices.
+pub fn rip_reroute(b: board.Board, net: str, search: route.BlockerConfig, max_choices: u64) -> RipResult {
+    provide { route.Sink.Null, route.Timer.Null } {
+        rip_reroute_core(b, net, search, max_choices)
+    }
+}
+
+fn rip_reroute_core(b: board.Board, net: str, search: route.BlockerConfig, max_choices: u64) -> RipResult needs { route.Sink, route.Timer } {
+    let base = score(b, "")
+    let res = RipResult { out: clone_board(b), accepted: false, choices: Vec.new<RipChoice>(), before: base, after: base }
+    let .Some(join) = join_task(b, net) else { return res }
+    let width = board.net_width(b, net)
+    let banned = Vec.new<u64>()
+    let best = base
+    for _ in 0..max_choices {
+        let bp = route.find_blocker_path(b, net, join.sources.view_of(), join.target, width, search, banned.view_of())
+        let names = Vec.new<str>()
+        let drop = Vec.new<u64>()
+        let blocker_nets = Vec.new<str>()
+        for bl in bp.blockers {
+            names.push("route ${bl.route} net ${bl.net} layer ${bl.layer}")
+            drop.push(bl.route)
+            if !contains(blocker_nets.view_of(), bl.net) {
+                blocker_nets.push(bl.net.clone())
+            }
+        }
+        if !bp.found || drop.is_empty() {
+            res.choices.push(RipChoice { found: bp.found, blockers: names, blocker_cost: bp.cost, order: "", failed: Vec.new<str>(), missing_after: 0, accepted: false })
+            break
+        }
+        for target_first in [true, false] {
+            let cand = lay_removed(b, net, drop.clone(), blocker_nets.view_of(), target_first)
+            let s = score(cand, "")
+            let failed = Vec.new<str>()
+            for n in net_list(net, blocker_nets.view_of()) {
+                for t in unjoined_terms(cand, n) {
+                    failed.push(t.clone())
+                }
+            }
+            let kept = score_less(s, best)
+            if kept {
+                best = s
+                res.out = cand
+                res.accepted = true
+                res.after = s
+            }
+            let order = if target_first { "net first" } else { "blockers first" }
+            res.choices.push(RipChoice { found: true, blockers: names.clone(), blocker_cost: bp.cost, order: order, failed: failed, missing_after: s.missing, accepted: kept })
+        }
+        banned.push(bp.blockers[0].route)
+    }
+    res
+}
+
+/// The target net followed by the blocker nets, each net once.
+fn net_list(net: str, others: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(net.clone())
+    for o in others {
+        if !contains(out.view_of(), o) {
+            out.push(o.clone())
+        }
+    }
+    out
+}
+
+/// Sampled centreline of a route, in order from its start.
+fn route_line(r: board.Route) -> Vec<geom.Pt> {
+    let pts = Vec.new<geom.Pt>()
+    for p in r.pieces {
+        sample_piece(mut pts, p, 0.25)
+    }
+    pts
+}
+
+/// Distance from a point to a sampled polyline. INF for an empty line.
+fn line_dist(p: geom.Pt, line: Vec<geom.Pt>) -> f64 {
+    let best = INF
+    if line.len() == 1 {
+        best = geom.dist(p, line[0])
+    }
+    for k in 1..line.len() {
+        let d = geom.pt_seg_dist(p, line[k - 1], line[k])
+        if d < best { best = d }
+    }
+    best
+}
+
+/// True when a pad of the given side covers the point, with a margin.
+fn pad_covers(pad: board.Pad, p: geom.Pt, margin: f64) -> bool {
+    if pad.shape == "round" {
+        return geom.dist(p, geom.Pt { x: pad.x, y: pad.y }) <= pad.w / 2.0 + margin
+    }
+    std.f64.abs(p.x - pad.x) <= pad.w / 2.0 + margin && std.f64.abs(p.y - pad.y) <= pad.h / 2.0 + margin
+}
+
+/// True when the route end at p touches copper of the same net on the layer: a pad,
+/// a via, or another route. The route itself is not counted.
+fn end_touches(b: board.Board, i: u64, p: geom.Pt, layer: str) -> bool {
+    let r = b.routes[i]
+    for pad in b.pads {
+        if pad.net == r.net && board.pad_on(pad.side, layer) && pad_covers(pad, p, TOUCH_TOL) { return true }
+    }
+    for v in b.vias {
+        if v.net == r.net && geom.dist(p, geom.Pt { x: v.x, y: v.y }) <= v.d / 2.0 + TOUCH_TOL { return true }
+    }
+    for j in 0..b.routes.len() {
+        let o = b.routes[j]
+        if j == i || o.net != r.net || board.route_layer(b, o) != layer { continue }
+        if line_dist(p, route_line(o)) <= (r.width + o.width) / 2.0 + TOUCH_TOL { return true }
+    }
+    false
+}
+
+/// Number of sides (0 to 2) that a via joins: copper of its net on the top or the bottom layer.
+fn via_sides(b: board.Board, v: board.Via) -> u64 {
+    let sides: u64 = 0
+    for layer in ["top", "bottom"] {
+        let on = false
+        for pad in b.pads {
+            if pad.net == v.net && board.pad_on(pad.side, layer) && pad_covers(pad, geom.Pt { x: v.x, y: v.y }, v.d / 2.0) { on = true }
+        }
+        for r in b.routes {
+            if on || r.net != v.net || board.route_layer(b, r) != layer { continue }
+            if line_dist(geom.Pt { x: v.x, y: v.y }, route_line(r)) <= v.d / 2.0 + r.width / 2.0 { on = true }
+        }
+        if on { sides = sides + 1 }
+    }
+    sides
+}
+
+/// Remove copper that does not belong to a connection: a route with a free end, and a via
+/// that joins fewer than two sides. Each pass removes all such items at once. Passes repeat
+/// until nothing is left, so a removed item can expose a new dangling item. Only copper is
+/// removed, so the score never gets worse for DRC, vias or length.
+fn prune_dangling(b: board.Board) -> board.Board {
+    let cur = clone_board(b)
+    for _ in 0..50 {
+        let drop_r = Vec.new<u64>()
+        for i in 0..cur.routes.len() {
+            let r = cur.routes[i]
+            // The GND copper of a plane ends on pads that are hidden from here (see pkg/plane).
+            if r.net == "GND#plane" { continue }
+            if r.pieces.is_empty() {
+                drop_r.push(i)
+                continue
+            }
+            let layer = board.route_layer(cur, r)
+            let a = board.piece_start(r.pieces[0])
+            let z = board.piece_end(r.pieces[r.pieces.len() - 1])
+            if !end_touches(cur, i, a, layer) || !end_touches(cur, i, z, layer) {
+                drop_r.push(i)
+            }
+        }
+        let drop_v = Vec.new<u64>()
+        for k in 0..cur.vias.len() {
+            if cur.vias[k].net != "GND#plane" && via_sides(cur, cur.vias[k]) < 2 {
+                drop_v.push(k)
+            }
+        }
+        if drop_r.is_empty() && drop_v.is_empty() { break }
+        let routes = Vec.new<board.Route>()
+        for i in 0..cur.routes.len() {
+            if !contains_u64(drop_r.view_of(), i) { routes.push(cur.routes[i].clone()) }
+        }
+        let vias = Vec.new<board.Via>()
+        for k in 0..cur.vias.len() {
+            if !contains_u64(drop_v.view_of(), k) { vias.push(cur.vias[k].clone()) }
+        }
+        cur = with_copper(cur, move routes, move vias)
+    }
+    cur
+}
+
+/// Join the missing connections of the nets in scope by rip_reroute. Each change is pruned of
+/// dangling copper, and kept only when the number of missing connections does not grow.
+/// A board with no missing connection is returned unchanged.
+fn rip_missing(b: board.Board, only_net: str) -> board.Board needs { route.Sink, route.Timer } {
+    if missing_count(b, only_net) == 0 { return b.clone() }
+    let out = clone_board(b)
+    for _ in 0..RIP_PASSES {
+        let changed = false
+        for net in order_nets(out, only_net, 0) {
+            // The time of the caller is over (its clock says so): stop here.
+            if route.Timer.now_ms() >= 0xFFFFFFFFFFFF { return out }
+            if net_missing(out, net) == 0 { continue }
+            let r = rip_reroute_core(out, net, route.BlockerConfig {}, RIP_CHOICES)
+            if !r.accepted { continue }
+            let pruned = prune_dangling(r.out)
+            if missing_count(pruned, only_net) <= missing_count(r.out, only_net) {
+                out = pruned
+            } else {
+                out = r.out
+            }
+            changed = true
+        }
+        if !changed || missing_count(out, only_net) == 0 { break }
+    }
+    out
+}
+
+/// prune_dangling for callers outside the router (measurement and tests).
+pub fn remove_dangling(b: board.Board) -> board.Board {
+    prune_dangling(b)
+}
+
+/// No track end is free. An end is right only at a pad, a via that joins two
+/// sides, or another track of its net; else the track is cut back to the last
+/// joint, again until nothing changes. A via that then joins one side only goes
+/// too. The GND copper of a poured plane ends in the fill and stays. The answer
+/// has no more open connections than `b`.
+pub fn trim_loose(b: board.Board) -> board.Board {
+    let planar = !b.fills.is_empty()
+    let cur = clone_board(b)
+    let changed = false
+    let i: u64 = 0
+    let guard: u64 = 0
+    while guard < 1000 {
+        guard += 1
+        if i >= cur.routes.len() {
+            // Vias last: cutting a track may leave one with one side only.
+            if drop_lone_via(mut cur, planar) {
+                changed = true
+                i = 0
+                continue
+            }
+            break
+        }
+        let r = cur.routes[i]
+        if r.pieces.is_empty() || r.kind == "lock" || planar && r.net == "GND" || r.net == "GND#plane" {
+            i += 1
+            continue
+        }
+        let layer = board.route_layer(cur, r)
+        let a = board.piece_start(r.pieces[0])
+        let z = board.piece_end(r.pieces[r.pieces.len() - 1])
+        let front = !end_touches(cur, i, a, layer)
+        if !front && end_touches(cur, i, z, layer) {
+            i += 1
+            continue
+        }
+        // A drop is extra copper on a track: it goes as a whole.
+        let left = if r.kind == "drop" { Vec.new<board.Piece>() } else { cut_back(cur, i, layer, front) }
+        changed = true
+        if left.is_empty() {
+            let routes = Vec.new<board.Route>()
+            for k in 0..cur.routes.len() {
+                if k != i { routes.push(cur.routes[k].clone()) }
+            }
+            cur.routes = routes
+            // A route looked at before may have leaned on this one.
+            i = 0
+        } else {
+            cur.routes[i].pieces = left
+        }
+    }
+    if !changed || missing_count(cur, "") > missing_count(b, "") { return b.clone() }
+    cur
+}
+
+fn drop_lone_via(mut b: board.Board, planar: bool) -> bool {
+    for k in 0..b.vias.len() {
+        let v = b.vias[k]
+        if v.lock is .Some(_) || planar && v.net == "GND" || v.net == "GND#plane" || via_sides(b, v) >= 2 { continue }
+        let vias = Vec.new<board.Via>()
+        for j in 0..b.vias.len() {
+            if j != k { vias.push(b.vias[j].clone()) }
+        }
+        b.vias = vias
+        return true
+    }
+    false
+}
+
+/// True when p lies on a joint: inside a pad, a via or another track of the net
+/// of route i.
+fn on_joint(b: board.Board, i: u64, p: geom.Pt, layer: str) -> bool {
+    let r = b.routes[i]
+    for pad in b.pads {
+        if pad.net == r.net && board.pad_on(pad.side, layer) && pad_covers(pad, p, 0.0) { return true }
+    }
+    for v in b.vias {
+        if v.net == r.net && geom.dist(p, geom.Pt { x: v.x, y: v.y }) <= v.d / 2.0 { return true }
+    }
+    for j in 0..b.routes.len() {
+        let o = b.routes[j]
+        if j == i || o.net != r.net || o.kind == "drop" || board.route_layer(b, o) != layer { continue }
+        if line_dist(p, route_line(o)) <= o.width / 2.0 { return true }
+    }
+    false
+}
+
+/// The pieces of route i from its first joint, seen from the free end. Empty:
+/// the route has no joint.
+fn cut_back(b: board.Board, i: u64, layer: str, front: bool) -> Vec<board.Piece> {
+    let pieces = b.routes[i].pieces.clone()
+    let n = pieces.len()
+    for near in [true, false] {
+        for k in 0..n {
+            let at = if front { k } else { n - 1 - k }
+            for s in 1..=32u64 {
+                let along = s.to_f64() / 32.0
+                let t = if front { along } else { 1.0 - along }
+                let p = piece_at(pieces[at], t)
+                let hit = if near { on_joint(b, i, p, layer) } else { end_touches(b, i, p, layer) }
+                if !hit { continue }
+                let out = Vec.new<board.Piece>()
+                for j in 0..n {
+                    if j == at {
+                        if front && s < 32 { out.push(part_of_piece(pieces[j], t, 1.0)) }
+                        if !front && s < 32 { out.push(part_of_piece(pieces[j], 0.0, t)) }
+                    } else if front && j > at || !front && j < at {
+                        out.push(pieces[j].clone())
+                    }
+                }
+                return out
+            }
+        }
+    }
+    Vec.new<board.Piece>()
+}
+
+fn piece_at(p: board.Piece, t: f64) -> geom.Pt {
+    if p.kind == "arc" {
+        return geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * t)
+    }
+    if p.kind == "bezier" {
+        return geom.bez_pt(geom.Pt { x: p.x0, y: p.y0 }, geom.Pt { x: p.p1x, y: p.p1y }, geom.Pt { x: p.p2x, y: p.p2y }, geom.Pt { x: p.x1, y: p.y1 }, t)
+    }
+    geom.Pt { x: p.x0 + (p.x1 - p.x0) * t, y: p.y0 + (p.y1 - p.y0) * t }
+}
+
+fn mix(a: geom.Pt, c: geom.Pt, t: f64) -> geom.Pt {
+    geom.Pt { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t }
+}
+
+/// The part of a piece from parameter t0 to t1, of the same kind.
+fn part_of_piece(p: board.Piece, t0: f64, t1: f64) -> board.Piece {
+    let a = piece_at(p, t0)
+    let z = piece_at(p, t1)
+    if p.kind == "arc" {
+        return board.Piece { kind: "arc", x0: a.x, y0: a.y, x1: z.x, y1: z.y, cx: p.cx, cy: p.cy, r: p.r, a0: p.a0 + p.sweep * t0, sweep: p.sweep * (t1 - t0) }
+    }
+    if p.kind == "bezier" {
+        // De Casteljau: cut at t1, then at t0 of what is left.
+        let q0 = geom.Pt { x: p.x0, y: p.y0 }
+        let q1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let q2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let q3 = geom.Pt { x: p.x1, y: p.y1 }
+        let c1 = mix(q0, q1, t1)
+        let m = mix(q1, q2, t1)
+        let c2 = mix(c1, m, t1)
+        let c3 = piece_at(p, t1)
+        let u = if t1 > 0.0 { t0 / t1 } else { 0.0 }
+        let d1 = mix(q0, c1, u)
+        let dm = mix(c1, c2, u)
+        let d2 = mix(c2, c3, u)
+        let e1 = mix(d1, dm, u)
+        let e2 = mix(dm, d2, u)
+        return board.Piece { kind: "bezier", x0: a.x, y0: a.y, p1x: e2.x, p1y: e2.y, p2x: d2.x, p2y: d2.y, x1: c3.x, y1: c3.y }
+    }
+    board.Piece { kind: "line", x0: a.x, y0: a.y, x1: z.x, y1: z.y }
+}

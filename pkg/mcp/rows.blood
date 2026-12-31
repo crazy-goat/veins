@@ -1,0 +1,199 @@
+namespace mcp
+
+/// Equal numbered parts that a person uses (JS1..JS3, PS1..PS3) stand in one
+/// row in the order of their numbers, turned the same way. A row is taken only
+/// when it adds no error and the connections get at most this much longer.
+const ROW_LONGER: f64 = 1.10
+const PLUG_ROW: str = "equal plugs"
+
+/// "JS12" is ("JS", 12); a ref without a number has 0.
+fn ref_number(ref: str) -> (str, u64) {
+    let end = ref.len()
+    while end > 0 && ref.byte(end - 1) >= 48 && ref.byte(end - 1) <= 57 {
+        end -= 1
+    }
+    (ref[0..end].clone(), std.num.parse_u64(ref[end..ref.len()].clone()) ?? 0)
+}
+
+fn used_by_hand(kind: str) -> bool {
+    kind.starts_with("PinHeader") || kind.starts_with("PinSocket") || kind.starts_with("Terminal") || kind.starts_with("Button") || kind.starts_with("SW_") || kind.contains("Potentiometer")
+}
+
+/// The sets of `free` parts, each in the order of the numbers.
+fn row_sets(f: BoardFile, free: Vec<str>) -> Vec<Vec<str>> {
+    let keys = Vec.new<str>()
+    for p in f.parts {
+        let (letters, n) = ref_number(p.ref)
+        let key = "${p.kind}|${letters}"
+        if n > 0 && used_by_hand(p.kind) && free.contains(p.ref) && !keys.contains(key) {
+            keys.push(key)
+        }
+    }
+    let out = Vec.new<Vec<str>>()
+    for k in keys {
+        let set = Vec.new<str>()
+        for n: u64 in 1..100 {
+            for p in f.parts {
+                let (letters, m) = ref_number(p.ref)
+                if m == n && "${p.kind}|${letters}" == k && free.contains(p.ref) {
+                    set.push(p.ref.clone())
+                }
+            }
+        }
+        if set.len() > 1 {
+            out.push(set)
+        }
+    }
+    out
+}
+
+/// One group for each set of `f`: a row in number order, all turned the same
+/// way, with room for the names beside the pins of plugs.
+fn row_groups(f: BoardFile, all: bool) -> Vec<Group> {
+    let now = resolved(f)
+    let free = Vec.new<str>()
+    for i in 0..f.parts.len() {
+        let p = f.parts[i].clone()
+        let kept = by_hand(f, p.ref) || !all && now.parts[i].placed || given(f, i) && p.fixed
+        let in_panel = false
+        for g in f.panel {
+            in_panel = in_panel || g.parts.contains(p.ref)
+        }
+        if !kept && !in_panel && !in_group(f, p.ref) {
+            free.push(p.ref.clone())
+        }
+    }
+    let out = Vec.new<Group>()
+    for set in row_sets(f, free) {
+        let refs = Vec.new<str>()
+        let at = Vec.new<Pose>()
+        let edges = Vec.new<str>()
+        let room: f64 = 1.5
+        for n in f.nets {
+            for pin in n.pins {
+                let ref: str = pin.split(".")[0].clone()
+                for p in f.parts {
+                    if p.ref == ref && set.contains(ref) && connector_kind(p.kind) {
+                        room = std.f64.max(room, n.name.len().to_f64() * 0.75 + 1.5)
+                    }
+                }
+            }
+        }
+        let x: f64 = 0.0
+        let plugs = false
+        for ref in set {
+            for p in now.parts {
+                if p.ref == ref && type_of(p) is .Some(t) {
+                    let one = p.clone()
+                    one.x = 0.0
+                    one.y = 0.0
+                    one.rotation = 0.0
+                    let b = shape_of(f, one, t, 0, Vec.new<str>()).box
+                    plugs = connector_kind(p.kind)
+                    if !edges.contains(p.edge_side) {
+                        edges.push(p.edge_side.clone())
+                    }
+                    refs.push(p.ref.clone())
+                    at.push(Pose { dx: x - b.x0, dy: 0.0, rotation: 0.0 })
+                    x += b.x1 - b.x0 + room
+                }
+            }
+        }
+        // Plugs that the file wants at two edges cannot share a row.
+        if refs.len() > 1 && edges.len() < 2 {
+            let name: str = if plugs { "${PLUG_ROW} ${out.len()}" } else { "equal parts ${out.len()}" }
+            out.push(Group { name: name, parts: refs, at: at })
+        }
+    }
+    out
+}
+
+/// Equal numbered parts that stay apart keep their spots but take them in the
+/// order of their numbers, when the connections get at most this much longer.
+const ORDER_LONGER: f64 = 1.05
+
+fn number_order(source: BoardFile, all: bool, move done: Placed) -> Placed {
+    let now = resolved(source)
+    let free = Vec.new<str>()
+    for i in 0..source.parts.len() {
+        let p = source.parts[i].clone()
+        if !(by_hand(source, p.ref) || !all && now.parts[i].placed || given(source, i) || done.unplaced.contains(p.ref)) {
+            free.push(p.ref.clone())
+        }
+    }
+    for set in row_sets(source, free) {
+        let spots = Vec.new<Placement>()
+        for ref in set {
+            for o in done.file.overrides {
+                if o.ref == ref {
+                    spots.push(o.clone())
+                }
+            }
+        }
+        if spots.len() != set.len() {
+            continue
+        }
+        // Along the longer way of the set: left to right, or top to bottom.
+        let x = (1e30f64, -1e30f64)
+        let y = (1e30f64, -1e30f64)
+        for o in spots {
+            x = (std.f64.min(x.0, o.x), std.f64.max(x.1, o.x))
+            y = (std.f64.min(y.0, o.y), std.f64.max(y.1, o.y))
+        }
+        let across = x.1 - x.0 >= y.1 - y.0
+        for i in 0..spots.len() {
+            for j in i + 1..spots.len() {
+                if if across { spots[j].x < spots[i].x } else { spots[j].y < spots[i].y } {
+                    let t = spots[i].clone()
+                    spots[i] = spots[j].clone()
+                    spots[j] = t
+                }
+            }
+        }
+        let next = done.file.clone()
+        for i in 0..set.len() {
+            next.overrides = without_override(next, set[i])
+            let o = spots[i].clone()
+            next.overrides.push(Placement { ref: set[i].clone(), x: o.x, y: o.y, rotation: o.rotation, side: o.side.clone() })
+        }
+        let length = airwire_mm(next)
+        if length <= done.after_mm * ORDER_LONGER && check(next).len() <= check(done.file).len() {
+            done.file = next
+            done.after_mm = length
+        }
+    }
+    done
+}
+
+/// The edge that the file asks for the plugs of a row (0: any).
+fn plug_want(f: BoardFile, refs: Vec<str>) -> u64 {
+    for p in f.parts {
+        if refs.contains(p.ref) {
+            return edge_want(p.edge_side)
+        }
+    }
+    0
+}
+
+test "numbered equal parts that a person uses make one row in number order" {
+    let f = new_file("t", 60.0, 40.0)
+    for n in [3u64, 1, 2] {
+        f.parts.push(Part { ref: "P${n}", kind: "PinHeader-1x3", x: 0.0, y: 0.0, placed: false })
+    }
+    let rows = row_groups(f, false)
+    assert rows.len() == 1 && rows[0].parts[0] == "P1" && rows[0].parts[2] == "P3"
+}
+
+test "equal parts that stay apart take their spots in number order" {
+    let f = new_file("t", 60.0, 40.0)
+    for n in [1u64, 2] {
+        f.parts.push(Part { ref: "P${n}", kind: "PinHeader-1x3", x: 0.0, y: 0.0, placed: false })
+    }
+    let file = f.clone()
+    file.overrides.push(Placement { ref: "P1", x: 40.0, y: 10.0, rotation: 0.0 })
+    file.overrides.push(Placement { ref: "P2", x: 10.0, y: 10.0, rotation: 0.0 })
+    let done = number_order(f, true, Placed { file: file, moved: 2, unplaced: Vec.new<str>(), before_mm: 0.0, after_mm: 0.0 })
+    for o in done.file.overrides {
+        assert o.x == if o.ref == "P1" { 10.0 } else { 40.0 }
+    }
+}

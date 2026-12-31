@@ -1,0 +1,289 @@
+namespace desktop
+
+/// Most undo steps that the editor keeps.
+const UNDO_MAX: u64 = 500
+/// Screen cells of one tab character.
+const TAB_CELLS: u64 = 4
+
+/// Text and selection before an edit.
+struct Snap {
+    text: str
+    anchor: u64
+    caret: u64
+}
+
+/// The text in the window and what the window knows about the file. Offsets are bytes.
+pub struct Editor {
+    text: str = ""
+    /// The file text that the owner's text is based on.
+    disk: str = ""
+    /// The file changed on disk while the window had unsaved changes.
+    conflict: bool = false
+    anchor: u64 = 0
+    caret: u64 = 0
+    undo: Vec<Snap> = []
+    redo: Vec<Snap> = []
+    /// True while single characters join one undo step.
+    typing: bool = false
+}
+
+/// True when the window holds text that must not be lost.
+pub fn dirty(e: Editor) -> bool {
+    e.conflict || e.text != e.disk
+}
+
+/// Show a file text and forget the history. For a clean window only.
+pub fn load(mut e: Editor, text: str) {
+    e.text = text.clone()
+    e.disk = text.clone()
+    e.conflict = false
+    e.undo = []
+    e.redo = []
+    e.typing = false
+    e.caret = ui.doc.boundary(e.text, e.caret, .Before)
+    e.anchor = e.caret
+}
+
+/// The file has a new text. A clean window follows it; an unsaved one keeps its
+/// text and reports a conflict. True when the window text changed.
+pub fn disk_changed(mut e: Editor, new: str) -> bool {
+    if new == e.text {
+        e.disk = new.clone()
+        e.conflict = false
+        false
+    } else if new == e.disk {
+        e.conflict = false
+        false
+    } else if dirty(e) {
+        e.conflict = true
+        false
+    } else {
+        load(mut e, new)
+        true
+    }
+}
+
+/// Take the file text on request. Undo brings the owner's text back.
+pub fn take_file(mut e: Editor, new: str) {
+    remember(mut e, false)
+    e.text = new.clone()
+    e.disk = new.clone()
+    e.conflict = false
+    select_to(mut e, ui.doc.boundary(e.text, e.caret, .Before), false)
+}
+
+/// Ask before a save; `now` is the present file text. False when there is
+/// nothing to write, or the file changed and the window did not yet say so.
+pub fn may_save(mut e: Editor, now: Option<str>) -> bool {
+    if !dirty(e) {
+        return false
+    }
+    if !e.conflict && now is .Some(d) {
+        if d != e.disk && d != e.text {
+            e.conflict = true
+            return false
+        }
+    }
+    true
+}
+
+/// The text is in the file now.
+pub fn saved(mut e: Editor) {
+    e.disk = e.text.clone()
+    e.conflict = false
+}
+
+priv fn snap_of(e: Editor) -> Snap {
+    Snap { text: e.text.clone(), anchor: e.anchor, caret: e.caret }
+}
+
+priv fn remember(mut e: Editor, typing: bool) {
+    if !(typing && e.typing) {
+        e.undo.push(snap_of(e))
+        if e.undo.len() > UNDO_MAX {
+            try {
+                let _ = e.undo.remove(0)?
+            } catch {
+                std.NotFound { .. } => (),
+            }
+        }
+    }
+    e.typing = typing
+    e.redo = []
+}
+
+/// Move the caret; `extend` keeps the other end of the selection.
+pub fn select_to(mut e: Editor, at: u64, extend: bool) {
+    e.caret = at
+    if !extend {
+        e.anchor = at
+    }
+    e.typing = false
+}
+
+/// First and last byte of the selection.
+pub fn span(e: Editor) -> (u64, u64) {
+    if e.anchor < e.caret { (e.anchor, e.caret) } else { (e.caret, e.anchor) }
+}
+
+pub fn selected(e: Editor) -> str {
+    let (a, b) = span(e)
+    e.text[a..b].clone()
+}
+
+/// Put `ins` in place of the selection.
+pub fn replace(mut e: Editor, ins: str, typing: bool) {
+    let (a, b) = span(e)
+    if a == b && ins.is_empty() {
+        return
+    }
+    remember(mut e, typing && a == b)
+    e.text = "${e.text[..a]}${ins}${e.text[b..]}"
+    e.caret = a + ins.len()
+    e.anchor = e.caret
+}
+
+/// Delete the selection, or one character left or right of the caret.
+pub fn erase(mut e: Editor, right: bool) {
+    if e.anchor == e.caret {
+        e.anchor = step(e.text, e.caret, right)
+    }
+    replace(mut e, "", false)
+}
+
+/// Undo one step, or redo it.
+pub fn history(mut e: Editor, redo: bool) {
+    let got: Option<Snap> = try {
+        .Some(if redo { e.redo.pop()? } else { e.undo.pop()? })
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if move got is .Some(s) {
+        let now = snap_of(e)
+        if redo {
+            e.undo.push(move now)
+        } else {
+            e.redo.push(move now)
+        }
+        e.text = s.text.clone()
+        e.anchor = s.anchor
+        e.caret = s.caret
+        e.typing = false
+    }
+}
+
+/// The next or the previous character boundary.
+priv fn step(text: str, at: u64, right: bool) -> u64 {
+    if right {
+        if at >= text.len() { text.len() } else { ui.doc.boundary(text, at + 1, .After) }
+    } else if at == 0 {
+        0
+    } else {
+        ui.doc.boundary(text, at - 1, .Before)
+    }
+}
+
+/// First byte of the line that holds `at`.
+pub fn line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i - 1) != 10u8 {
+        i -= 1
+    }
+    i
+}
+
+/// Byte of the line end that follows `at`.
+pub fn line_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != 10u8 {
+        i += 1
+    }
+    i
+}
+
+/// Screen cells between the line start and `at`: one per character, a tab is wider.
+pub fn cells(text: str, from: u64, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..at {
+        let b = text.byte(i)
+        if b == 9u8 {
+            n += TAB_CELLS
+        } else if b < 128u8 || b >= 192u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Byte of a screen cell in the line that starts at `from`, at most the line end.
+pub fn cell_byte(text: str, from: u64, col: u64) -> u64 {
+    let end = line_end(text, from)
+    let i = from
+    while i < end && cells(text, from, i) < col {
+        i = step(text, i, true)
+    }
+    i
+}
+
+/// Line (from 0) and screen cell of a byte.
+pub fn row_col(text: str, at: u64) -> (u64, u64) {
+    let row: u64 = 0
+    for i in 0..at {
+        if text.byte(i) == 10u8 {
+            row += 1
+        }
+    }
+    (row, cells(text, line_start(text, at), at))
+}
+
+/// Byte of a line and a screen cell. A line after the last one is the last one.
+pub fn byte_at(text: str, row: u64, col: u64) -> u64 {
+    let from: u64 = 0
+    for _ in 0..row {
+        let end = line_end(text, from)
+        if end == text.len() {
+            break
+        }
+        from = end + 1
+    }
+    cell_byte(text, from, col)
+}
+
+/// The keys that move, delete or go through the history.
+pub fn key_edit(mut e: Editor, key: ui.KeyIn, mods: ui.Mods) {
+    let (row, col) = row_col(e.text, e.caret)
+    let (a, b) = span(e)
+    match key {
+        ui.KeyIn.Enter => replace(mut e, "\n", false),
+        ui.KeyIn.Space => replace(mut e, " ", true),
+        ui.KeyIn.Up => {
+            let to = if row == 0 { 0 } else { byte_at(e.text, row - 1, col) }
+            select_to(mut e, to, mods.shift)
+        }
+        ui.KeyIn.Down => {
+            let to = if line_end(e.text, e.caret) == e.text.len() { e.text.len() } else { byte_at(e.text, row + 1, col) }
+            select_to(mut e, to, mods.shift)
+        }
+        _ => match ui.edit_key(key, mods) {
+            .Move { unit, right, extend } => {
+                let to = if unit is .Line {
+                    if right { line_end(e.text, e.caret) } else { line_start(e.text, e.caret) }
+                } else if !extend && a != b {
+                    if right { b } else { a }
+                } else {
+                    step(e.text, e.caret, right)
+                }
+                select_to(mut e, to, extend)
+            }
+            .Delete { right, .. } => erase(mut e, right),
+            .SelectAll => {
+                e.anchor = 0
+                e.caret = e.text.len()
+                e.typing = false
+            }
+            .Undo => history(mut e, false),
+            .Redo => history(mut e, true),
+            _ => (),
+        },
+    }
+}

@@ -1,0 +1,273 @@
+namespace mcp
+
+/// What the print and the manual write for a part beside its ref: the label
+/// that a person understands, else the value. A plug with words beside its
+/// pins has no value text, and a plug whose value lists its pins has none
+/// when the pads run against the reading direction.
+fn shown_words(f: BoardFile, p: Part) -> str {
+    if !p.label.is_empty() {
+        return p.label.clone()
+    }
+    let value = real_value(p)
+    if !connector_kind(p.kind) {
+        return value
+    }
+    for w in f.pin_words {
+        if w.ref == p.ref {
+            return ""
+        }
+    }
+    if type_of(p) is .Some(t) && lists_pins(f, p, t) && runs_back(p, t) {
+        return ""
+    }
+    value
+}
+
+/// True when the value reads as a list with one word for each pin, three or
+/// more: "common 1 2 3", "VCC, GND, DATA".
+fn lists_pins(f: BoardFile, p: Part, t: PartType) -> bool {
+    let words = Vec.new<str>()
+    for piece in p.value.replace(",", " ").replace("/", " ").split(" ") {
+        if !piece.trim().is_empty() {
+            words.push(piece.trim().clone())
+        }
+    }
+    let pins = Vec.new<str>()
+    for pad in t.pads {
+        if !pins.contains(pad.pin) {
+            pins.push(pad.pin.clone())
+        }
+    }
+    if pins.len() < 3 || words.len() != pins.len() {
+        return false
+    }
+    let short: u64 = 0
+    let named = false
+    for w in words {
+        if w.len() <= 3 {
+            short += 1
+        }
+        for pin in pins {
+            named = named || net_of(f, "${p.ref}.${pin}").lower() == w.lower()
+        }
+    }
+    p.value.contains(",") || short >= 2 || named
+}
+
+/// True when pin 1 is right of the last pin, or below it: a text reads the
+/// other way (upright text goes from the bottom to the top). The back side is
+/// seen mirrored.
+fn runs_back(p: Part, t: PartType) -> bool {
+    let a = place(p, t.pads[0].x, t.pads[0].y)
+    let b = place(p, t.pads[t.pads.len() - 1].x, t.pads[t.pads.len() - 1].y)
+    if std.f64.abs(b.x - a.x) > std.f64.abs(b.y - a.y) {
+        if p.side == "back" { b.x > a.x } else { b.x < a.x }
+    } else {
+        b.y > a.y
+    }
+}
+
+fn has_pin_words(f: BoardFile, ref: str) -> bool {
+    for w in f.pin_words {
+        if w.ref == ref {
+            return true
+        }
+    }
+    false
+}
+
+/// The side of the part, at rotation 0, where its words go: away from the
+/// cable; else right of a row that goes down, or below a row that goes right.
+/// 0 down, 1 right, 2 up, 3 left.
+fn strip_side(t: PartType) -> u64 {
+    if mouth_side(t) is .Some(side) {
+        return (side + 2) % 4
+    }
+    let last = t.pads.len() - 1
+    if std.f64.abs(t.pads[last].y - t.pads[0].y) > std.f64.abs(t.pads[last].x - t.pads[0].x) { 1 } else { 0 }
+}
+
+/// The strip in the coordinates of the part that the words of a plug need,
+/// for the placing: no body there, tracks may cross. None without words.
+pub fn word_strip(f: BoardFile, p: Part, t: PartType) -> Option<place.Rect> {
+    let long: f64 = 0.0
+    for w in f.pin_words {
+        if w.ref == p.ref {
+            for text in w.words {
+                long = std.f64.max(long, text.len().to_f64() * 0.75 - 0.25)
+            }
+        }
+    }
+    // A screw terminal is wired by a person: its own names need the room too,
+    // at most six letters of them.
+    if long == 0.0 && p.kind.starts_with("Terminal") && !f.bare_words {
+        for pad in t.pads {
+            let letters = std.num.min(pin_text(f, t, p, pad.pin).len(), 6)
+            if letters > 0 {
+                long = std.f64.max(long, letters.to_f64() * 0.75 - 0.25)
+            }
+        }
+    }
+    if long == 0.0 || t.pads.len() < 2 {
+        return .None
+    }
+    let deep = long + if f.wide_words { 1.4f64 } else { 0.6 }
+    let side = strip_side(t)
+    let r = if side == 0 {
+        place.Rect { x0: t.x0, y0: t.y1, x1: t.x1, y1: t.y1 + deep }
+    } else if side == 1 {
+        place.Rect { x0: t.x1, y0: t.y0, x1: t.x1 + deep, y1: t.y1 }
+    } else if side == 2 {
+        place.Rect { x0: t.x0, y0: t.y0 - deep, x1: t.x1, y1: t.y0 }
+    } else {
+        place.Rect { x0: t.x0 - deep, y0: t.y0, x1: t.x0, y1: t.y1 }
+    }
+    .Some(r)
+}
+
+/// The strip side on the board: 0 up or left of the body, 1 down or right.
+fn strip_direction(p: Part, t: PartType) -> u64 {
+    let side = strip_side(t)
+    let dx: f64 = if side == 1 { 1.0 } else if side == 3 { -1.0 } else { 0.0 }
+    let dy: f64 = if side == 0 { 1.0 } else if side == 2 { -1.0 } else { 0.0 }
+    let a = place(p, 0.0, 0.0)
+    let b = place(p, dx, dy)
+    if b.x - a.x + b.y - a.y > 0.0 { 1 } else { 0 }
+}
+
+test "the words of a plug have their strip and a print at each turn" {
+    let f = new_file("t", 60.0, 60.0)
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x4", x: 27.0, y: 30.0 })
+    f.pin_words.push(PinWords { ref: "J1", words: ["common", "third", "two_thirds", "full"].to_vec() })
+    for n: u64 in 0..4 {
+        f.parts[0].rotation = 90.0 * n.to_f64()
+        let out = silkscreen(f, to_board(f), 0.15, 1.0)
+        assert out.1.is_empty()
+        assert type_of(f.parts[0]) is .Some(t) && word_strip(f, f.parts[0], t) is .Some(r) && r.x1 - r.x0 > 0.0
+    }
+    f.pin_words[0].words[0] = "a very long word that can never fit beside this plug anywhere at all"
+    assert silkscreen(f, to_board(f), 0.15, 1.0).1.len() > 0
+}
+
+/// One line when a value lists the pins of a plug and pin_labels is not there.
+pub fn list_value_hint(f: BoardFile) -> str {
+    for p in f.parts {
+        if !connector_kind(p.kind) {
+            continue
+        }
+        let given = false
+        for w in f.pin_words {
+            given = given || w.ref == p.ref
+        }
+        if !given && type_of(p) is .Some(t) && lists_pins(f, p, t) {
+            return "${p.ref}: the value \"${p.value}\" names the pins: write \"pin_labels\": {\"${p.ref}\": [...]} (one word for each pin, pin 1 first), then each word stands at its own pin"
+        }
+    }
+    ""
+}
+
+/// The diameter in mm that an electrolytic capacitor with legs often has.
+fn usual_width(value: str) -> Option<f64> {
+    let uf: f64 = 0.0
+    let volts: u64 = 16
+    for piece in value.replace("µ", "u").split(" ") {
+        let w: str = piece.trim().clone()
+        for unit in ["uF", "u"] {
+            if w.ends_with(unit) && uf == 0.0 {
+                uf = std.num.parse_f64(w[0..w.len() - unit.len()].clone()) ?? 0.0
+            }
+        }
+        if w.ends_with("V") {
+            volts = std.num.parse_u64(w[0..w.len() - 1].clone()) ?? volts
+        }
+    }
+    if !(uf > 0.0) {
+        return .None
+    }
+    let step: u64 = if uf <= 47.0 { 0 } else if uf <= 220.0 { 1 } else if uf <= 470.0 { 2 } else if uf <= 1000.0 { 3 } else if uf <= 2200.0 { 4 } else if uf <= 4700.0 { 5 } else { 6 }
+    if volts > 25 { step += 1 }
+    if volts > 63 { step += 1 }
+    let sizes = [5.0f64, 6.3, 8.0, 10.0, 13.0, 16.0, 18.0]
+    .Some(sizes[std.num.min(step, 6)])
+}
+
+fn width_text(v: f64) -> str {
+    let t = std.f64.round(v * 10.0).to_u64()
+    if t % 10 == 0 { "${t / 10}" } else { "${t / 10}.${t % 10}" }
+}
+
+/// A neutral line for a capacitor that is often wider than its drawing.
+pub fn capacitor_size_hint(f: BoardFile) -> str {
+    for p in f.parts {
+        if !p.kind.starts_with("CP") {
+            continue
+        }
+        if type_of(p) is .Some(t) && usual_width(p.value) is .Some(wide) {
+            let drawn = std.f64.min(t.x1 - t.x0, t.y1 - t.y0)
+            if wide > drawn + 1.0 {
+                return "${p.ref}: a ${p.value} capacitor is usually ${width_text(wide)} mm wide, the drawing is ${width_text(drawn)} mm; look at the size of the part that you buy"
+            }
+        }
+    }
+    ""
+}
+
+/// Knobs, switches and buttons that are printed with the same words.
+pub fn same_text_hint(f: BoardFile) -> str {
+    let items = items_of(resolved(f))
+    for x in items {
+        if !["KNOB", "POT", "SW", "BTN"].to_vec().contains(x.kind) || x.p.value.is_empty() || !x.p.label.is_empty() {
+            continue
+        }
+        let same = Vec.new<str>()
+        for y in items {
+            if y.kind == x.kind && y.p.value == x.p.value && y.p.label.is_empty() {
+                same.push(y.p.ref.clone())
+            }
+        }
+        if same.len() > 1 {
+            return "${std.text.join(same, ", ")} are all printed \"${x.p.value}\": give each a word a person understands, for example \"label\": \"cold\" and \"label\": \"hot\""
+        }
+    }
+    ""
+}
+
+/// "B 3950" from the words of a thermistor, or "".
+fn b_value(text: str) -> str {
+    let words = text.replace("=", " ").replace(",", " ").replace("B ", "B").split(" ")
+    for piece in words {
+        let w: str = piece.trim().clone()
+        if w.len() != 5 || !w.starts_with("B") {
+            continue
+        }
+        let n = std.num.parse_u64(w[1..5].clone()) ?? 0
+        if n > 0 {
+            return "B ${n}"
+        }
+    }
+    ""
+}
+
+test "a plug never shows a value beside pin words, on any turn and side" {
+    let f = new_file("t", 40.0, 40.0)
+    f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x4", x: 20.0, y: 20.0, value: "common 1 2 3" })
+    for side in ["front", "back"] {
+        let back: u64 = 0
+        for n: u64 in 0..4 {
+            f.parts[0].rotation = 90.0 * n.to_f64()
+            f.parts[0].side = side.clone()
+            if shown_words(f, f.parts[0]).is_empty() {
+                back += 1
+            }
+        }
+        assert back == 2
+    }
+    f.pin_words.push(PinWords { ref: "J1", words: ["a", "b", "c", "d"].to_vec() })
+    assert shown_words(f, f.parts[0]).is_empty() && list_value_hint(f).is_empty()
+}
+
+test "a thousand microfarad is usually ten mm wide" {
+    assert usual_width("1000u 16V") is .Some(w) && w == 10.0
+    assert b_value("10k B3950") == "B 3950"
+    assert b_value("10k ") == "" && b_value("") == ""
+}

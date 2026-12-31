@@ -1,0 +1,279 @@
+namespace mcp
+
+// component_create: the model makes a component when no library has it.
+
+fn pin_list(args: std.json.Value) -> Vec<parts.SymPin> {
+    let out = Vec.new<parts.SymPin>()
+    match args.get_view("pins") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let number = match item.get_view("number") {
+                            .Some(v) => v.as_str() ?? (if v.as_f64() is .Some(n) { num(n) } else { "" }),
+                            .None => "",
+                        }
+                        out.push(parts.SymPin { number: number, name: text_or(item, "name", ""), electrical: text_or(item, "type", "") })
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+fn free_pads(args: std.json.Value) -> Vec<parts.CPad> {
+    let out = Vec.new<parts.CPad>()
+    match args.get_view("pads") {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match list.at_view(i) {
+                    .Some(item) => {
+                        let number = match item.get_view("number") {
+                            .Some(v) => v.as_str() ?? (if v.as_f64() is .Some(n) { num(n) } else { "" }),
+                            .None => "",
+                        }
+                        let drill = num_or(item, "drill", 0.0)
+                        out.push(parts.CPad { number: number, x: num_or(item, "x", 0.0), y: num_or(item, "y", 0.0), w: num_or(item, "w", 0.0), h: num_or(item, "h", 0.0), drill: drill, shape: text_or(item, "shape", "round"), side: text_or(item, "side", if drill > 0.0 { "both" } else { "front" }) })
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+/// The footprint of an element that exists, for the key base.
+fn base_of(from: str, board_path: str) -> Option<parts.Component> needs { std.sys.Fs, std.sys.Env } {
+    if from.starts_with("user:") || from.starts_with("lib:") {
+        return element_of(from)
+    }
+    if from.starts_with("file:") {
+        let .Some(rel) = component_path(from) else {
+            return .None
+        }
+        let .Some(text) = read_maybe("${dir_of(board_path)}/${rel}") else {
+            return .None
+        }
+        return parts.decode(text)
+    }
+    if from.starts_with("kicad:") {
+        return from_library(parts.default_dir(), from)
+    }
+    match part_type(from) {
+        .Some(t) => .Some(component_of_type(t)),
+        .None => .None,
+    }
+}
+
+/// Copy the STL of the argument stl beside the component. Returns warnings or
+/// the reason why it is refused.
+fn add_stl(args: std.json.Value, board_path: str, dir: str, mut c: parts.Component, mut warnings: Vec<str>) -> str needs { std.sys.Fs } {
+    let .Some(v) = args.get_view("stl") else {
+        return ""
+    }
+    let spec = v.to_owned()
+    let source = text_or(spec, "file", "")
+    let source = if source.starts_with("/") { source } else { "${dir_of(board_path)}/${source}" }
+    if !source.ends_with(".stl") {
+        return "stl.file must be a .stl file"
+    }
+    let size: u64 = try { std.sys.Fs.stat(source)?.len } catch { _ => return "cannot read ${source}" }
+    if size > parts.STL_LIMIT {
+        return "the STL file is larger than ${parts.STL_LIMIT} bytes"
+    }
+    let data: Vec<u8> = try { std.sys.Fs.read(source)? } catch { _ => return "cannot read ${source}" }
+    let mesh = match parts.stl_size(data) {
+        .Ok(n) => n,
+        .Err(why) => return why.clone(),
+    }
+    let scale = num_or(spec, "scale", 1.0)
+    let body = c.footprint.body.clone()
+    let big = std.f64.max(std.f64.max(body.x1 - body.x0, body.y1 - body.y0), c.footprint.height)
+    if mesh * scale > 2.0 * big || mesh * scale < big / 2.0 {
+        warnings.push("the STL is ${num(mesh * scale)} mm long and the body ${num(big)} mm: check scale (an STL has no unit)")
+    }
+    let name = "${c.name}.stl"
+    try {
+        std.sys.Fs.write_atomic("${dir}/${name}", data.view_of())?
+    } catch {
+        std.sys.IoError { .. } => return "cannot write ${dir}/${name}",
+    }
+    let offset = Vec.new<f64>()
+    if spec.get_view("offset") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(n) {
+                offset.push(n.as_f64() ?? 0.0)
+            }
+        }
+    }
+    c.stl = parts.Stl { file: name, scale: scale, offset: offset, rotation: num_or(spec, "rotation", 0.0), colour: text_or(spec, "colour", "#808080") }
+    ""
+}
+
+/// Make a component file, validate it, and give it to parts of the board.
+pub fn component_create(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let name = arg_text(args, "name") ?? ""
+    if !parts.safe_name(name) || name.contains(":") {
+        return tool_error("name is missing or has a / or : in it")
+    }
+    let source = arg_text(args, "source") ?? ""
+    let confidence = arg_text(args, "confidence") ?? ""
+    if source.trim().is_empty() || (confidence != "datasheet" && confidence != "estimated") {
+        let missing = Vec.new<str>()
+        if source.trim().is_empty() {
+            missing.push("source (link of the data sheet, or 'measured by the person')")
+        }
+        if confidence != "datasheet" && confidence != "estimated" {
+            missing.push("confidence (datasheet or estimated)")
+        }
+        if args.get_view("pins") is .None {
+            missing.push("pins")
+        }
+        return tool_error("missing: ${std.text.join(missing, ", ")}. Example for a 2x3 header: component_create {\"file\":${std.json.encode(path)},\"name\":\"H2x3\",\"template\":\"header\",\"params\":{\"rows\":2,\"cols\":3,\"pitch\":2.54},\"pins\":[{\"number\":\"1\",\"name\":\"1\",\"type\":\"passive\"},{\"number\":\"2\",\"name\":\"2\",\"type\":\"passive\"},{\"number\":\"3\",\"name\":\"3\",\"type\":\"passive\"},{\"number\":\"4\",\"name\":\"4\",\"type\":\"passive\"},{\"number\":\"5\",\"name\":\"5\",\"type\":\"passive\"},{\"number\":\"6\",\"name\":\"6\",\"type\":\"passive\"}],\"source\":\"measured by the person\",\"confidence\":\"estimated\"}")
+    }
+    // Pins with a meaning need a data sheet that somebody can open.
+    let link = "${source} ${arg_text(args, "datasheet") ?? ""}"
+    let meant = false
+    if args.get_view("pins") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(one) {
+                let pin = one.to_owned()
+                let n = text_or(pin, "name", "")
+                meant = meant || (!n.is_empty() && n != text_or(pin, "number", ""))
+            }
+        }
+    }
+    if meant && (!link.contains("http") || vague_source(link) || confidence != "datasheet") {
+        return tool_error("pins with names need the link of the data sheet in datasheet and confidence datasheet; memory or an estimate is no source. Without a link, leave the pin names out or ask the person for the data sheet.")
+    }
+    let c = parts.Component { name: name.clone(), description: arg_text(args, "description") ?? "", source: source, confidence: confidence, datasheet: arg_text(args, "datasheet") ?? "", lcsc: arg_text(args, "lcsc") ?? "", origin: parts.Origin { source: "own" } }
+    if arg_text(args, "template") is .Some(t) {
+        let params = match args.get_view("params") {
+            .Some(v) => v.to_owned(),
+            .None => args.clone(),
+        }
+        match parts.template(t, params) {
+            .Ok(made) => {
+                c.footprint = made.footprint.clone()
+                c.model = made.model.clone()
+            }
+            .Err(why) => return tool_error(why.clone()),
+        }
+    } else if arg_text(args, "base") is .Some(from) {
+        let .Some(old) = base_of(from, path) else {
+            return tool_error("base ${from} is not found. See part_search.")
+        }
+        c.footprint = old.footprint.clone()
+        c.model = old.model.clone()
+        c.origin = old.origin.clone()
+        c.origin.changes = "pins given by component_create; ${old.origin.changes}"
+    } else {
+        c.footprint = parts.Footprint { pads: free_pads(args), body: parts.box_of(args, "body"), courtyard: parts.box_of(args, "courtyard") }
+    }
+    if arg_text(args, "cable_side") is .Some(side) {
+        if side != "down" && side != "right" && side != "up" && side != "left" {
+            return tool_error("cable_side must be down, right, up or left")
+        }
+        c.footprint.cable = side
+    }
+    if arg_num(args, "height") is .Some(h) {
+        c.footprint.height = h
+    }
+    c.datasheet = arg_text(args, "datasheet") ?? ""
+    c.lcsc = arg_text(args, "lcsc") ?? ""
+    c.params = parts.params_of(args)
+    c.params_source = arg_text(args, "params_source") ?? ""
+    c.polarity = arg_text(args, "polarity") ?? ""
+    let pins = pin_list(args)
+    if pins.is_empty() && arg_text(args, "symbol") is .Some(from) {
+        let .Some(donor) = base_of(from, path) else {
+            return tool_error("symbol ${from} is not found. See part_search.")
+        }
+        for x in parts.pins_of(donor.symbol) {
+            pins.push(x.1.clone())
+        }
+        if c.datasheet.is_empty() {
+            c.datasheet = donor.datasheet.clone()
+        }
+        if c.polarity.is_empty() {
+            c.polarity = donor.polarity.clone()
+        }
+    }
+    let types = ["input", "output", "bidirectional", "power_in", "power_out", "passive", "open_collector", "no_connect"].to_vec()
+    for p in pins {
+        if p.number.is_empty() || p.name.is_empty() || !types.contains(p.electrical) {
+            return tool_error("each pin needs number, name and type (${std.text.join(types, ", ")})")
+        }
+    }
+    c.symbol = parts.symbol_from(pins, c.polarity)
+    c = parts.with_model(c)
+    let checked = parts.validate(c)
+    if pins.len() != parts.pin_count(c) {
+        checked.errors.push("${pins.len()} pins for ${parts.pin_count(c)} pad numbers")
+    }
+    if !checked.errors.is_empty() {
+        return tool_error("no file is written: ${std.text.join(checked.errors, "; ")}")
+    }
+    let warnings = checked.warnings.clone()
+    let shared = flag(args, "shared")
+    let dir = if shared { parts.user_dir() } else { "${dir_of(path)}/parts" }
+    let target = "${dir}/${name}.part.json"
+    if read_maybe(target) is .Some(_) && !flag(args, "replace") {
+        return tool_error("${target} exists; give replace: true to write it again")
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot make ${dir}"),
+    }
+    let why = add_stl(args, path, dir, mut c, mut warnings)
+    if !why.is_empty() {
+        return tool_error(why)
+    }
+    if !write_whole(target, parts.encode(c)) {
+        return tool_error("cannot write ${target}")
+    }
+    let from = if shared { "user:${name}" } else { "file:parts/${name}.part.json" }
+    // Give the component to the parts that the model names.
+    let refs = texts(args, "refs")
+    let board = ""
+    if !refs.is_empty() {
+        let f = try {
+            load(path)?
+        } catch {
+            FileError { message } => return tool_error(message),
+        }
+        if shared {
+            let _ = copy_element(path, from)
+        }
+        for i in 0..f.parts.len() {
+            if has_ref(refs, f.parts[i].ref) {
+                f.parts[i].origin = from.clone()
+                f.parts[i].kind = name.clone()
+                f.parts[i].side = "front"
+                f.parts[i].own = .Some(type_from(c))
+            }
+        }
+        try {
+            save(path, f)?
+        } catch {
+            FileError { message } => return tool_error(message),
+        }
+        board = ", ${report_fields(f)}"
+    }
+    let image = ""
+    let base = "${stem(path)}.component"
+    if write_whole("${base}.svg", component_svg(c)) && render_png("${base}.svg", "${base}.png").is_empty() {
+        image = png_base64("${base}.png") catch { _ => "" }
+    }
+    ToolOut { text: "{\"from\": ${std.json.encode(from)}, \"written\": ${std.json.encode(target)}, \"warnings\": ${std.json.encode(warnings)}, \"next\": \"Compare the dimensions in the picture with the data sheet.\"${board}}", is_error: false, image: image }
+}

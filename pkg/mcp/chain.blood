@@ -1,0 +1,47 @@
+namespace mcp
+
+// The steps of the tracks are one chain: Connect pins, Remove vias, Shorten
+// tracks, Round tracks, Round pads, Done. A step is done only when all before
+// it are done for the present tracks. One number holds it: the count of the
+// finished steps. The window, the command line and the MCP use this.
+
+/// The number of finished steps, 0 to 6. `ran` are the stages that ran on the
+/// present tracks; `rounding` is mcp.rounding; `complete`: no connection is
+/// open; `clean`: the check finds no error.
+pub fn chain_done(ran: Vec<str>, rounding: str, complete: bool, clean: bool) -> u64 {
+    if !complete || rounding == "" {
+        return 0
+    }
+    let improved = ran.contains("optimize") || ran.contains("devia") && ran.contains("relay")
+    if rounding == "round" || rounding == "skipped" && improved {
+        return if clean { 6 } else { 5 }
+    }
+    if improved { 3 } else { 1 }
+}
+
+/// The stages that ran on the tracks of the input `hash`.
+pub fn ran_stages(path: str, hash: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    if read_status(run_base(path)) is .Some(s) && s.hash == hash {
+        for r in s.earlier {
+            out.push(r.stage.split(" ")[0].clone())
+        }
+        for r in s.results {
+            out.push(r.stage.split(" ")[0].clone())
+        }
+    }
+    out
+}
+
+/// True when a bend must run the steps before it first.
+pub fn needs_rest(path: str) -> bool needs { std.sys.Fs } {
+    let hash = match try load(path) {
+        .Ok(f) => input_hash(f),
+        .Err(_) => return false,
+    }
+    let ran = ran_stages(path, hash)
+    !ran.is_empty() && !ran.contains("optimize") && !(ran.contains("devia") && ran.contains("relay"))
+}
+
+/// What a bend says when it runs steps before the rounding.
+pub const RUNS_ALSO: str = "runs also: Remove vias, Shorten tracks"

@@ -1,0 +1,148 @@
+namespace relay
+
+fn board_of(j: str) -> board.Board fails { std.json.Bad } {
+    board.parse(j)?
+}
+
+test "a needless detour becomes the short connection" {
+    // Two pads 14 mm apart. Route A goes around a box: 4 + 14 + 4 = 22 mm.
+    let j = r#"{
+        "name":"detour","width":20.0,"height":20.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[
+                {"kind":"line","x0":3,"y0":5,"x1":3,"y1":9,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0},
+                {"kind":"line","x0":3,"y0":9,"x1":17,"y1":9,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0},
+                {"kind":"line","x0":17,"y0":9,"x1":17,"y1":5,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0}
+            ]}
+        ],
+        "vias":[]
+    }"#
+    let b = board_of(j)?
+    let before = board.total_len(b)
+    let out = provide { std.tasks.PoolTasks } { relay_board(b) }.board
+    let after = board.total_len(out)
+    assert after < before - 4.0
+    assert after < 15.0
+    assert router.net_complete(out, "A")
+    assert board.drc(out).len() == 0
+}
+
+test "a straight connection stays identical" {
+    let j = r#"{
+        "name":"straight","width":20.0,"height":20.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[
+                {"kind":"line","x0":3,"y0":5,"x1":17,"y1":5,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0}
+            ]}
+        ],
+        "vias":[]
+    }"#
+    let b = board_of(j)?
+    let out = provide { std.tasks.PoolTasks } { relay_board(b) }.board
+    assert out.routes.len() == 1
+    assert out.routes[0].pieces.len() == 1
+    assert std.f64.abs(board.total_len(out) - board.total_len(b)) < 1e-9
+    assert std.f64.abs(board.piece_end(out.routes[0].pieces[0]).x - 17.0) < 1e-9
+}
+
+test "a branch stays connected when its main connection is laid again" {
+    // Pads P1 (3,5), P2 (17,5), P3 (10,12). The main route of A goes round a box
+    // and the branch 10,9 to P3 hangs from its middle. The net must stay complete.
+    let j = r#"{
+        "name":"branch","width":20.0,"height":20.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P3","x":10.0,"y":12.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[
+                {"kind":"line","x0":3,"y0":5,"x1":3,"y1":9,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0},
+                {"kind":"line","x0":3,"y0":9,"x1":17,"y1":9,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0},
+                {"kind":"line","x0":17,"y0":9,"x1":17,"y1":5,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0}
+            ]},
+            {"net":"A","width":0.3,"pieces":[
+                {"kind":"line","x0":10,"y0":9,"x1":10,"y1":12,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0}
+            ]}
+        ],
+        "vias":[]
+    }"#
+    let b = board_of(j)?
+    assert router.net_complete(b, "A")
+    let out = provide { std.tasks.PoolTasks } { relay_board(b) }.board
+    assert router.net_complete(out, "A")
+    assert board.drc(out).len() == 0
+}
+
+/// The board without its copper, as JSON: all other fields must survive a stage.
+fn frame(b: board.Board) -> str {
+    let out = b.clone()
+    out.routes = []
+    out.vias = []
+    std.json.encode(out)
+}
+
+test "a relay keeps all board fields except routes and vias" {
+    // Two pads 14 mm apart. Route A goes around a box: 4 + 14 + 4 = 22 mm.
+    let j = r#"{
+        "name":"detour","width":20.0,"height":20.0,"track_width":0.3,"clearance":0.2,
+                "edge_clearance":0.7,"via_d":0.7,"via_drill":0.4,
+        "net_rules":[{"net":"A","width":0.3,"clearance":0.2}],
+        "keepouts":[[{"x":19.0,"y":0.0},{"x":20.0,"y":0.0},{"x":20.0,"y":1.0}]],
+        "holes":[{"x":19.6,"y":0.4,"drill":0.3,"keepout":0.5,"ref":"H1"}],
+        "nonet_pads":[{"id":"N1","x":19.6,"y":0.4,"w":0.4,"h":0.4,"shape":"round","side":"through","net":"","hole":0.2}],
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[
+                {"kind":"line","x0":3,"y0":5,"x1":3,"y1":9,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0},
+                {"kind":"line","x0":3,"y0":9,"x1":17,"y1":9,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0},
+                {"kind":"line","x0":17,"y0":9,"x1":17,"y1":5,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0}
+            ]}
+        ],
+        "vias":[]
+    }"#
+    let b = board_of(j)?
+    let out = provide { std.tasks.PoolTasks } { relay_board(b) }
+    assert out.accepted > 0
+    assert frame(out.board) == frame(b)
+    assert frame(without(b, [0], [])) == frame(b)
+    assert out.board.holes.len() == 1
+    assert out.board.nonet_pads.len() == 1
+}
+
+test "the score without a gain is rejected before the DRC and a gain is kept" {
+    let j = r#"{
+        "name":"gain","width":20.0,"height":20.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[
+                {"kind":"line","x0":3,"y0":5,"x1":17,"y1":5,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0}
+            ]}
+        ],
+        "vias":[]
+    }"#
+    let b = board_of(j)?
+    let sc = router.score(b, "")
+    assert router.score_if_less(b, sc) is .None
+    let worse = router.Score { drc: sc.drc, missing: sc.missing, incomplete: sc.incomplete, vias: sc.vias, len: sc.len + 1.0 }
+    assert router.score_if_less(b, worse) is .Some(_)
+}

@@ -1,0 +1,49 @@
+namespace mcp
+
+test "a part from an own component file works like a built-in part" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-mcp/tests/${std.sys.Process.pid()}/origin"
+        try std.sys.Fs.make_dir_all("${dir}/parts")
+        let pad = parts.CPad { number: "1", x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+        let c = parts.Component { name: "Mine", footprint: parts.Footprint { pads: [pad].to_vec() } }
+        try std.sys.Fs.write("${dir}/parts/mine.part.json", bytes_of(parts.encode(c)))
+        let path = "${dir}/t.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\": \"t\", \"width\": 20, \"height\": 20, \"parts\": [{\"ref\": \"X1\", \"type\": \"Mine\", \"from\": \"file:parts/mine.part.json\", \"x\": 5, \"y\": 5}, {\"ref\": \"X2\", \"type\": \"R\", \"from\": \"kicad:No:Such\"}]}"))
+        let text: Option<str> = try { .Some(format(load(path)?)) } catch { _ => .None }
+        assert (text ?? "").contains("\"from\": \"file:parts/mine.part.json\"")
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert to_board(f).nonet_pads.len() == 1
+        assert to_board(f).nonet_pads[0].side == "top"
+        let found = check(f)
+        let told = false
+        for p in found {
+            if p.reason.contains("kicad:No:Such") {
+                told = true
+            }
+        }
+        assert told
+    }
+}
+
+test "board_check warns about a part file of an old conversion with unplated holes" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-mcp/tests/${std.sys.Process.pid()}/stale"
+        try std.sys.Fs.make_dir_all("${dir}/parts")
+        let pad = parts.CPad { number: "1", x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+        let hole = parts.CHole { x: 3.0, y: 0.0, drill: 0.6 }
+        let c = parts.Component { name: "Old", footprint: parts.Footprint { pads: [pad].to_vec(), holes: [hole].to_vec() }, origin: parts.Origin { source: "kicad" } }
+        try std.sys.Fs.write("${dir}/parts/old.part.json", bytes_of(parts.encode(c)))
+        let path = "${dir}/t.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\": \"t\", \"width\": 20, \"height\": 20, \"parts\": [{\"ref\": \"X1\", \"type\": \"Old\", \"from\": \"file:parts/old.part.json\", \"x\": 5, \"y\": 5}]}"))
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        let told = false
+        for w in footprint_warnings(f) {
+            if w.1.contains("old conversion") {
+                told = true
+            }
+        }
+        assert told
+    }
+}

@@ -1,0 +1,700 @@
+namespace parts
+
+// The migration: fetched libraries become components in our format. The
+// collection has one file for each library (one component for each line) and
+// one index for the search. The unpacked sources are removed after the import,
+// so the cache stays small. A source is one importer; others can come later.
+
+/// Generic symbols: one component for each footprint that fits.
+const GENERIC: str = "Device:R Device:C Device:C_Polarized Device:L Device:D Device:LED"
+
+/// Most other footprints that a component lists.
+const LISTED: u64 = 24
+/// A component of an older conversion with holes says that they may be wrong.
+fn aged(found: Option<Component>) -> Option<Component> {
+    let .Some(view) = found else {
+        return .None
+    }
+    let c = view.clone()
+    if stale(c) {
+        c.footprint.notes.push("converted by an old version: an oval hole without copper is too small here, and a keepout of the footprint is missing; fetch the library again")
+    }
+    .Some(c)
+}
+
+/// What one import found.
+pub struct Imported {
+    /// Components made now.
+    pub made: u64 = 0
+    /// Elements that gave no component, as "name: reason".
+    pub failed: Vec<str> = []
+    pub symbols: u64 = 0
+    pub footprints: u64 = 0
+    pub libraries: u64 = 0
+}
+
+/// One line of the index.
+pub struct Entry {
+    pub name: str
+    pub description: str = ""
+    pub keywords: str = ""
+    pub pins: u64 = 0
+    /// Number of footprints that fit (above 1: the model can choose).
+    pub choices: u64 = 0
+}
+
+/// True when the text fits a pattern with * and ?.
+pub fn glob(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p: u64 = 0
+    let star_t: u64 = 0
+    let starred = false
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            starred = true
+            p += 1
+            star_p = p
+            star_t = t
+        } else if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == text.byte(t)) {
+            p += 1
+            t += 1
+        } else if starred {
+            p = star_p
+            star_t += 1
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+fn pad_numbers(f: Footprint) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in f.pads {
+        if p.number != "MP" && !out.contains(p.number) {
+            out.push(p.number.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+fn pin_numbers(s: Symbol) -> Vec<str> {
+    let out = Vec.new<str>()
+    for (_, p) in pins_of(s) {
+        if !out.contains(p.number) {
+            out.push(p.number.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+fn same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The number after `mark` in a name, for example D2.5mm after "_D".
+fn size_in(name: str, mark: str) -> f64 {
+    for word in name.split("_") {
+        if word.starts_with(mark) && word.ends_with("mm") {
+            let v = std.num.parse_f64(word[mark.len()..word.len() - 2]) catch { _ => 0.0 }
+            if v > 0.0 {
+                return v
+            }
+        }
+    }
+    0.0
+}
+
+/// Height and shapes by the library family. The height is a guess.
+fn give_body(mut c: Component, library: str) {
+    let name = c.origin.element.clone()
+    let pads = c.footprint.pads.clone()
+    let height = 5.0
+    let d = size_in(name, "D")
+    for (start, h) in [("Resistor_SMD", 0.6f64), ("Capacitor_SMD", 1.2), ("LED_SMD", 1.0), ("Diode_SMD", 1.2), ("Package_TO_SOT_SMD", 1.6), ("Package_SO", 1.75), ("Package_DIP", 4.0), ("Connector_PinHeader", 9.0), ("Connector_PinSocket", 8.5), ("TerminalBlock", 10.0), ("Relay", 16.0), ("Button", 7.0), ("Module", 12.0), ("RF_Module", 4.0), ("Connector", 8.0)] {
+        if library.starts_with(start) {
+            height = h
+            break
+        }
+    }
+    if name.starts_with("TO-220") {
+        height = 20.0
+    }
+    if name.starts_with("TO-92") {
+        height = 6.0
+    }
+    let axial = name.contains("Axial") && name.contains("Horizontal") && d > 0.0 && pads.len() == 2
+    let round = !axial && d > 0.0 && pads.len() == 2 && (name.contains("Radial") || library.starts_with("LED_THT"))
+    if axial {
+        height = d
+    }
+    if round {
+        height = if name.starts_with("CP_") { d * 1.7 } else { d * 1.5 }
+    }
+    c.footprint.height = height
+    c.height_estimated = true
+    if axial {
+        let length = size_in(name, "L")
+        let cx = (pads[0].x + pads[1].x) / 2.0
+        let cy = (pads[0].y + pads[1].y) / 2.0
+        let turn = if std.f64.abs(pads[1].x - pads[0].x) > std.f64.abs(pads[1].y - pads[0].y) { 90.0 } else { 0.0 }
+        c.model = [Solid { shape: "cylinder", x: cx, y: cy, z: d / 2.0, size: [d, if length > 0.0 { length } else { d * 2.5 }].to_vec(), rotation: turn, rotation_x: 90.0, colour: "#c8a165" }].to_vec()
+    } else if round {
+        let colour = if library.starts_with("LED") { "#d32f2f" } else { "#30343f" }
+        c.model = [Solid { shape: "cylinder", x: (pads[0].x + pads[1].x) / 2.0, y: (pads[0].y + pads[1].y) / 2.0, size: [d, height].to_vec(), colour: colour }].to_vec()
+    } else {
+        c.model = default_model(c)
+    }
+}
+
+/// The pad numbers as one text: only equal texts can pair.
+fn signature(numbers: Vec<str>) -> str {
+    std.text.join(numbers, " ")
+}
+
+fn one_line(c: Component) -> str {
+    encode(c).replace("\n", "")
+}
+
+/// The start of the line of a component in a store file.
+fn line_start(name: str) -> str {
+    "{  \"name\": ${std.json.encode(name)},"
+}
+
+/// The component with this name in the text of a store file.
+fn in_store(text: str, name: str) -> Option<Component> {
+    let start = line_start(name)
+    let at = if text.starts_with(start) {
+        0u64
+    } else {
+        let found: Option<u64> = try { .Some(text.find("\n${start}")?) } catch { _ => .None }
+        let .Some(i) = found else {
+            return .None
+        }
+        i + 1
+    }
+    let rest = text[at..].clone()
+    let end: u64 = rest.find("\n") catch { _ => rest.len() }
+    decode(rest[0..end])
+}
+
+/// The footprints of the collection that the pairing needs.
+struct Prints {
+    by_key: Map<str, Component>
+    /// signature -> keys.
+    by_pads: Map<str, Vec<str>>
+}
+
+fn add_print(mut prints: Prints, key: str, c: Component) {
+    let sig = signature(pad_numbers(c.footprint))
+    let list = prints.by_pads.lookup(sig) ?? Vec.new<str>()
+    list.push(key.clone())
+    prints.by_pads.insert(sig, list)
+    prints.by_key.insert(key.clone(), c.clone())
+}
+
+/// Smaller is a more usual choice: through hole before surface mount, the
+/// standard packages first.
+fn rank(key: str) -> u64 {
+    let score: u64 = 500
+    let k: u64 = 0
+    for lib in ["Package_DIP:", "Package_TO_SOT_THT:", "Resistor_THT:", "Capacitor_THT:", "Diode_THT:", "LED_THT:", "Connector_PinHeader_2.54mm:", "Connector_PinSocket_2.54mm:", "TerminalBlock", "RF_Module:", "Module:", "Package_SO:", "Package_TO_SOT_SMD:", "Package_QFP:"] {
+        if key.starts_with(lib) {
+            score = k
+            break
+        }
+        k += 1
+    }
+    score *= 1000
+    for word in ["SMD", "Socket", "LongPads", "Vertical_Slot", "Reverse", "Horizontal_TabDown", "Wide", "Clearance"] {
+        if key.contains(word) {
+            score += 300
+        }
+    }
+    for word in ["TO-92_Inline", "TO-220-3_Vertical", "DIN0207_L6.3mm_D2.5mm_P10.16mm_Horizontal", "_W7.62mm", "DO-35_SOD27_P7.62mm_Horizontal", "DO-41_SOD81_P10.16mm_Horizontal"] {
+        if key.ends_with(word) {
+            score = score - std.num.min(score, 200)
+        }
+    }
+    score + key.len()
+}
+
+/// The footprints that fit the filters and the pins, the most usual first.
+fn fitting(prints: Prints, pins: str, filters: str) -> Vec<str> {
+    let patterns = Vec.new<str>()
+    for f in filters.split(" ") {
+        if !f.is_empty() {
+            patterns.push(f.clone())
+        }
+    }
+    let ranked = Vec.new<(u64, str)>()
+    if patterns.is_empty() {
+        return Vec.new<str>()
+    }
+    for key in prints.by_pads.lookup(pins) ?? Vec.new<str>() {
+        let short = key.split(":")[1].clone()
+        for f in patterns {
+            if glob(f, if f.contains(":") { key.clone() } else { short.clone() }) {
+                ranked.push((rank(key), key.clone()))
+                break
+            }
+        }
+    }
+    ranked.sort_by { a, b => a.0.cmp(b.0) }
+    let out = Vec.new<str>()
+    for x in ranked {
+        out.push(x.1.clone())
+    }
+    out
+}
+
+/// A component of a symbol and a footprint with equal pad and pin numbers.
+fn pair(name: str, symbol: Component, footprint: Component) -> Component {
+    let c = symbol.clone()
+    c.name = name.clone()
+    c.footprint = footprint.footprint.clone()
+    c.origin.element = footprint.origin.element.clone()
+    c.origin.library = footprint.origin.library.clone()
+    c.origin.changes = "converted to the Veins format; symbol ${symbol.origin.library}:${symbol.origin.element}"
+    let library = footprint.origin.library.clone()
+    give_body(mut c, library)
+    c
+}
+
+/// What one library gave.
+struct Part1 {
+    library: str
+    /// Store lines and index lines.
+    lines: Vec<str>
+    index: Vec<str>
+    failed: Vec<str>
+    seen: u64
+    /// Only for footprint libraries.
+    prints: Vec<(str, Component)>
+}
+
+fn flat(s: str) -> str {
+    s.replace("\t", " ").replace("\n", " ")
+}
+
+fn index_line(c: Component, store: str, choices: u64) -> str {
+    "${c.name}\t${store}\t${pin_count(c)}\t${choices}\t${flat(c.description)}\t${flat(c.keywords)}"
+}
+
+/// The footprints of one library, from the texts of its files.
+fn read_prints(library: str, files: Vec<(str, str)>, version: str) -> Part1 {
+    let out = Part1 { library: library.clone(), lines: [], index: [], failed: [], seen: 0, prints: [] }
+    for file in files {
+        out.seen += 1
+        let .Some(c) = footprint_of(file.1, library) else {
+            out.failed.push("footprint ${library}:${file.0}: cannot be read")
+            continue
+        }
+        c.name = file.0.clone()
+        c.origin.element = file.0.clone()
+        c.origin.version = version.clone()
+        out.lines.push(one_line(c))
+        if !c.footprint.pads.is_empty() && (has_box(c.footprint.body) || has_box(c.footprint.courtyard)) {
+            out.prints.push(("${library}:${file.0}", c))
+        }
+    }
+    out
+}
+
+/// The components of one symbol library.
+fn read_symbols(library: str, text: str, version: str, prints: Prints) -> Part1 {
+    let out = Part1 { library: library.clone(), lines: [], index: [], failed: [], seen: 0, prints: [] }
+    let .Some(lib) = symbol_library(text) else {
+        out.failed.push("symbol library ${library}: cannot be read")
+        return out
+    }
+    let store = "s/${library}"
+    for (name, _) in symbol_names(lib) {
+        out.seen += 1
+        let id = "${library}:${name}"
+        let .Some(found) = symbol_of(lib, name, library) else {
+            out.failed.push("${id}: the parent symbol is missing")
+            continue
+        }
+        let c = found.component.clone()
+        c.origin.version = version.clone()
+        if !safe_name(name) {
+            out.failed.push("${id}: the name cannot be a file name")
+            continue
+        }
+        let pins = signature(pin_numbers(c.symbol))
+        if pins.is_empty() {
+            out.failed.push("${id}: the symbol has no pin")
+            continue
+        }
+        let generic = GENERIC.split(" ").contains(id) || (library == "Connector_Generic" && glob("Conn_0?x??", name))
+        let keys = Vec.new<str>()
+        let named = found.footprint.clone()
+        let named_fits = prints.by_key.get_view(named) is .Some(p) && signature(pad_numbers(p.footprint)) == pins
+        if named_fits && !generic {
+            keys.push(named.clone())
+        } else {
+            keys = fitting(prints, pins, found.filters)
+        }
+        if keys.is_empty() {
+            let why = if prints.by_key.contains(named) {
+                "its footprint ${named} has other pad numbers than the symbol has pins"
+            } else if !named.is_empty() {
+                "its footprint ${named} is not fetched"
+            } else if found.filters.is_empty() {
+                "it names no footprint and has no filter"
+            } else {
+                "it names no footprint and none with its pins fits the filters"
+            }
+            out.failed.push("${id}: ${why}")
+            continue
+        }
+        if generic {
+            for key in keys {
+                if prints.by_key.get_view(key) is .Some(fp) {
+                    let element = fp.origin.element.clone()
+                    let title = if element.starts_with("${name}_") { element.clone() } else { "${name}_${element}" }
+                    let made = pair(title, c, fp.clone())
+                    out.lines.push(one_line(made))
+                    out.index.push(index_line(made, store, 1))
+                }
+            }
+            continue
+        }
+        if prints.by_key.get_view(keys[0]) is .Some(fp) {
+            let made = pair(name, c, fp.clone())
+            if keys.len() > 1 {
+                made.footprints = keys.slice(0, std.num.min(keys.len(), LISTED))
+            }
+            out.lines.push(one_line(made))
+            out.index.push(index_line(made, store, keys.len()))
+        }
+    }
+    out
+}
+
+/// The collection of the components, in the library directory.
+pub fn collection_dir(dir: str) -> str {
+    "${dir}/collection"
+}
+
+fn read_prints_of(dir: str) -> Prints needs { std.sys.Fs } {
+    let prints = Prints { by_key: Map.new<str, Component>(), by_pads: Map.new<str, Vec<str>>() }
+    let at = "${collection_dir(dir)}/f"
+    for library in files_of(at, ".jsonl") {
+        for line in (read_opt("${at}/${library}.jsonl") ?? "").split("\n") {
+            if decode(line) is .Some(c) {
+                if !c.footprint.pads.is_empty() && (has_box(c.footprint.body) || has_box(c.footprint.courtyard)) {
+                    add_print(mut prints, "${library}:${c.name}", c)
+                }
+            }
+        }
+    }
+    prints
+}
+
+/// Replace the index lines of these stores.
+fn write_index(dir: str, stores: Vec<str>, lines: Vec<str>) needs { std.sys.Fs } fails { LibraryError } {
+    let path = "${collection_dir(dir)}/index.tsv"
+    let all = Vec.new<str>()
+    let drop = Set.new<str>()
+    for s in stores {
+        drop.insert(s.clone())
+    }
+    for line in (read_opt(path) ?? "").split("\n") {
+        let words = line.split("\t")
+        if words.len() > 1 && !drop.contains(words[1]) {
+            all.push(line.clone())
+        }
+    }
+    for line in lines {
+        all.push(line.clone())
+    }
+    put(path, std.text.join(all, "\n"))?
+}
+
+/// Import the unpacked libraries of the library directory into the collection,
+/// three at a time, and remove the unpacked files. Footprints first, so that
+/// the symbols can find them. The window calls this after a fetch.
+pub fn migrate(dir: str) -> Imported needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LibraryError } {
+    let lock = wait_lock(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    migrate_held(dir)?
+}
+
+/// migrate, with the lock held.
+fn migrate_held(dir: str) -> Imported needs { std.sys.Fs, std.tasks.Tasks } fails { LibraryError } {
+    let out = Imported { }
+    let target = collection_dir(dir)
+    try {
+        std.sys.Fs.make_dir_all("${target}/f")?
+        std.sys.Fs.make_dir_all("${target}/s")?
+    } catch {
+        std.sys.IoError { .. } => fail LibraryError { message: "cannot make ${target}" },
+    }
+    let version = ""
+    for r in records(dir) {
+        version = r.version.clone()
+    }
+    let pretty = files_of(dir, ".pretty")
+    let at: u64 = 0
+    while at < pretty.len() {
+        let batch = Vec.new<(str, Vec<(str, str)>)>()
+        for i in at..std.num.min(at + 3, pretty.len()) {
+            let library = pretty[i].clone()
+            let files = Vec.new<(str, str)>()
+            for name in files_of("${dir}/${library}.pretty", ".kicad_mod") {
+                if read_opt("${dir}/${library}.pretty/${name}.kicad_mod") is .Some(text) {
+                    files.push((name.clone(), text))
+                }
+            }
+            batch.push((library, files))
+        }
+        let done = std.tasks.par_map(batch.view_of(), { b => read_prints(b.0, b.1, version) })
+        for p in done {
+            put("${target}/f/${p.library}.jsonl", std.text.join(p.lines, "\n"))?
+            out.footprints += p.seen
+            out.libraries += 1
+            for x in p.failed {
+                out.failed.push(x.clone())
+            }
+            drop_tree("${dir}/${p.library}.pretty")
+        }
+        at += 3
+    }
+    let symbols = files_of(dir, ".kicad_sym")
+    if symbols.is_empty() {
+        return out
+    }
+    let prints = read_prints_of(dir)
+    let stores = Vec.new<str>()
+    let index = Vec.new<str>()
+    at = 0
+    while at < symbols.len() {
+        let batch = Vec.new<(str, str)>()
+        for i in at..std.num.min(at + 3, symbols.len()) {
+            batch.push((symbols[i].clone(), read_opt("${dir}/${symbols[i]}.kicad_sym") ?? ""))
+        }
+        let done = std.tasks.par_map(batch.view_of(), { b => read_symbols(b.0, b.1, version, prints) })
+        for p in done {
+            put("${target}/s/${p.library}.jsonl", std.text.join(p.lines, "\n"))?
+            out.symbols += p.seen
+            out.libraries += 1
+            out.made += p.lines.len()
+            stores.push("s/${p.library}")
+            for x in p.index {
+                index.push(x.clone())
+            }
+            for x in p.failed {
+                out.failed.push(x.clone())
+            }
+            drop_file("${dir}/${p.library}.kicad_sym")
+        }
+        at += 3
+    }
+    write_index(dir, stores, index)?
+    put("${target}/failed-${symbols[0]}.txt", std.text.join(out.failed, "\n"))?
+    out
+}
+
+/// Run the import again from the kept archives when the converter changed.
+/// No network. Returns false when there is nothing to do.
+pub fn refresh(dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { LibraryError } {
+    let mark = "${collection_dir(dir)}/format"
+    if (read_opt(mark) ?? "") == "${CONVERTER}" || read_opt("${collection_dir(dir)}/index.tsv") is .None {
+        return false
+    }
+    // Another process converts now: go on with the old collection (each file
+    // of it is replaced as a whole).
+    let got: Option<std.sys.Fs.Lock> = try {
+        std.sys.Fs.try_lock_path(lock_file(dir))?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(lock) = got else {
+        return false
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if (read_opt(mark) ?? "") == "${CONVERTER}" {
+        return false
+    }
+    let found = false
+    for (file, symbols) in [("all-footprints", false), ("all-symbols", true)] {
+        let archive = "${dir}/archives/${file}.tar.gz"
+        let there: bool = std.sys.Fs.exists(archive) catch { _ => false }
+        if there {
+            let _ = unpack(dir, file, archive, symbols)?
+            found = true
+        }
+    }
+    if !found {
+        return false
+    }
+    let _ = migrate_held(dir)?
+    put(mark, "${CONVERTER}")?
+    true
+}
+
+/// The one text for a computer without the part library. The sizes are those
+/// of the KiCad 9.0.0 archives and of the collection made from them.
+pub const LIBRARY_GET: str = "The part library is not on this computer yet. Get it one time: veins parts fetch all-footprints all-symbols (about 40 MB to download, 170 MB on disk, 1 to 3 min). Ask the person first."
+
+/// True when footprints or symbols are not in the collection, or a fetch
+/// stopped before the end and left unpacked files.
+pub fn library_missing(dir: str) -> bool needs { std.sys.Fs } {
+    let at = collection_dir(dir)
+    files_of("${at}/f", ".jsonl").is_empty() || files_of("${at}/s", ".jsonl").is_empty() || (read_opt("${at}/index.tsv") ?? "").is_empty() || !files_of(dir, ".pretty").is_empty() || !files_of(dir, ".kicad_sym").is_empty()
+}
+
+/// True when the parts of one kind (footprints or symbols) are here,
+/// converted or still unpacked.
+pub fn bundle_there(dir: str, kind: str) -> bool needs { std.sys.Fs } {
+    let (leaf, end) = if kind == "symbols" { ("s", ".kicad_sym") } else { ("f", ".pretty") }
+    !files_of("${collection_dir(dir)}/${leaf}", ".jsonl").is_empty() || !files_of(dir, end).is_empty()
+}
+
+fn entry_of(line: str) -> Option<Entry> {
+    let w = line.split("\t")
+    if w.len() < 6 {
+        return .None
+    }
+    let pins: u64 = std.num.parse_u64(w[2]) catch { _ => 0 }
+    let choices: u64 = std.num.parse_u64(w[3]) catch { _ => 0 }
+    .Some(Entry { name: w[0].clone(), description: w[4].clone(), keywords: w[5].clone(), pins: pins, choices: choices })
+}
+
+fn lower_of(s: str) -> str {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8(out) catch { _ => s.clone() }
+}
+
+/// The entries that have all words (lower case) in name, description or
+/// keywords: the exact name first, then names that begin with the first word.
+pub fn search_index(dir: str, words: Vec<str>, limit: u64) -> Vec<Entry> needs { std.sys.Fs } {
+    let text = read_opt("${collection_dir(dir)}/index.tsv") ?? ""
+    let low = lower_of(text)
+    let lines = text.split("\n")
+    let lows = low.split("\n")
+    let first = if words.is_empty() { "" } else { words[0].clone() }
+    let exact = Vec.new<Entry>()
+    let begins = Vec.new<Entry>()
+    let rest = Vec.new<Entry>()
+    for i in 0..lows.len() {
+        let all = true
+        for w in words {
+            if !lows[i].contains(w) {
+                all = false
+                break
+            }
+        }
+        if !all {
+            continue
+        }
+        let is_exact = lows[i].starts_with("${first}\t")
+        let is_begin = lows[i].starts_with(first) || lows[i].contains("\t${first}\t")
+        if (is_exact && exact.len() < limit) || (is_begin && begins.len() < limit) || rest.len() < limit {
+            if entry_of(lines[i]) is .Some(e) {
+                if is_exact {
+                    exact.push(e)
+                } else if is_begin {
+                    begins.push(e)
+                } else {
+                    rest.push(e)
+                }
+            }
+        }
+    }
+    for e in begins {
+        exact.push(e.clone())
+    }
+    for e in rest {
+        exact.push(e.clone())
+    }
+    exact.slice(0, std.num.min(exact.len(), limit))
+}
+
+/// The component of the collection with this name.
+pub fn component_named(dir: str, name: str) -> Option<Component> needs { std.sys.Fs } {
+    let text = read_opt("${collection_dir(dir)}/index.tsv") ?? ""
+    let start = "${name}\t"
+    let at = if text.starts_with(start) {
+        0u64
+    } else {
+        let found: Option<u64> = try { .Some(text.find("\n${start}")?) } catch { _ => .None }
+        let .Some(i) = found else {
+            return .None
+        }
+        i + 1
+    }
+    let rest = text[at..].clone()
+    let end: u64 = rest.find("\n") catch { _ => rest.len() }
+    let row = rest[0..end].clone()
+    let words = row.split("\t")
+    if words.len() < 2 || words[1].contains("..") {
+        return .None
+    }
+    let .Some(store) = read_opt("${collection_dir(dir)}/${words[1]}.jsonl") else {
+        return .None
+    }
+    aged(in_store(store, name))
+}
+
+/// The footprint Library:Name of the collection.
+pub fn footprint_named(dir: str, library: str, name: str) -> Option<Component> needs { std.sys.Fs } {
+    if !safe_name(library) {
+        return .None
+    }
+    let .Some(store) = read_opt("${collection_dir(dir)}/f/${library}.jsonl") else {
+        return .None
+    }
+    aged(in_store(store, name))
+}
+
+/// The component of the symbol Library:Name of the collection.
+pub fn symbol_named(dir: str, library: str, name: str) -> Option<Component> needs { std.sys.Fs } {
+    if !safe_name(library) {
+        return .None
+    }
+    let .Some(store) = read_opt("${collection_dir(dir)}/s/${library}.jsonl") else {
+        return .None
+    }
+    aged(in_store(store, name))
+}
+
+/// Remove a library from the collection.
+pub fn forget(dir: str, file: str, kind: str) needs { std.sys.Fs } fails { LibraryError } {
+    let store = if kind == "symbols" { "s/${file}" } else { "f/${file}" }
+    drop_file("${collection_dir(dir)}/${store}.jsonl")
+    write_index(dir, [store].to_vec(), Vec.new<str>())?
+}
+
+fn files_of(dir: str, end: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in list ?? Vec.new<std.sys.DirEntry>() {
+        if e.name.ends_with(end) && safe_name(e.name) {
+            out.push(e.name[0..e.name.len() - end.len()].clone())
+        }
+    }
+    out.sort()
+    out
+}

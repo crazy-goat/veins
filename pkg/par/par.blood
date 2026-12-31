@@ -1,0 +1,213 @@
+namespace par
+
+/// Number of deterministic net-order variants implemented.
+pub const VARIANT_COUNT: u64 = 4
+
+fn clone_board(b: board.Board) -> board.Board {
+    let routes = Vec.new<board.Route>()
+    for r in b.routes {
+        routes.push(r.clone())
+    }
+    board.Board {
+        name: b.name.clone(),
+        width: b.width,
+        height: b.height,
+        track_width: b.track_width,
+        clearance: b.clearance,
+        edge_clearance: b.edge_clearance,
+        pads: b.pads.clone(),
+        nets: b.nets.clone(),
+        routes: routes,
+        keepouts: b.keepouts.clone(),
+        net_rules: b.net_rules.clone(),
+        shape: b.shape.clone(),
+        corner_radius: b.corner_radius,
+        edges: b.edges.clone(),
+        clean_side: b.clean_side.clone(),
+        vias: b.vias.clone(),
+        via_d: b.via_d,
+        via_drill: b.via_drill,
+        holes: b.holes.clone(),
+        nonet_pads: b.nonet_pads.clone(),
+        fills: b.fills.clone(),
+    }
+}
+
+fn mst_len(b: board.Board, net: str) -> f64 {
+    let pts = router.terminals(b, net)
+    if pts.len() < 2 {
+        return 0.0
+    }
+    let used = Vec.filled<bool>(pts.len(), false)
+    used[0] = true
+    let total = 0.0
+    for _ in 1..pts.len() {
+        let best = 1.0e30
+        let bi: u64 = 0
+        for i in 0..pts.len() {
+            if used[i] {
+                let j = 0
+                while j < pts.len() {
+                    if !used[j] {
+                        let d = geom.dist(pts[i], pts[j])
+                        if d < best {
+                            best = d
+                            bi = j
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        used[bi] = true
+        total = total + best
+    }
+    total
+}
+
+fn pad_count(b: board.Board, net: str) -> u64 {
+    let n: u64 = 0
+    for p in b.pads {
+        if p.net == net {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Build the net list for one deterministic variant index.
+///   0: natural board order
+///   1: reversed board order
+///   2: ascending terminal count (ties keep board order)
+///   3: ascending MST airwire length (ties keep board order)
+///   k >= 4: cyclic rotation of one of the four base orders by k % len
+///          (base order changes every len variants: 0, 1, 2, 3, 0, ...)
+pub fn variant_nets(b: board.Board, variant: u64) -> Vec<str> {
+    let out = Vec.with_capacity<str>(b.nets.len())
+    let n = b.nets.len()
+    if n == 0 {
+        return out
+    }
+    let base = if variant < 4 { variant } else { (variant / n) % 4 }
+    let shift = if variant < 4 { 0 } else { variant % n }
+    let idx = Vec.with_capacity<u64>(n)
+    if base == 1 {
+        let i = n
+        while i > 0 {
+            i = i - 1
+            idx.push(i)
+        }
+    } else if base == 2 || base == 3 {
+        for i in 0..n {
+            idx.push(i)
+        }
+        idx.sort_by {
+            (a: u64, c: u64) -> std.Ordering => {
+                let ka = if base == 2 {
+                    pad_count(b, b.nets[a]).to_f64()
+                } else {
+                    mst_len(b, b.nets[a])
+                }
+                let kc = if base == 2 {
+                    pad_count(b, b.nets[c]).to_f64()
+                } else {
+                    mst_len(b, b.nets[c])
+                }
+                if ka < kc {
+                    return std.Ordering.Less
+                }
+                if ka > kc {
+                    return std.Ordering.Greater
+                }
+                if a < c {
+                    return std.Ordering.Less
+                }
+                if a > c {
+                    return std.Ordering.Greater
+                }
+                std.Ordering.Equal
+            }
+        }
+    } else {
+        for i in 0..n {
+            idx.push(i)
+        }
+    }
+    for k in 0..n {
+        let j = idx[(k + shift) % n]
+        out.push(b.nets[j].clone())
+    }
+    out
+}
+
+/// Route one net-order variant sequentially. Pure function of the inputs.
+pub fn route_variant(b: board.Board, only_net: str, variant: u64) -> board.Board {
+    let work = clone_board(b)
+    let nets = variant_nets(b, variant)
+    work.nets.clear()
+    for net in nets {
+        work.nets.push(net.clone())
+    }
+    router.route_board(work, only_net)
+}
+
+/// Count nets that still have no route after routing b.
+pub fn unrouted_count(b: board.Board, only_net: str) -> u64 {
+    let n: u64 = 0
+    for net in b.nets {
+        if only_net.is_empty() || net == only_net {
+            if !router.net_complete(b, net) && router.terminals(b, net).len() >= 2 {
+                n = n + 1
+            }
+        }
+    }
+    n
+}
+
+/// Evaluate up to variants deterministic net-order variants in parallel with
+/// std.tasks.par_map, then pick the best routed board by
+/// (unrouted nets ascending, copper length ascending, variant index ascending).
+/// The result is identical on repeated runs for the same inputs.
+pub fn route_variants(b: board.Board, only_net: str, variants: u64) -> board.Board needs { std.tasks.Tasks } {
+    let count = if variants == 0 {
+        1
+    } else {
+        variants
+    }
+    let jobs = Vec.with_capacity<board.Board>(count)
+    for v in 0..count {
+        let work = clone_board(b)
+        let nets = variant_nets(b, v)
+        work.nets.clear()
+        for net in nets {
+            work.nets.push(net.clone())
+        }
+        jobs.push(work)
+    }
+    let results = std.tasks.par_map(jobs.view_of(), {
+        (work: board.Board) -> board.Board => router.route_board(work, only_net)
+    })
+    let best = results[0].clone()
+    let best_unrouted = unrouted_count(best, only_net)
+    let best_len = board.total_len(best)
+    for i in 1..results.len() {
+        let cand = results[i]
+        let u = unrouted_count(cand, only_net)
+        let l = board.total_len(cand)
+        if u < best_unrouted || (u == best_unrouted && l < best_len) {
+            let nb = clone_board(cand)
+            best = nb
+            best_unrouted = u
+            best_len = l
+        }
+    }
+    best
+}
+
+/// Parallel proof helper: apply scale to every value of xs with std.tasks.par_map.
+/// Used by tests to show that real std.tasks workers compile and run.
+pub fn par_scale(xs: [u64], scale: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    std.tasks.par_map(xs, {
+        (x: u64) -> u64 => x * scale
+    })
+}

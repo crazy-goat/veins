@@ -1,0 +1,340 @@
+namespace mcp
+
+// Guards against input that breaks the program or hides data: numbers out of
+// range, names that cannot be told apart, and a second server on the same file.
+
+/// Largest size of a number in a board file or in an argument, in mm.
+const MAX_NUMBER: f64 = 2000.0
+/// Largest board side. The largest board a factory makes is 1020 x 600 mm.
+const MAX_BOARD: f64 = 1100.0
+const MAX_PARTS: u64 = 2000
+
+/// The first number of a JSON text that is larger than MAX_NUMBER or not
+/// finite, as it stands in the text.
+pub fn bad_number(text: str) -> Option<str> {
+    let quoted = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted {
+            if c == 92 {
+                i += 1
+            } else if c == 34 {
+                quoted = false
+            }
+            i += 1
+        } else if c == 34 {
+            quoted = true
+            i += 1
+        } else if c == 45 || c >= 48 && c <= 57 {
+            let start = i
+            i += 1
+            while i < text.len() && is_number_byte(text.byte(i)) {
+                i += 1
+            }
+            let word = text[start..i].clone()
+            let ok = match try std.json.Value.parse(word) {
+                .Ok(v) => match v.as_f64() {
+                    .Some(n) => n >= -MAX_NUMBER && n <= MAX_NUMBER,
+                    .None => false,
+                },
+                .Err(_) => false,
+            }
+            if !ok {
+                return .Some(word)
+            }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+fn is_number_byte(c: u8) -> bool {
+    c >= 48 && c <= 57 || c == 46 || c == 43 || c == 45 || c == 101 || c == 69
+}
+
+fn number_text(word: str) -> str {
+    let short = if word.len() > 24 { word[0..word.floor_char_boundary(24)].clone() } else { word.clone() }
+    "the number ${short} is out of range: each number must be between -2000 and 2000"
+}
+
+/// True when the text has a control character or a character that is not seen.
+fn hidden(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 {
+            return true
+        }
+        let a: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        let b: u8 = if i + 2 < s.len() { s.byte(i + 2) } else { 0 }
+        // C1 controls, no-break space, soft hyphen.
+        if c == 194 && (a <= 160 || a == 173) {
+            return true
+        }
+        // U+2000..U+200F, U+2028..U+202F, U+205F..U+206F.
+        if c == 226 && a == 128 && (b <= 143 || b >= 168 && b <= 175) {
+            return true
+        }
+        if c == 226 && a == 129 && b >= 159 && b <= 175 {
+            return true
+        }
+        // U+3000 and U+FEFF.
+        if c == 227 && a == 128 && b == 128 || c == 239 && a == 187 && b == 191 {
+            return true
+        }
+    }
+    false
+}
+
+fn label_problem(what: str, s: str, max: u64) -> Option<str> {
+    if s.len() > max {
+        return .Some("the ${what} is longer than ${max} bytes")
+    }
+    if hidden(s) {
+        return .Some("the ${what} ${std.json.encode(s)} has a new line, a control character or an invisible character")
+    }
+    if s.len() > 0 && (s.byte(0) == 32 || s.byte(s.len() - 1) == 32) {
+        return .Some("the ${what} '${s}' starts or ends with a space")
+    }
+    .None
+}
+
+fn ref_problem(r: str) -> Option<str> {
+    if r.len() > 32 {
+        return .Some("a ref is longer than 32 characters")
+    }
+    for i in 0..r.len() {
+        let c = r.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45 || c == 43) {
+            return .Some("the ref ${std.json.encode(r)} is not allowed: use only letters A-Z, digits, _, - and +")
+        }
+    }
+    .None
+}
+
+fn fold_case(s: str) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out[..])
+}
+
+/// Two names that are not equal but differ only in case.
+fn case_twins(what: str, names: Vec<str>) -> Option<str> {
+    for i in 0..names.len() {
+        for j in i + 1..names.len() {
+            if names[i] != names[j] && fold_case(names[i]) == fold_case(names[j]) {
+                return .Some("the ${what} '${names[i]}' and '${names[j]}' differ only in case: give one of them another name")
+            }
+        }
+    }
+    .None
+}
+
+/// What a value is: "a text", "a number", "a list", "an object" or other.
+fn kind_of(v: std.json.Value) -> str {
+    match v {
+        .Str { .. } => "a text",
+        .Number { .. } => "a number",
+        .List { .. } => "a list",
+        .Object { .. } => "an object",
+        .Bool { .. } => "true or false",
+        .Null => "null",
+    }
+}
+
+/// The first of `keys` in `item` whose value has another type than `want`.
+fn wrong_key(item: std.json.Value, keys: [str], want: str, at: str) -> Option<str> {
+    for key in keys {
+        if item.get_view(key) is .Some(v) {
+            let got = kind_of(v.clone())
+            if got != want && got != "null" {
+                return .Some("\"${key}\"${at} must be ${want}, not ${got}")
+            }
+        }
+    }
+    .None
+}
+
+/// True: a file of the router (pads, no parts), not a board design.
+pub fn is_router_file(text: str) -> bool {
+    try {
+        let root = std.json.Value.parse(text)?
+        root.get_view("pads") is .Some(_) && root.get_view("parts") is .None
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Why the types of a board file are wrong, with the name of the value.
+fn type_fault(root: std.json.Value) -> Option<str> {
+    if root.get_view("pads") is .Some(_) && root.get_view("parts") is .None {
+        // The input of the router alone: check says what it is.
+        return .None
+    }
+    if wrong_key(root, ["name", "silk_color", "color", "colour"], "a text", "") is .Some(m) {
+        return .Some(m)
+    }
+    if wrong_key(root, ["width", "height", "track_width"], "a number", "") is .Some(m) {
+        return .Some(m)
+    }
+    if wrong_key(root, ["parts", "nets", "panel", "rules"], "a list", "") is .Some(m) {
+        return .Some(m)
+    }
+    if root.get_view("parts") is .Some(list) {
+        for i in 0..list.len() {
+            if i >= MAX_PARTS {
+                break
+            }
+            let .Some(item) = list.at_view(i) else {
+                continue
+            }
+            if kind_of(item.clone()) != "an object" {
+                return .Some("\"parts\" must be a list of objects; entry ${i + 1} is ${kind_of(item.clone())}")
+            }
+            let at = " of part ${text_or(item.clone(), "ref", "${i + 1}")}"
+            if wrong_key(item.clone(), ["ref", "refs", "type", "from", "value", "side"], "a text", at) is .Some(m) {
+                return .Some(m)
+            }
+            if wrong_key(item.clone(), ["x", "y", "cx", "cy", "rotation"], "a number", at) is .Some(m) {
+                return .Some(m)
+            }
+            let given = text_or(item.clone(), "ref", text_or(item.clone(), "refs", ""))
+            for word in std.text.split(given, ",") {
+                let ends = std.text.split(word.trim(), "-")
+                if ends.len() != 2 {
+                    continue
+                }
+                let a = split_ref(ends[0])
+                let b = split_ref(ends[1])
+                if a.0 == b.0 && !a.0.is_empty() && (a.1 > b.1 || b.1 - a.1 >= 500) {
+                    return .Some("the range '${word.trim()}' is not valid: the first number must not be larger than the second, and one range holds at most 500 parts")
+                }
+            }
+        }
+    }
+    if root.get_view("nets") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else {
+                continue
+            }
+            if kind_of(item.clone()) != "an object" {
+                return .Some("\"nets\" must be a list of objects; entry ${i + 1} is ${kind_of(item.clone())}")
+            }
+            let at = " of net ${text_or(item.clone(), "name", "${i + 1}")}"
+            if wrong_key(item.clone(), ["pins"], "a list", at) is .Some(m) {
+                return .Some(m)
+            }
+            if wrong_key(item.clone(), ["width"], "a number", at) is .Some(m) {
+                return .Some(m)
+            }
+            if item.get_view("width") is .Some(w) && w.as_f64() is .Some(mm) && !(mm > 0.0 && mm <= 20.0) {
+                return .Some("\"width\"${at} must be above 0 and at most 20 mm, not ${num(mm)}; leave it out for the default")
+            }
+        }
+    }
+    .None
+}
+
+/// Why a board file is refused: a name, a size or a count.
+fn file_problem(f: BoardFile) -> Option<str> {
+    if f.parts.len() > MAX_PARTS {
+        return .Some("the board has ${f.parts.len()} parts; the limit is ${MAX_PARTS}")
+    }
+    if f.width > MAX_BOARD || f.height > MAX_BOARD {
+        return .Some("the board is ${num(f.width)} x ${num(f.height)} mm; the limit for a side is ${num(MAX_BOARD)} mm")
+    }
+    if label_problem("board name", f.name, 128) is .Some(m) {
+        return .Some(m)
+    }
+    if f.name.contains("/") || f.name.contains("\\") {
+        return .Some("the board name '${f.name}' has a slash: a name is not a path")
+    }
+    let refs = Vec.new<str>()
+    for p in f.parts {
+        if ref_problem(p.ref) is .Some(m) {
+            return .Some(m)
+        }
+        if label_problem("value of ${p.ref}", p.value, 128) is .Some(m) {
+            return .Some(m)
+        }
+        refs.push(p.ref.clone())
+    }
+    let nets = Vec.new<str>()
+    for n in f.nets {
+        if label_problem("net name", n.name, 64) is .Some(m) {
+            return .Some(m)
+        }
+        nets.push(n.name.clone())
+    }
+    for z in f.zones {
+        if label_problem("zone name", z.name, 64) is .Some(m) {
+            return .Some(m)
+        }
+    }
+    if case_twins("refs", refs) is .Some(m) {
+        return .Some(m)
+    }
+    case_twins("net names", nets)
+}
+
+const KNOWN_KEYS: str = " rules part area not_area far min hard why free depth height order pitch mounting about ask name parts nets nc blocks zones width height track_width overrides groups accepted place_under board_limits max_width max_height aspect color silk_color silk gnd ground_plane track_types parts_side front_names clean_side shape corner_radius outline cutouts arc texts r size track current clearance ref type x y rotation side value from applied chains colour cx cy circles refs radius start_angle step_angle turn solder find edge fixed autoplace corner inset near pin max by_hand pins pins_source under points group board placement at cover rule where reason datasheet note lcsc vmax assembly title manual pages after own_page text buy also_buy qty for take_care first_power program panel label module width height shift_x shift_y pin_labels of locked pieces kind sweep via net x0 y0 x1 y1 a0 p1x p1y p2x p2y "
+
+/// True when the word is the name of an own track type.
+fn type_key(text: str, word: str) -> bool {
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => return false,
+    }
+    for t in types_of(root) {
+        if t.name == word {
+            return true
+        }
+    }
+    false
+}
+
+/// The keys of the board file that Veins does not know, each one once.
+fn unknown_keys(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let refs = Vec.new<str>()
+    let got: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    if got is .Some(root) {
+        for p in list_of(root, "parts") {
+            refs.push(text_or(p, "ref", ""))
+            if p.get_view("mounting") is .Some(_) && !out.contains("mounting") {
+                out.push("mounting")
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != 34 {
+            i += 1
+            continue
+        }
+        let start = i + 1
+        i += 1
+        while i < text.len() && text.byte(i) != 34 {
+            i += if text.byte(i) == 92 { 2 } else { 1 }
+        }
+        if i >= text.len() {
+            break
+        }
+        let word = text[start..i].clone()
+        i += 1
+        let j = i
+        while j < text.len() && (text.byte(j) == 32 || text.byte(j) == 10) {
+            j += 1
+        }
+        let digit = word.len() > 0 && word.byte(0) >= 48 && word.byte(0) <= 57
+        if j < text.len() && text.byte(j) == 58 && !digit && !type_key(text, word) && !KNOWN_KEYS.contains(" ${word} ") && !refs.contains(word) && !out.contains(word) {
+            out.push(word)
+        }
+    }
+    out
+}

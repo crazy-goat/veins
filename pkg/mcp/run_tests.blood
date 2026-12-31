@@ -1,0 +1,378 @@
+namespace mcp
+
+/// A board that routes in a moment: two nets between two resistors.
+priv fn tiny_file() -> BoardFile {
+    let f = new_file("tiny", 30.0, 20.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 4.0, y: 6.0, rotation: 0.0, side: "both" })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 18.0, y: 13.0, rotation: 0.0, side: "both" })
+    f.parts.push(Part { ref: "J1", kind: "PinHeader-1x1", x: 26.0, y: 4.0, rotation: 0.0, side: "both" })
+    f.nets.push(Net { name: "A", pins: ["R1.1", "R2.1"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["R1.2", "R2.2"].to_vec() })
+    f
+}
+
+priv fn file_args(path: str) -> std.json.Value {
+    let out = try {
+        std.json.Value.parse("{\"file\":${std.json.encode(path)}}")?
+    } catch {
+        std.json.Bad { .. } => std.json.object().finish(),
+    }
+    out
+}
+
+priv fn running_status(pid: u64) -> RunStatus {
+    RunStatus { state: "running", pid: pid, stages: ["route"].to_vec(), stage: "route", stage_started: 0, hash: "", reason: "", results: Vec.new<StageResult>() }
+}
+
+test "a run writes the routed files, and status and picture follow the board" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch_dir("run")?
+        let path = "${dir}/tiny.board.json"
+        save(path, tiny_file())?
+        assert route_status(file_args(path)).text.contains("never started")
+        assert board_bend(file_args(path)).text.contains("no routing to bend")
+        assert run_worker(path, "full") == 0
+        let st = route_status(file_args(path)).text
+        assert st.contains("\"state\": \"done\"")
+        assert st.contains("\"stage\":\"route\"") && st.contains("\"stage\":\"relay\"")
+        assert !st.contains("out_of_date")
+        let straight = std.sys.Fs.read_text("${dir}/tiny.straight.routed.json")?
+        assert straight.contains("\"input_hash\"")
+        assert board.parse(straight)?.routes.len() > 0
+        // The routed file keeps the pads without a net.
+        assert board.parse(straight)?.nonet_pads.len() == to_board(tiny_file()).nonet_pads.len()
+        assert board_show(file_args(path)).text.contains("shows the routed tracks")
+        assert std.sys.Fs.read_text("${dir}/tiny.board.svg")?.contains("class=\"trace\"")
+        // Bending keeps the tracks before it, so a second bend starts from them.
+        assert run_worker(path, "bend") == 0
+        assert route_status(file_args(path)).text.contains("\"stage\":\"drops\"")
+        for w in verify.verify_board(board.parse(std.sys.Fs.read_text("${dir}/tiny.routed.json")?)?).warnings {
+            assert w.rule != "dangling_end"
+        }
+        assert std.sys.Fs.read_text("${dir}/tiny.straight.routed.json")? == straight
+        // A value does not change copper; a moved part does.
+        let f = tiny_file()
+        f.parts[0].value = "1k"
+        assert input_hash(f) == input_hash(tiny_file())
+        f.parts[0].x = 5.0
+        assert input_hash(f) != input_hash(tiny_file())
+        save(path, f)?
+        assert route_status(file_args(path)).text.contains("\"out_of_date\": true")
+        let shown = board_show(file_args(path)).text
+        assert shown.contains("out of date") && shown.contains("board_route again")
+        assert !std.sys.Fs.read_text("${dir}/tiny.board.svg")?.contains("class=\"trace\"")
+        assert board_bend(file_args(path)).text.contains("out of date")
+    }
+}
+
+test "a board with errors does not start a run" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("errors")?
+        let path = "${dir}/bad.board.json"
+        let f = tiny_file()
+        f.parts[0].x = 100.0
+        save(path, f)?
+        let out = board_route(file_args(path))
+        assert out.is_error && out.text.contains("\"started\": false") && out.text.contains("outside the board")
+        assert !std.sys.Fs.exists("${dir}/bad.route-status.json")?
+    }
+}
+
+test "a held lock means a run is active; a free lock with a running status means it died" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("states")?
+        let path = "${dir}/tiny.board.json"
+        save(path, tiny_file())?
+        write_status(run_base(path), running_status(1))
+        let dead = route_status(file_args(path)).text
+        assert dead.contains("\"state\": \"failed\"") && dead.contains("ended without a result")
+        assert route_stop(file_args(path)).text.contains("no run is active")
+        match std.sys.Fs.try_lock_path("${run_base(path)}.route")? {
+            .Some(lock) => {
+                assert route_status(file_args(path)).text.contains("\"state\": \"running\", \"stage\": \"route\"")
+                assert board_route(file_args(path)).text.contains("already active")
+                std.sys.Fs.Lock.release(move lock)
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "a worker that does not start is reported" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("nostart")?
+        let path = "${dir}/tiny.board.json"
+        save(path, tiny_file())?
+        let out = start_run(path, "fast", "/usr/bin/true", 200)
+        assert out.is_error && out.text.contains("did not start")
+    }
+}
+
+test "route_stop ends the process of the run" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("stop")?
+        let path = "${dir}/tiny.board.json"
+        save(path, tiny_file())?
+        // A sleeping process stands for the worker; the test holds its lock.
+        let cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut cmd, "60")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true })?
+        let pid = match move std.sys.IoChild.detach(move child) {
+            .Ok(p) => p.to_u64(),
+            .Err(std.sys.IoDetachError { child: left, .. }) => {
+                std.sys.IoChild.abort(move left)
+                0
+            }
+        }
+        match std.sys.Fs.try_lock_path("${run_base(path)}.route")? {
+            .Some(lock) => {
+                assert pid > 0
+                write_status(run_base(path), running_status(pid))
+                assert route_stop(file_args(path)).text.contains("\"stopped\": true")
+                std.sys.Fs.Lock.release(move lock)
+                assert route_status(file_args(path)).text.contains("stopped by route_stop")
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "open wires are only the connections without copper" {
+    let b = to_board(tiny_file())
+    assert open_wires(b).len() == 2
+    let a = b.pads[0]
+    let z = b.pads[2]
+    assert a.net == "A" && z.net == "A"
+    b.routes.push(board.Route { net: "A", width: 0.3, layer: "top", pieces: [board.Piece { kind: "line", x0: a.x, y0: a.y, x1: z.x, y1: z.y }].to_vec() })
+    assert open_wires(b).len() == 1
+}
+
+test "board_set, net_remove and zone_remove change the file" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("edit")?
+        let path = "${dir}/tiny.board.json"
+        let f = tiny_file()
+        f.nets[0].width = 0.2
+        f.nets[1].width = 0.8
+        f.zones.push(Zone { name: "z", points: [geom.Pt { x: 25.0, y: 1.0 }, geom.Pt { x: 28.0, y: 1.0 }, geom.Pt { x: 28.0, y: 3.0 }].to_vec() })
+        save(path, f)?
+        let _ = call(path, "board_set", "\"track_width\":0.2")
+        let got = load(path)?
+        assert got.track_width == 0.2 && got.nets[0].width == 0.0 && got.nets[1].width == 0.8
+        assert board.net_width(to_board(got), "A") == 0.2
+        assert call(path, "net_remove", "\"name\":\"A\",\"pins\":[\"R9.9\"]").contains("has no pin")
+        let _ = call(path, "net_remove", "\"name\":\"A\",\"pins\":[\"R1.1\"]")
+        assert load(path)?.nets[0].pins.len() == 1
+        let _ = call(path, "net_remove", "\"name\":\"A\"")
+        assert load(path)?.nets.len() == 1
+        let _ = call(path, "zone_remove", "\"name\":\"z\"")
+        assert load(path)?.zones.is_empty()
+        assert call(path, "zone_remove", "\"name\":\"z\"").contains("no zone")
+    }
+    }
+}
+
+
+test "a run of the window ends with the bends and the drops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch_dir("finish")?
+        let path = "${dir}/tiny.board.json"
+        save(path, tiny_file())?
+        assert run_worker(path, "finish") == 0
+        let st = route_status(file_args(path)).text
+        assert st.contains("\"state\": \"done\"") && st.contains("\"stage\":\"drops\"")
+        assert std.sys.Fs.read_text("${dir}/tiny.straight.routed.json")?.contains("\"input_hash\"")
+    }
+}
+
+// The spare vias of the ground plane go after the last stage that adds vias.
+// Twice a new stage behind relay kept one via at each GND pad.
+test "a full run on a plane board keeps no spare GND via" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch_dir("spare-vias")?
+        let path = "${dir}/plane.board.json"
+        let f = new_file("plane", 40.0, 20.0)
+        f.ground_plane = "auto"
+        for i in 1..=3u64 {
+            f.parts.push(Part { ref: "C$i", kind: "C-0805", x: 10.0 * i.to_f64(), y: 10.0, rotation: 0.0, side: "both" })
+        }
+        f.nets.push(Net { name: "A", pins: ["C1.1", "C2.1", "C3.1"].to_vec() })
+        f.nets.push(Net { name: "GND", pins: ["C1.2", "C2.2", "C3.2"].to_vec() })
+        save(path, f)?
+        assert run_worker(path, "full") == 0
+        let out = board.parse(std.sys.Fs.read_text("${dir}/plane.routed.json")?)?
+        // The front fill joins the three pads: no via is needed.
+        assert !out.fills.is_empty()
+        let gnd: u64 = 0
+        for v in out.vias {
+            if v.net == "GND" { gnd += 1 }
+        }
+        assert gnd == 0
+        // No track end is free.
+        for w in verify.verify_board(out).warnings {
+            assert w.rule != "dangling_end"
+        }
+    }
+}
+
+test "after a part moved only the tracks that no longer fit are laid again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch_dir("reroute")?
+        let path = "${dir}/tiny.board.json"
+        save(path, tiny_file())?
+        assert run_worker(path, "finish") == 0
+        let f = tiny_file()
+        f.parts[0].x += 0.5
+        save(path, f)?
+        assert run_worker(path, "partial") == 0
+        let st = route_status(file_args(path)).text
+        assert st.contains("tracks kept as they were")
+        assert st.contains("\"state\": \"done\"") && !st.contains("\"out_of_date\": true")
+    }
+}
+
+test "an open link shut in by tracks on both sides is laid, and the tracks again" {
+    let b = try {
+        board.parse(r#"{"name": "shut", "width": 20.0, "height": 10.0, "nets": ["A", "B"], "pads": [
+            {"id": "R1.1", "net": "A", "x": 7.0, "y": 5.0, "w": 0.8, "h": 0.8, "shape": "rect", "side": "top"},
+            {"id": "R2.1", "net": "A", "x": 13.0, "y": 5.0, "w": 0.8, "h": 0.8, "shape": "rect", "side": "top"},
+            {"id": "J1.1", "net": "B", "x": 10.0, "y": 0.7, "w": 1.0, "h": 1.0, "shape": "rect", "side": "through"},
+            {"id": "J2.1", "net": "B", "x": 10.0, "y": 9.3, "w": 1.0, "h": 1.0, "shape": "rect", "side": "through"}
+        ], "routes": [
+            {"net": "B", "width": 0.3, "layer": "top", "pieces": [{"kind": "line", "x0": 10.0, "y0": 0.7, "x1": 10.0, "y1": 9.3}]},
+            {"net": "B", "width": 0.3, "layer": "bottom", "pieces": [{"kind": "line", "x0": 10.0, "y0": 0.7, "x1": 10.0, "y1": 9.3}]}
+        ]}"#)?
+    } catch {
+        std.json.Bad { .. } => { assert false; to_board(tiny_file()) },
+    }
+    let got = plane.open_links(b, ["A"].to_vec().view_of())
+    assert router.net_complete(got, "A") && router.net_complete(got, "B")
+    assert board.drc(got).is_empty()
+}
+
+test "a stage that loses a net gets the old tracks of that net back" {
+    let f = tiny_file()
+    let prev = provide { route.Timer.Null } { router.connect(to_board(f), "") }
+    let was = measure("", 0.0, with_copper(f, prev))
+    assert was.missing.is_empty()
+    let b = prev.clone()
+    b.routes = Vec.new<board.Route>()
+    for r in prev.routes {
+        if r.net != "A" { b.routes.push(r.clone()) }
+    }
+    if give_back(f, prev, b, was) is .Some(kept) {
+        assert kept.1.missing.is_empty() && kept.2.contains("A")
+    } else {
+        assert false
+    }
+}
+
+test "the router sees a plated slot with a thin side wider, so tracks stay off the hole" {
+    let b = to_board(tiny_file())
+    b.pads = [board.Pad { id: "S1", x: 5.0, y: 5.0, w: 1.0, h: 1.7, shape: "oval", side: "through", net: "A", hole: 0.5, slot: .Some(1.2) }].to_vec()
+    let got = widened(b, 0.28)
+    // Clearance 0.2 to the wider pad is at least 0.28 to the circle of the slot.
+    assert (got.pads[0].w - 1.2) / 2.0 + board.net_clearance(b, "A") >= 0.28
+    assert widened(got, 0.28).pads[0].w == got.pads[0].w
+}
+
+test "a round board keeps copper in the circle, and the file keeps its shape" {
+    let f = tiny_file()
+    f.width = 30.0
+    f.height = 30.0
+    f.shape = "round"
+    let b = to_board(f)
+    assert b.keepouts.len() >= 4
+    assert !board.inside_outline(30.0, 30.0, radii_of(f), Vec.new<Vec<geom.Pt>>().view_of(), 2.0, 2.0, 0.5)
+    assert board.inside_outline(30.0, 30.0, radii_of(f), Vec.new<Vec<geom.Pt>>().view_of(), 15.0, 0.6, 0.5)
+    f.shape = ""
+    assert to_board(f).keepouts.len() == b.keepouts.len() - 4
+}
+
+priv fn round_places_board() -> BoardFile fails { FileError } {
+    let f = parse(r#"{"name":"t","width":40,"height":30,"parts":[{"ref":"R1","type":"R-7.62"},{"ref":"R2","type":"R-7.62"},{"ref":"J1","type":"Terminal-3.5-1x2","x":5,"y":25}],"nets":[{"name":"A","pins":["R1.1","R2.1"]},{"name":"B","pins":["R1.2","J1.1"]},{"name":"C","pins":["R2.2","J1.2"]}],"overrides":{"placement":[{"ref":"R1","x":8,"y":8,"rotation":0},{"ref":"R2","x":24,"y":8,"rotation":0}]}}"#)?
+    f.width = 40.0
+    f.height = 40.0
+    f.shape = "round"
+    f.parts[2].x = 17.0
+    f.parts[2].y = 33.0
+    f.overrides[0].x = 9.0
+    f.overrides[0].y = 14.0
+    f.overrides[1].x = 21.0
+    f.overrides[1].y = 14.0
+    f
+}
+
+test "places_try refuses a place that the round outline cuts" {
+    let f = round_places_board()?
+    assert moved_file(f, one_move("{\"ref\":\"R1\",\"x\":2,\"y\":5}")?) is .Err(_)
+}
+
+priv fn edge_errors(f: BoardFile) -> u64 {
+    let n: u64 = 0
+    for p in check(f) {
+        if p.reason.contains("over the board edge") { n += 1 }
+    }
+    n
+}
+
+test "a part body outside the round outline is an error" {
+    let f = round_places_board()?
+    assert edge_errors(f) == 0
+    f.overrides[0].x = 3.0
+    f.overrides[0].y = 4.0
+    assert edge_errors(f) == 1
+}
+
+test "board_optimize moves no part out of the round outline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = round_places_board()?
+        let b = provide { route.Timer.Null } { router.connect(to_board(f), "") }
+        let m = move_parts(f, b, now_ms() + 3000, "both", "${scratch_dir("round")?}/count")
+        assert check(m.file).len() <= check(f).len()
+    }
+}
+
+test "with clean_side front the tracks of two resistors go to the back" {
+    let f = tiny_file()
+    let top = front_mm(f)
+    f.clean_side = "front"
+    assert top > 1.0
+    assert front_mm(f) < 0.5
+}
+
+priv fn front_mm(f: BoardFile) -> f64 {
+    let b = provide { route.Timer.Null } { router.connect(to_board(f), "") }
+    let mm = 0.0
+    for t in b.routes {
+        if board.route_layer(b, t) == "top" { mm += board.route_len(t) }
+    }
+    mm
+}
+
+// One GND pad sits inside a ring that no track may cross.
+test "an open GND connection names the copper area as the way out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch_dir("gnd-open")?
+        let path = "${dir}/ring.board.json"
+        let f = new_file("ring", 40.0, 20.0)
+        for i in 1..=2u64 {
+            f.parts.push(Part { ref: "C$i", kind: "C-0805", x: 10.0 * i.to_f64(), y: 10.0, rotation: 0.0, side: "both" })
+        }
+        f.nets.push(Net { name: "GND", pins: ["C1.2", "C2.2"].to_vec() })
+        let walls: Vec<f64> = [16.0f64, 6.0, 26.0, 7.0, 16.0, 13.0, 26.0, 14.0, 16.0, 7.0, 17.0, 13.0, 25.0, 7.0, 26.0, 13.0].to_vec()
+        for i in 0..4u64 {
+            let x0 = walls[4 * i]
+            let y0 = walls[4 * i + 1]
+            let x1 = walls[4 * i + 2]
+            let y1 = walls[4 * i + 3]
+            f.zones.push(Zone { name: "w$i", points: [geom.Pt { x: x0, y: y0 }, geom.Pt { x: x1, y: y0 }, geom.Pt { x: x1, y: y1 }, geom.Pt { x: x0, y: y1 }].to_vec() })
+        }
+        save(path, f)?
+        assert run_worker(path, "fast") == 0
+        let said = route_status(file_args(path)).text
+        assert said.contains("GND connections are open") && said.contains("\\\"ground_plane\\\": \\\"yes\\\"") && said.contains("Whole back")
+        assert gnd_open(path) > 0 && load(path)?.ground_plane.is_empty()
+    }
+}

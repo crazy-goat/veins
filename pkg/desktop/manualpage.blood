@@ -1,0 +1,80 @@
+namespace desktop
+
+// The tab Manual. The ui package cannot show the HTML page, so the window has
+// a short page of its own with one button for the browser.
+
+pub const MANUAL_NONE: u8 = 0
+pub const MANUAL_OLD: u8 = 1
+pub const MANUAL_NEW: u8 = 2
+
+/// Is <name>.manual.html there, and newer than the board and its tracks?
+pub fn manual_state(path: str) -> u8 needs { std.sys.Fs } {
+    if stamp_of("${run_base(path)}.manual.html") is .Some(made) {
+        for other in [path.clone(), routed_path(path)] {
+            if stamp_of(other) is .Some(st) && st.mtime_ns > made.mtime_ns {
+                return MANUAL_OLD
+            }
+        }
+        return MANUAL_NEW
+    }
+    MANUAL_NONE
+}
+
+priv fn page_line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32, width: f64) {
+    let look = v.style(ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(ui.Color.from_rgb(color, 1.0)))
+    let parts = lines_of(mut v, text, size, face, width)
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..parts.len() {
+            v.text("l${i}", parts[i].clone(), look)
+        }
+    }
+}
+
+/// Draw the page in the middle of the window.
+pub fn draw_manual(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
+    let wide = cw >= 1060.0
+    let room = std.f64.min(if wide { cw - 416.0 } else { cw - 64.0 }, 720.0)
+    // The column is as wide as the picture, so that the list stands beside it.
+    let width: f64 = match s.good {
+        .Some(m) if m.outline.height > 0.0 => std.f64.max(std.f64.min(room, step_picture_h(ch) * m.outline.width / m.outline.height), std.f64.min(room, 520.0)),
+        _ => room,
+    }
+    let side = std.f64.min(cw - width - 96.0, 420.0)
+    let tracks = s.lit.len() > 4 && s.lit[4] != GREY
+    let button = v.style(ui.Style.plain().with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, 9.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let on = v.style(ui.Style.plain().with_pad_xy(12.0, 5.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let off = v.style(ui.Style.plain().with_pad_xy(12.0, 5.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_border(1.0, ui.Color.from_rgb(k.back, 1.0)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let used = if wide { width + side + 32.0 } else { width }
+    let left = std.f64.max((cw - used) / 2.0, 16.0)
+    v.scroll("manual", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), gap: 14.0, pad: ui.Insets { left: left.to_f32(), top: 20.0 } }) { mut v =>
+        page_line(mut v, "head", "Assembly manual", 28.0, ui.FACE_SEMIBOLD, k.text, width)
+        if !tracks {
+            page_line(mut v, "missing", "The manual needs a board with tracks: the program has not drawn them yet.", 15.0, ui.FACE_REGULAR, k.muted, width)
+        } else if s.good is .Some(m) {
+            let o = if s.polish { m.outline_pl } else { m.outline }
+            let state: str = if s.manual == MANUAL_NEW { "The manual is up to date with the board." } else if s.manual == MANUAL_OLD { "The board changed after the manual was made. The button makes it again." } else { "The manual is not made yet. The button makes it." }
+            page_line(mut v, "state", state, 14.0, ui.FACE_REGULAR, k.text, width)
+            v.row("lang", ui.Box { gap: 4.0 }) { mut v =>
+                v.button_styled("en", "English", if s.polish { off } else { on }, Msg.Lang { polish: false })
+                v.button_styled("pl", "Polski", if s.polish { on } else { off }, Msg.Lang { polish: true })
+                v.button_box("open", "Open the manual in the browser", ui.Sizing.fixed(280.0), ui.Sizing.Hug, button, Msg.Manual)
+            }
+            if wide {
+                v.row("both", ui.Box { gap: 32.0 }) { mut v =>
+                    v.col("s", ui.Box { w: ui.Sizing.fixed(width.to_f32()), gap: 10.0 }) { mut v => draw_step_view(mut v, o, s.step, k, width, ch) }
+                    v.col("b", ui.Box { w: ui.Sizing.fixed(side.to_f32()), gap: 8.0 }) { mut v => draw_buy(mut v, o.buy, k, side) }
+                }
+            } else {
+                draw_step_view(mut v, o, s.step, k, width, ch)
+                draw_buy(mut v, o.buy, k, width)
+            }
+        }
+    }
+}
+
+priv fn draw_buy(mut v: ui.View<Msg>, buy: Vec<str>, k: Colors, width: f64) {
+    page_line(mut v, "buy", "The parts to buy", 14.0, ui.FACE_SEMIBOLD, k.text, width)
+    for i in 0..buy.len() {
+        page_line(mut v, "b${i}", buy[i].clone(), 13.0, ui.FACE_REGULAR, k.muted, width)
+    }
+}

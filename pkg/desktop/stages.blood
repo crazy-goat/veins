@@ -1,0 +1,105 @@
+namespace desktop
+
+// The line of dots: the five stages of a design, then the two checks. When all
+// are green, the factory files can be written.
+
+/// Names of the dots, in order.
+pub const DOTS: [str; 7] = ["parts", "schematic", "board", "placement", "tracks", "no errors", "factory"]
+
+/// The factory limits that the window checks.
+const RULES: str = "rules/jlcpcb-2layer.json"
+
+/// What the window knows about the board for the dots.
+pub struct Facts {
+    /// The stage from mcp.stage_of, "" for a text that is not a board.
+    stage: str = ""
+    sized: bool = false
+    unplaced: u64 = 0
+    /// Pins in no net and not marked as not connected.
+    open: u64 = 0
+    /// True when no error is about a net or a pin.
+    wired: bool = false
+    errors: u64 = 0
+    /// The routing fits the board and connects every net.
+    connected: bool = false
+    /// The routed board passes the clearance check.
+    clean: bool = false
+    factory: bool = false
+}
+
+pub const GREY: u8 = 0
+pub const GREEN: u8 = 1
+/// Done, but look at it: the schematic has open pins.
+pub const YELLOW: u8 = 2
+
+priv fn lit(on: bool) -> u8 {
+    if on { GREEN } else { GREY }
+}
+
+/// The colour of each dot, for each name in DOTS. Each dot shows its own state.
+pub fn dots(f: Facts) -> Vec<u8> {
+    let parts = !f.stage.is_empty() && f.stage != "parts"
+    let schematic = parts && f.wired
+    let board = parts && f.sized
+    let placed = parts && f.unplaced == 0
+    let tracks = placed && f.sized && f.connected
+    let valid = tracks && f.errors == 0 && f.clean
+    let second = if schematic && f.open > 0 { YELLOW } else { lit(schematic) }
+    [lit(parts), second, lit(board), lit(placed), lit(tracks), lit(valid), lit(valid && f.factory)].to_vec()
+}
+
+/// True when an error is about a net or a pin.
+pub fn wiring_error(errors: Vec<str>) -> bool {
+    for e in errors {
+        if e.starts_with("net") || e.starts_with("pin") {
+            return true
+        }
+    }
+    false
+}
+
+/// The factory rules beside the program (out/..) or in the present directory.
+priv fn rules_text() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let places = Vec.new<str>()
+    let me = try std.sys.Process.self_path()
+    if me is .Ok(path) {
+        let parts = std.text.split(path, "/")
+        if parts.len() > 2 {
+            let n = path.len() - parts[parts.len() - 1].len() - parts[parts.len() - 2].len() - 1
+            places.push("${path[0..n]}${RULES}")
+        }
+    }
+    places.push(RULES.clone())
+    for p in places {
+        if text_of_file(p) is .Some(text) {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+/// The checks of a routed board: connections, clearances and factory limits.
+pub fn check_copper(mut f: Facts, b: board.Board) needs { std.sys.Fs, std.sys.Process } {
+    f.connected = missing_wires(b, verify.pad_groups(b)).is_empty()
+    if !f.connected {
+        return
+    }
+    f.clean = verify.verify_board(b).violations.is_empty()
+    if rules_text() is .Some(text) {
+        f.factory = try {
+            verify.factory_check(b, verify.parse_rules(text)?).errors == 0
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+    }
+}
+
+/// Write the factory files beside the board file. The window and the MCP tool
+/// board_export are one function. Returns the text for the header.
+pub fn write_gerber(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out = mcp.board_export(file_args(path))
+    if out.is_error {
+        return out.text.clone()
+    }
+    "the factory files are in ${file_name("${run_base(path)}-gerber")}"
+}

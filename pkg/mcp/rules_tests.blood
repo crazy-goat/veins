@@ -1,0 +1,49 @@
+namespace mcp
+
+fn ruled_file(rules: str) -> BoardFile {
+    let text = "{\"name\":\"r\",\"width\":60,\"height\":45,\"parts\":[{\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\"},{\"ref\":\"SW1\",\"type\":\"Button-12mm\"},{\"ref\":\"U1\",\"type\":\"DIP-8\"},{\"ref\":\"C1\",\"type\":\"C-5.0\"},{\"ref\":\"J2\",\"type\":\"PinHeader-1x3\"},{\"ref\":\"J3\",\"type\":\"PinHeader-1x3\"}],\"nets\":[{\"name\":\"A\",\"pins\":[\"J1.1\",\"U1.8\",\"C1.1\",\"SW1.1\",\"J2.1\",\"J3.1\"]},{\"name\":\"B\",\"pins\":[\"J1.2\",\"U1.1\",\"C1.2\"]}],\"rules\":${rules}}"
+    parse(text) catch { _ => new_file("broken", 1.0, 1.0) }
+}
+
+const FIVE: str = "[{\"part\":\"SW1\",\"edge\":\"right\",\"why\":\"pushed\"},{\"part\":\"C1\",\"near\":\"U1.8\",\"max\":5},{\"part\":\"U1\",\"area\":[0,0,30,45]},{\"part\":\"C1\",\"far\":\"J1\",\"min\":15},{\"parts\":[\"J2\",\"J3\"],\"order\":\"row\"},{\"free\":\"USB of SW1\",\"edge\":\"bottom\",\"height\":4}]"
+
+test "placement keeps each hard rule" {
+    provide { std.tasks.PoolTasks } {
+        let f = ruled_file(FIVE)
+        assert f.rules.len() == 6 && f.rules[5].free == "SW1"
+        let done = place_board(f, true)
+        assert done.unplaced.is_empty()
+        let broken = rules_broken(done.file)
+        assert broken.is_empty()
+    }
+}
+
+test "a broken rule is an error with its why, a soft one a warning" {
+    let f = ruled_file("[{\"part\":\"SW1\",\"area\":[0,0,20,20],\"why\":\"by the hand\"},{\"part\":\"SW1\",\"edge\":\"right\",\"hard\":false}]")
+    f.parts[1].x = 30.0
+    f.parts[1].y = 25.0
+    f.parts[1].placed = true
+    let broken = rules_broken(f)
+    assert broken.len() == 2 && broken[0].0 && !broken[1].0
+    assert broken[0].1.contains("(why: by the hand)") && broken[0].1.contains("out of the area")
+}
+
+test "a rule that cannot be read is named, and rules are written back" {
+    let f = ruled_file("[{\"part\":\"X9\",\"edge\":\"left\"},{\"part\":\"SW1\"}]")
+    assert rule_fault(f, f.rules[0]) == "there is no part X9"
+    assert rule_fault(f, f.rules[1]).starts_with("one rule says one thing")
+    assert rule_text(f.rules[0]) == "{\"part\": \"X9\", \"edge\": \"left\"}"
+}
+
+test "a row of plugs with an edge stands at that edge, in the order" {
+    provide { std.tasks.PoolTasks } {
+        let f = ruled_file("[{\"parts\":[\"J2\",\"J3\"],\"order\":\"row\"}]")
+        f.parts[4].edge_side = "bottom"
+        f.parts[5].edge_side = "bottom"
+        let done = place_board(f, true)
+        assert done.unplaced.is_empty()
+        assert rules_broken(done.file).is_empty()
+        let now = resolved(done.file)
+        assert now.parts[4].y > 30.0 && now.parts[5].y > 30.0
+    }
+}

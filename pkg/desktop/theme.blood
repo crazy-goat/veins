@@ -1,0 +1,145 @@
+namespace desktop
+
+// Light and dark. All colours of the window are in this one table, one role each.
+// The choice is System (follow macOS), Light or Dark.
+
+/// The colours of one theme.
+@derive(Copy) pub struct Colors {
+    /// The window behind everything.
+    back: u32
+    text: u32
+    muted: u32
+    button: u32
+    button_hover: u32
+    button_text: u32
+    off: u32
+    off_text: u32
+    accent: u32
+    accent_hover: u32
+    on_accent: u32
+    agent: u32
+    alarm: u32
+    attention: u32
+    error: u32
+    warning: u32
+    ok: u32
+    code_number: u32
+    code_mark: u32
+    selection: u32
+    caret: u32
+    pad_text: u32
+    /// The left column, a card on it and the lines between them.
+    column: u32
+    card: u32
+    line: u32
+    /// Yellow: only "your turn".
+    you: u32
+    you_hover: u32
+    you_text: u32
+    you_border: u32
+    you_mark: u32
+    problem: u32
+}
+
+pub fn colors(light: bool) -> Colors {
+    if light {
+        Colors { back: 0xe9eeea, text: 0x14201b, muted: 0x51625a, button: 0xdde1e7, button_hover: 0xcbd1da, button_text: 0x16181d, off: 0xeceef1, off_text: 0x7d8983, accent: 0x1a62c9, accent_hover: 0x2a74de, on_accent: 0xffffff, agent: 0x6a3ec6, alarm: 0xb3261e, attention: 0x8a6d00, error: 0xb3261e, warning: 0x8a5a00, ok: 0x17714a, code_number: 0x8a9099, code_mark: 0xf6c9c9, selection: 0xb8d4fb, caret: 0x000000, pad_text: 0x101215, column: 0xffffff, card: 0xf1f5f2, line: 0xd3dcd6, you: 0xffd23f, you_hover: 0xf5c524, you_text: 0x1b1700, you_border: 0x8a6d00, you_mark: 0x8a6d00, problem: 0xb4114e }
+    } else {
+        Colors { back: 0x0d1413, text: 0xe8efeb, muted: 0xa2b1aa, button: 0x3a3a3a, button_hover: 0x505050, button_text: 0xffffff, off: 0x2c2c2e, off_text: 0x7c8a84, accent: 0x2f6fd0, accent_hover: 0x3d82e8, on_accent: 0xffffff, agent: 0xc2a8ff, alarm: 0xb3261e, attention: 0x8a6d00, error: 0xff8a80, warning: 0xffd43b, ok: 0x6fd6a3, code_number: 0x808080, code_mark: 0x8b1e1e, selection: 0x2f5fa8, caret: 0xffffff, pad_text: 0xffffff, column: 0x161f1d, card: 0x202b28, line: 0x2e3b37, you: 0xffd54a, you_hover: 0xffe07a, you_text: 0x1b1700, you_border: 0x8a6d00, you_mark: 0xffd54a, problem: 0xff6fa3 }
+    }
+}
+
+/// The board colours of pkg/render (dark) and what stands for each in light.
+pub fn board_rgb(rgb: u32, light: bool) -> u32 {
+    if !light {
+        return rgb
+    }
+    if rgb == BG_RGB {
+        0xffffffu32
+    } else if rgb == BOARD_RGB {
+        0xeef1f6u32
+    } else if rgb == EDGE_RGB {
+        0x4a5a78u32
+    } else if rgb == FRONT_RGB {
+        0xd6202au32
+    } else if rgb == BACK_RGB {
+        0x1565c0u32
+    } else if rgb == THROUGH_RGB {
+        0xb8860bu32
+    } else if rgb == NONET_RGB {
+        0xcdb069u32
+    } else if rgb == VIA_RGB {
+        0x3d4a5fu32
+    } else if rgb == KEEPOUT_RGB {
+        0x667799u32
+    } else if rgb == AIRWIRE_RGB {
+        0x6b7a99u32
+    } else {
+        rgb
+    }
+}
+
+pub fn next_theme(choice: str) -> str {
+    if choice == "system" { "light" } else if choice == "light" { "dark" } else { "system" }
+}
+
+/// True when the light colours are to be shown.
+pub fn is_light(choice: str, system_dark: bool) -> bool {
+    choice == "light" || (choice != "dark" && !system_dark)
+}
+
+/// The settings file of the user, "" without a home directory.
+pub fn settings_path() -> str needs { std.sys.Env } {
+    let config = if mcp.under_test() { "" } else { std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "" }
+    if !config.is_empty() {
+        return "${config}/veins/theme"
+    }
+    let home = mcp.user_home()
+    if home.is_empty() { "" } else { "${home}/.config/veins/theme" }
+}
+
+pub fn read_theme() -> str needs { std.sys.Fs, std.sys.Env } {
+    let word = (text_of_file(settings_path()) ?? "").trim()
+    if word == "light" || word == "dark" { word } else { "system" }
+}
+
+/// False when the choice cannot be kept.
+pub fn write_theme(choice: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = settings_path()
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir_of(path))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(choice).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// True when the system is in dark mode. macOS has the key only in dark mode.
+/// Where the question cannot be asked, the window is dark.
+pub fn system_dark() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "AppleInterfaceStyle")
+    let out = try std.sys.Process.run_status(cmd)
+    match out {
+        .Ok(o) => o.stdout.contains("Dark"),
+        .Err(_) => true,
+    }
+}
+
+/// The choice "code shown" lies beside the theme.
+/// The view that the person had last: "code", "schematic", "board", "3d" or
+/// "manual".
+pub fn read_view() -> str needs { std.sys.Fs, std.sys.Env } {
+    (text_of_file("${settings_path()}.view") ?? "").trim().clone()
+}
+
+pub fn write_view(view: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let done = try std.sys.Fs.write_atomic("${settings_path()}.view", std.bytes.of_str(view).view_of())
+    done.is_ok()
+}

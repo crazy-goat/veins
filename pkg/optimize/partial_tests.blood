@@ -1,0 +1,44 @@
+namespace optimize
+
+fn two_nets() -> board.Board {
+    try {
+        board.parse(r#"{"name": "two", "width": 30.0, "height": 20.0, "nets": ["A", "B"], "pads": [
+            {"id": "R1.1", "net": "A", "x": 5.0, "y": 5.0, "w": 1.0, "h": 1.0, "shape": "rect", "side": "top"},
+            {"id": "R2.1", "net": "A", "x": 25.0, "y": 5.0, "w": 1.0, "h": 1.0, "shape": "rect", "side": "top"},
+            {"id": "R3.1", "net": "B", "x": 5.0, "y": 15.0, "w": 1.0, "h": 1.0, "shape": "rect", "side": "top"},
+            {"id": "R4.1", "net": "B", "x": 25.0, "y": 15.0, "w": 1.0, "h": 1.0, "shape": "rect", "side": "top"}
+        ], "routes": [
+            {"net": "A", "width": 0.3, "layer": "top", "pieces": [{"kind": "line", "x0": 5.0, "y0": 5.0, "x1": 25.0, "y1": 5.0}]},
+            {"net": "B", "width": 0.3, "layer": "top", "pieces": [{"kind": "line", "x0": 5.0, "y0": 15.0, "x1": 25.0, "y1": 15.0}]}
+        ]}"#)?
+    } catch {
+        std.json.Bad { .. } => { assert false; board.Board { name: "", width: 0.0, height: 0.0, pads: [], nets: [], routes: [] } },
+    }
+}
+
+test "a moved pad gets a new track; the other track stays as it is" {
+    let old = two_nets()
+    let new = old.clone()
+    new.routes = []
+    new.pads[3].y = 12.0
+    provide { route.Timer.Null } {
+        match partial(old.clone(), new, false) {
+            .Ok(got) => {
+                assert got.touched.len() == 1 && got.touched[0] == "B"
+                assert same_tracks(got.board, old) == 1
+                assert router.net_complete(got.board, "B")
+                assert verify.verify_board(got.board).violations.is_empty()
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "a board with another size is routed in full" {
+    let old = two_nets()
+    let new = old.clone()
+    new.width = 40.0
+    provide { route.Timer.Null } {
+        assert partial(old, new, false) is .Err(_)
+    }
+}

@@ -1,0 +1,1117 @@
+namespace plane
+
+// GND as a copper plane on the back, planned before the tracks.
+// 1. stitch: each SMD GND pad on the front gets a short stub and a via.
+// 2. hide: GND is only an obstacle; the router routes the other nets.
+// 3. show and finish: pour, find the GND pads that are not in the main piece,
+//    sew them with a short track or a bridge over two vias, pour again.
+
+const NET: str = "GND"
+/// Name of the hidden GND copper. It is not in board.nets.
+const HIDDEN: str = "GND#plane"
+/// A via that another pad may share is at most this far (mm).
+const SHARE_MM: f64 = 5.0
+/// How far beyond the pad the via of a stub may be (mm).
+const STUB_MM: f64 = 2.5
+const STUB_STEP: f64 = 0.2
+/// Width of a stub when the wide one does not fit (mm).
+const THIN: f64 = 0.25
+/// Step of the points of the plane where a bridge may land (mm).
+const LAND_MM: f64 = 2.0
+const ROUNDS: u64 = 6
+
+priv fn pt(x: f64, y: f64) -> geom.Pt {
+    geom.Pt { x: x, y: y }
+}
+
+/// The part of a pad id "R1.2".
+priv fn part_of(id: str) -> str {
+    let parts = id.split(".")
+    "${parts[0]}"
+}
+
+/// True when a plane can help: two GND pads or more. Through-hole pads are
+/// on the plane by themselves.
+pub fn possible(b: board.Board) -> bool {
+    let n: u64 = 0
+    for p in b.pads {
+        if p.net == NET { n += 1 }
+    }
+    n > 1
+}
+
+/// The straight stub from the pad to `to`, on the front, or None.
+priv fn stub_to(b: board.Board, p: board.Pad, to: geom.Pt) -> Option<board.Route> {
+    let wide = std.f64.min(board.net_width(b, NET), std.f64.min(p.w, p.h))
+    for w in [wide, std.f64.min(wide, THIN)] {
+        let pieces = [board.Piece { kind: "line", x0: p.x, y0: p.y, x1: to.x, y1: to.y }].to_vec()
+        if board.route_ok_on(b, NET, w, pieces, "top") {
+            return .Some(board.Route { net: NET, width: w, pieces: pieces, layer: "top" })
+        }
+    }
+    .None
+}
+
+/// A new via keeps a small gap to the holes and vias of its own net too.
+priv fn via_apart(b: board.Board, v: board.Via) -> bool {
+    for o in b.vias {
+        if geom.dist(pt(v.x, v.y), pt(o.x, o.y)) < v.d + 0.2 { return false }
+    }
+    for p in b.pads {
+        let dx = std.f64.abs(v.x - p.x) - p.w / 2.0
+        let dy = std.f64.abs(v.y - p.y) - p.h / 2.0
+        if p.net == NET && std.f64.hypot(std.f64.max(dx, 0.0), std.f64.max(dy, 0.0)) < v.d / 2.0 + 0.1 { return false }
+    }
+    true
+}
+
+/// The centre of the pads of a part.
+priv fn centre(b: board.Board, part: str) -> geom.Pt {
+    let x = 0.0
+    let y = 0.0
+    let n: f64 = 0.0
+    for p in b.pads {
+        if part_of(p.id) == part {
+            x += p.x
+            y += p.y
+            n += 1.0
+        }
+    }
+    pt(x / n, y / n)
+}
+
+/// True when a GND track starts or ends in the middle of the pad.
+priv fn stitched(b: board.Board, p: board.Pad) -> bool {
+    for r in b.routes {
+        if r.net == NET && ends_at(r, pt(p.x, p.y)) { return true }
+    }
+    false
+}
+
+priv fn ends_at(r: board.Route, p: geom.Pt) -> bool {
+    if r.pieces.is_empty() { return false }
+    geom.dist(board.piece_start(r.pieces[0]), p) < 0.02 || geom.dist(board.piece_end(r.pieces[r.pieces.len() - 1]), p) < 0.02
+}
+
+/// Connect one pad to the plane: to a near via or through pad, else a new via.
+priv fn stitch_pad(mut b: board.Board, p: board.Pad) -> bool {
+    let at = pt(p.x, p.y)
+    // Share: the nearest GND via, through pad or stitched pad with a free straight stub.
+    let near = Vec.new<(f64, geom.Pt)>()
+    for v in b.vias {
+        if v.net == NET { near.push((geom.dist(at, pt(v.x, v.y)), pt(v.x, v.y))) }
+    }
+    for q in b.pads {
+        if q.net == NET && (q.side == "through" || q.id != p.id && stitched(b, q)) { near.push((geom.dist(at, pt(q.x, q.y)), pt(q.x, q.y))) }
+    }
+    near.sort_by { a, c => if a.0 < c.0 { Ordering.Less } else if a.0 > c.0 { Ordering.Greater } else { Ordering.Equal } }
+    for n in near {
+        if n.0 > SHARE_MM { break }
+        if stub_to(b, p, n.1) is .Some(r) {
+            b.routes.push(r)
+            return true
+        }
+    }
+    // A new via: the nearest free place, away from the middle of the part first.
+    let c = centre(b, part_of(p.id))
+    let out = std.f64.hypot(at.x - c.x, at.y - c.y)
+    let ux = if out > 0.01 { (at.x - c.x) / out } else { 0.0 }
+    let uy = if out > 0.01 { (at.y - c.y) / out } else { 0.0 }
+    let places = Vec.new<(f64, geom.Pt)>()
+    for k in 0..16u64 {
+        let q = geom.arc_pt(0.0, 0.0, 1.0, 22.5 * k.to_f64())
+        let edge = std.f64.min(p.w / 2.0 / std.f64.max(0.001, std.f64.abs(q.x)), p.h / 2.0 / std.f64.max(0.001, std.f64.abs(q.y)))
+        let first = edge + b.via_d / 2.0 + 0.1
+        let len = first
+        while len <= first + STUB_MM {
+            places.push((len + 0.5 * (1.0 - (q.x * ux + q.y * uy)), pt(p.x + q.x * len, p.y + q.y * len)))
+            len += STUB_STEP
+        }
+    }
+    places.sort_by { a, d => if a.0 < d.0 { Ordering.Less } else if a.0 > d.0 { Ordering.Greater } else { Ordering.Equal } }
+    for place in places {
+        let q = place.1
+        let v = board.Via { net: NET, x: q.x, y: q.y, d: b.via_d, drill: b.via_drill }
+        if !via_apart(b, v) || !board.via_ok(b, v) { continue }
+        if stub_to(b, p, q) is .Some(r) {
+            b.routes.push(r)
+            b.vias.push(v)
+            return true
+        }
+    }
+    false
+}
+
+/// The board with a stub and a via at each SMD GND pad on the front. Pads where
+/// no via fits stay for finish.
+pub fn stitch(b: board.Board) -> board.Board {
+    let out = b.clone()
+    // The pads of small pitch first: they have the least room.
+    let order = Vec.new<(f64, u64)>()
+    for i in 0..out.pads.len() {
+        if out.pads[i].net == NET && out.pads[i].side == "top" { order.push((std.f64.min(out.pads[i].w, out.pads[i].h), i)) }
+    }
+    order.sort_by { a, c => if a.0 < c.0 { Ordering.Less } else if a.0 > c.0 { Ordering.Greater } else { Ordering.Equal } }
+    for o in order {
+        let p = out.pads[o.1].clone()
+        let _ = stitch_pad(mut out, p)
+    }
+    out
+}
+
+/// GND becomes an obstacle that no router stage changes.
+pub fn hide(b: board.Board) -> board.Board {
+    let out = b.clone()
+    out.fills = []
+    for i in 0..out.pads.len() {
+        if out.pads[i].net == NET { out.pads[i].net = "~${out.pads[i].id}" }
+    }
+    for i in 0..out.routes.len() {
+        if out.routes[i].net == NET { out.routes[i].net = HIDDEN }
+    }
+    for i in 0..out.vias.len() {
+        if out.vias[i].net == NET { out.vias[i].net = HIDDEN }
+    }
+    let nets = Vec.new<str>()
+    for n in out.nets {
+        if n != NET { nets.push(n.clone()) }
+    }
+    out.nets = nets
+    out
+}
+
+/// True for a board that hide made.
+pub fn hidden(b: board.Board) -> bool {
+    for p in b.pads {
+        if p.net.starts_with("~") { return true }
+    }
+    false
+}
+
+/// Undo hide on a routed board; `from` is the board before hide.
+pub fn show(b: board.Board, from: board.Board) -> board.Board {
+    let out = b.clone()
+    for i in 0..out.pads.len() {
+        if out.pads[i].net.starts_with("~") { out.pads[i].net = NET }
+    }
+    for i in 0..out.routes.len() {
+        if out.routes[i].net == HIDDEN { out.routes[i].net = NET }
+    }
+    for i in 0..out.vias.len() {
+        if out.vias[i].net == HIDDEN { out.vias[i].net = NET }
+    }
+    out.nets = from.nets.clone()
+    out
+}
+
+/// The full pour of both sides. The same fill goes to the factory files.
+pub fn pour(mut b: board.Board) {
+    fill.apply(mut b, ["top", "bottom"], fill.Options { size: 1.0 })
+}
+
+/// The pieces of the GND pads: (group, pads of the group), the largest first.
+priv fn pieces(g: verify.Groups) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    for root in g.pads {
+        if root == verify.NO_GROUP { continue }
+        let found = false
+        for i in 0..out.len() {
+            if out[i].0 == root {
+                out[i] = (root, out[i].1 + 1)
+                found = true
+            }
+        }
+        if !found { out.push((root, 1)) }
+    }
+    out.sort_by { a, c => if a.1 > c.1 { Ordering.Less } else if a.1 < c.1 { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+/// GND pads that are not connected: pieces of the poured board minus one.
+pub fn missing(b: board.Board) -> u64 {
+    let n = pieces(verify.net_groups(b, NET)).len()
+    if n > 0 { n - 1 } else { 0 }
+}
+
+priv fn in_fill(p: geom.Pt, f: board.Fill) -> bool {
+    if !board.point_in_poly(p, f.outline) { return false }
+    for h in f.holes {
+        if board.point_in_poly(p, h) { return false }
+    }
+    true
+}
+
+/// The places of the main piece where a bridge may start.
+priv fn land(b: board.Board, g: verify.Groups, main: u64, fills: bool) -> Vec<route.Terminal> {
+    let out = Vec.new<route.Terminal>()
+    for i in 0..b.pads.len() {
+        if g.pads[i] == main {
+            let p = b.pads[i].clone()
+            out.push(route.Terminal { x: p.x, y: p.y, layer: if p.side == "through" { "both" } else { p.side.clone() } })
+        }
+    }
+    for i in 0..b.vias.len() {
+        if g.vias[i] == main { out.push(route.Terminal { x: b.vias[i].x, y: b.vias[i].y }) }
+    }
+    for i in 0..b.fills.len() {
+        if !fills || g.fills[i] != main { continue }
+        let f = b.fills[i]
+        let y = LAND_MM / 2.0
+        while y < b.height {
+            let x = LAND_MM / 2.0
+            while x < b.width {
+                let p = pt(x, y)
+                if in_fill(p, f) && in_fill(pt(x + 0.3, y), f) && in_fill(pt(x - 0.3, y), f) && in_fill(pt(x, y + 0.3), f) && in_fill(pt(x, y - 0.3), f) {
+                    out.push(route.Terminal { x: x, y: y, layer: f.side.clone() })
+                }
+                x += LAND_MM
+            }
+            y += LAND_MM
+        }
+    }
+    out
+}
+
+/// Pour, then sew each piece with GND pads to the main piece, and pour again.
+pub fn finish(b: board.Board) -> board.Board {
+    let out = b.clone()
+    pour(mut out)
+    sew(out)
+}
+
+/// finish for a board that is poured already. A link may start at a point of
+/// the fill: it is short, and later stages see little copper in their way. tidy
+/// makes the ends right after the last stage.
+pub fn sew(b: board.Board) -> board.Board {
+    sew_from(b, true)
+}
+
+/// A link longer than this (mm) is laid only when nothing else joins the pad.
+const LONG_MM: f64 = 15.0
+const NO_LIMIT: f64 = 1000000.0
+
+/// With `fills` false a link ends at a pad or a via; a point of the fill only
+/// when neither can be reached or the way to them is long. Short links first,
+/// then lifted tracks, and a long link only for what is still open.
+priv fn sew_from(b: board.Board, fills: bool) -> board.Board {
+    let out = sew_within(stitch_open(b), fills, LONG_MM)
+    if missing(out) == 0 { return out }
+    out = join_within(out, LONG_MM)
+    if missing(out) == 0 { return out }
+    sew_within(out, fills, NO_LIMIT)
+}
+
+/// A via by the pad first: a link that ends in the fill looks like a loose end.
+priv fn stitch_open(b: board.Board) -> board.Board {
+    let out = b.clone()
+    let open = missing(out)
+    if open == 0 { return out }
+    let g = verify.net_groups(out, NET)
+    let main = pieces(g)[0].0
+    for i in 0..out.pads.len() {
+        if open == 0 { break }
+        if g.pads[i] == verify.NO_GROUP || g.pads[i] == main || out.pads[i].side == "through" { continue }
+        let cand = out.clone()
+        let p = cand.pads[i].clone()
+        if !stitch_pad(mut cand, p) { continue }
+        pour(mut cand)
+        let now = missing(cand)
+        if now < open {
+            out = cand
+            open = now
+        }
+    }
+    out
+}
+
+/// The shorter link: (length, board). When the first one is long, the points of
+/// the fill and a way through the other side are tried too.
+priv fn link(b: board.Board, net: str, sources: [route.Terminal], any: [route.Terminal], target: route.Terminal) -> Option<(f64, board.Board)> {
+    let before = board.total_len(b)
+    let next = router.plane_link(b, net, sources, target)
+    if next is .None { next = router.plane_link(b, net, any, target) }
+    let best: Option<(f64, board.Board)> = .None
+    if next is .Some(x) { best = .Some((board.total_len(x) - before, x)) }
+    if best is .Some(found) {
+        if found.0 <= LONG_MM { return best }
+    }
+    for other in [router.plane_link(b, net, any, target), router.plane_link_around(b, net, any, target)] {
+        if other is .Some(x) {
+            let len = board.total_len(x) - before
+            let shorter = if best is .Some(found) { len < found.0 } else { true }
+            if shorter { best = .Some((len, x.clone())) }
+        }
+    }
+    best
+}
+
+priv fn sew_within(b: board.Board, fills: bool, limit: f64) -> board.Board {
+    let out = b.clone()
+    for round in 0..ROUNDS {
+        let g = verify.net_groups(out, NET)
+        let all = pieces(g)
+        if all.len() < 2 { break }
+        let sources = land(out, g, all[0].0, fills)
+        let any = land(out, g, all[0].0, true)
+        let linked: u64 = 0
+        for k in 1..all.len() {
+            let tried: u64 = 0
+            for i in 0..out.pads.len() {
+                if g.pads[i] != all[k].0 || tried >= 8 { continue }
+                tried += 1
+                let p = out.pads[i].clone()
+                let target = route.Terminal { x: p.x, y: p.y, layer: if p.side == "through" { "both" } else { p.side.clone() } }
+                if link(out, NET, sources.view_of(), any.view_of(), target) is .Some(found) {
+                    if found.0 > limit { continue }
+                    out = found.1
+                    linked += 1
+                    break
+                }
+            }
+        }
+        if linked == 0 { break }
+        pour(mut out)
+    }
+    out
+}
+
+/// The board without these vias and without the GND tracks that end at them.
+priv fn without(b: board.Board, drop: [geom.Pt]) -> board.Board {
+    let out = b.clone()
+    let vias = Vec.new<board.Via>()
+    for v in b.vias {
+        let gone = false
+        for q in drop {
+            if v.net == NET && geom.dist(q, pt(v.x, v.y)) < 0.01 { gone = true }
+        }
+        if !gone { vias.push(v.clone()) }
+    }
+    let routes = Vec.new<board.Route>()
+    for r in b.routes {
+        let gone = false
+        if r.net == NET {
+            for q in drop {
+                if ends_at(r, q) { gone = true }
+            }
+        }
+        if !gone { routes.push(r.clone()) }
+    }
+    out.vias = vias
+    out.routes = routes
+    out
+}
+
+/// The GND copper alone: all that can change its pieces.
+priv fn ground(b: board.Board) -> board.Board {
+    let out = b.clone()
+    let routes = Vec.new<board.Route>()
+    for r in b.routes {
+        if r.net == NET { routes.push(r.clone()) }
+    }
+    let vias = Vec.new<board.Via>()
+    for v in b.vias {
+        if v.net == NET { vias.push(v.clone()) }
+    }
+    let pads = Vec.new<board.Pad>()
+    for p in b.pads {
+        if p.net == NET { pads.push(p.clone()) }
+    }
+    out.routes = routes
+    out.vias = vias
+    out.pads = pads
+    out.nonet_pads = []
+    out
+}
+
+/// True when a GND track end is on no pad, via or other GND track.
+priv fn loose(b: board.Board, at: u64, e: geom.Pt) -> bool {
+    for p in b.pads {
+        if std.f64.abs(e.x - p.x) <= p.w / 2.0 && std.f64.abs(e.y - p.y) <= p.h / 2.0 { return false }
+    }
+    for v in b.vias {
+        if geom.dist(e, pt(v.x, v.y)) <= v.d / 2.0 { return false }
+    }
+    for i in 0..b.routes.len() {
+        if i != at && ends_at(b.routes[i], e) { return false }
+    }
+    true
+}
+
+/// The first GND track from `from` on with a loose end that the pieces do not need.
+priv fn spare_end(b: board.Board, from: u64) -> Option<u64> {
+    for i in from..b.routes.len() {
+        let r = b.routes[i]
+        if r.pieces.is_empty() { continue }
+        let a = board.piece_start(r.pieces[0])
+        let z = board.piece_end(r.pieces[r.pieces.len() - 1])
+        if !loose(b, i, a) && !loose(b, i, z) { continue }
+        if missing(without_route(b, i)) == 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn without_route(b: board.Board, at: u64) -> board.Board {
+    let out = b.clone()
+    let routes = Vec.new<board.Route>()
+    for i in 0..b.routes.len() {
+        if i != at { routes.push(b.routes[i].clone()) }
+    }
+    out.routes = routes
+    out
+}
+
+/// Remove the GND vias, with their stubs, that the fill of a poured board makes
+/// unnecessary. The shape of a full fill does not depend on GND tracks and vias,
+/// so the pieces are counted on the fill as it is, several vias at once, then
+/// fewer. One pour at the end drops the areas that lost their use, and sews a
+/// pad that lost its spokes with them.
+pub fn thin(b: board.Board) -> board.Board {
+    provide { route.Timer.Null } {
+        thin_watched(b, [])
+    }
+}
+
+/// thin that shows each try to the watcher. With `old` (the vias of the board
+/// that was thinned before) only the vias that are not at an old place are
+/// tried: the others were needed then.
+pub fn thin_watched(b: board.Board, old: [board.Via]) -> board.Board needs { route.Timer } {
+    if missing(b) > 0 { return b.clone() }
+    let left = ground(b)
+    let all = Vec.new<geom.Pt>()
+    for v in left.vias {
+        let kept = false
+        for o in old {
+            if geom.dist(pt(o.x, o.y), pt(v.x, v.y)) < 0.01 {
+                kept = true
+                break
+            }
+        }
+        if !kept { all.push(pt(v.x, v.y)) }
+    }
+    if all.is_empty() { return b.clone() }
+    let shown: u64 = 0
+    let dropped = Vec.new<geom.Pt>()
+    let size: u64 = 8
+    let at: u64 = 0
+    while at < all.len() {
+        let drop = Vec.new<geom.Pt>()
+        for i in at..std.num.min(at + size, all.len()) {
+            drop.push(all[i])
+        }
+        // The window sees these vias go, and come back when they are needed.
+        let lifted = Vec.new<u64>()
+        if route.Timer.watching() {
+            for i in 0..b.vias.len() {
+                for q in drop {
+                    if b.vias[i].net == NET && geom.dist(q, pt(b.vias[i].x, b.vias[i].y)) < 0.01 { lifted.push(i) }
+                }
+            }
+        }
+        shown = router.show_try(b, [], lifted, .None, "Removes spare GND vias: ${dropped.len()} gone", shown)
+        let cand = without(left, drop.view_of())
+        if missing(cand) == 0 {
+            left = cand
+            for q in drop {
+                dropped.push(q)
+            }
+            at += drop.len()
+            size = std.num.min(size * 2, 8)
+            if route.Timer.watching() {
+                shown = router.show_try(b, [], [], .Some(without(b, dropped.view_of())), "Removes spare GND vias: ${dropped.len()} gone", shown)
+            }
+        } else if size > 1 {
+            size = size / 2
+        } else {
+            at += 1
+            size = 4
+        }
+    }
+    let out = without(b, dropped.view_of())
+    // Tracks that now end nowhere and join nothing go too.
+    let ends: u64 = 0
+    let next: u64 = 0
+    loop {
+        let .Some(i) = spare_end(left, next) else { break }
+        next = i
+        let r = left.routes[i].clone()
+        left = without_route(left, i)
+        for k in 0..out.routes.len() {
+            if out.routes[k].net == NET && out.routes[k].layer == r.layer && std.json.encode(out.routes[k].pieces) == std.json.encode(r.pieces) {
+                out = without_route(out, k)
+                break
+            }
+        }
+        ends += 1
+    }
+    if !dropped.is_empty() || ends > 0 {
+        pour(mut out)
+        if missing(out) > 0 { out = sew(out) }
+    }
+    tidy(out)
+}
+
+/// No GND track may end in the fill only. Such a track goes: the new pour gives
+/// its pad spokes, or a new link ends at a pad or a via.
+priv fn tidy(b: board.Board) -> board.Board {
+    let out = b.clone()
+    let next: u64 = 0
+    // Only the tracks that are here now; a new link is not looked at again.
+    let count = out.routes.len()
+    while next < count {
+        let i = next
+        next += 1
+        let r = out.routes[i]
+        if r.net != NET || r.pieces.is_empty() { continue }
+        let left = ground(out)
+        let a = board.piece_start(r.pieces[0])
+        let z = board.piece_end(r.pieces[r.pieces.len() - 1])
+        if !loose(left, ends_before(out, i), a) && !loose(left, ends_before(out, i), z) { continue }
+        let cand = without_route(out, i)
+        pour(mut cand)
+        if missing(cand) > 0 { cand = sew_from(cand, false) }
+        if missing(cand) == 0 {
+            out = cand
+            next = i
+            count -= 1
+        }
+    }
+    out
+}
+
+/// The pieces of a route from its start to the length `len`.
+priv fn head_of(pieces: [board.Piece], len: f64) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    let left = len
+    for p in pieces {
+        if left <= 0.01 { break }
+        let n = board.piece_len(p)
+        if n <= left {
+            out.push(p.clone())
+        } else {
+            out.push(flow.cut_piece(p, left).0.clone())
+        }
+        left -= n
+    }
+    out
+}
+
+/// The pieces of a route from the length `len` to its end.
+priv fn tail_of(pieces: [board.Piece], len: f64) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    let done = 0.0
+    for p in pieces {
+        let n = board.piece_len(p)
+        if done >= len {
+            out.push(p.clone())
+        } else if done + n > len + 0.01 {
+            out.push(flow.cut_piece(p, len - done).1.clone())
+        }
+        done += n
+    }
+    out
+}
+
+/// Points along the pieces, at most 0.5 mm apart.
+priv fn samples(pieces: [board.Piece]) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for p in pieces {
+        let n = (board.piece_len(p) / 0.5).to_u64() + 1
+        let rest = p.clone()
+        for _ in 0..n {
+            out.push(board.piece_start(rest))
+            rest = flow.cut_piece(rest, std.f64.min(0.5, board.piece_len(rest))).1
+        }
+        out.push(board.piece_end(p))
+    }
+    out
+}
+
+/// The board poured again, or None when a GND pad lost its way.
+priv fn closed(b: board.Board) -> Option<board.Board> {
+    let out = b.clone()
+    pour(mut out)
+    if missing(out) > 0 { return .None }
+    .Some(out)
+}
+
+/// True when a GND track end is on a pad, a via or another GND track.
+priv fn held(b: board.Board, at: u64, e: geom.Pt) -> bool {
+    !loose(ground(b), ends_before(b, at), e)
+}
+
+/// The board after the last stage without GND copper that joins nothing new:
+/// vias the fill replaces, and track ends that stop in the plane. Such an end
+/// goes, or is cut back to where the pad still reaches the plane, and the drops
+/// there go with it. Nothing changes that would open a GND pad.
+pub fn trim(b: board.Board) -> board.Board {
+    if b.fills.is_empty() || missing(b) > 0 { return b.clone() }
+    let out = b.clone()
+    let gone = Vec.new<geom.Pt>()
+    let at: u64 = 0
+    while at < out.vias.len() {
+        if out.vias[at].net != NET {
+            at += 1
+            continue
+        }
+        let cand = out.clone()
+        let vias = Vec.new<board.Via>()
+        for i in 0..out.vias.len() {
+            if i != at { vias.push(out.vias[i].clone()) }
+        }
+        cand.vias = vias
+        if closed(cand) is .Some(x) {
+            gone.push(pt(out.vias[at].x, out.vias[at].y))
+            out = x
+        } else {
+            at += 1
+        }
+    }
+    let i: u64 = 0
+    while i < out.routes.len() {
+        let r = out.routes[i].clone()
+        if r.net != NET || r.kind == "drop" || r.pieces.is_empty() {
+            i += 1
+            continue
+        }
+        let at_a = held(out, i, board.piece_start(r.pieces[0]))
+        let at_z = held(out, i, board.piece_end(r.pieces[r.pieces.len() - 1]))
+        if at_a && at_z {
+            i += 1
+            continue
+        }
+        if closed(without_route(out, i)) is .Some(x) {
+            for q in samples(r.pieces.view_of()) { gone.push(q) }
+            out = x
+            continue
+        }
+        // The shortest part from the held end that still joins, and half the width.
+        let len = board.route_len(r)
+        let lo = 0.0
+        let hi = len
+        while hi - lo > 0.25 {
+            let mid = (lo + hi) / 2.0
+            let cand = out.clone()
+            cand.routes[i].pieces = if at_a || !at_z { head_of(r.pieces.view_of(), mid) } else { tail_of(r.pieces.view_of(), len - mid) }
+            if closed(cand) is .Some(_) { hi = mid } else { lo = mid }
+        }
+        let keep = hi + r.width / 2.0
+        if keep < len - 0.5 {
+            let cand = out.clone()
+            let head = at_a || !at_z
+            cand.routes[i].pieces = if head { head_of(r.pieces.view_of(), keep) } else { tail_of(r.pieces.view_of(), len - keep) }
+            if closed(cand) is .Some(x) {
+                let cut = if head { tail_of(r.pieces.view_of(), keep) } else { head_of(r.pieces.view_of(), len - keep) }
+                for q in samples(cut.view_of()) { gone.push(q) }
+                out = x
+            }
+        }
+        i += 1
+    }
+    if gone.is_empty() { return out }
+    let routes = Vec.new<board.Route>()
+    for r in out.routes {
+        let near = false
+        if r.net == NET && r.kind == "drop" {
+            for p in r.pieces {
+                for q in gone {
+                    if geom.dist(board.piece_start(p), q) < DROP_NEAR { near = true }
+                }
+            }
+        }
+        if !near { routes.push(r.clone()) }
+    }
+    out.routes = routes
+    closed(out) ?? b.clone()
+}
+
+/// A GND drop this close (mm) to removed copper belongs to it.
+const DROP_NEAR: f64 = 1.0
+
+/// The index of route `at` among the GND routes.
+priv fn ends_before(b: board.Board, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..at {
+        if b.routes[i].net == NET { n += 1 }
+    }
+    n
+}
+
+/// A net with a track that passes this close to a cut pad may be the cause (mm).
+const CUT_MM: f64 = 3.0
+
+priv fn near_nets(b: board.Board, p: board.Pad) -> Vec<str> {
+    let out = Vec.new<str>()
+    for r in b.routes {
+        if r.net == NET { continue }
+        let near = false
+        for piece in r.pieces {
+            if geom.pt_seg_dist(pt(p.x, p.y), board.piece_start(piece), board.piece_end(piece)) < CUT_MM { near = true }
+        }
+        if !near { continue }
+        let known = false
+        for n in out {
+            if n == r.net { known = true }
+        }
+        if !known { out.push(r.net.clone()) }
+    }
+    out
+}
+
+/// The board with the tracks and vias of `net` as they are on `from`.
+priv fn net_from(b: board.Board, from: board.Board, net: str) -> board.Board {
+    let out = b.clone()
+    let routes = Vec.new<board.Route>()
+    for r in b.routes {
+        if r.net != net { routes.push(r.clone()) }
+    }
+    for r in from.routes {
+        if r.net == net { routes.push(r.clone()) }
+    }
+    let vias = Vec.new<board.Via>()
+    for v in b.vias {
+        if v.net != net { vias.push(v.clone()) }
+    }
+    for v in from.vias {
+        if v.net == net { vias.push(v.clone()) }
+    }
+    out.routes = routes
+    out.vias = vias
+    out
+}
+
+/// A stage that only reshapes tracks must not cut the plane: nets beside a cut
+/// pad get their old shape back, when that joins pieces and adds no DRC error.
+/// `b` and the answer are not poured.
+pub fn keep_pieces(from: board.Board, b: board.Board) -> board.Board {
+    let out = b.clone()
+    let poured = out.clone()
+    pour(mut poured)
+    let open = missing(poured)
+    if open == 0 { return out }
+    let errors = board.drc(out).len()
+    let g = verify.net_groups(poured, NET)
+    let main = pieces(g)[0].0
+    let tried = Vec.new<str>()
+    for i in 0..poured.pads.len() {
+        if open == 0 { break }
+        if g.pads[i] == verify.NO_GROUP || g.pads[i] == main { continue }
+        for net in near_nets(out, poured.pads[i]) {
+            let seen = false
+            for n in tried {
+                if n == net { seen = true }
+            }
+            if seen { continue }
+            tried.push(net.clone())
+            let cand = net_from(out, from, net)
+            if board.drc(cand).len() > errors { continue }
+            let again = cand.clone()
+            pour(mut again)
+            let now = missing(again)
+            if now < open {
+                out = cand
+                open = now
+            }
+            if open == 0 { break }
+        }
+    }
+    out
+}
+
+/// stitch for the pads of some parts only, for a board whose other pads are
+/// stitched already.
+pub fn stitch_parts(b: board.Board, refs: [str]) -> board.Board {
+    let out = b.clone()
+    for i in 0..out.pads.len() {
+        let p = out.pads[i].clone()
+        if p.net != NET || p.side != "top" { continue }
+        let name = part_of(p.id)
+        let wanted = false
+        for r in refs {
+            if r == name { wanted = true }
+        }
+        if wanted {
+            let _ = stitch_pad(mut out, p)
+        }
+    }
+    out
+}
+
+/// Tracks of other nets that may be lifted for one link.
+const LIFT: u64 = 5
+/// Paths tried for one pad, and pads tried for one piece.
+const PATHS: u64 = 4
+const PADS: u64 = 3
+
+/// Join the pieces that sew could not reach: lift the few tracks that cut a
+/// piece off, link it to the main piece, lay the lifted nets again. A change is
+/// kept only when all of them are whole again, fewer pieces are open and no
+/// rule finding is new. `b` and the answer are poured.
+pub fn join(b: board.Board) -> board.Board {
+    join_within(b, NO_LIMIT)
+}
+
+/// join with links of at most `limit` mm.
+priv fn join_within(b: board.Board, limit: f64) -> board.Board {
+    let out = b.clone()
+    for _ in 0..ROUNDS * 2 {
+        let g = verify.net_groups(out, NET)
+        let all = pieces(g)
+        if all.len() < 2 { break }
+        let progressed = false
+        for k in 1..all.len() {
+            if unlock(out, g, all[0].0, all[k].0, limit) is .Some(next) {
+                out = next
+                progressed = true
+                break
+            }
+        }
+        if !progressed { break }
+    }
+    out
+}
+
+/// One piece joined to the main one, or None.
+priv fn unlock(b: board.Board, g: verify.Groups, main: u64, piece: u64, limit: f64, net: str = "GND") -> Option<board.Board> {
+    let sources = land(b, g, main, true)
+    let open = open_of(b, net)
+    let errors = board.drc(b).len()
+    let tried: u64 = 0
+    for i in 0..b.pads.len() {
+        if g.pads[i] != piece || tried >= PADS { continue }
+        tried += 1
+        let p = b.pads[i].clone()
+        let target = route.Terminal { x: p.x, y: p.y, layer: if p.side == "through" { "both" } else { p.side.clone() } }
+        let banned = Vec.new<u64>()
+        for _ in 0..PATHS {
+            let bp = route.find_blocker_path(b, net, sources.view_of(), target, board.net_width(b, net), route.BlockerConfig {}, banned.view_of())
+            if !bp.found || bp.blockers.is_empty() { break }
+            banned.push(bp.blockers[0].route)
+            let lift = Vec.new<u64>()
+            let nets = Vec.new<str>()
+            for bl in bp.blockers {
+                if b.routes[bl.route].net == NET || b.routes[bl.route].net == net { continue }
+                if !has_u64(lift.view_of(), bl.route) { lift.push(bl.route) }
+                if !has_str(nets.view_of(), bl.net) { nets.push(bl.net.clone()) }
+            }
+            if lift.len() > LIFT { continue }
+            let routes = Vec.new<board.Route>()
+            for r in 0..b.routes.len() {
+                if !has_u64(lift.view_of(), r) { routes.push(b.routes[r].clone()) }
+            }
+            let cand = b.clone()
+            cand.routes = routes
+            let .Some(found) = link(cand, net, sources.view_of(), sources.view_of(), target) else { continue }
+            if found.0 > limit { continue }
+            cand = found.1
+            let whole = true
+            for n in nets {
+                cand = router.refill_net(cand, n, false)
+                if !router.net_complete(cand, n) { cand = router.refill_net(cand, n, true) }
+                if !router.net_complete(cand, n) { whole = false }
+            }
+            if !whole { continue }
+            cand = router.trim_loose(cand)
+            pour(mut cand)
+            if open_of(cand, net) < open && board.drc(cand).len() <= errors { return .Some(cand) }
+        }
+    }
+    .None
+}
+
+priv fn has_u64(xs: [u64], v: u64) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+priv fn has_str(xs: [str], v: str) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+/// `now` with the GND tracks and vias of `prev` put back at each pad that the
+/// plane of `now` does not join: from the pad on, up to the first via.
+pub fn return_pads(prev: board.Board, now: board.Board) -> board.Board {
+    let out = now.clone()
+    let g = verify.net_groups(now, NET)
+    let all = pieces(g)
+    if all.len() < 2 { return out }
+    // (point, reach): where an old track may start.
+    let front = Vec.new<(geom.Pt, f64)>()
+    for i in 0..now.pads.len() {
+        if g.pads[i] == verify.NO_GROUP || g.pads[i] == all[0].0 { continue }
+        let p = now.pads[i].clone()
+        front.push((pt(p.x, p.y), std.f64.max(p.w, p.h) / 2.0 + 0.05))
+    }
+    let taken = Vec.new<u64>()
+    let at: u64 = 0
+    while at < front.len() {
+        let here = front[at]
+        at += 1
+        for i in 0..prev.routes.len() {
+            let r = prev.routes[i].clone()
+            if r.net != NET || r.pieces.is_empty() || has_u64(taken.view_of(), i) { continue }
+            let a = board.piece_start(r.pieces[0])
+            let z = board.piece_end(r.pieces[r.pieces.len() - 1])
+            if geom.dist(here.0, a) > here.1 && geom.dist(here.0, z) > here.1 { continue }
+            taken.push(i)
+            out.routes.push(r)
+            for end in [a, z] {
+                let stop = false
+                for v in prev.vias {
+                    if v.net != NET || geom.dist(end, pt(v.x, v.y)) > v.d / 2.0 { continue }
+                    stop = true
+                    let there = false
+                    for o in out.vias {
+                        if geom.dist(pt(o.x, o.y), pt(v.x, v.y)) < v.d { there = true }
+                    }
+                    if !there { out.vias.push(v.clone()) }
+                }
+                if !stop { front.push((end, 0.05)) }
+            }
+        }
+    }
+    pour(mut out)
+    out
+}
+
+/// The nets with a track nearer than `radius` to a pad that the plane of `b`
+/// does not join: they may cut the pad off.
+pub fn cutting_nets(b: board.Board, radius: f64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let g = verify.net_groups(b, NET)
+    let all = pieces(g)
+    if all.len() < 2 { return out }
+    for i in 0..b.pads.len() {
+        if g.pads[i] == verify.NO_GROUP || g.pads[i] == all[0].0 { continue }
+        let at = pt(b.pads[i].x, b.pads[i].y)
+        for r in b.routes {
+            if r.net == NET || has_str(out.view_of(), r.net) { continue }
+            for piece in r.pieces {
+                if geom.pt_seg_dist(at, board.piece_start(piece), board.piece_end(piece)) < radius {
+                    out.push(r.net.clone())
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// (is a via, index) of a DRC label: "route N piece M" or "via N".
+priv fn item(label: str) -> Option<(bool, u64)> {
+    let words = std.text.split(label.clone(), " ")
+    if words.len() < 2 || words[0] != "route" && words[0] != "via" { return .None }
+    try {
+        Option<(bool, u64)>.Some((words[0] == "via", std.text.parse_u64(words[1].clone())?))
+    } catch {
+        _ => .None,
+    }
+}
+
+/// `b` without the GND tracks and vias that collide with one of `nets`.
+pub fn drop_colliding(b: board.Board, nets: [str]) -> board.Board {
+    let routes = Vec.new<u64>()
+    let vias = Vec.new<u64>()
+    for f in board.drc(b) {
+        let x = item(f.a.clone())
+        let y = item(f.b.clone())
+        for pair in [(x, y), (y, x)] {
+            let .Some(mine) = pair.0 else { continue }
+            let .Some(other) = pair.1 else { continue }
+            let net = if mine.0 { b.vias[mine.1].net.clone() } else { b.routes[mine.1].net.clone() }
+            let foe = if other.0 { b.vias[other.1].net.clone() } else { b.routes[other.1].net.clone() }
+            if net != NET || !has_str(nets, foe) { continue }
+            if mine.0 { vias.push(mine.1) } else { routes.push(mine.1) }
+        }
+    }
+    let out = b.clone()
+    out.routes = []
+    for i in 0..b.routes.len() {
+        if !has_u64(routes.view_of(), i) { out.routes.push(b.routes[i].clone()) }
+    }
+    out.vias = []
+    for i in 0..b.vias.len() {
+        if !has_u64(vias.view_of(), i) { out.vias.push(b.vias[i].clone()) }
+    }
+    out
+}
+
+/// `b` without the tracks and vias that break a rule: a connection that stays
+/// open is better than a board that a factory makes wrong.
+pub fn cut_faults(b: board.Board) -> board.Board {
+    let out = b.clone()
+    for _ in 0..4 {
+        let routes = Vec.new<u64>()
+        let vias = Vec.new<u64>()
+        for f in board.drc(out) {
+            // One of the pair goes: the later one of two, else the one that is not a pad.
+            let x = item(f.b.clone())
+            if x is .None { x = item(f.a.clone()) }
+            let .Some(it) = x else { continue }
+            if it.0 { vias.push(it.1) } else { routes.push(it.1) }
+        }
+        if routes.is_empty() && vias.is_empty() { break }
+        let kept = Vec.new<board.Route>()
+        for i in 0..out.routes.len() {
+            if !has_u64(routes.view_of(), i) { kept.push(out.routes[i].clone()) }
+        }
+        let left = Vec.new<board.Via>()
+        for i in 0..out.vias.len() {
+            if !has_u64(vias.view_of(), i) { left.push(out.vias[i].clone()) }
+        }
+        out.routes = kept
+        out.vias = left
+        out = router.trim_loose(out)
+        if !out.fills.is_empty() { pour(mut out) }
+    }
+    out
+}
+
+fn open_of(b: board.Board, net: str) -> u64 {
+    let n = pieces(verify.net_groups(b, net)).len()
+    if n > 0 { n - 1 } else { 0 }
+}
+
+/// The last resort for an open connection of a signal or power net: a direct
+/// link, else the tracks in its way are lifted, the link is laid and they are
+/// laid again. `nets` are the nets that are open.
+pub fn open_links(b: board.Board, nets: [str]) -> board.Board {
+    let out = b.clone()
+    for net in nets {
+        if net == NET { continue }
+        for _ in 0..ROUNDS {
+            let g = verify.net_groups(out, net)
+            let all = pieces(g)
+            if all.len() < 2 { break }
+            let linked = false
+            // From the one piece to the other, then the other way round.
+            for way in [(all[0].0, all[1].0), (all[1].0, all[0].0)] {
+                if linked { break }
+                let sources = land(out, g, way.0, false)
+                for i in 0..out.pads.len() {
+                    if g.pads[i] != way.1 { continue }
+                    let p = out.pads[i].clone()
+                    let target = route.Terminal { x: p.x, y: p.y, layer: if p.side == "through" { "both" } else { p.side.clone() } }
+                    if link(out, net, sources.view_of(), sources.view_of(), target) is .Some(found) {
+                        if board.drc(found.1).len() <= board.drc(out).len() {
+                            out = found.1
+                            linked = true
+                        }
+                    }
+                    if !linked && unlock(out, g, way.0, way.1, NO_LIMIT, net.clone()) is .Some(next) {
+                        out = next
+                        linked = true
+                    }
+                    break
+                }
+            }
+            if !linked { break }
+        }
+    }
+    if !out.fills.is_empty() { pour(mut out) }
+    out
+}

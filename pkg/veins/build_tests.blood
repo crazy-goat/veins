@@ -1,0 +1,143 @@
+namespace veins
+
+fn marked(s: str) -> str {
+    std.text.from_utf8_lossy(with_lines(s).view_of())
+}
+
+test "statements get their line; tables, strings, comments and return stay" {
+    assert marked("local t = {\n  a,\n  b }\nx = 1") == "__line=1 local t = {\n  a,\n  b }\n__line=4 x = 1"
+    assert marked("s = [[\nnet(\n]]\n--[[\nif\n]] y()") == "__line=1 s = [[\nnet(\n]]\n--[[\nif\n]] y()"
+    assert marked("return a +\n  b") == "__line=1 return a +\n  b"
+    assert marked("return\n  b") == "__line=1 return\n  b"
+}
+
+test "a board call keeps its line" {
+    assert marked("\nnc{\"A.1\"}") == "\n__line=2 __at(2,nc){\"A.1\"}"
+}
+
+test "the script stops at the step limit and at the memory limit" {
+    assert run_script("while true do end").error.contains("maximum execution steps")
+    assert run_script("local s = string.rep('x', 200000000)").error.contains("memory limit")
+    assert run_script("local s = 'x'\nfor i = 1, 40 do\n s = s .. s\nend").error.contains("memory limit")
+}
+
+test "each example of the Lua help builds and passes the check" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/help-lua-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let bad = Vec.new<str>()
+        for name in ["start", "functions", "repeat", "traps", "errors"] {
+            let text = mcp.howto("lua ${name}") ?? ""
+            if text.split("\n").len() > 62 {
+                bad.push("${name}: too long")
+            }
+            let from = text.split("\nboard{")
+            if from.len() < 2 {
+                bad.push("${name}: no example")
+                continue
+            }
+            let body: str = from[1].split("\n-- end")[0].clone()
+            let ran = run_script("board{${body}\n")
+            if !ran.error.is_empty() {
+                bad.push("${name}: ${ran.error}")
+            }
+            let path = "${dir}/${name}.board.json"
+            for f in mcp.script_write(path, ran.calls.clone()) {
+                bad.push("${name}:${f.0}: ${f.1}")
+            }
+            for e in mcp.script_errors(path) {
+                bad.push("${name}: ${e}")
+            }
+        }
+        for x in bad {
+            std.sys.Stdio.eprintln("HELP ${x}")
+        }
+        assert bad.is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "each ready block builds from Lua too" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/lua-blocks-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let bad = Vec.new<str>()
+        for name in ["sensor-light", "any-dry", "beep", "buzzer", "mute", "motion-light", "breathe", "timer-alarm", "ring", "power-usb", "power-9v", "level", "level-beep", "temperature", "plant-watch", "greenhouse", "one-beep", "first-press", "quiz", "steps-timer", "dusk-light", "pump", "crossing-lights", "secret-code", "evening-lantern"] {
+            let text = mcp.howto("lua circuits ${name}") ?? ""
+            let body: str = text.split("\nboard{")[1].split("\n-- end")[0].clone()
+            let ran = run_script("board{${body}\n")
+            let path = "${dir}/${name}.board.json"
+            for f in mcp.script_write(path, ran.calls.clone()) {
+                bad.push("${name}:${f.0}: ${f.1}")
+            }
+            for e in mcp.script_errors(path) {
+                bad.push("${name}: ${e}")
+            }
+        }
+        for x in bad {
+            std.sys.Stdio.eprintln("LUA ${x}")
+        }
+        assert bad.is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "a misspelled option is a fault with its line and the near name" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/lua-option-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let ran = run_script("board{name='t', width=30, height=30}\npart('R1', 'R-7.62', {valu='1k'})\n")
+        let faults = mcp.script_write("${dir}/t.board.json", ran.calls.clone())
+        assert faults.len() == 1
+        assert faults[0].0 == 2
+        assert faults[0].1.contains("did you mean 'value'")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "a find need is refused with choices and the line, all needs at once" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/lua-find-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let ran = run_script("board{name='t', width=30, height=30}\npart('BT1', {find='coin cell holder'})\npart('R1', {find='resistor 330'})\nnet('A', {'BT1.1', 'R1.1'})\n")
+        let faults = mcp.script_write("${dir}/t.board.json", ran.calls.clone())
+        assert faults.len() == 2
+        assert faults[0].0 == 2
+        assert faults[0].1.contains("part(\"BT1\", ")
+        assert faults[1].0 == 3
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "board{silk = {gnd = false}} in Lua turns the ground symbols off" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/lua-silk-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let ran = run_script("board{name='t', width=30, height=30, silk={gnd=false}}\n")
+        let faults = mcp.script_write("${dir}/t.board.json", ran.calls.clone())
+        assert faults.len() == 0
+        let said: Option<str> = try std.sys.Fs.read_text("${dir}/t.board.json")
+        assert said.unwrap_or("").contains("\"silk\": {\"gnd\": false}")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "Lua: a zone, a text and a hole of a part move with it" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/lua-of-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let ran = run_script("board{name=\"o\", width=60, height=50}\npart(\"U1\", \"R-7.62\", {x=20, y=20})\npart(\"H1\", \"M3\", {of=\"U1\", x=-6, y=0})\nnc{\"U1.1\", \"U1.2\"}\nzone{name=\"antenna\", of=\"U1\", points={{1,-8},{6,-8},{6,-4}}}\ntext{text=\"ANT\", of=\"U1\", x=3, y=4}\n")
+        assert ran.error.is_empty()
+        assert mcp.script_write(path, ran.calls.clone()).is_empty()
+        let text = std.sys.Fs.read_text(path) ?? ""
+        assert text.contains("\"of\": \"U1\", \"points\": [[1, -8]") && text.contains("\"of\": \"U1\", \"x\": 3, \"y\": 4") && text.contains("\"of\": \"U1\", \"x\": -6, \"y\": 0")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

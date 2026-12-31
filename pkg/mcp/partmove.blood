@@ -1,0 +1,428 @@
+namespace mcp
+
+// The move "part": a part that the program placed may get a new place when the
+// routing gains from it. A try turns it, shifts it towards its airwires or
+// swaps it with a like part; only its nets are routed again (optimize), and the
+// try is kept only when the board gets cheaper.
+
+/// Parts that one round looks at, and new places of one part that are routed.
+const MOVE_PARTS: u64 = 8
+const MOVE_ROUTED: u64 = 3
+const MOVE_ROUNDS: u64 = 3
+/// The pass of a normal routing: only parts whose tracks are this much longer
+/// than the straight way (a via counts 10 mm), only places that shorten the
+/// airwires this much, and no more after this many tries without a gain.
+const QUICK_SCORE: f64 = 15.0
+const QUICK_GAIN: f64 = 2.0
+const QUICK_IDLE: u64 = 3
+/// The airwires of a net with more pins are not looked at.
+const BIG_NET: u64 = 8
+/// A shift of a part, mm.
+const SHIFTS: [f64; 4] = [0.5, 1.5, 3.0, 5.0]
+/// Cost of one crossing of two airwires in the first look, mm.
+const AIR_CROSS_MM: f64 = 4.0
+
+/// True when the program may move part i: the field autoplace says it, else
+/// only a part with a place from board_place that the design did not choose.
+fn may_move(f: BoardFile, i: u64) -> bool {
+    let p = f.parts[i].clone()
+    let .Some(t) = type_of(p) else {
+        return false
+    }
+    // A hole, a group and a part that is tied to a pin stay in any case.
+    if t.drill > 0.0 || !p.near.is_empty() {
+        return false
+    }
+    for g in f.groups {
+        if has_ref(g.parts, p.ref) { return false }
+    }
+    for q in f.parts {
+        if q.near.starts_with("${p.ref}.") { return false }
+    }
+    if p.autoplace is .Some(v) {
+        return v
+    }
+    if p.placed || p.fixed || !p.corner.is_empty() || !p.edge_side.is_empty() || (p.edge ?? false) {
+        return false
+    }
+    // A connector for a cable stays where board_place put it.
+    if p.ref.starts_with("J") || p.kind.starts_with("Terminal-") || p.kind.starts_with("PinHeader-1x") || !t.cable.is_empty() || is_usb(t) || antenna_side(t) is .Some(_) {
+        return false
+    }
+    for o in f.overrides {
+        // A part that a person moved stays.
+        if o.ref == p.ref { return !o.by_hand }
+    }
+    false
+}
+
+/// The centre of the body of a part, from its own place, at a quarter turn.
+fn body_off(f: BoardFile, p: Part, turn: u64) -> geom.Pt {
+    match type_of(p) {
+        .Some(t) => {
+            let box = shape_of(f, p, t, turn, Vec.new<str>()).box
+            geom.Pt { x: (box.x0 + box.x1) / 2.0, y: (box.y0 + box.y1) / 2.0 }
+        }
+        .None => geom.Pt { x: 0.0, y: 0.0 },
+    }
+}
+
+/// The file with part i at (x, y) turned by `turn` quarter turns.
+fn with_place(f: BoardFile, i: u64, x: f64, y: f64, turn: u64) -> BoardFile {
+    let out = f.clone()
+    let name = out.parts[i].ref.clone()
+    let rotation = if turn % 4 == 3 { -90.0 } else { 90.0 * (turn % 4).to_f64() }
+    let x = std.f64.floor(x * 100.0 + 0.5) / 100.0
+    let y = std.f64.floor(y * 100.0 + 0.5) / 100.0
+    if out.parts[i].placed {
+        out.parts[i].x = x
+        out.parts[i].y = y
+        out.parts[i].rotation = rotation
+    } else {
+        // In its old line, so that the file shows one change.
+        for k in 0..out.overrides.len() {
+            if out.overrides[k].ref == name {
+                out.overrides[k] = Placement { ref: name.clone(), x: x, y: y, rotation: rotation, side: out.overrides[k].side.clone() }
+            }
+        }
+    }
+    out
+}
+
+/// The airwires of the nets (a shortest tree over the pads of each).
+fn tree(b: board.Board, net: str) -> Vec<(geom.Pt, geom.Pt)> {
+    let pts = router.terminals(b, net)
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
+    if pts.len() < 2 { return out }
+    let used = Vec.filled<bool>(pts.len(), false)
+    used[0] = true
+    for _ in 1..pts.len() {
+        let best = 1.0e30
+        let from: u64 = 0
+        let to: u64 = 0
+        for i in 0..pts.len() {
+            if !used[i] { continue }
+            for j in 0..pts.len() {
+                if !used[j] && geom.dist(pts[i], pts[j]) < best {
+                    best = geom.dist(pts[i], pts[j])
+                    from = i
+                    to = j
+                }
+            }
+        }
+        used[to] = true
+        out.push((pts[from], pts[to]))
+    }
+    out
+}
+
+fn side_of(p: geom.Pt, q: geom.Pt, r: geom.Pt) -> f64 {
+    (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+}
+
+fn crosses(a: (geom.Pt, geom.Pt), b: (geom.Pt, geom.Pt)) -> bool {
+    side_of(a.0, a.1, b.0) * side_of(a.0, a.1, b.1) < 0.0 && side_of(b.0, b.1, a.0) * side_of(b.0, b.1, a.1) < 0.0
+}
+
+/// Airwire length and crossings of the nets `nets`; a plane needs no GND wire.
+fn air_cost(b: board.Board, nets: [str]) -> f64 {
+    let planar = !b.fills.is_empty()
+    let mine = Vec.new<(geom.Pt, geom.Pt)>()
+    let others = Vec.new<(geom.Pt, geom.Pt)>()
+    for net in b.nets {
+        if planar && net == "GND" { continue }
+        // A supply net with many pins: slow to look at, and one part says little.
+        if router.terminals(b, net).len() > BIG_NET { continue }
+        let found = false
+        for n in nets {
+            if n == net { found = true }
+        }
+        for w in tree(b, net) {
+            if found { mine.push(w) } else { others.push(w) }
+        }
+    }
+    let cost = 0.0
+    for w in mine {
+        cost += geom.dist(w.0, w.1)
+        for o in others {
+            if crosses(w, o) { cost += AIR_CROSS_MM }
+        }
+    }
+    cost
+}
+
+/// The movable parts with the most to win: open pins, vias and detours.
+fn worst_parts(f: BoardFile, b: board.Board, least: f64) -> Vec<u64> {
+    let open = Vec.new<str>()
+    for net in b.nets {
+        let n = if !b.fills.is_empty() && net == "GND" { plane.missing(b) } else { router.net_missing(b, net) }
+        if n > 0 { open.push(net.clone()) }
+    }
+    let scores = Vec.new<(f64, u64)>()
+    for i in 0..f.parts.len() {
+        if !may_move(f, i) { continue }
+        let prefix = "${f.parts[i].ref}."
+        let score: f64 = 0.0
+        for p in b.pads {
+            if !p.id.starts_with(prefix) { continue }
+            if open.contains(p.net) { score += 1000.0 }
+            if !b.fills.is_empty() && p.net == "GND" { continue }
+            let at = geom.Pt { x: p.x, y: p.y }
+            for r in b.routes {
+                if r.net != p.net || r.pieces.is_empty() { continue }
+                let a = board.piece_start(r.pieces[0])
+                let z = board.piece_end(r.pieces[r.pieces.len() - 1])
+                if geom.dist(a, at) > 0.05 && geom.dist(z, at) > 0.05 { continue }
+                score += board.route_len(r) - geom.dist(a, z)
+                for v in b.vias {
+                    let c = geom.Pt { x: v.x, y: v.y }
+                    if v.net == r.net && (geom.dist(c, a) < 0.05 || geom.dist(c, z) < 0.05) { score += 10.0 }
+                }
+            }
+        }
+        if score > least { scores.push((score, i)) }
+    }
+    scores.sort_by { x, y => if x.0 > y.0 { Ordering.Less } else if x.0 < y.0 { Ordering.Greater } else { Ordering.Equal } }
+    let out = Vec.new<u64>()
+    for s in scores {
+        if out.len() >= MOVE_PARTS { break }
+        out.push(s.1)
+    }
+    out
+}
+
+/// New places of part i: the file and the refs that moved, and the words.
+fn places_of(f: BoardFile, b: board.Board, i: u64) -> Vec<(BoardFile, Vec<str>, str)> {
+    let out = Vec.new<(BoardFile, Vec<str>, str)>()
+    let now = resolved(f)
+    let p = now.parts[i].clone()
+    let name = p.ref.clone()
+    let turn = quarter(p.rotation) ?? 0
+    let off = body_off(f, p, turn)
+    let cx = p.x + off.x
+    let cy = p.y + off.y
+    for k in [1u64, 2u64, 3u64] {
+        let t = (turn + k) % 4
+        let o = body_off(f, p, t)
+        out.push((with_place(f, i, cx - o.x, cy - o.y, t), [name.clone()].to_vec(), "turns ${name}"))
+    }
+    // Towards the other pads of its nets.
+    let px = 0.0
+    let py = 0.0
+    let n: f64 = 0.0
+    let prefix = "${name}."
+    for pad in b.pads {
+        if !pad.id.starts_with(prefix) || !b.fills.is_empty() && pad.net == "GND" || !b.nets.contains(pad.net) { continue }
+        for other in b.pads {
+            if other.net == pad.net && !other.id.starts_with(prefix) {
+                let d = std.f64.max(geom.dist(geom.Pt { x: pad.x, y: pad.y }, geom.Pt { x: other.x, y: other.y }), 1.0)
+                px += (other.x - pad.x) / d
+                py += (other.y - pad.y) / d
+                n += 1.0
+            }
+        }
+    }
+    let len = std.f64.hypot(px, py)
+    if n > 0.0 && len > 0.001 {
+        let ux = px / len
+        let uy = py / len
+        for d in SHIFTS {
+            for way in [(ux, uy), (ux, 0.0), (0.0, uy), (0.0 - uy, ux), (uy, 0.0 - ux)] {
+                if std.f64.hypot(way.0, way.1) < 0.3 { continue }
+                out.push((with_place(f, i, p.x + way.0 * d, p.y + way.1 * d, turn), [name.clone()].to_vec(), "shifts ${name}"))
+            }
+        }
+    }
+    for j in 0..f.parts.len() {
+        if j == i || f.parts[j].kind != p.kind || f.parts[j].value != p.value || !may_move(f, j) { continue }
+        let q = now.parts[j].clone()
+        let qt = quarter(q.rotation) ?? 0
+        let qo = body_off(f, q, qt)
+        let mine = body_off(f, p, qt)
+        let theirs = body_off(f, q, turn)
+        let swapped = with_place(f, i, q.x + qo.x - mine.x, q.y + qo.y - mine.y, qt)
+        swapped = with_place(swapped, j, cx - theirs.x, cy - theirs.y, turn)
+        out.push((swapped, [name.clone(), q.ref.clone()].to_vec(), "swaps ${name} and ${q.ref}"))
+    }
+    out
+}
+
+/// The goal of board_optimize holds for part moves too. "": the price only.
+fn allowed(goal: str, start: optimize.Price, best: optimize.Price, cost: optimize.Price) -> bool {
+    if cost.open < best.open { return true }
+    if goal == "shorter" { return cost.mm <= best.mm && cost.vias <= best.vias }
+    goal != "both" || cost.mm <= start.mm
+}
+
+/// The most time that a run spends to free an open net.
+const RESCUE_MS: u64 = 45000
+/// A part this near a pad of an open net may close its way, mm.
+const BLOCK_MM: f64 = 10.0
+
+/// Places that may free an open net of the routed board `b`: each movable part
+/// near its pads, moved 8 mm and 4 mm along x and y. The nearest part first.
+/// Places that break a placement rule are left out.
+fn rescue_places(f: BoardFile, b: board.Board) -> Vec<(BoardFile, str)> {
+    let full = with_copper(f, b)
+    let open = Vec.new<str>()
+    for net in full.nets {
+        let n = if !full.fills.is_empty() && net == "GND" { plane.missing(full) } else { router.net_missing(full, net) }
+        if n > 0 { open.push(net.clone()) }
+    }
+    let near = Vec.new<(f64, u64)>()
+    for i in 0..f.parts.len() {
+        if !may_move(f, i) { continue }
+        let prefix = "${f.parts[i].ref}."
+        let best = BLOCK_MM
+        for p in full.pads {
+            if !p.id.starts_with(prefix) { continue }
+            for q in full.pads {
+                if open.contains(q.net) && !q.id.starts_with(prefix) { best = std.f64.min(best, std.f64.hypot(p.x - q.x, p.y - q.y)) }
+            }
+        }
+        if best < BLOCK_MM { near.push((best, i)) }
+    }
+    near.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } }
+    let out = Vec.new<(BoardFile, str)>()
+    let errors = check(f).len()
+    let now = resolved(f)
+    for d in [8.0f64, 4.0] {
+        for n in near {
+            let p = now.parts[n.1].clone()
+            for way in [(1.0f64, 0.0f64), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+                let moved = with_place(f, n.1, p.x + way.0 * d, p.y + way.1 * d, quarter(p.rotation) ?? 0)
+                if check(moved).len() <= errors { out.push((moved, "${p.ref} moved ${num(d)} mm")) }
+            }
+        }
+    }
+    out
+}
+
+/// The result of a pass of part moves.
+struct Moved {
+    file: BoardFile
+    board: board.Board
+    kept: u64
+    tries: u64
+    /// The refs of the parts that moved.
+    refs: Vec<str>
+}
+
+/// Move parts while the board gets cheaper, until `until_ms`. `b` is the full
+/// routed board of `f` with straight tracks.
+fn move_parts(f: BoardFile, b: board.Board, until_ms: u64, goal: str, count: str, need: f64 = 0.0) -> Moved needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let out = Moved { file: f.clone(), board: b.clone(), kept: 0, tries: 0, refs: Vec.new<str>() }
+    let best = optimize.price(b)
+    let start = best
+    let errors = check(f).len()
+    let shown: u64 = 0
+    let quick = goal.is_empty()
+    // Tries since the last gain.
+    let idle: u64 = 0
+    for _ in 0..MOVE_ROUNDS {
+        let gained = false
+        for i in worst_parts(out.file, out.board, if quick { QUICK_SCORE } else { 1.0 }) {
+            if now_ms() >= until_ms { return out }
+            let nets = optimize.part_nets(out.board, [out.file.parts[i].ref.clone()])
+            let was = air_cost(out.board, nets.view_of())
+            // The first look: only places that shorten or untangle the airwires.
+            let looked = Vec.new<(f64, u64)>()
+            let places = places_of(out.file, out.board, i)
+            for k in 0..places.len() {
+                let after = to_board(places[k].0)
+                after.fills = out.board.fills.clone()
+                let now_nets = optimize.part_nets(after, places[k].1.view_of())
+                let old = if places[k].1.len() > 1 { air_cost(out.board, now_nets.view_of()) } else { was }
+                let gain = old - air_cost(after, now_nets.view_of())
+                if gain > (if quick { QUICK_GAIN } else { -1.0 }) { looked.push((gain, k)) }
+            }
+            looked.sort_by { x, y => if x.0 > y.0 { Ordering.Less } else if x.0 < y.0 { Ordering.Greater } else { Ordering.Equal } }
+            let routed: u64 = 0
+            for l in looked {
+                if routed >= MOVE_ROUTED || now_ms() >= until_ms || quick && idle >= QUICK_IDLE { break }
+                let place = places[l.1].clone()
+                if check(place.0).len() > errors { continue }
+                routed += 1
+                out.tries += 1
+                idle += 1
+                let cand = optimize.reroute_part(out.board, widened(to_board(place.0), need), place.1.view_of())
+                // The rule check only for a board that can win.
+                let cost = optimize.quick_price(cand)
+                if optimize.cheaper(cost, best) { cost = optimize.price(cand) }
+                let take = optimize.cheaper(cost, best) && allowed(goal, start, best, cost)
+                if take { out.kept += 1 }
+                provide { RunTimer(count.clone(), 0) } {
+                    shown = router.show_try(out.board, [], [], Option<board.Board>.Some(cand.clone()), "Try ${out.tries}: ${place.2} (${out.kept} kept)", shown)
+                }
+                tell_parts(count, out.tries, out.kept, out.refs, if take { place.1.clone() } else { Vec.new<str>() })
+                if take {
+                    idle = 0
+                    best = cost
+                    out.file = place.0.clone()
+                    out.board = cand
+                    for r in place.1 {
+                        if !out.refs.contains(r) { out.refs.push(r.clone()) }
+                    }
+                    gained = true
+                    break
+                }
+            }
+        }
+        if !gained { break }
+    }
+    out
+}
+
+/// The count of the part moves for the window, during a run of board_optimize.
+fn tell_parts(count: str, tries: u64, kept: u64, refs: Vec<str>, also: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base: str = if count.ends_with(".progress") { count[0..count.len() - ".progress".len()].clone() } else { count.clone() }
+    let .Some(st) = read_status(base) else {
+        return
+    }
+    let .Some(o) = st.optimize else {
+        return
+    }
+    let now = o.clone()
+    now.parts_tries = tries
+    now.parts_kept = kept
+    now.moved = refs.clone()
+    for r in also {
+        if !now.moved.contains(r) { now.moved.push(r.clone()) }
+    }
+    let out = st.clone()
+    out.optimize = .Some(now)
+    write_status(base, out)
+}
+
+/// The normal routing may spend this long on part moves.
+const MOVE_PASS_MS: u64 = 5000
+
+/// Move parts of a routed board and write the places and the tracks. Returns
+/// the file and the board that are on disk now, and the number of moves.
+fn move_stage(path: str, f: BoardFile, b: board.Board, until_ms: u64, goal: str) -> Moved needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let base = run_base(path)
+    let need = hole_need(path)
+    let from = widened(with_copper(f, b), need)
+    let m = move_parts(f, from, until_ms, goal, "${base}.progress", need)
+    std.sys.Stdio.eprintln("veins-mcp: move parts: ${m.tries} tries, ${m.kept} kept: ${std.text.join(m.refs, ", ")}")
+    if m.kept == 0 || !save_moved(path, f, m.file) {
+        return Moved { file: f.clone(), board: b.clone(), kept: 0, tries: m.tries, refs: Vec.new<str>() }
+    }
+    let text = routed_text(with_copper(m.file, m.board), input_hash(m.file))
+    let _ = write_whole("${base}.straight.routed.json", text)
+    let _ = write_whole("${base}.routed.json", text)
+    m
+}
+
+/// Write the new places into the board file, when nobody changed the file
+/// since `old` was read. False: not written, the old places stay.
+fn save_moved(path: str, old: BoardFile, new: BoardFile) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let now = load(path)?
+        if format(now) != format(old) { return false }
+        save(path, new)?
+        true
+    } catch {
+        FileError { .. } => false,
+    }
+}

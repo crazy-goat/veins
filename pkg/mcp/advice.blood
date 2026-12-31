@@ -1,0 +1,116 @@
+namespace mcp
+
+// Small tables for a model that does not know the parts: what the pins of a
+// built-in type mean, and which part the common words name.
+
+/// What the pins of a built-in type are. "": nothing to say. The relay is as
+/// in the KiCad symbol SANYOU_SRD_Form_C.
+pub fn pin_meaning(kind: str) -> str {
+    if kind == "Relay-SRD" {
+        "pin 1 common, pins 2 and 5 coil, pin 3 normally open, pin 4 normally closed"
+    } else if kind.starts_with("TO92") {
+        "the pin order depends on the part: take it from its data sheet (part_set pins)"
+    } else if kind.starts_with("D-") || kind.starts_with("LED") {
+        "pin 1 cathode (minus), pin 2 anode (plus)"
+    } else if kind.starts_with("CP-") {
+        "pin 1 plus, pin 2 minus"
+    } else if kind.starts_with("Terminal") || kind.starts_with("PinHeader") || kind.starts_with("PinSocket") {
+        "pin 1 is the square pad; you choose what each pin carries"
+    } else if kind.starts_with("DIP") {
+        "a normal DIP socket with the same number of pins fits these holes"
+    } else {
+        ""
+    }
+}
+
+/// "2x3" as "2x03", as the library names have it.
+fn padded(word: str) -> str {
+    let halves = word.split("x")
+    if halves.len() != 2 {
+        return word.clone()
+    }
+    let a = std.num.parse_u64(halves[0]) ?? 0
+    let b = std.num.parse_u64(halves[1]) ?? 0
+    if a == 0 || b == 0 || a > 9 || b > 99 {
+        return word.clone()
+    }
+    "${a}x${if b < 10 { "0" } else { "" }}${b}"
+}
+
+/// The built-in type that common words mean, or "".
+fn common_type(words: Vec<str>) -> str {
+    let all = " ${std.text.join(words, " ")} "
+    for (word, kind) in [("screw", "Terminal-3.5-1xN"), ("terminal", "Terminal-3.5-1xN"), ("ceramic", "C-5.0"), ("electrolytic", "CP-6.3"), ("resistor", "R-7.62"), (" r axial", "R-7.62"), ("relay", "Relay-SRD"), ("transistor", "TO92-Wide"), ("to92", "TO92-Wide"), ("to-92", "TO92-Wide"), (" led ", "LED-5mm"), ("diode", "D-7.62"), ("tact", "Button-12mm"), ("button", "Button-12mm"), ("6x6", "Button-12mm"), ("header", "PinHeader-1xN")] {
+        // A header with two rows is not the built-in one.
+        if all.contains(word) && !(word == "header" && all.contains(" 2x")) && !all.contains("smd") && !all.contains("0805") && !all.contains("0603") {
+            return kind.clone()
+        }
+    }
+    ""
+}
+
+/// Lower is better: what the words do not name should not come first.
+fn name_rank(name: str, words: Vec<str>) -> u64 {
+    let n = name.len()
+    let asked = std.text.join(words, " ")
+    for odd in ["P1.00", "P1.27", "P2.00", "SMD"] {
+        if name.contains(odd) && !asked.contains(lower(odd)) {
+            return n + 1000
+        }
+    }
+    n
+}
+
+/// Words that say that nobody has checked a pin order.
+fn vague_source(source: str) -> bool {
+    let low = lower(source)
+    low.contains("memory") || low.contains("not checked") || low.contains("unchecked") || low.contains("guess")
+}
+
+/// The pin names of a component that say something: "1=C, 2=B, 3=E".
+fn library_order(c: parts.Component) -> str {
+    let out = Vec.new<str>()
+    for u in c.symbol.units {
+        for s in u.pins {
+            let one = "${s.number}=${s.name}"
+            if !s.name.is_empty() && s.name != s.number && !out.contains(one) {
+                out.push(one)
+            }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// True for a case whose pins mean nothing without a part of the library.
+fn bare_case(kind: str) -> bool {
+    kind.starts_with("TO92") || kind.starts_with("DIP-")
+}
+
+/// The call with the library part for a value, or the search for it.
+fn library_call(file: str, part_ref: str, kind: str, value: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let wide = if kind.starts_with("TO92") { ",\"footprint\":\"TO92-Wide\"" } else { "" }
+    if !value.is_empty() && parts.component_named(parts.default_dir(), value) is .Some(c) {
+        return "call part_add {\"file\":${std.json.encode(file)},\"ref\":${std.json.encode(part_ref)},\"from\":\"lib:${c.name}\"${wide},\"value\":${std.json.encode(value)}}"
+    }
+    let words = if !value.is_empty() { value.clone() } else if kind.starts_with("TO92") { "transistor" } else { "the name of the chip" }
+    "find the part: call part_search {\"words\":${std.json.encode(words)}}, then part_add with its from${if wide.is_empty() { "" } else { " and footprint TO92-Wide" }}"
+}
+
+/// Why pins of a model are refused: the order comes from the library.
+fn pins_refused(file: str, part_ref: str, from: str, kind: str, value: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let head = "not done: do not give pins or pins_source: the pin order comes from the library."
+    if from.starts_with("lib:") && parts.component_named(parts.default_dir(), from[4..from.len()].clone()) is .Some(c) {
+        return "${head} The order of ${c.name}: ${library_order(c)}. Send the same call without pins."
+    }
+    "${head} ${library_call(file, part_ref, kind, value)}"
+}
+
+/// "through-hole" or "SMD".
+fn mounting(c: parts.Component) -> str {
+    for p in c.footprint.pads {
+        if p.drill > 0.0 {
+            return "through-hole"
+        }
+    }
+    "SMD"
+}

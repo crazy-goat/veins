@@ -1,0 +1,549 @@
+namespace mcp
+
+/// Empty scratch directory under $HOME/tmp/veins-mcp/tests, made new for each test.
+priv fn scratch_dir(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let dir = "${home}/tmp/veins-mcp/tests/${std.sys.Process.pid()}/${name}"
+    if std.sys.Fs.exists(dir)? {
+        std.sys.Fs.remove_tree(dir)?
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+/// The board file of the test: 100 x 61 mm with the four M3 holes of demo.
+priv fn demo_file() -> BoardFile {
+    let f = new_file("demo", 100.0, 61.0)
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 4.0, y: 4.0, rotation: 0.0, side: "both" })
+    f.parts.push(Part { ref: "H2", kind: "M3", x: 96.0, y: 4.0, rotation: 0.0, side: "both" })
+    f.parts.push(Part { ref: "H3", kind: "M3", x: 4.0, y: 57.0, rotation: 0.0, side: "both" })
+    f.parts.push(Part { ref: "H4", kind: "M3", x: 96.0, y: 57.0, rotation: 0.0, side: "both" })
+    f
+}
+
+priv fn problem_count(f: BoardFile) -> u64 {
+    check(f).len()
+}
+
+priv fn first_reason(f: BoardFile) -> str {
+    let ps = check(f)
+    if ps.is_empty() { "" } else { ps[0].reason.clone() }
+}
+
+test "side of a part maps to the side of a pad" {
+    assert pad_side("front") == "top"
+    assert pad_side("back") == "bottom"
+    assert pad_side("both") == "through"
+    assert pad_side("up").is_empty()
+    assert default_side("M3") == "both"
+}
+
+test "M3 is a hole of 3.2 mm with a 3.5 mm copper-free radius" {
+    let t = part_type("M3") ?? PartType { name: "" }
+    assert t.name == "M3"
+    assert t.drill == 3.2
+    assert t.keepout == 3.5
+    assert part_type("M4") is .None
+}
+
+test "numbers in the file have no trailing zeros" {
+    assert num(100.0) == "100"
+    assert num(40.5) == "40.5"
+    assert num(0.25) == "0.25"
+    assert num(0.0) == "0"
+}
+
+test "file text has one part per line and fixed key order" {
+    let text = format(demo_file())
+    assert text.contains("\"name\": \"demo\",\n  \"parts\": [")
+    assert text.contains("    {\"ref\": \"H1\", \"type\": \"M3\", \"x\": 4, \"y\": 4, \"rotation\": 0, \"side\": \"both\"},\n")
+    assert text.contains("    {\"ref\": \"H4\", \"type\": \"M3\", \"x\": 96, \"y\": 57, \"rotation\": 0, \"side\": \"both\"}\n  ],\n  \"width\": 100,\n  \"height\": 61\n}\n")
+}
+
+test "file text reads back to the same board" {
+    let f = demo_file()
+    let back = parse(format(f))?
+    assert back.name == "demo"
+    assert back.width == 100.0
+    assert back.parts.len() == 4
+    assert back.parts[3].ref == "H4"
+    assert back.parts[3].y == 57.0
+    assert format(back) == format(f)
+}
+
+test "the four demo holes pass the check" {
+    assert problem_count(demo_file()) == 0
+}
+
+test "a hole part gives a board hole" {
+    let f = demo_file()
+    let b = to_board(f)
+    assert b.holes.len() == 4
+    for h in b.holes {
+        assert h.drill == 3.2
+        assert h.keepout == 3.5
+    }
+    assert b.holes[0].ref == "H1"
+    assert b.holes[0].x == 4.0 && b.holes[0].y == 4.0
+    assert b.holes[1].x == 96.0 && b.holes[1].y == 4.0
+    assert b.holes[2].x == 4.0 && b.holes[2].y == 57.0
+    assert b.holes[3].x == 96.0 && b.holes[3].y == 57.0
+}
+
+test "hole with its zone outside the board is an error" {
+    let f = demo_file()
+    f.parts.push(Part { ref: "H5", kind: "M3", x: 2.0, y: 30.0, rotation: 0.0, side: "both" })
+    let ps = check(f)
+    assert ps.len() == 1
+    assert ps[0].location.contains("H5")
+    assert ps[0].reason.contains("outside the board")
+    assert ps[0].hint.contains("3.5 mm")
+}
+
+test "two overlapping holes are an error" {
+    let f = new_file("t", 50.0, 50.0)
+    f.parts.push(Part { ref: "A", kind: "M3", x: 20.0, y: 20.0, rotation: 0.0, side: "both" })
+    f.parts.push(Part { ref: "B", kind: "M3", x: 22.0, y: 20.0, rotation: 0.0, side: "both" })
+    assert first_reason(f).contains("overlap")
+}
+
+test "duplicate ref is an error" {
+    let f = demo_file()
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 10.0, y: 50.0, rotation: 0.0, side: "both" })
+    let reasons = Vec.new<str>()
+    for p in check(f) {
+        reasons.push(p.reason.clone())
+    }
+    assert std.text.join(reasons, "|").contains("ref H1 is used by more than one part")
+}
+
+test "unknown type gives the known types" {
+    let f = new_file("t", 50.0, 50.0)
+    f.parts.push(Part { ref: "X1", kind: "M4", x: 10.0, y: 10.0, rotation: 0.0, side: "both" })
+    let r = first_reason(f)
+    assert r.contains("unknown type 'M4'")
+    assert r.contains("M3")
+}
+
+test "invalid size is an error" {
+    let f = new_file("t", -1.0, 61.0)
+    assert first_reason(f).contains("width is -1 mm")
+}
+
+test "missing name is an error" {
+    let f = new_file("", 10.0, 10.0)
+    assert first_reason(f).contains("name is empty")
+}
+
+test "json-rpc: broken JSON gives a parse error with null id" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let r = handle_line("{not json")
+        assert r.contains("\"id\":null")
+        assert r.contains("-32700")
+    }
+    }
+}
+
+test "json-rpc: unknown method and unknown tool give errors" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let r = handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"board/fly\"}")
+        assert r.contains("-32601")
+        assert r.contains("\"id\":4")
+        let t = handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"route_all\",\"arguments\":{}}}")
+        assert t.contains("-32602")
+    }
+    }
+}
+
+test "json-rpc: notifications get no reply and ping gets an empty result" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        assert handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_empty()
+        assert handle_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}").contains("\"result\":{}")
+    }
+    }
+}
+
+test "json-rpc: initialize answers the client version when it is known" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let r = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")
+        assert r.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert r.contains("\"serverInfo\":{\"name\":\"veins\"")
+        let s = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}")
+        assert s.contains("\"protocolVersion\":\"2025-06-18\"")
+    }
+    }
+}
+
+test "json-rpc: tools/list names the four tools" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let r = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        assert r.contains("\"name\":\"board_new\"")
+        assert r.contains("\"name\":\"part_add\"")
+        assert r.contains("\"name\":\"board_check\"")
+        assert r.contains("\"name\":\"board_show\"")
+        assert !r.contains("\n")
+    }
+    }
+}
+
+test "board_new refuses to overwrite an existing file" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("board_new_refuses")?
+        let path = "${dir}/t.board.json"
+        let msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board_new\",\"arguments\":{\"file\":\"${path}\",\"name\":\"t\",\"width\":10,\"height\":10}}}"
+        let first = handle_line(msg)
+        assert first.contains("\\\"complete\\\": false")
+        assert !first.contains("\"isError\":true")
+        let second = handle_line(msg)
+        assert second.contains("\"isError\":true")
+        assert second.contains("already exists")
+    }
+    }
+}
+
+test "part_add of an unknown type writes nothing" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("part_add_invalid")?
+        let path = "${dir}/t.board.json"
+        let a = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board_new\",\"arguments\":{\"file\":\"${path}\",\"name\":\"t\",\"width\":50,\"height\":50}}}")
+        assert !a.contains("isError\":true")
+        let b = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"part_add\",\"arguments\":{\"file\":\"${path}\",\"ref\":\"X1\",\"type\":\"M4\",\"x\":10,\"y\":10}}}")
+        assert b.contains("unknown type 'M4'")
+        assert b.contains("nothing was written")
+        let c = load(path)?
+        assert c.parts.is_empty()
+    }
+    }
+}
+
+test "board_check on a missing file is a tool error" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("check_missing")?
+        let r = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"board_check\",\"arguments\":{\"file\":\"${dir}/none.json\"}}}")
+        assert r.contains("\"isError\":true")
+        assert r.contains("cannot read the board file")
+    }
+    }
+}
+
+test "board_show writes the SVG next to the board file" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("show_svg")?
+        let path = "${dir}/k.board.json"
+        save(path, demo_file())?
+        let r = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"board_show\",\"arguments\":{\"file\":\"${path}\"}}}")
+        assert r.contains("\\\"svg\\\": \\\"${dir}/k.board.svg\\\"")
+        assert std.sys.Fs.exists("${dir}/k.board.svg")?
+    }
+    }
+}
+
+/// Lines of stdin, in order: a full session that builds the demo board.
+priv fn session_lines(dir: str) -> str {
+    let path = "${dir}/demo.board.json"
+    let s = ""
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"board_new\",\"arguments\":{\"file\":\"${path}\",\"name\":\"demo\",\"width\":100,\"height\":61}}}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"part_add\",\"arguments\":{\"file\":\"${path}\",\"ref\":\"H1\",\"type\":\"M3\",\"x\":40,\"y\":4}}}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"part_add\",\"arguments\":{\"file\":\"${path}\",\"ref\":\"H2\",\"type\":\"M3\",\"x\":96,\"y\":4}}}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"part_add\",\"arguments\":{\"file\":\"${path}\",\"ref\":\"H3\",\"type\":\"M3\",\"x\":4,\"y\":36}}}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"part_add\",\"arguments\":{\"file\":\"${path}\",\"ref\":\"H4\",\"type\":\"M3\",\"x\":96,\"y\":28}}}\n")
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"board_check\",\"arguments\":{\"file\":\"${path}\"}}}\n")
+    s
+}
+
+test "end to end over stdio: demo board by JSON-RPC lines" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("e2e_demo")?
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(session_lines(dir))
+            assert serve() == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines = out.lines()
+            assert lines.len() == 7
+            assert lines[0].contains("\"protocolVersion\":\"2025-06-18\"")
+            assert lines[6].contains("\\\"error_count\\\": 0,")
+        }
+        let f = load("${dir}/demo.board.json")?
+        assert f.parts.len() == 4
+        assert problem_count(f) == 0
+        let b = to_board(f)
+        assert b.holes.len() == 4
+    }
+    }
+}
+
+priv fn part_at(ref: str, kind: str, x: f64, y: f64, rotation: f64) -> Part {
+    Part { ref: ref.clone(), kind: kind.clone(), x: x, y: y, rotation: rotation, side: "front" }
+}
+
+test "the number of pins of a row has limits" {
+    assert part_type("PinHeader-1x0") is .None
+    assert part_type("PinHeader-1x41") is .None
+    assert part_type("PinHeader-1xN") is .None
+    assert part_type("PinHeader-1x1") is .Some(_)
+}
+
+test "a net joins pads, and a pin without a net stays free" {
+    let f = new_file("t", 40.0, 40.0)
+    f.parts.push(part_at("R1", "R-7.62", 10.0, 10.0, 0.0))
+    f.parts.push(part_at("J1", "PinHeader-1x3", 30.0, 10.0, 0.0))
+    f.nets.push(Net { name: "GND", pins: ["R1.2", "J1.1", "J1.3"].to_vec() })
+    assert problem_count(f) == 0
+    let b = to_board(f)
+    assert b.pads.len() == 3
+    assert b.nonet_pads.len() == 2
+    assert b.nets.len() == 1
+    let wires = airwires(f)
+    assert wires.len() == 2
+    assert geom.dist(wires[0].0, geom.Pt { x: 17.62, y: 10.0 }) < 0.001
+    let back = parse(format(f))?
+    assert format(back) == format(f)
+    assert back.nets[0].pins.len() == 3
+}
+
+test "nets with a wrong pin, one pin or a shared pin are errors" {
+    let f = new_file("t", 40.0, 40.0)
+    f.parts.push(part_at("R1", "R-7.62", 10.0, 10.0, 0.0))
+    f.nets.push(Net { name: "A", pins: ["R1.1", "R1.2"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["R1.1", "R9.1"].to_vec() })
+    f.nets.push(Net { name: "C", pins: Vec.new<str>() })
+    let all = problems_fields(check(f))
+    assert all.contains("pin R1.1 is already in net A")
+    assert all.contains("pin R9.1 does not exist")
+    assert all.contains("the net has 0 pins")
+}
+
+test "pads near the edge, a hole zone or another pad are errors" {
+    let f = new_file("t", 40.0, 40.0)
+    f.parts.push(part_at("H1", "M3", 20.0, 20.0, 0.0))
+    f.parts.push(part_at("R1", "R-7.62", 1.0, 30.0, 0.0))
+    f.parts.push(part_at("R2", "R-7.62", 16.5, 20.0, 180.0))
+    f.parts.push(part_at("R3", "R-7.62", 8.0, 30.0, 0.0))
+    let all = problems_fields(check(f))
+    assert all.contains("pin R1.1 at x 1 mm")
+    assert all.contains("copper-free zone of hole H1")
+    assert all.contains("pins R1.2 and R3.1")
+}
+
+/// One tools/call message for a board file.
+priv fn call(path: str, name: str, args: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":{\"file\":\"${path}\",${args}}}}")
+}
+
+test "json-rpc: net_add makes a net, part_remove takes a part away" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = "${scratch_dir("nets")?}/t.board.json"
+        save(path, new_file("t", 40.0, 40.0))?
+        let _ = call(path, "part_add", "\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":10,\"y\":20,\"rotation\":90,\"value\":\"4.7k\"")
+        let _ = call(path, "part_add", "\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":15,\"y\":20,\"rotation\":90")
+        assert call(path, "net_add", "\"name\":\"3V3\",\"pins\":[\"R1.2\",\"R2.2\"]").contains("\\\"error_count\\\": 0")
+        let f = load(path)?
+        assert f.parts[0].rotation == 90.0 && f.parts[0].value == "4.7k"
+        assert picture(f, .None).contains("R1 4.7k") && picture(f, .None).contains("stroke-dasharray")
+        assert call(path, "part_remove", "\"ref\":\"R2\"").contains("pin R2.2 does not exist")
+        assert call(path, "part_remove", "\"ref\":\"R7\"").contains("\"isError\":true")
+        assert load(path)?.parts.len() == 1
+    }
+    }
+}
+
+priv fn reasons(f: BoardFile) -> str {
+    problems_fields(check(f))
+}
+
+test "every new part type is known, and a wrong pin count is not" {
+    for name in ["Terminal-3.5-1x3", "C-5.0", "CP-6.3", "D-7.62", "LED-5mm", "TO92-Wide", "DIP-4", "DIP-40", "Relay-SRD", "Button-12mm"] {
+        assert part_type(name) is .Some(_)
+    }
+    assert part_type("DIP-5") is .None
+    assert part_type("DIP-2") is .None
+    assert part_type("DIP-42") is .None
+}
+
+test "pad sizes turn with the part, and a button has two pads for a pin" {
+    let f = new_file("t", 72.0, 70.0)
+    f.parts.push(part_at("SW1", "Button-12mm", 54.5, 14.26, -90.0))
+    let pads = placed_pads(f)
+    assert pads.len() == 4
+    assert pads[0].id == "SW1.1" && pads[1].id == "SW1.1#2" && pads[1].pin == "SW1.1"
+    assert pads[0].w == 1.9 && pads[0].h == 3.2
+    assert geom.dist(pads[1].at, geom.Pt { x: 54.5, y: 26.76 }) < 0.001
+    f.parts[0].rotation = 180.0
+    assert placed_pads(f)[0].w == 3.2
+    assert (quarter(-90.0) ?? 9) == 3 && (quarter(450.0) ?? 9) == 1
+    f.parts[0].rotation = 45.0
+    assert reasons(f).contains("not a multiple of 90")
+}
+
+test "the gap between rect pads is exact" {
+    let f = new_file("t", 40.0, 40.0)
+    // Two square pads of 1.7 mm, corner to corner: centres 1.85 mm apart on
+    // each axis leave a gap of 0.212 mm.
+    f.parts.push(part_at("A", "PinHeader-1x1", 10.0, 10.0, 0.0))
+    f.parts.push(part_at("B", "PinHeader-1x1", 11.85, 11.85, 0.0))
+    assert !reasons(f).contains("pads are too near")
+    f.parts[1].x = 11.8
+    f.parts[1].y = 11.8
+    assert reasons(f).contains("the gap is 0.141 mm")
+}
+
+test "two part bodies that overlap are an error" {
+    let f = new_file("t", 40.0, 40.0)
+    f.parts.push(part_at("R1", "R-7.62", 10.0, 10.0, 0.0))
+    f.parts.push(part_at("R2", "R-7.62", 10.0, 12.0, 0.0))
+    assert reasons(f).contains("part bodies overlap")
+    f.parts[1].y = 12.6
+    assert problem_count(f) == 0
+}
+
+test "zones and widths: file text, keepouts, net rules and errors" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = "${scratch_dir("zones")?}/t.board.json"
+        save(path, new_file("t", 40.0, 40.0))?
+        let _ = call(path, "part_add", "\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":10,\"y\":20")
+        let _ = call(path, "part_add", "\"ref\":\"R2\",\"type\":\"R-7.62\",\"x\":10,\"y\":25")
+        assert call(path, "net_add", "\"name\":\"5V\",\"pins\":[\"R1.1\",\"R2.1\"],\"width\":0.8").contains("\\\"error_count\\\": 0")
+        assert call(path, "net_add", "\"name\":\"5V\",\"pins\":[\"R1.1\"],\"width\":0").contains("\"isError\":true")
+        assert call(path, "zone_add", "\"name\":\"a\",\"points\":[[1,1],[5,1]]").contains("\"isError\":true")
+        assert call(path, "zone_add", "\"name\":\"a\",\"points\":[[1,1],[5,1],[5,5]]").contains("\\\"error_count\\\": 0")
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("{\"name\": \"5V\", \"width\": 0.8, \"pins\"")
+        assert text.contains("{\"name\": \"a\", \"points\": [[1, 1], [5, 1], [5, 5]]}")
+        let f = load(path)?
+        assert format(f) == text
+        let b = to_board(f)
+        assert b.net_rules.len() == 1 && b.net_rules[0].width == 0.8 && b.net_rules[0].clearance == 0.2
+        // Two zones for free pads and one for the zone.
+        assert b.keepouts.len() == 3
+        assert picture(f, .None).contains("stroke-dasharray=\"1 0.6\"")
+        // The same name replaces the zone; a pad in it is an error.
+        assert call(path, "zone_add", "\"name\":\"a\",\"points\":[[8,18],[12,18],[12,22],[8,22]]").contains("pad is in zone a")
+        assert load(path)?.zones.len() == 1
+        // A zone that only cuts the edge of a pad is found too.
+        assert call(path, "zone_add", "\"name\":\"a\",\"points\":[[10.5,15],[12,15],[12,23],[10.5,23]]").contains("pin R1.1")
+    }
+    }
+}
+
+test "connections: pins, parts, nets, direct and through parts" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = "${scratch_dir("connections")?}/t.board.json"
+        let f = new_file("t", 60.0, 60.0)
+        f.parts.push(part_at("R5", "R-7.62", 10.0, 10.0, 0.0))
+        f.parts.push(part_at("J1", "PinHeader-1x4", 30.0, 10.0, 0.0))
+        f.nets.push(Net { name: "IO27", pins: ["R5.1", "J1.1"].to_vec() })
+        f.nets.push(Net { name: "3V3", pins: ["R5.2", "J1.2"].to_vec() })
+        f.nets.push(Net { name: "X", pins: ["J1.3"].to_vec() })
+        save(path, f)?
+        assert call(path, "connections", "\"from\":\"R5.1\"").contains("R5.1 is on net IO27. Other pins on IO27: J1.1.")
+        let part = call(path, "connections", "\"from\":\"J1\"")
+        assert part.contains("J1.2 is on net 3V3") && part.contains("Free pins of J1: J1.4.")
+        assert call(path, "connections", "\"from\":\"3V3\"").contains("Net 3V3 has 2 pins: R5.2, J1.2.")
+        assert call(path, "connections", "\"from\":\"J1.1\",\"to\":\"IO27\"").contains("Yes: J1.1 and IO27 are directly on the same net: IO27.")
+        let through = call(path, "connections", "\"from\":\"IO27\",\"to\":\"3V3\"")
+        assert through.contains("IO27 -> R5 -> 3V3") && through.contains("not a direct connection") && through.contains("not about copper")
+        // The connector joins X with no other net.
+        assert call(path, "connections", "\"from\":\"X\",\"to\":\"3V3\"").contains("no path through parts")
+        assert call(path, "connections", "\"from\":\"J1.4\",\"to\":\"3V3\"").contains("J1.4 is on no net")
+        let bad = call(path, "connections", "\"from\":\"R9\"")
+        assert bad.contains("\"isError\":true") && bad.contains("unknown name 'R9'") && bad.contains("Parts: R5, J1")
+    }
+    }
+}
+
+/// All pads of a board, with and without a net.
+priv fn all_pads(b: board.Board) -> Vec<board.Pad> {
+    let out = b.pads.clone()
+    for p in b.nonet_pads {
+        out.push(p.clone())
+    }
+    out
+}
+
+test "an override wins, parts stay as written" {
+    let text = "{\"name\": \"t\", \"width\": 30, \"height\": 20, \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\"}], \"overrides\": {\"placement\": [{\"ref\": \"R1\", \"x\": 5, \"y\": 12, \"rotation\": 90}]}}"
+    let f = try parse(text)
+    match f {
+        .Ok(f) => {
+            assert check(f).is_empty()
+            assert resolved(f).parts[0].x == 5.0
+            assert format(f).contains("{\"ref\": \"R1\", \"type\": \"R-7.62\", \"rotation\": 0, \"side\": \"both\"}")
+            assert format(f).contains("\"overrides\": {\"placement\": [")
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "a part without a position is one problem and collides with nothing" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 0.0, y: 0.0, placed: false })
+    f.parts.push(Part { ref: "H2", kind: "M3", x: 0.0, y: 0.0, placed: false })
+    assert problem_count(f) == 1
+    assert first_reason(f).contains("not placed")
+}
+
+test "a mark of a dead process, or of a younger one with its number, blocks nothing" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("stale-mark")?
+        let now = std.time.wall_ns() / 1000000000
+        let pid = std.sys.Process.pid()
+        for (who, since, held) in [(99999999u64, now.to_u64(), false), (pid.to_u64(), 1000000001u64, false), (pid.to_u64(), now.to_u64(), true)] {
+            std.sys.Fs.write_atomic("${dir}/${AGENT_MARK}", std.bytes.of_str("{\"pid\":$who,\"client\":\"t\",\"file\":\"k\",\"since\":$since}").view_of())?
+            assert holding_mark(dir).is_some() == held
+        }
+        assert seconds_of("2-01:02:03") == .Some(176523u64)
+    }
+}
+
+test "part_move deletes the override and the mark lives with the process" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("move")?
+        let path = "${dir}/t.board.json"
+        let f = new_file("t", 30.0, 20.0)
+        f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
+        f.overrides.push(Placement { ref: "R1", x: 5.0, y: 12.0, rotation: 90.0 })
+        let session = Session {}
+        note_message(mut session, "{\"method\":\"tools/call\",\"params\":{\"name\":\"part_move\",\"arguments\":{\"file\":${std.json.encode(path)}}}}")
+        assert agent_mark(dir).is_some()
+        clear_marks(session)
+        assert agent_mark(dir).is_none()
+        try save(path, f)
+        let out = part_move(std.json.Value.parse("{\"file\":${std.json.encode(path)},\"ref\":\"R1\",\"x\":8,\"y\":9}")?)
+        assert !out.is_error
+        match try load(path) {
+            .Ok(g) => {
+                assert g.overrides.is_empty()
+                assert g.parts[0].x == 8.0 && g.parts[0].rotation == 90.0
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "a use of a project counts for a short time" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/used-${std.sys.Process.pid()}"
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let board = "$dir/k.board.json"
+        assert !used_lately(board)
+        note_use(board)
+        assert used_lately(board)
+        assert (try std.sys.Fs.write_atomic("$dir/k.used", std.bytes.of_str("1000").view_of())).is_ok()
+        assert !used_lately(board)
+    }
+}

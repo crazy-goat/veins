@@ -1,0 +1,191 @@
+namespace mcp
+
+test "each example of the JSON help passes the check" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/help-json-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let bad = Vec.new<str>()
+        for name in JSON_CHAPTERS {
+            let text = howto("json ${name}") ?? ""
+            if text.split("\n").len() > 62 {
+                bad.push("${name}: too long")
+            }
+            let from = text.split("\n{\n")
+            if from.len() < 2 {
+                bad.push("${name}: no example")
+                continue
+            }
+            let path = "${dir}/${name}.board.json"
+            let end = "\n}\n"
+            let body: str = from[1].split(end)[0].clone()
+            let open = "{"
+            try std.sys.Fs.write(path, bytes_of("${open}\n${body}${end}"))
+            fetch_elements(path)
+            match try load(path) {
+                .Ok(f) => for p in errors_of(f) {
+                    bad.push("${name}: ${p.location}: ${p.reason}")
+                },
+                .Err(_) => bad.push("${name}: not read"),
+            }
+        }
+        for x in bad {
+            std.sys.Stdio.eprintln("HELP ${x}")
+        }
+        assert bad.is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "circles of a board file put the body centres on the circle" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/circles-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/c.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\":\"c\",\"width\":80,\"height\":80,\"parts\":[{\"ref\":\"D1\",\"type\":\"LED-5mm\"}],\"nets\":[],\"circles\":[{\"refs\":\"D1\",\"cx\":40,\"cy\":40,\"radius\":20}]}"))
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        let off = centre_offset(f.parts[0], f.parts[0].rotation)
+        assert std.f64.abs(f.parts[0].y + off.y - 20.0) < 0.01 && f.parts[0].placed && f.circle_faults.is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "a changed circle wins, a hand move stays; chains make their nets" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/chains-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/c.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\":\"c\",\"width\":80,\"height\":80,\"parts\":[{\"ref\":\"D1-D2\",\"type\":\"LED-5mm\"}],\"nets\":[],\"circles\":[{\"refs\":\"D1-D2\",\"cx\":40,\"cy\":40,\"radius\":20}],\"chains\":[{\"parts\":\"D1-D2\",\"from\":\"A\",\"to\":\"K\",\"name\":\"L\"}]}"))
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert f.nets.len() == 1 && f.nets[0].name == "L_1"
+        f.parts[0].x = 11.0
+        let text = format(f)
+        try std.sys.Fs.write(path, bytes_of(text))
+        let kept = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert kept.parts[0].x == 11.0 && kept.nets.len() == 1
+        try std.sys.Fs.write(path, bytes_of(text.replace("\"radius\": 20,", "\"radius\": 30,")))
+        let moved = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert moved.parts[0].x != 11.0
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "each ready block is short and passes the check without errors" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/help-blocks-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let bad = Vec.new<str>()
+        for name in ["sensor-light", "any-dry", "beep", "buzzer", "mute", "motion-light", "breathe", "timer-alarm", "ring", "power-usb", "power-9v", "level", "level-beep", "temperature", "plant-watch", "greenhouse", "one-beep", "first-press", "quiz", "steps-timer", "dusk-light", "pump", "crossing-lights", "secret-code", "evening-lantern"] {
+            let text = howto("json circuits ${name}") ?? ""
+            if name != "evening-lantern" && name != "secret-code" && name != "crossing-lights" && name != "pump" && name != "timer-alarm" && name != "steps-timer" && name != "dusk-light" && name != "quiz" && name != "first-press" && name != "greenhouse" && name != "plant-watch" && name != "level-beep" && text.split("\n").len() > 25 {
+                bad.push("${name}: too long")
+            }
+            let body: str = text.split("\n{\n")[1].split("\n}\n")[0].clone()
+            let open = "{"
+            let path = "${dir}/${name}.board.json"
+            try std.sys.Fs.write(path, bytes_of("${open}\n${body}\n}\n"))
+            fetch_elements(path)
+            match try load(path) {
+                .Ok(f) => {
+                    for p in errors_of(f) {
+                        bad.push("${name}: ${p.location}: ${p.reason}")
+                    }
+                }
+                .Err(_) => bad.push("${name}: not read"),
+            }
+            assert howto("lua circuits ${name}") is .Some(_)
+        }
+        for x in bad {
+            std.sys.Stdio.eprintln("BLOCKS ${x}")
+        }
+        assert bad.is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+/// (ref, "type from value") of each part of a block.
+fn block_parts(name: str) -> Vec<(str, str)> {
+    let body: str = (howto("json circuits ${name}") ?? "").split("\n{\n")[1].split("\n}\n")[0].clone()
+    let open = "{"
+    let out = Vec.new<(str, str)>()
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse("${open}${body}}")?) } catch { std.json.Bad { .. } => .None }
+    if value is .Some(v) {
+        for p in list_of(v, "parts") {
+            out.push((text_or(p, "ref", ""), "${text_or(p, "type", "")}${text_or(p, "from", "")} ${text_or(p, "value", "")}"))
+        }
+    }
+    out
+}
+
+test "the blocks join: one ref is one part in all of them" {
+    let seen = Map.new<str, str>()
+    let bad = Vec.new<str>()
+    for name in BLOCK_NAMES {
+        let parts = block_parts(name)
+        assert !parts.is_empty()
+        for p in parts {
+            let other = seen.get(p.0) ?? p.1
+            if other != p.1 {
+                bad.push("${name}: ${p.0} is ${p.1}, elsewhere ${other}")
+            }
+            seen.insert(p.0.clone(), p.1.clone())
+        }
+    }
+    provide { std.sys.Host } {
+        for x in bad {
+            std.sys.Stdio.eprintln("JOIN ${x}")
+        }
+    }
+    assert bad.is_empty()
+    let joined = block_parts("plant-watch")
+    for p in joined {
+        assert seen.contains_str(p.0) || p.0.starts_with("H") || p.0.ends_with("2") || p.0.ends_with("3")
+    }
+}
+
+fn source_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+test "the task instructions are the words of the skill files and repair names each rule of check" {
+    provide { std.sys.Host } {
+        for pair in [("repair", "veins-repair"), ("own-part", "veins-part"), ("change", "veins-change")] {
+            let file = source_text("skills/${pair.1}/SKILL.md")
+            let text = howto(pair.0) ?? ""
+            assert !text.is_empty() && file.ends_with("${text}\n") && text.split("\n").len() <= 85
+        }
+        let repair = howto("repair") ?? ""
+        let missing = Vec.new<str>()
+        let seen: u64 = 0
+        for file in ["erc", "erc_power", "erc_pins", "erc_drive", "erc_reach", "erc_short", "erc_clock", "erc_family", "erc_values", "erc_circuit", "hints", "tools"] {
+            let body = source_text("pkg/mcp/${file}.blood")
+            for mark in ["found(mut out, \"", "rule: \""] {
+                let parts = body.split(mark)
+                let first = true
+                for part in parts {
+                    if first {
+                        first = false
+                        continue
+                    }
+                    let rule: str = part.split("\"")[0].clone()
+                    seen += 1
+                    if !rule.is_empty() && !repair.contains("`${rule}`") && !missing.contains(rule) {
+                        missing.push(rule.clone())
+                    }
+                }
+            }
+        }
+        for rule in ["syntax", "file", "parts", "wiring", "placement", "footprint", "width", "open-pin", "unknown-field", "tracks", "unfinished-run", "tracks-outdated", "width-changed", "missing-connection", "clearance", "factory", "printed-name", "part-words", "floating", "pin-names", "module-size", "zone-owner", "text-owner", "board-use", "connector-inside", "decoupling-far", "drill-size", "free-side", "neck", "neck-open", "smaller-board"] {
+            if !repair.contains("`${rule}`") {
+                missing.push(rule.clone())
+            }
+        }
+        for m in missing {
+            std.sys.Stdio.eprintln("NO ENTRY ${m}")
+        }
+        assert seen > 50 && missing.is_empty()
+    }
+}

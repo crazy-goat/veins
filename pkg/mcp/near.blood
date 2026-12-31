@@ -1,0 +1,55 @@
+namespace mcp
+
+// The rule "near": a part, for example a decoupling capacitor, stays near a pin.
+
+/// Largest distance when the file gives none, in mm.
+const NEAR_MM: f64 = 5.0
+
+/// The distance from the nearest pad of the part to the pin must be at most
+/// `near_max`. Both parts are placed, else there is nothing to check.
+fn check_near(f: BoardFile, mut out: Vec<Problem>) {
+    let pads = placed_pads(f)
+    let all = pads_of(f.parts)
+    for p in f.parts {
+        if p.near.is_empty() {
+            continue
+        }
+        if !has_pin(all, p.near) {
+            out.push(Problem { location: "part ${p.ref}", reason: "near names pin ${p.near}, which does not exist", hint: "Give a pin REF.NUMBER of another part with part_set." })
+            continue
+        }
+        let max = if p.near_max > 0.0 { p.near_max } else { NEAR_MM }
+        for target in pads {
+            if target.pin != p.near {
+                continue
+            }
+            let best: f64 = 1e30
+            for q in pads {
+                if q.part == p.ref {
+                    best = std.f64.min(best, geom.dist(q.at, target.at))
+                }
+            }
+            if best < 1e29 && best > max + 1e-6 {
+                out.push(Problem { location: "part ${p.ref}", reason: "it is ${num(std.f64.ceil(best * 10.0) / 10.0)} mm from pin ${p.near}; it must be at most ${num(max)} mm", hint: "Move ${p.ref} at least ${num(std.f64.ceil((best - max) * 2.0) / 2.0)} mm toward that pin (part_move), or call board_place with all true." })
+            }
+            break
+        }
+    }
+}
+
+/// The first capacitor between a supply net and GND without the rule near, as
+/// a sentence for `next`, or "".
+fn near_hint(f: BoardFile) -> str {
+    for p in f.parts {
+        if !p.kind.starts_with("C-") || !p.near.is_empty() {
+            continue
+        }
+        let a = net_of(f, "${p.ref}.1")
+        let b = net_of(f, "${p.ref}.2")
+        let supply = if b == "GND" && is_supply(a) { a } else if a == "GND" && is_supply(b) { b } else { "" }
+        if !supply.is_empty() {
+            return "Capacitor ${p.ref} is between ${supply} and GND: if it decouples a chip, keep it near the supply pin (part_set ref ${p.ref} near {\"pin\": \"U1.8\", \"max\": 5}), then call board_place. "
+        }
+    }
+    ""
+}

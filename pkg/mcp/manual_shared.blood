@@ -1,0 +1,80 @@
+// The step drawings repeat the same shapes many times. Each repeated run of
+// shapes is written once and the drawings point to it. This keeps the manual
+// file small and changes nothing that a person sees.
+namespace mcp
+
+
+/// A run of repeated shapes shorter than this stays in its drawing.
+const SHARE_MIN: u64 = 60
+
+fn is_shape(piece: str) -> bool {
+    piece.ends_with("/>") && (piece.starts_with("<rect ") || piece.starts_with("<circle ") || piece.starts_with("<polygon ") || piece.starts_with("<line ") || piece.starts_with("<path "))
+}
+
+/// The text cut before each "<".
+fn pieces_of(html: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let first = true
+    for part in html.split("<") {
+        if first {
+            out.push(part.clone())
+            first = false
+        } else {
+            out.push("<${part}")
+        }
+    }
+    out
+}
+
+fn put_run(mut out: Vec<str>, mut defs: Vec<str>, mut ids: Map<str, u64>, run: str, uses: u64) {
+    if uses < 2 || run.len() < SHARE_MIN {
+        out.push(run.clone())
+        return
+    }
+    let id = ids.get(run) ?? defs.len()
+    if id == defs.len() {
+        ids.insert(run.clone(), id)
+        defs.push("<g id=\"r${id}\">${run}</g>")
+    }
+    out.push("<use href=\"#r${id}\"/>")
+}
+
+/// (the shared shapes, the body that points to them).
+fn shared_shapes(body: str) -> str {
+    let pieces = pieces_of(body)
+    let count: Map<str, u64> = Map.new()
+    for p in pieces {
+        if is_shape(p) {
+            let n: u64 = count.get(p) ?? 0
+            count.insert(p.clone(), n + 1)
+        }
+    }
+    let out = Vec.new<str>()
+    let defs = Vec.new<str>()
+    let ids: Map<str, u64> = Map.new()
+    let run = Vec.new<str>()
+    let uses: u64 = 0
+    for p in pieces {
+        let n: u64 = 0
+        if is_shape(p) {
+            n = count.get(p) ?? 0
+        }
+        if n != uses && run.len() > 0 {
+            put_run(mut out, mut defs, mut ids, std.text.join(run, ""), uses)
+            run = Vec.new<str>()
+        }
+        uses = n
+        if n == 0 {
+            out.push(p.clone())
+        } else {
+            run.push(p.clone())
+        }
+    }
+    if run.len() > 0 {
+        put_run(mut out, mut defs, mut ids, std.text.join(run, ""), uses)
+    }
+    if defs.len() == 0 {
+        return std.text.join(out, "")
+    }
+    "<svg aria-hidden=\"true\" style=\"position:absolute;width:0;height:0;overflow:hidden\">${std.text.join(defs, "")}</svg>\n${std.text.join(out, "")}"
+}

@@ -1,0 +1,309 @@
+namespace cli
+
+/// Wall clock for the far safety stop of the router, and its warning on stderr.
+layer WallTimer: route.Timer needs { std.sys.Clock, std.sys.Stdio } {
+    fn now_ms() -> u64 {
+        let ms = std.time.wall_ns() / 1000000
+        if ms < 0 { 0u64 } else { ms.to_u64() }
+    }
+    fn progress(done: u64, total: u64) { let _ = done + total }
+    fn warn(msg: str) {
+        std.sys.Stdio.eprintln(msg)
+    }
+    fn watching() -> bool { false }
+    fn solution(routes_vias_json: str, open: u64, phase: str) { let _ = routes_vias_json.len() + open + phase.len() }
+    fn change(record_json: str) { let _ = record_json.len() }
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: veins [route] <board.json> [out-dir] [net] [--width NET=MM]... [--order inside|rough]")
+    std.sys.Stdio.eprintln("usage: veins live <board.json> [out-dir] [net]")
+    std.sys.Stdio.eprintln("usage: veins optimize <board.json> [out-dir] [attempts]")
+}
+
+fn emit_start(b: board.Board) needs { route.Sink } {
+    let pads = std.json.encode(b.pads)
+    let routes = std.json.encode(b.routes)
+    let nets = std.json.encode(b.nets)
+    let line = "{\"event\":\"start\",\"v\":1,\"name\":${route.json_str(b.name)},\"w\":${b.width},\"h\":${b.height},\"cell\":0.5,\"track_width\":${b.track_width},\"clearance\":${b.clearance},\"nets\":${nets},\"pads\":${pads},\"vias\":${std.json.encode(b.vias)},\"routes\":${routes}}"
+    route.Sink.emit(line)
+}
+
+fn emit_done(b: board.Board, violations: u64, routed: u64, unrouted: u64) needs { route.Sink } {
+    let line = "{\"event\":\"done\",\"metrics\":{\"routed\":${routed},\"unrouted\":${unrouted},\"routes\":${b.routes.len()},\"pieces\":${board.piece_count(b)},\"copper_mm\":${render.fmt3(board.total_len(b))},\"drc\":${violations},\"trials\":1}}"
+    route.Sink.emit(line)
+}
+
+/// Fixed seed: the same board and attempts give the same result.
+const SEED: u64 = 1
+
+fn parse_attempts(raw: str) -> u64 needs { std.sys.Stdio } fails { std.Malformed } {
+    let v = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        Malformed { .. } => {
+            std.sys.Stdio.eprintln("veins: invalid attempts: ${raw}")
+            fail std.Malformed { at: 0 }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("veins: invalid attempts: ${raw}")
+            fail std.Malformed { at: 0 }
+        }
+    }
+    if v == 0 {
+        std.sys.Stdio.eprintln("veins: attempts must be at least 1")
+        fail std.Malformed { at: 0 }
+    }
+    v
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        // `--width NET=MM` may stand anywhere; the other arguments are positional.
+        let raw_args = std.os.args()
+        let args = Vec.new<str>()
+        let widths = Vec.new<(str, f64)>()
+        let order = router.ORDER_NONE
+        let k: u64 = 0
+        while k < raw_args.len() {
+            if raw_args[k] == "--width" {
+                let value = if k + 1 < raw_args.len() { raw_args[k + 1].clone() } else { "" }
+                if board.parse_width(value) is .Some(w) {
+                    widths.push(w)
+                } else {
+                    std.sys.Stdio.eprintln("veins: --width needs NET=MM")
+                    fail std.Malformed { at: 0 }
+                }
+                k += 2
+            } else if raw_args[k] == "--order" {
+                let value = if k + 1 < raw_args.len() { raw_args[k + 1].clone() } else { "" }
+                if router.parse_order(value) is .Some(o) {
+                    order = o
+                } else {
+                    std.sys.Stdio.eprintln("veins: --order needs inside or rough")
+                    fail std.Malformed { at: 0 }
+                }
+                k += 2
+            } else {
+                args.push(raw_args[k].clone())
+                k += 1
+            }
+        }
+        if args.is_empty() {
+            print_usage()
+            fail std.Malformed { at: 0 }
+        }
+        let optimize_mode = args[0] == "optimize"
+        let live_mode = args[0] == "live"
+        let route_mode = optimize_mode || live_mode || args[0] == "route"
+        let base: u64 = if route_mode { 1 } else { 0 }
+        if order != router.ORDER_NONE && (optimize_mode || live_mode) {
+            std.sys.Stdio.eprintln("veins: --order works only with route")
+            fail std.Malformed { at: 0 }
+        }
+        if args.len() <= base {
+            print_usage()
+            fail std.Malformed { at: 0 }
+        }
+        let in_path = args[base]
+        let out_dir = if args.len() > base + 1 { args[base + 1] } else { "out" }
+        let only_net = if optimize_mode {
+            ""
+        } else if args.len() > base + 2 {
+            args[base + 2]
+        } else {
+            ""
+        }
+        let attempts: u64 = if optimize_mode {
+            let raw = if args.len() > base + 2 { args[base + 2] } else { "" }
+            if raw.is_empty() { 16 } else { parse_attempts(raw)? }
+        } else {
+            0
+        }
+        let text = std.sys.Fs.read_text(in_path)?
+        let parsed = try {
+            board.parse(text)?
+        } catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("veins: invalid JSON in ${in_path}")
+                fail std.Malformed { at: 0 }
+            }
+        }
+        for w in widths {
+            if !parsed.nets.contains(w.0) {
+                std.sys.Stdio.eprintln("veins: --width: no net ${w.0}")
+                fail std.Malformed { at: 0 }
+            }
+            board.set_width(mut parsed, w.0, w.1)
+            let kept: u64 = 0
+            for r in parsed.routes {
+                if r.net == w.0 && r.width != w.1 {
+                    kept = kept + 1
+                }
+            }
+            if kept > 0 {
+                std.sys.Stdio.eprintln("veins: --width ${w.0}=${w.1}: ${kept} input route(s) keep their own width")
+            }
+        }
+        let problems = board.validate(parsed)
+        if problems.len() > 0 {
+            for msg in problems {
+                std.sys.Stdio.eprintln("veins: $msg")
+            }
+            fail std.Malformed { at: 0 }
+        }
+        std.sys.Fs.make_dir_all(out_dir)?
+        let events_path = if live_mode {
+            let envp = std.sys.Env.var("VEINS_EVENTS")
+            let chosen = envp ?? std.path.join(out_dir, "${parsed.name}.events.jsonl")
+            if chosen.is_empty() {
+                std.path.join(out_dir, "${parsed.name}.events.jsonl")
+            } else {
+                chosen
+            }
+        } else {
+            ""
+        }
+        if live_mode {
+            let fd = std.sys.Fs.open(events_path, std.sys.OpenHow.Truncate)?
+            std.sys.Fs.close_quiet(move fd)
+        }
+        let b = if route_mode {
+            let routed = if live_mode {
+                provide { route.Sink.File(events_path), WallTimer } {
+                    emit_start(parsed)
+                    router.route_board_live(parsed, only_net)
+                }
+            } else if optimize_mode && attempts > 1 {
+                provide { std.tasks.PoolTasks } {
+                    opt.optimize(parsed, only_net, attempts, SEED)
+                }
+            } else if optimize_mode {
+                router.route_board(parsed, only_net)
+            } else {
+                provide { std.tasks.PoolTasks, WallTimer } {
+                    if order == router.ORDER_NONE {
+                        router.route_parallel(parsed, only_net)
+                    } else {
+                        router.route_parallel_ordered(parsed, only_net, order)
+                    }
+                }
+            }
+            let left = count_unrouted(routed, only_net)
+            if left > 0 {
+                std.sys.Stdio.eprintln("veins: $left net(s) left unrouted")
+                for net in routed.nets {
+                    if (only_net.is_empty() || net == only_net) && router.terminals(routed, net).len() >= 2 && !router.net_complete(routed, net) {
+                        std.sys.Stdio.eprintln("veins: unrouted: $net (missing ${router.net_missing(routed, net)})")
+                    }
+                }
+            }
+            routed
+        } else {
+            parsed
+        }
+        let violations = board.drc(b)
+        let metrics = board.metrics_json_extra(b, violations.len(), missing_json(b, only_net))
+        if live_mode {
+            provide { route.Sink.File(events_path) } {
+                emit_done(b, violations.len(), count_routed(b, only_net), count_unrouted(b, only_net))
+            }
+        }
+        let svg_path = std.path.join(out_dir, "${b.name}.svg")
+        let html_path = std.path.join(out_dir, "${b.name}.html")
+        let metrics_path = std.path.join(out_dir, "${b.name}.metrics.json")
+        let routed_path = std.path.join(out_dir, "${b.name}.routed.json")
+        std.sys.write_text(svg_path, render.static_svg(b))?
+        std.sys.write_text(html_path, render.board_html(b))?
+        std.sys.write_text(metrics_path, "${metrics}\n")?
+        std.sys.write_text(routed_path, "${std.json.encode_pretty(b)}\n")?
+        let routed_count = count_routed(b, only_net)
+        let unrouted_count = count_unrouted(b, only_net)
+        if optimize_mode {
+            std.sys.Stdio.write_out("veins: optimize: ${attempts} attempts, best trial: routed ${routed_count}, copper_mm ${render.fmt3(board.total_len(b))}, drc ${violations.len()}\n")?
+        }
+        let sum = "veins: ${b.name}: ${b.pads.len()} pads, ${b.nets.len()} nets (${routed_count} routed, ${unrouted_count} unrouted, ${router.missing_count(b, only_net)} missing connections), ${b.routes.len()} routes, ${board.piece_count(b)} pieces, ${render.fmt3(board.total_len(b))} mm copper, ${violations.len()} DRC violations\n"
+        std.sys.Stdio.write_out(sum)?
+        if violations.len() > 0 {
+            for v in violations {
+                std.sys.Stdio.eprintln("veins: drc ${v.rule}: gap ${render.fmt3(v.gap)} mm: ${v.a} <-> ${v.b}")
+            }
+            fail std.Malformed { at: 0 }
+        }
+    }
+}
+
+/// Metrics fields for the connections that the board still lacks.
+fn missing_json(b: board.Board, only_net: str) -> str {
+    let s = ",\"missing_connections\":${router.missing_count(b, only_net)},\"incomplete_nets\":["
+    let first = true
+    for net in b.nets {
+        if !only_net.is_empty() && net != only_net { continue }
+        let missing = router.net_missing(b, net)
+        if missing == 0 { continue }
+        if !first { s.push(",") }
+        first = false
+        s.push("{\"net\":${route.json_str(net)},\"missing\":${missing}}")
+    }
+    s.push("]")
+    s
+}
+
+fn count_routed(b: board.Board, only_net: str) -> u64 {
+    let n: u64 = 0
+    for net in b.nets {
+        if only_net.is_empty() || net == only_net {
+            if router.net_complete(b, net) && router.terminals(b, net).len() >= 2 {
+                n = n + 1
+            }
+        }
+    }
+    n
+}
+
+fn count_unrouted(b: board.Board, only_net: str) -> u64 {
+    let n: u64 = 0
+    for net in b.nets {
+        if only_net.is_empty() || net == only_net {
+            if !router.net_complete(b, net) && router.terminals(b, net).len() >= 2 {
+                n = n + 1
+            }
+        }
+    }
+    n
+}
+
+test "counts routed and unrouted nets" {
+    let j = r#"{
+        "name":"pair","width":20.0,"height":10.0,
+        "nets":["A","B","C"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":2.0,"w":1.5,"h":1.5,"shape":"rect","side":"top","net":"A"},
+            {"id":"A2","x":8.0,"y":2.0,"w":1.5,"h":1.5,"shape":"rect","side":"top","net":"A"},
+            {"id":"B1","x":2.0,"y":6.0,"w":1.5,"h":1.5,"shape":"rect","side":"top","net":"B"},
+            {"id":"B2","x":8.0,"y":6.0,"w":1.5,"h":1.5,"shape":"rect","side":"top","net":"B"},
+            {"id":"C1","x":12.0,"y":4.0,"w":1.5,"h":1.5,"shape":"rect","side":"top","net":"C"}
+        ],
+        "routes":[
+            {"net":"A","width":0.3,"pieces":[{"kind":"line","x0":2.0,"y0":2.0,"x1":8.0,"y1":2.0}]}
+        ]
+    }"#
+    let b = board.parse(j)?
+    assert count_routed(b, "") == 1
+    assert count_unrouted(b, "") == 1
+    assert count_routed(b, "A") == 1
+    assert count_unrouted(b, "A") == 0
+    assert count_routed(b, "B") == 0
+    assert count_unrouted(b, "B") == 1
+}
+
+test "pretty JSON export parses back" {
+    let b = board.Board {
+        name: "empty", width: 10.0, height: 10.0, pads: [], nets: [], routes: [],
+    }
+    let text = std.json.encode_pretty(b)
+    assert text.contains("\"name\": \"empty\"")
+    let back = board.parse("${text}\n")?
+    assert back.name == "empty"
+    assert back.width == 10.0
+}

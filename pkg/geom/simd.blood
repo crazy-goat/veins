@@ -1,0 +1,36 @@
+namespace geom
+
+/// Lane-wise pt_seg_dist: distance from (px, py) to the four segments a-b (mm).
+pub fn pt_seg_dists4(px: f64, py: f64, ax: [f64; 4], ay: [f64; 4], bx: [f64; 4], by: [f64; 4]) -> [f64; 4] {
+    let vpx = std.simd.f64x4.splat(px)
+    let vpy = std.simd.f64x4.splat(py)
+    let vax = std.simd.f64x4.from_array(ax)
+    let vay = std.simd.f64x4.from_array(ay)
+    let dx = std.simd.f64x4.sub(std.simd.f64x4.from_array(bx), vax)
+    let dy = std.simd.f64x4.sub(std.simd.f64x4.from_array(by), vay)
+    let l2 = std.simd.f64x4.add(std.simd.f64x4.mul(dx, dx), std.simd.f64x4.mul(dy, dy))
+    let num = std.simd.f64x4.add(
+        std.simd.f64x4.mul(std.simd.f64x4.sub(vpx, vax), dx),
+        std.simd.f64x4.mul(std.simd.f64x4.sub(vpy, vay), dy))
+    // A degenerate segment has num == 0, so the floor on l2 gives t == 0.
+    let t = std.simd.f64x4.div(num, std.simd.f64x4.max(l2, std.simd.f64x4.splat(1e-300)))
+    let tc = std.simd.f64x4.min(std.simd.f64x4.max(t, std.simd.f64x4.splat(0.0)), std.simd.f64x4.splat(1.0))
+    let vx = std.simd.f64x4.sub(vpx, std.simd.f64x4.add(vax, std.simd.f64x4.mul(dx, tc)))
+    let vy = std.simd.f64x4.sub(vpy, std.simd.f64x4.add(vay, std.simd.f64x4.mul(dy, tc)))
+    let s = std.simd.f64x4.add(std.simd.f64x4.mul(vx, vx), std.simd.f64x4.mul(vy, vy))
+    // Same safe range as len; outside it (and for exact hits) take the scalar path.
+    if std.simd.f64x4.reduce_min(s) > 1e-200 && std.simd.f64x4.reduce_max(s) < 1e200 {
+        return std.simd.f64x4.to_array(std.simd.f64x4.sqrt(s))
+    }
+    pt_seg_dists4_scalar(px, py, ax, ay, bx, by)
+}
+
+/// Scalar fallback and reference for pt_seg_dists4.
+pub fn pt_seg_dists4_scalar(px: f64, py: f64, ax: [f64; 4], ay: [f64; 4], bx: [f64; 4], by: [f64; 4]) -> [f64; 4] {
+    let p = Pt { x: px, y: py }
+    let out = [0.0f64, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        out[i] = pt_seg_dist(p, Pt { x: ax[i], y: ay[i] }, Pt { x: bx[i], y: by[i] })
+    }
+    out
+}

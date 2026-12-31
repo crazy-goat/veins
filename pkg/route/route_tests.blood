@@ -1,0 +1,261 @@
+namespace route
+
+fn pts_eq(a: Vec<geom.Pt>, b: Vec<geom.Pt>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    for p in a {
+        let q = b[i]
+        if std.f64.abs(p.x - q.x) > 1e-9 || std.f64.abs(p.y - q.y) > 1e-9 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn line_board(move extra_pads: Vec<board.Pad>, move routes: Vec<board.Route>) -> board.Board {
+    let pads = Vec.new<board.Pad>()
+    pads.push(board.Pad { id: "A1", x: 2.0, y: 5.0, w: 1.0, h: 1.0, shape: "rect", side: "top", net: "A" })
+    pads.push(board.Pad { id: "A2", x: 18.0, y: 5.0, w: 1.0, h: 1.0, shape: "rect", side: "top", net: "A" })
+    for p in move extra_pads { pads.push(p) }
+    board.Board {
+        name: "t",
+        width: 20.0,
+        height: 10.0,
+        track_width: 0.3,
+        clearance: 0.2,
+        pads: pads,
+        nets: ["A", "B"],
+        routes: routes,
+    }
+}
+
+fn path_clear_of_pad(pts: Vec<geom.Pt>, pad: board.Pad) -> bool {
+    let c = geom.Pt { x: pad.x, y: pad.y }
+    let need = 0.2 + 0.15 + pad.w / 2.0
+    let i: u64 = 0
+    for p in pts {
+        if i > 0 {
+            let prev = pts[i - 1]
+            if geom.pt_seg_dist(c, prev, p) < need - 1e-6 { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
+test "straight path between two pads" {
+    let b = line_board([], [])
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let p = find_path(b, "A", from, to, 0.3)
+    let .Some(pts) = p else { assert false; return }
+    assert pts.len() == 2
+    assert geom.dist(pts[0], from) < 1e-9
+    assert geom.dist(pts[1], to) < 1e-9
+}
+
+test "path around one blocking pad" {
+    let b = line_board([board.Pad { id: "B1", x: 10.0, y: 5.0, w: 2.0, h: 2.0, shape: "round", side: "top", net: "B" }], [])
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let p = find_path(b, "A", from, to, 0.3)
+    let .Some(pts) = p else { assert false; return }
+    assert pts.len() > 2
+    assert geom.dist(pts[0], from) < 1e-9
+    assert geom.dist(pts[pts.len() - 1], to) < 1e-9
+    let block = board.Pad { id: "B1", x: 10.0, y: 5.0, w: 2.0, h: 2.0, shape: "round", side: "top", net: "B" }
+    assert path_clear_of_pad(pts, block)
+    let max_y = 0.0
+    let min_y = 10.0
+    for q in pts {
+        if q.y > max_y { max_y = q.y }
+        if q.y < min_y { min_y = q.y }
+    }
+    assert max_y > 6.3 || min_y < 3.7
+}
+
+test "no path when a wall of pads blocks the board" {
+    let wall = Vec.new<board.Pad>()
+    for i in 0..5u64 {
+        let y = 1.0 + i.to_f64() * 2.0
+        wall.push(board.Pad { id: "W${i}", x: 10.0, y: y, w: 2.0, h: 2.0, shape: "round", side: "top", net: "B" })
+    }
+    let b = line_board(wall, [])
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let p = find_path(b, "A", from, to, 0.3)
+    assert p is .None
+}
+
+test "same-net pads are not obstacles" {
+    let b = line_board([
+        board.Pad { id: "A3", x: 10.0, y: 5.0, w: 4.0, h: 4.0, shape: "rect", side: "top", net: "A" },
+        board.Pad { id: "B1", x: 10.0, y: 1.0, w: 1.0, h: 1.0, shape: "round", side: "top", net: "B" },
+    ], [])
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let p = find_path(b, "A", from, to, 0.3)
+    let .Some(pts) = p else { assert false; return }
+    assert pts.len() == 2
+    assert geom.dist(pts[0], from) < 1e-9
+    assert geom.dist(pts[1], to) < 1e-9
+}
+
+test "deterministic result same input twice" {
+    let b = line_board([board.Pad { id: "B1", x: 10.0, y: 5.0, w: 2.0, h: 2.0, shape: "rect", side: "top", net: "B" }], [])
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let p1 = find_path(b, "A", from, to, 0.3)
+    let p2 = find_path(b, "A", from, to, 0.3)
+    let .Some(a) = p1 else { assert false; return }
+    let .Some(c) = p2 else { assert false; return }
+    assert pts_eq(a, c)
+}
+
+test "existing route of another net is an obstacle" {
+    let r = board.Route {
+        net: "B",
+        width: 0.3,
+        pieces: [board.Piece { kind: "line", x0: 10.0, y0: 2.0, x1: 10.0, y1: 8.0 }],
+    }
+    let b = line_board([], [r])
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let p = find_path(b, "A", from, to, 0.3)
+    let .Some(pts) = p else { assert false; return }
+    assert pts.len() > 2
+    assert geom.dist(pts[0], from) < 1e-9
+    assert geom.dist(pts[pts.len() - 1], to) < 1e-9
+}
+
+test "parsed json board and cell configuration" {
+    let j = r#"{
+        "name":"spark","width":20.0,"height":10.0,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"A2","x":18.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"B1","x":10.0,"y":5.0,"w":2.0,"h":2.0,"shape":"round","side":"top","net":"B"}
+        ],
+        "routes":[]
+    }"#
+    let b = board.parse(j)?
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let p = find_path_with(b, "A", from, to, 0.3, Config { cell: 0.25, max_expansions: 200000 })
+    let .Some(pts) = p else { assert false; return }
+    assert pts.len() > 2
+    assert geom.dist(pts[0], from) < 1e-9
+    assert geom.dist(pts[pts.len() - 1], to) < 1e-9
+}
+
+test "multi-source path reaches target around an obstacle" {
+    let b = line_board([board.Pad { id: "B1", x: 10.0, y: 5.0, w: 4.0, h: 4.0, shape: "round", side: "top", net: "B" }], [])
+    let sources = [geom.Pt { x: 2.0, y: 5.0 }, geom.Pt { x: 3.0, y: 2.0 }]
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let p = find_path_multi(b, "A", sources, to, 0.3)
+    let .Some(pts) = p else { assert false; return }
+    assert pts.len() > 2
+    let start = pts[0]
+    let from_a = geom.dist(start, sources[0]) < 1e-9
+    let from_b = geom.dist(start, sources[1]) < 1e-9
+    assert from_a || from_b
+    assert geom.dist(pts[pts.len() - 1], to) < 1e-9
+    let block = board.Pad { id: "B1", x: 10.0, y: 5.0, w: 4.0, h: 4.0, shape: "round", side: "top", net: "B" }
+    assert path_clear_of_pad(pts, block)
+}
+
+test "multi-source direct path picks the nearest clear source" {
+    let b = line_board([], [])
+    let sources = [geom.Pt { x: 2.0, y: 5.0 }, geom.Pt { x: 18.0, y: 5.0 }]
+    let to = geom.Pt { x: 18.0, y: 8.0 }
+    let p = find_path_multi(b, "A", sources, to, 0.3)
+    let .Some(pts) = p else { assert false; return }
+    assert pts.len() == 2
+    assert geom.dist(pts[0], sources[1]) < 1e-9
+    assert geom.dist(pts[1], to) < 1e-9
+}
+
+fn ko_box(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<geom.Pt> {
+    [geom.Pt { x: x0, y: y0 }, geom.Pt { x: x1, y: y0 }, geom.Pt { x: x1, y: y1 }, geom.Pt { x: x0, y: y1 }]
+}
+
+test "path goes around a keepout or fails" {
+    let b = line_board([], [])
+    b.keepouts.push(ko_box(9.0, 3.0, 11.0, 7.0))
+    let from = geom.Pt { x: 2.0, y: 5.0 }
+    let to = geom.Pt { x: 18.0, y: 5.0 }
+    let .Some(pts) = find_path(b, "A", from, to, 0.3) else { assert false; return }
+    for i in 1..pts.len() {
+        assert board.seg_poly_dist(pts[i - 1], pts[i], b.keepouts[0]) >= 0.15
+    }
+    b.keepouts.push(ko_box(9.0, -1.0, 11.0, 11.0))
+    assert find_path(b, "A", from, to, 0.3).is_none()
+}
+
+test "flood line carries the grid of the search" {
+    let b = line_board([], [])
+    let p = prepare(b, "A", 0.3, Config { cell: 0.125, ox: 0.25, oy: 0.5 })
+    let line = flood_line(p, json_str("A"), "[1,2]")
+    assert line == "{\"event\":\"flood\",\"net\":\"A\",\"cell\":0.125,\"ox\":0.25,\"oy\":0.5,\"cells\":[[1,2]]}"
+}
+
+fn wall_board(side: str) -> board.Board {
+    let routes = Vec.new<board.Route>()
+    routes.push(board.Route { net: "B", width: 0.3, layer: "top", pieces: [board.Piece { kind: "line", x0: 10.0, y0: 0.4, x1: 10.0, y1: 9.6 }] })
+    let b = line_board([], routes)
+    for i in 0..b.pads.len() {
+        b.pads[i].side = side.clone()
+    }
+    b
+}
+
+fn top_terminal(x: f64) -> Terminal {
+    Terminal { x: x, y: 5.0, layer: "top" }
+}
+
+test "vias are used to cross a wall only when allowed" {
+    let b = wall_board("top")
+    // The wall runs 0.4 mm from the edges, so this test board sets a smaller edge clearance.
+    b.edge_clearance = 0.2
+    let from = [top_terminal(2.0)]
+    assert find_path_layered(b, "A", from, top_terminal(18.0), 0.3, LayerConfig { }).is_none()
+    let path = find_path_layered(b, "A", from, top_terminal(18.0), 0.3, LayerConfig { allow_vias: true }) ?? { assert false; return }
+    assert path.vias.len() == 2
+    assert path.runs.len() == 3
+    assert path.runs[1].layer == "bottom"
+    for v in path.vias {
+        let via = board.Via { net: "A", x: v.x, y: v.y }
+        assert board.via_ok(b, via)
+        b.vias.push(via)
+    }
+    for run in path.runs {
+        let pieces = Vec.new<board.Piece>()
+        for i in 1..run.pts.len() {
+            pieces.push(board.Piece { kind: "line", x0: run.pts[i - 1].x, y0: run.pts[i - 1].y, x1: run.pts[i].x, y1: run.pts[i].y })
+        }
+        b.routes.push(board.Route { net: "A", width: 0.3, layer: run.layer.clone(), pieces: pieces })
+    }
+    assert board.drc(b).is_empty()
+}
+
+test "no via appears when a via-free path exists" {
+    let b = wall_board("through")
+    let path = find_path_layered(b, "A", [Terminal { x: 2.0, y: 5.0 }], Terminal { x: 18.0, y: 5.0 }, 0.3, LayerConfig { allow_vias: true }) ?? { assert false; return }
+    assert path.vias.is_empty()
+    assert path.runs.len() == 1
+    assert path.runs[0].layer == "bottom"
+}
+test "a layered search stops at its work limit" {
+    let b = wall_board("top")
+    // The wall runs 0.4 mm from the edges, so this test board sets a smaller edge clearance.
+    b.edge_clearance = 0.2
+    let from = [top_terminal(2.0)]
+    let short = unlimited()
+    assert find_path_layered_limit(b, "A", from, top_terminal(18.0), 0.3, LayerConfig { allow_vias: true }, mut short, 3).is_none()
+    assert short.used == 3
+    let full = unlimited()
+    assert find_path_layered_limit(b, "A", from, top_terminal(18.0), 0.3, LayerConfig { allow_vias: true }, mut full, 0).is_some()
+    assert full.used > 3
+}

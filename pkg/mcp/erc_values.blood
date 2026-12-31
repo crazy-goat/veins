@@ -1,0 +1,225 @@
+namespace mcp
+
+// Rules about values: what a resistor or a capacitor says, and the current
+// through an LED.
+
+/// A number with a multiplier letter and a unit, for example 330, 4.7k, 4R7,
+/// 100n, 10uF or 100u/16V (only the first word counts). None: not such a text.
+fn value_of(text: str) -> Option<f64> {
+    // "4,7 kΩ ±5 %" is 4.7k.
+    let plain = text.replace(",", ".").replace("Ω", "R").replace("µ", "u")
+    let words = plain.split("/")[0].split(" ")
+    let word = words[0].clone()
+    if words.len() > 1 {
+        for unit in ["k", "M", "R", "n", "u", "p", "m", "F", "ohm"] {
+            if words[1].starts_with(unit) {
+                word = "${words[0]}${words[1]}"
+                break
+            }
+        }
+    }
+    let number: f64 = 0.0
+    let digits: u64 = 0
+    let step: f64 = 0.0
+    let factor: f64 = 1.0
+    let done = false
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c >= 48 && c <= 57 {
+            let d = (c - 48).to_u64().to_f64()
+            if step > 0.0 {
+                number += d * step
+                step /= 10.0
+            } else if done {
+                return .None
+            } else {
+                number = number * 10.0 + d
+            }
+            digits += 1
+        } else if c == 46 {
+            step = 0.1
+        } else if digits > 0 && !done {
+            done = true
+            let f: f64 = if c == 112 { 1e-12 } else if c == 110 { 1e-9 } else if c == 117 { 1e-6 } else if c == 109 { 1e-3 } else if c == 107 || c == 75 { 1e3 } else if c == 77 { 1e6 } else if c == 82 || c == 114 || c == 70 { 1.0 } else { 0.0 }
+            if f == 0.0 {
+                return .None
+            }
+            factor = f
+            // 4R7 and 4k7: digits after the letter are decimals.
+            step = if step == 0.0 { 0.1 } else { 0.0 }
+        } else if !(c == 70 || c == 82) {
+            // F or ohm unit after the multiplier; other text is not a value.
+            if !word[i..].starts_with("ohm") {
+                return .None
+            }
+            break
+        }
+    }
+    if digits == 0 { .None } else { .Some(number * factor) }
+}
+
+/// Volts of a supply net from its name (5V, +3V3, 12V), or None.
+fn volts_of(net: str) -> Option<f64> {
+    let volts: f64 = 0.0
+    let after: f64 = 0.0
+    let digits = false
+    for i in 0..net.len() {
+        let c = net.byte(i)
+        if c >= 48 && c <= 57 {
+            let d = (c - 48).to_u64().to_f64()
+            if after > 0.0 {
+                volts += d * after
+                after /= 10.0
+            } else {
+                volts = volts * 10.0 + d
+            }
+            digits = true
+        } else if (c == 86 || c == 46) && digits {
+            after = 0.1
+        } else if c != 43 {
+            return .None
+        }
+    }
+    if digits && after > 0.0 { .Some(volts) } else { .None }
+}
+
+fn check_values(f: BoardFile, mut out: Vec<Finding>) {
+    for p in f.parts {
+        let resistor = p.kind.starts_with("R-")
+        let capacitor = p.kind.starts_with("C-") || p.kind.starts_with("CP-")
+        if !(resistor || capacitor) || p.value.is_empty() {
+            continue
+        }
+        // "trimmer 10k" is 10k: the words that name a potentiometer do not count.
+        let said = Vec.new<str>()
+        for word in p.value.split(" ") {
+            if !["trimmer", "trim", "pot", "potentiometer"].to_vec().contains(word.lower()) {
+                said.push(word.clone())
+            }
+        }
+        let fine = match value_of(std.text.join(said, " ")) {
+            .Some(v) => if resistor { v <= 1e8 } else { v >= 1e-12 && v <= 0.1 },
+            .None => false,
+        }
+        if !fine {
+            let example = if resistor { "4.7k" } else { "100n" }
+            found(mut out, "value-odd", "warning", "part ${p.ref}", "the value '${p.value}' is no usual ${if resistor { "resistance" } else { "capacitance" }}", "a wrong part can be bought or fitted", "Give a value such as ${example} with part_set.")
+        }
+    }
+}
+
+/// The current of an LED, only for the plain chain supply, resistor, LED and
+/// ground. Every other circuit is the business of its designer.
+fn check_led_current(f: BoardFile, mut out: Vec<Finding>) {
+    for led in f.parts {
+        if !led.kind.starts_with("LED") {
+            continue
+        }
+        let sides = two_nets(f, led.ref)
+        for side in [(sides.0.clone(), sides.1.clone()), (sides.1.clone(), sides.0.clone())] {
+            let near = side.0.clone()
+            if near.is_empty() || is_ground(near) || is_supply(near) || parts_on(f, near).len() != 2 {
+                continue
+            }
+            for r in parts_on(f, near) {
+                if !r.kind.starts_with("R-") {
+                    continue
+                }
+                let n = two_nets(f, r.ref)
+                let .Some(ohm) = value_of(r.value) else {
+                    continue
+                }
+                let far = if n.0 == near { n.1.clone() } else { n.0.clone() }
+                let end = if is_ground(far) { side.1.clone() } else if is_ground(side.1) { far.clone() } else { "" }
+                if end.is_empty() || !(volts_of(end) is .Some(_) || module_signal(f, end)) {
+                    continue
+                }
+                let volts = volts_of(end) ?? 3.3
+                let ma = (volts - 2.0) / std.f64.max(ohm, 0.1) * 1000.0
+                if ma > 20.0 {
+                    let severity = if ma > 30.0 { "error" } else { "warning" }
+                    found(mut out, "led-current", severity, "part ${led.ref}", "about ${num(std.f64.round(ma))} mA through the LED (${num(volts)} V, ${r.ref} ${r.value})", "a small LED takes about 20 mA at most", "Use a larger resistor, for example 330 or 1k.")
+                }
+            }
+        }
+    }
+}
+
+/// A supply needs a connector that brings it in: one with a pin on the net and
+/// a pin on ground. A module may make it itself (3.3 V), or from USB.
+fn check_source(f: BoardFile, mut out: Vec<Finding>) {
+    for n in f.nets {
+        if !is_supply(n.name) {
+            continue
+        }
+        let connector = false
+        let module = false
+        let output = false
+        for p in parts_on(f, n.name) {
+            if is_module(p) {
+                module = true
+            } else if is_connector(p.kind) || !is_builtin(p.origin) && p.kind.contains("Module") {
+                for info in pins_of(p) {
+                    connector = connector || is_ground(net_of(f, "${p.ref}.${info.number}"))
+                }
+            }
+        }
+        for pin in n.pins {
+            let words = pin.split(".")
+            for p in f.parts {
+                if words.len() == 2 && p.ref == words[0] {
+                    for info in pins_of(p) {
+                        output = output || info.number == words[1] && info.kind == "power_out"
+                    }
+                }
+            }
+        }
+        // A diode, a fuse or a switch may stand between the supply and this net.
+        for from in fed_from(f, n.name) {
+            if from == n.name {
+                continue
+            }
+            for p in parts_on(f, from) {
+                if is_connector(p.kind) {
+                    for info in pins_of(p) {
+                        connector = connector || is_ground(net_of(f, "${p.ref}.${info.number}"))
+                    }
+                }
+                for info in pins_of(p) {
+                    output = output || info.kind == "power_out" && net_of(f, "${p.ref}.${info.number}") == from
+                }
+            }
+        }
+        if connector || output || holder_feeds(f, n.name) || battery_feeds(f, n.name) || module && !is_high(n.name) {
+            continue
+        }
+        if module {
+            found(mut out, "supply-from-module", "warning", "net ${n.name}", "${n.name} has no supply connector, only a module pin", "the module gives this voltage only when it is powered, for example from USB", "Add the supply connector, or accept this with the reason.")
+        } else {
+            found(mut out, "supply-no-source", "error", "net ${n.name}", "nothing brings current in: no connector with a pin on ground feeds it, also not through a switch, fuse, diode or transistor, and no power output does", "nothing feeds the circuit", "Put the pins of the supply connector in net ${n.name} and in GND.")
+        }
+    }
+}
+
+/// A board with a chip or a module has at least one capacitor at a supply.
+fn check_capacitors(f: BoardFile, mut out: Vec<Finding>) {
+    let chip = ""
+    for p in f.parts {
+        if is_module(p) || p.kind.starts_with("DIP-") {
+            chip = p.ref.clone()
+        }
+    }
+    if chip.is_empty() {
+        return
+    }
+    for n in f.nets {
+        if is_supply(n.name) && (between(f, n.name, "GND", "C-") is .Some(_) || between(f, n.name, "GND", "CP-") is .Some(_)) {
+            return
+        }
+    }
+    // Only when all is wired.
+    if !open_pins(f).is_empty() {
+        return
+    }
+    found(mut out, "no-decoupling", "warning", "part ${chip}", "no capacitor is between a supply and GND", "a chip or module needs one near its supply pin", "Add a 100n capacitor (and near with the supply pin).")
+}

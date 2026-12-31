@@ -1,0 +1,215 @@
+namespace desktop
+
+// The drawings of the design are SVG path data: M, L, H, V, C, Q, A, Z, in
+// capitals or small letters. The path is drawn with smooth lines and round
+// ends on a canvas, at any size and in any colour.
+
+struct PathReader {
+    d: str
+    at: u64 = 0
+}
+
+priv fn is_letter(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+priv fn skip_gaps(mut r: PathReader) {
+    while r.at < r.d.len() && (r.d.byte(r.at) == ' ' || r.d.byte(r.at) == ',' || r.d.byte(r.at) == '\n') {
+        r.at += 1
+    }
+}
+
+/// The next number; 0 at the end.
+priv fn path_number(mut r: PathReader) -> f64 {
+    skip_gaps(mut r)
+    let from = r.at
+    let dot = false
+    while r.at < r.d.len() {
+        let c = r.d.byte(r.at)
+        let sign = (c == '-' || c == '+') && r.at == from
+        let point = c == '.' && !dot
+        if !(sign || point || c >= '0' && c <= '9') {
+            break
+        }
+        dot = dot || point
+        r.at += 1
+    }
+    std.num.parse_f64(r.d[from..r.at]) ?? 0.0
+}
+
+/// A flag of an arc: one digit, with or without a gap after it.
+priv fn path_flag(mut r: PathReader) -> bool {
+    skip_gaps(mut r)
+    if r.at >= r.d.len() {
+        return false
+    }
+    r.at += 1
+    r.d.byte(r.at - 1) == '1'
+}
+
+/// One cubic piece: start, two handles, end. A line has its handles at its ends.
+pub struct Cubic {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+    x3: f64
+    y3: f64
+    straight: bool
+}
+
+priv fn straight(x0: f64, y0: f64, x1: f64, y1: f64) -> Cubic {
+    Cubic { x0: x0, y0: y0, x1: x0, y1: y0, x2: x1, y2: y1, x3: x1, y3: y1, straight: true }
+}
+
+priv fn angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    std.f64.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+}
+
+/// An arc of SVG (end points) as cubic pieces of a quarter turn at most.
+priv fn arc_pieces(mut out: Vec<Cubic>, x0: f64, y0: f64, radius_x: f64, radius_y: f64, tilt: f64, large: bool, sweep: bool, x: f64, y: f64) {
+    let rx = std.f64.abs(radius_x)
+    let ry = std.f64.abs(radius_y)
+    if rx == 0.0 || ry == 0.0 || x0 == x && y0 == y {
+        out.push(straight(x0, y0, x, y))
+        return
+    }
+    let phi = tilt * 3.141592653589793 / 180.0
+    let c = std.f64.cos(phi)
+    let s = std.f64.sin(phi)
+    let hx = (x0 - x) / 2.0
+    let hy = (y0 - y) / 2.0
+    let px = c * hx + s * hy
+    let py = c * hy - s * hx
+    let grow = px * px / (rx * rx) + py * py / (ry * ry)
+    if grow > 1.0 {
+        rx *= std.f64.sqrt(grow)
+        ry *= std.f64.sqrt(grow)
+    }
+    let below = rx * rx * py * py + ry * ry * px * px
+    let k = std.f64.sqrt(std.f64.max((rx * rx * ry * ry - below) / below, 0.0))
+    if large == sweep {
+        k = 0.0 - k
+    }
+    let qx = k * rx * py / ry
+    let qy = 0.0 - k * ry * px / rx
+    let cx = c * qx - s * qy + (x0 + x) / 2.0
+    let cy = s * qx + c * qy + (y0 + y) / 2.0
+    let start = angle(1.0, 0.0, (px - qx) / rx, (py - qy) / ry)
+    let turn = angle((px - qx) / rx, (py - qy) / ry, (0.0 - px - qx) / rx, (0.0 - py - qy) / ry)
+    if !sweep && turn > 0.0 {
+        turn -= 6.283185307179586
+    } else if sweep && turn < 0.0 {
+        turn += 6.283185307179586
+    }
+    let count = std.num.max((std.f64.abs(turn) / 1.5707963267948966 + 0.999).to_u64(), 1)
+    let step = turn / count.to_f64()
+    let h = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    for i in 0..count {
+        let a = start + step * i.to_f64()
+        let b = a + step
+        let (sa, ca) = (std.f64.sin(a), std.f64.cos(a))
+        let (sb, cb) = (std.f64.sin(b), std.f64.cos(b))
+        let p0 = (cx + c * rx * ca - s * ry * sa, cy + s * rx * ca + c * ry * sa)
+        let p3 = (cx + c * rx * cb - s * ry * sb, cy + s * rx * cb + c * ry * sb)
+        let d0 = (0.0 - c * rx * sa - s * ry * ca, 0.0 - s * rx * sa + c * ry * ca)
+        let d3 = (0.0 - c * rx * sb - s * ry * cb, 0.0 - s * rx * sb + c * ry * cb)
+        out.push(Cubic { x0: p0.0, y0: p0.1, x1: p0.0 + h * d0.0, y1: p0.1 + h * d0.1, x2: p3.0 - h * d3.0, y2: p3.1 - h * d3.1, x3: p3.0, y3: p3.1, straight: false })
+    }
+}
+
+/// The path data as pieces.
+pub fn path_pieces(d: str) -> Vec<Cubic> {
+    let out = Vec.new<Cubic>()
+    let r = PathReader { d: d.clone() }
+    let x = 0.0
+    let y = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let command: u8 = 'M'
+    loop {
+        skip_gaps(mut r)
+        if r.at >= r.d.len() {
+            break
+        }
+        if is_letter(r.d.byte(r.at)) {
+            command = r.d.byte(r.at)
+            r.at += 1
+        }
+        let small = command >= 'a'
+        let big: u8 = if small { command - 32 } else { command }
+        let ox = if small { x } else { 0.0 }
+        let oy = if small { y } else { 0.0 }
+        if big == 'Z' {
+            out.push(straight(x, y, sx, sy))
+            x = sx
+            y = sy
+            command = 'M'
+        } else if big == 'M' {
+            x = ox + path_number(mut r)
+            y = oy + path_number(mut r)
+            sx = x
+            sy = y
+            // More pairs after a move are lines.
+            command = if small { 'l' } else { 'L' }
+        } else if big == 'L' || big == 'H' || big == 'V' {
+            let nx = if big == 'V' { x } else { ox + path_number(mut r) }
+            let ny = if big == 'H' { y } else { oy + path_number(mut r) }
+            out.push(straight(x, y, nx, ny))
+            x = nx
+            y = ny
+        } else if big == 'C' || big == 'Q' {
+            let ax = ox + path_number(mut r)
+            let ay = oy + path_number(mut r)
+            let bx = if big == 'C' { ox + path_number(mut r) } else { ax }
+            let by = if big == 'C' { oy + path_number(mut r) } else { ay }
+            let nx = ox + path_number(mut r)
+            let ny = oy + path_number(mut r)
+            let p = if big == 'C' { Cubic { x0: x, y0: y, x1: ax, y1: ay, x2: bx, y2: by, x3: nx, y3: ny, straight: false } } else {
+                Cubic { x0: x, y0: y, x1: x + 2.0 / 3.0 * (ax - x), y1: y + 2.0 / 3.0 * (ay - y), x2: nx + 2.0 / 3.0 * (ax - nx), y2: ny + 2.0 / 3.0 * (ay - ny), x3: nx, y3: ny, straight: false }
+            }
+            out.push(p)
+            x = nx
+            y = ny
+        } else if big == 'A' {
+            let rx = path_number(mut r)
+            let ry = path_number(mut r)
+            let tilt = path_number(mut r)
+            let large = path_flag(mut r)
+            let sweep = path_flag(mut r)
+            let nx = ox + path_number(mut r)
+            let ny = oy + path_number(mut r)
+            arc_pieces(mut out, x, y, rx, ry, tilt, large, sweep, nx, ny)
+            x = nx
+            y = ny
+        } else {
+            break
+        }
+        continue
+    }
+    out
+}
+
+/// Draw the path at (x, y), each unit `scale` pixels, the line `width` pixels.
+pub fn stroke_path(mut ctx: ui.canvas.Ctx, d: str, x: f64, y: f64, scale: f64, width: f64, rgb: u32) {
+    let st = ui.canvas.StrokeStyle { width: width.to_f32(), ink: ui.Color.from_rgb(rgb, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
+    for p in path_pieces(d) {
+        let a = ui.canvas.Pt.new((x + p.x0 * scale).to_f32(), (y + p.y0 * scale).to_f32())
+        let b = ui.canvas.Pt.new((x + p.x3 * scale).to_f32(), (y + p.y3 * scale).to_f32())
+        if p.straight {
+            ctx.line(a, b, st)
+        } else {
+            let c1 = ui.canvas.Pt.new((x + p.x1 * scale).to_f32(), (y + p.y1 * scale).to_f32())
+            let c2 = ui.canvas.Pt.new((x + p.x2 * scale).to_f32(), (y + p.y2 * scale).to_f32())
+            ctx.cubic_bezier(a, c1, c2, b, st)
+        }
+    }
+}
+
+/// A full circle: a line of `width` around the centre.
+pub fn stroke_circle(mut ctx: ui.canvas.Ctx, x: f64, y: f64, radius: f64, width: f64, rgb: u32) {
+    let st = ui.canvas.StrokeStyle { width: width.to_f32(), ink: ui.Color.from_rgb(rgb, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
+    ctx.arc(ui.canvas.Pt.new(x.to_f32(), y.to_f32()), radius.to_f32(), 0.0, 6.2831855, st)
+}

@@ -1,0 +1,89 @@
+namespace mcp
+
+/// The board with the effective position of each part: x, y in parts, else the
+/// override. A place that a person set by hand (by_hand) wins over both. All that looks at positions uses this,
+/// and only this. A second call changes nothing. Do not save the result: the
+/// file keeps the text of the LLM in parts.
+pub fn resolved(f: BoardFile) -> BoardFile {
+    let out = f.clone()
+    for i in 0..out.parts.len() {
+        for o in f.overrides {
+            if o.ref == out.parts[i].ref && (o.by_hand || !f.parts[i].placed) {
+                out.parts[i].x = o.x
+                out.parts[i].y = o.y
+                out.parts[i].rotation = o.rotation
+                if !o.side.is_empty() {
+                    out.parts[i].side = o.side.clone()
+                }
+                out.parts[i].placed = true
+            }
+        }
+    }
+    to_corners(mut out)
+    let zones = Vec.new<Zone>()
+    for z in out.zones {
+        if z.group.is_empty() {
+            zones.push(z.clone())
+        } else if group_origin(out, z.group) is .Some(o) {
+            let points = Vec.new<geom.Pt>()
+            for p in z.points {
+                let r = turned(p.x, p.y, o.1)
+                points.push(geom.Pt { x: o.0.x + r.x, y: o.0.y + r.y })
+            }
+            zones.push(Zone { name: z.name.clone(), points: points })
+        }
+    }
+    out.zones = zones
+    follow_owners(mut out)
+    out
+}
+
+/// A vector after `quarters` turns, counterclockwise on the screen.
+pub fn turned(x: f64, y: f64, quarters: u64) -> geom.Pt {
+    let q = quarters % 4
+    if q == 0 {
+        geom.Pt { x: x, y: y }
+    } else if q == 1 {
+        geom.Pt { x: y, y: 0.0 - x }
+    } else if q == 2 {
+        geom.Pt { x: 0.0 - x, y: 0.0 - y }
+    } else {
+        geom.Pt { x: 0.0 - y, y: x }
+    }
+}
+
+/// Where the group stands when member `k` is at (x, y) with `rotation`: the
+/// origin and the quarter turns.
+pub fn origin_from(g: Group, k: u64, x: f64, y: f64, rotation: f64) -> (geom.Pt, u64) {
+    let turns = ((quarter(rotation) ?? 0) + 4 - (quarter(g.at[k].rotation) ?? 0)) % 4
+    let r = turned(g.at[k].dx, g.at[k].dy, turns)
+    (geom.Pt { x: x - r.x, y: y - r.y }, turns)
+}
+
+/// The place of a group, from its first placed member.
+fn group_origin(f: BoardFile, name: str) -> Option<(geom.Pt, u64)> {
+    for g in f.groups {
+        if g.name != name || g.at.len() != g.parts.len() {
+            continue
+        }
+        for k in 0..g.parts.len() {
+            for p in f.parts {
+                if p.ref == g.parts[k] && p.placed {
+                    return .Some(origin_from(g, k, p.x, p.y, p.rotation))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The overrides without the entries of one part.
+pub fn without_override(f: BoardFile, ref: str) -> Vec<Placement> {
+    let keep = Vec.new<Placement>()
+    for o in f.overrides {
+        if o.ref != ref {
+            keep.push(o.clone())
+        }
+    }
+    keep
+}

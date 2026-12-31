@@ -1,0 +1,240 @@
+namespace mcp
+
+// Tools that change or remove what is already on a board.
+
+/// Set the track width of the board. A net with the same width loses its own
+/// width, so the number stands in one place.
+pub fn board_set(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let track = arg_num(args, "track_width")
+    let width = arg_num(args, "width")
+    let height = arg_num(args, "height")
+    let color = arg_text(args, "color")
+    let silk = arg_text(args, "silk_color")
+    if color_problem(color ?? "", silk ?? "") is .Some(m) {
+        return tool_error(m.clone())
+    }
+    let about = arg_text(args, "about")
+    let gp = arg_text(args, "ground_plane")
+    if gp is .Some(v) && v != "auto" && v != "yes" && v != "no" {
+        return tool_error("ground_plane must be auto, yes or no")
+    }
+    let side = arg_text(args, "parts_side")
+    if side is .Some(v) && v != "front" && v != "back" {
+        return tool_error("parts_side must be front or back")
+    }
+    let names: Option<bool> = match args.get_view("front_names") {
+        .Some(v) => {
+            let word = arg_text(args, "front_names") ?? ""
+            let said = if word == "yes" { Option.Some(true) } else if word == "no" { Option.Some(false) } else { v.as_bool() }
+            if said is .None {
+                return tool_error("front_names must be true, false, \"yes\" or \"no\"")
+            }
+            said
+        }
+        .None => .None,
+    }
+    let gnd = gnd_marks_said(args)
+    if args.get_view("silk") is .Some(_) && gnd is .None {
+        return tool_error("silk must be {\"gnd\": true} or {\"gnd\": false}")
+    }
+    let has_texts = args.get_view("texts") is .Some(_)
+    let has_outline = args.get_view("outline") is .Some(_) || args.get_view("cutouts") is .Some(_)
+    let clean = arg_text(args, "clean_side")
+    if clean is .Some(v) && v != "front" && v != "back" && !v.is_empty() {
+        return tool_error("clean_side must be front, back or empty")
+    }
+    let shape = arg_text(args, "shape")
+    if shape is .Some(v) && v != "round" && v != "rectangle" && !v.is_empty() {
+        return tool_error("shape must be round or rectangle")
+    }
+    let corners = args.get_view("corner_radius").and_then({ move v => v.as_f64() })
+    if (corners ?? 0.0) < 0.0 {
+        return tool_error("corner_radius must not be negative")
+    }
+    if gnd.is_none() && side.is_none() && names.is_none() && !has_texts && !has_outline && shape.is_none() && clean.is_none() && corners.is_none() && track.is_none() && width.is_none() && height.is_none() && color.is_none() && silk.is_none() && about.is_none() && gp.is_none() {
+        return tool_error("missing argument: give track_width, width, height, shape, clean_side, corner_radius, color, silk_color, ground_plane, parts_side, front_names, texts, silk, outline, cutouts or about")
+    }
+    if !((track ?? 1.0) > 0.0 && (width ?? 1.0) > 0.0 && (height ?? 1.0) > 0.0) {
+        return tool_error("track_width, width and height must be above 0 mm")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if side is .Some(v) {
+        f.parts_side = v.clone()
+        let front = arg_text(args, "front") ?? ""
+        for i in 0..f.parts.len() {
+            if f.parts[i].side != "both" {
+                f.parts[i].side = if listed_in(front, f.parts[i].ref) { "front" } else { v.clone() }
+            }
+        }
+        for i in 0..f.overrides.len() {
+            f.overrides[i].side = ""
+        }
+    }
+    if names is .Some(v) { f.front_names = if v { "yes" } else { "no" } }
+    if clean is .Some(v) { f.clean_side = v.clone() }
+    if shape is .Some(v) { f.shape = if v == "round" { "round" } else { "" } }
+    if corners is .Some(v) { f.corner_radius = v }
+    if !has_outline && !f.outline.is_empty() && (width.is_some() || height.is_some()) {
+        return tool_error("the size of this board comes from \"outline\": give a new outline instead of width and height")
+    }
+    if gnd is .Some(v) { f.no_gnd_marks = !v }
+    if has_texts { f.silk_texts = silk_texts_of(args, "texts") }
+    if args.get_view("rules") is .Some(_) { f.rules = placement_rules_of(args) }
+    if has_outline {
+        // Without an outline the board keeps its size, or takes the new one.
+        if args.get_view("outline") is .Some(o) && !no_points(o.to_owned()) {
+            f.width = width ?? 0.0
+            f.height = height ?? 0.0
+        }
+        if args.get_view("cutouts") is .Some(_) { f.cutouts = Vec.new()
+            f.owned_cuts = Vec.new() }
+        apply_outline(mut f, args)
+        if !f.outline_faults.is_empty() {
+            return tool_error(std.text.join(f.outline_faults, "; "))
+        }
+    }
+    if about is .Some(a) { f.about = a.clone() }
+    if color is .Some(c) { f.color = c.clone() }
+    if gp is .Some(v) { f.ground_plane = v.clone() }
+    if silk is .Some(c) { f.silk_color = c.clone() }
+    if width is .Some(_) { f.auto_w = 0.0 }
+    if height is .Some(_) { f.auto_h = 0.0 }
+    f.width = width ?? f.width
+    f.height = height ?? f.height
+    if track is .Some(t) {
+        f.track_width = t
+        for i in 0..f.nets.len() {
+            if f.nets[i].width == t {
+                f.nets[i].width = 0.0
+            }
+        }
+    }
+    write_and_check(path, f)
+}
+
+/// True when the ref is in the list "R1,H*": H* is every ref H1, H2, ...
+fn listed_in(list: str, ref: str) -> bool {
+    for raw in list.split(",") {
+        let w = raw.replace(" ", "")
+        if w == ref {
+            return true
+        }
+        if w.ends_with("*") && ref.starts_with(w[0..w.len() - 1]) && ref.len() >= w.len() {
+            let c = ref.byte(w.len() - 1)
+            if c >= '0' && c <= '9' { return true }
+        }
+    }
+    false
+}
+
+/// The part on the other side of the board, at the same place (the key F of
+/// the Edit mode), and the problems that this adds. An unknown ref or a hole
+/// stays as it is.
+pub fn flipped_part(f: BoardFile, ref: str) -> (BoardFile, Vec<str>) {
+    let out = f.clone()
+    let now = resolved(f)
+    for i in 0..out.parts.len() {
+        if out.parts[i].ref != ref || now.parts[i].side == "both" { continue }
+        let side = if now.parts[i].side == "back" { "front" } else { "back" }
+        out.parts[i].side = side.clone()
+        for k in 0..out.overrides.len() {
+            if out.overrides[k].ref == ref { out.overrides[k].side = side.clone() }
+        }
+    }
+    let had = check(f)
+    let new = Vec.new<str>()
+    for p in check(out) {
+        let known = false
+        for q in had {
+            known = known || q.location == p.location && q.reason == p.reason
+        }
+        if !known { new.push("${p.location}: ${p.reason}") }
+    }
+    (out, new)
+}
+
+/// Remove a net, or only some pins of it. A net without pins goes away.
+pub fn net_remove(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let name = match arg_text(args, "name") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: name (the net name)"),
+    }
+    let pins = texts(args, "pins")
+    if args.get_view("pins") is .Some(_) && pins.is_empty() {
+        return tool_error("pins must be a list of texts, for example [\"R1.2\"]; leave it out to remove the net")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let found = false
+    let nets = Vec.new<Net>()
+    for n in f.nets {
+        let net = n.clone()
+        if n.name == name {
+            found = true
+            let keep = Vec.new<str>()
+            for p in n.pins {
+                if !pins.is_empty() && !has_ref(pins, p) {
+                    keep.push(p.clone())
+                }
+            }
+            for p in pins {
+                if !has_ref(n.pins, p) {
+                    return tool_error("net ${name} has no pin ${p}")
+                }
+            }
+            if keep.is_empty() {
+                continue
+            }
+            net.pins = keep
+        }
+        nets.push(net)
+    }
+    if !found {
+        return tool_error("the board has no net ${name}")
+    }
+    f.nets = nets
+    write_and_check(path, f)
+}
+
+/// Remove a zone by its name.
+pub fn zone_remove(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let name = match arg_text(args, "name") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: name (the zone name)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let zones = Vec.new<Zone>()
+    for z in f.zones {
+        if z.name != name {
+            zones.push(z.clone())
+        }
+    }
+    if zones.len() == f.zones.len() {
+        return tool_error("the board has no zone ${name}")
+    }
+    f.zones = zones
+    write_and_check(path, f)
+}

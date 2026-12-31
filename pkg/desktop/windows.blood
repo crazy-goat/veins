@@ -1,0 +1,122 @@
+namespace desktop
+
+// There is one window. It says that it is there with a small file named after
+// its process; a second start asks it to show a board and ends. A file of a
+// window that crashed is not in `ps` and is taken away.
+
+priv fn windows_dir() -> str needs { std.sys.Env } {
+    "${mcp.state_dir()}/windows"
+}
+
+/// Say that this window is there, and since when: of two windows that start at
+/// once, the later one gives way.
+pub fn register() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(windows_dir())
+    let text = "tabs ${std.time.wall_ns()}"
+    let _ = try std.sys.Fs.write_atomic("${windows_dir()}/${std.sys.Process.pid()}", std.bytes.of_str(text).view_of())
+}
+
+pub fn unregister() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.remove("${windows_dir()}/${std.sys.Process.pid()}")
+}
+
+/// The names in the directory of the windows.
+priv fn window_files() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<str>()
+    let entries = try {
+        std.sys.Fs.list(windows_dir())?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    for e in entries {
+        out.push(e.name.clone())
+    }
+    out
+}
+
+/// The boards that other programs ask this window to show.
+pub fn asked() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out = Vec.new<str>()
+    let prefix = "${std.sys.Process.pid()}.ask-"
+    for name in window_files() {
+        if name.starts_with(prefix) {
+            let file = "${windows_dir()}/$name"
+            let text: Option<str> = try std.sys.Fs.read_text(file)
+            let _ = try std.sys.Fs.remove(file)
+            if move text is .Some(board) {
+                out.push(board.trim().clone())
+            }
+        }
+    }
+    out
+}
+
+/// Ask the window of the process to show the board.
+pub fn ask_window(pid: u64, board: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.write_atomic("${windows_dir()}/$pid.ask-${std.sys.Process.pid()}", std.bytes.of_str(board).view_of())
+}
+
+priv fn listed(list: str, pid: u64) -> bool {
+    let found = false
+    for line in std.text.split(list, "\n") {
+        let row = line.trim()
+        found = found || row.starts_with("$pid ") && row.contains("veins-desktop")
+    }
+    found
+}
+
+priv fn number_of(text: str) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if text.is_empty() { .None } else { .Some(n) }
+}
+
+/// The window to hand over to: one in the list of `ps` that was there before
+/// `me` (any, when `me` has no file of its own). `rows` are (process, its text).
+pub fn owner(list: str, rows: Vec<(u64, str)>, me: u64) -> Option<u64> {
+    let mine: Option<u64> = .None
+    for w in rows {
+        if w.0 == me && w.1.starts_with("tabs ") {
+            mine = number_of(w.1[5..].clone())
+        }
+    }
+    let best: u64 = 0
+    let since: Option<u64> = .None
+    for w in rows {
+        if w.0 == me || !w.1.starts_with("tabs ") || !listed(list, w.0) {
+            continue
+        }
+        let .Some(t) = number_of(w.1[5..].clone()) else { continue }
+        let before = match mine {
+            .Some(m) => t < m || t == m && w.0 < me,
+            .None => true,
+        }
+        if before && !(since is .Some(s) && s < t) {
+            since = .Some(t)
+            best = w.0
+        }
+    }
+    if since is .Some(_) { .Some(best) } else { .None }
+}
+
+/// The files of the windows; those of processes that are gone are removed.
+pub fn registered(list: str) -> Vec<(u64, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<(u64, str)>()
+    for name in window_files() {
+        let head = std.text.split(name, ".")[0].clone()
+        let .Some(pid) = number_of(head) else { continue }
+        if !listed(list, pid) {
+            let _ = try std.sys.Fs.remove("${windows_dir()}/$name")
+        } else if head == name {
+            let text: Option<str> = try std.sys.Fs.read_text("${windows_dir()}/$name")
+            out.push((pid, (text ?? "").trim().clone()))
+        }
+    }
+    out
+}

@@ -1,0 +1,90 @@
+namespace parts
+
+/// Largest STL file, in bytes.
+pub const STL_LIMIT: u64 = 20971520
+
+/// The IEEE single at byte i (little endian).
+fn float_at(data: Vec<u8>, i: u64) -> f64 {
+    let bits = data[i].to_u64() + data[i + 1].to_u64() * 256 + data[i + 2].to_u64() * 65536 + data[i + 3].to_u64() * 16777216
+    let exponent = (bits / 8388608) % 256
+    let mantissa = (bits % 8388608).to_f64() / 8388608.0
+    let value = if exponent == 0 { 0.0 } else { 1.0 + mantissa }
+    let e = exponent
+    while e > 127 && e < 255 {
+        value *= 2.0
+        e -= 1
+    }
+    while e < 127 && e > 0 {
+        value /= 2.0
+        e += 1
+    }
+    if bits >= 2147483648 { -value } else { value }
+}
+
+/// The corners of the mesh, 9 numbers for each triangle, in its own units.
+/// .Err when the data is neither a binary nor a text STL.
+pub fn stl_triangles(data: Vec<u8>) -> Result<Vec<f64>, str> {
+    if data.len() > STL_LIMIT {
+        return .Err("the STL file is larger than ${STL_LIMIT} bytes")
+    }
+    let out = Vec.new<f64>()
+    let binary = data.len() >= 84 && {
+        let n = data[80].to_u64() + data[81].to_u64() * 256 + data[82].to_u64() * 65536 + data[83].to_u64() * 16777216
+        data.len() == 84 + 50 * n
+    }
+    if binary {
+        let at: u64 = 84
+        while at + 50 <= data.len() {
+            for k: u64 in 0..9 {
+                out.push(float_at(data, at + 12 + k * 4))
+            }
+            at += 50
+        }
+    } else {
+        let text = std.text.from_utf8(data.clone()) catch { _ => "" }
+        if !text.trim().starts_with("solid") {
+            return .Err("the file is not an STL (binary or text)")
+        }
+        for line in text.split("\n") {
+            let words = line.trim().split(" ")
+            if words.len() >= 4 && words[0] == "vertex" {
+                let k: u64 = 0
+                for i in 1..words.len() {
+                    if !words[i].is_empty() && k < 3 {
+                        out.push(std.num.parse_f64(words[i]) catch { _ => 0.0 })
+                        k += 1
+                    }
+                }
+                while k < 3 {
+                    out.push(0.0)
+                    k += 1
+                }
+            }
+        }
+    }
+    if out.len() < 9 {
+        return .Err("the STL has no triangle")
+    }
+    .Ok(out)
+}
+
+/// The largest side of the box around the mesh, in its own units.
+pub fn stl_size(data: Vec<u8>) -> Result<f64, str> {
+    let points = match stl_triangles(data) {
+        .Ok(v) => v.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    let big: f64 = 0.0
+    for k: u64 in 0..3 {
+        let lo = points[k]
+        let hi = points[k]
+        let i = k
+        while i < points.len() {
+            lo = std.f64.min(lo, points[i])
+            hi = std.f64.max(hi, points[i])
+            i += 3
+        }
+        big = std.f64.max(big, hi - lo)
+    }
+    .Ok(big)
+}

@@ -1,0 +1,310 @@
+namespace mcp
+
+// The history of a board, in <name>.history/ beside it: a copy after each
+// change. The board file of each change, the track file only when it changed.
+// Going back is a new change, so nothing is lost.
+
+/// How many changes are kept, and how many copies of the large track file.
+const HISTORY_KEEP: u64 = 50
+const HISTORY_TRACKS: u64 = 10
+
+@derive(std.Json)
+pub struct HistoryEntry {
+    /// Number of the change, from 1.
+    id: u64
+    /// Time in seconds since 1970.
+    time: u64
+    /// agent, person or program.
+    who: str
+    /// What happened, in plain words.
+    text: str
+    /// Refs of the parts that this change added, removed or changed.
+    parts: Vec<str>
+    /// Hash of the board file and of the track file (empty: no tracks).
+    board: str
+    tracks: str
+    /// The change that keeps the copy of these tracks (0: none).
+    tracks_in: u64 = 0
+}
+
+@derive(std.Json)
+struct KeptChanges {
+    entries: Vec<HistoryEntry>
+}
+
+fn history_dir(board_path: str) -> str {
+    "${run_base(board_path)}.history"
+}
+
+@overflow(wrap)
+fn text_hash(text: str) -> str {
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211
+    }
+    "${text.len()}-${h}"
+}
+
+fn read_history(board_path: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${history_dir(board_path)}/index.json") else {
+        return Vec.new<HistoryEntry>()
+    }
+    try {
+        std.json.decode<KeptChanges>(text)?.entries.clone()
+    } catch {
+        std.json.Bad { .. } => Vec.new<HistoryEntry>(),
+    }
+}
+
+/// The kept changes of a board, oldest first.
+pub fn history(board_path: str) -> Vec<HistoryEntry> needs { std.sys.Fs } {
+    read_history(board_path)
+}
+
+/// "R4", "R4 and R5", "R1, R2 and R3" or "12 parts".
+fn names(refs: Vec<str>) -> str {
+    let n = refs.len()
+    if n == 1 {
+        refs[0].clone()
+    } else if n == 2 {
+        "${refs[0]} and ${refs[1]}"
+    } else if n == 3 {
+        "${refs[0]}, ${refs[1]} and ${refs[2]}"
+    } else {
+        "${n} parts"
+    }
+}
+
+/// The nets and their pins as one text.
+fn net_text(f: BoardFile) -> str {
+    let s = ""
+    for n in f.nets {
+        s.push("${n.name}: ${std.text.join(n.pins, " ")}; ")
+    }
+    s
+}
+
+/// The difference of two board texts: a sentence and the refs.
+fn difference(old: str, now: str) -> (str, Vec<str>) {
+    let a = parse(old) catch { _ => new_file("", 0.0, 0.0) }
+    let b = parse(now) catch { _ => new_file("", 0.0, 0.0) }
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    let moved = Vec.new<str>()
+    let changed = Vec.new<str>()
+    let before: Map<str, u64> = Map.new()
+    for i in 0..a.parts.len() {
+        before.insert(a.parts[i].ref.clone(), i)
+    }
+    let after: Map<str, u64> = Map.new()
+    for p in b.parts {
+        after.insert(p.ref.clone(), 0u64)
+        let i = before.get(p.ref) ?? a.parts.len()
+        if i < a.parts.len() {
+            let o = a.parts[i].clone()
+            if o.kind != p.kind || o.value != p.value {
+                changed.push(p.ref.clone())
+            } else if o.x != p.x || o.y != p.y || o.rotation != p.rotation || o.side != p.side {
+                moved.push(p.ref.clone())
+            }
+        } else {
+            added.push(p.ref.clone())
+        }
+    }
+    for p in a.parts {
+        if (after.get(p.ref) ?? 1u64) == 1u64 {
+            removed.push(p.ref.clone())
+        }
+    }
+    let said = Vec.new<str>()
+    let refs = Vec.new<str>()
+    for (verb, list) in [("Added", added), ("Removed", removed), ("Changed", changed), ("Moved", moved)] {
+        if !list.is_empty() {
+            said.push("${verb} ${names(list)}")
+            for r in list {
+                refs.push(r.clone())
+            }
+        }
+    }
+    if net_text(a) != net_text(b) {
+        said.push("Changed the connections")
+    }
+    if said.is_empty() {
+        said.push("Changed the board settings or texts")
+    }
+    (std.text.join(said, ". "), refs)
+}
+
+/// Record the present files as a change of `who`, when they differ from the
+/// newest one. `text` empty: the sentence is made from the difference.
+pub fn history_record(board_path: str, who: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(board_text) = read_maybe(board_path) else {
+        return false
+    }
+    let tracks = read_maybe("${run_base(board_path)}.routed.json") ?? ""
+    let dir = history_dir(board_path)
+    for _try in 0..300 {
+        try {
+            match std.sys.Fs.try_lock_path("${run_base(board_path)}.history")? {
+                .Some(lock) => {
+                    let done = record_locked(board_path, dir, board_text, tracks, who, text)
+                    std.sys.Fs.Lock.release(move lock)
+                    return done
+                }
+                .None => std.sys.Clock.sleep(std.time.millis(10)),
+            }
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    false
+}
+
+fn record_locked(board_path: str, dir: str, board_text: str, tracks: str, who: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all = read_history(board_path)
+    let board_hash = text_hash(board_text)
+    let tracks_hash = if tracks.is_empty() { "" } else { text_hash(tracks) }
+    let n = all.len()
+    let id: u64 = 1
+    let tracks_in: u64 = 0
+    let said = text.clone()
+    let refs = Vec.new<str>()
+    let new_tracks = !tracks_hash.is_empty()
+    if n > 0 {
+        let last = all[n - 1].clone()
+        if last.board == board_hash && last.tracks == tracks_hash {
+            return false
+        }
+        id = last.id + 1
+        if last.tracks == tracks_hash {
+            new_tracks = false
+            tracks_in = last.tracks_in
+        }
+        if last.board != board_hash {
+            let old = read_maybe("${dir}/${last.id}.board.json") ?? ""
+            let d = difference(old, board_text)
+            if said.is_empty() {
+                said = d.0.clone()
+            }
+            refs = d.1.clone()
+        } else if said.is_empty() {
+            said = if tracks.is_empty() { "Removed the tracks" } else { "Drew the tracks" }
+        }
+    } else if said.is_empty() {
+        said = "The board as it was"
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !write_whole("${dir}/${id}.board.json", board_text) {
+        return false
+    }
+    if new_tracks {
+        if !write_whole("${dir}/${id}.routed.json", tracks) {
+            return false
+        }
+        tracks_in = id
+    }
+    let now = std.time.wall_ns() / 1000000000
+    all.push(HistoryEntry { id: id, time: if now < 0 { 0u64 } else { now.to_u64() }, who: who.clone(), text: said, parts: refs, board: board_hash, tracks: tracks_hash, tracks_in: tracks_in })
+    // Drop the oldest changes, then the old copies of the tracks.
+    let kept = Vec.new<HistoryEntry>()
+    for i in 0..all.len() {
+        if i + HISTORY_KEEP >= all.len() {
+            kept.push(all[i].clone())
+        } else {
+            let _ = remove_file("${dir}/${all[i].id}.board.json")
+        }
+    }
+    let seen: u64 = 0
+    let last_copy: u64 = 0
+    for i in 0..kept.len() {
+        let t = kept[kept.len() - 1 - i].tracks_in
+        if t != 0 && t != last_copy {
+            last_copy = t
+            seen += 1
+            if seen > HISTORY_TRACKS {
+                let _ = remove_file("${dir}/${t}.routed.json")
+            }
+        }
+    }
+    for e in all {
+        // Copies that no kept change names go away with their change.
+        let used = false
+        for k in kept {
+            used = used || k.tracks_in == e.id || k.id == e.id
+        }
+        if !used {
+            let _ = remove_file("${dir}/${e.id}.routed.json")
+        }
+    }
+    write_whole("${dir}/index.json", std.json.encode(KeptChanges { entries: kept }))
+}
+
+/// Go back to change `id`: the present board is recorded first, then the old
+/// files are written and recorded as a new change. Empty: done; else why not.
+pub fn history_back(board_path: str, id: u64, who: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if run_active(run_base(board_path)) {
+        return "a run is active: stop it first (route_stop)"
+    }
+    let _ = history_record(board_path, "person", "")
+    let dir = history_dir(board_path)
+    for e in read_history(board_path) {
+        if e.id != id {
+            continue
+        }
+        let .Some(board_text) = read_maybe("${dir}/${id}.board.json") else {
+            return "the copy of change ${id} is gone"
+        }
+        let tracks = read_maybe("${dir}/${e.tracks_in}.routed.json")
+        if !write_whole(board_path, board_text) {
+            return "cannot write ${board_path}"
+        }
+        if tracks is .Some(t) {
+            let _ = write_whole("${run_base(board_path)}.routed.json", t)
+        }
+        let _ = history_record(board_path, who, "Went back to change ${id}: ${e.text}")
+        return ""
+    }
+    "there is no change ${id}"
+}
+
+/// True for a tool that can change the board file or the tracks.
+fn records(name: str) -> bool {
+    for n in ["board_new", "board_design", "part_add", "part_move", "part_remove", "part_set", "net_add", "net_remove", "pin_nc", "zone_add", "zone_remove", "board_set", "board_place", "net_set", "erc_accept", "manual_note", "group_add", "block_set", "schematic_note", "track_type_set", "board_bend", "board_optimize", "tracks_clear", "places_try", "track_lock"] {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+fn board_history(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
+    let path = text_or(args, "file", "")
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let all = read_history(path)
+    let rows = Vec.new<str>()
+    for i in 0..all.len() {
+        let e = all[all.len() - 1 - i].clone()
+        rows.push("{\"id\": ${e.id}, \"time\": ${e.time}, \"who\": ${std.json.encode(e.who)}, \"text\": ${std.json.encode(e.text)}}")
+    }
+    ToolOut { text: "{\"changes\": [${std.text.join(rows, ", ")}]}", is_error: false, image: "" }
+}
+
+fn board_back(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = text_or(args, "file", "")
+    let id = arg_num(args, "id") ?? 0.0
+    if path.is_empty() || !(id >= 1.0 && id < 1000000000.0) {
+        return tool_error("give file and id (from board_history)")
+    }
+    let why = history_back(path, id.to_u64(), "agent")
+    if why.is_empty() {
+        ToolOut { text: "{\"done\": true, \"note\": \"an older schematic has no check of a person\"}", is_error: false, image: "" }
+    } else {
+        tool_error(why)
+    }
+}

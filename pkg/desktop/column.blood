@@ -1,0 +1,287 @@
+namespace desktop
+
+// The left column of the Focus layout: who moves, the sentence, the yellow
+// button and the five steps as one vein.
+
+/// Width of the column in a wide and in a narrow window, in points.
+pub const COLUMN_W: f64 = 344.0
+pub const COLUMN_NARROW: f64 = 288.0
+/// Height of one step row.
+/// Width of the canvas of the vein.
+const VEIN_W: f64 = 34.0
+/// Space at each side of the column.
+const SIDE: f64 = 16.0
+
+/// The message of an action of a button.
+pub fn act_msg(act: str) -> Msg {
+    if act == "approve" { .Approve } else if act == "place" { .Clicked { button: .Place } } else if act == "route" { .Clicked { button: .Route } } else if act == "gerber" { .Gerber } else if act == "round" { .Clicked { button: .Bend } } else if act == "finder" { .Reveal } else if act == "manual" { .ManualTab } else if act == "stop" { .StopWork } else if act == "copy" { .Example } else if act == "errors" { .Panel { what: "errors" } } else { .AskRepair }
+}
+
+priv fn font_look(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(ui.Color.from_rgb(color, 1.0)))
+}
+
+/// Lines of `text` that are not wider than `width` with this font.
+pub fn lines_of(mut v: ui.View<Msg>, text: str, size: f32, face: u8, width: f64) -> Vec<str> {
+    let font = ui.Font.sized(size, face)
+    let out = Vec.new<str>()
+    let line = ""
+    for word in std.text.split(text, " ") {
+        let next: str = if line.is_empty() { word.clone() } else { "${line} ${word}" }
+        if !line.is_empty() && v.measure_text(next, font).to_f64() > width {
+            out.push(line.clone())
+            line = word.clone()
+        } else {
+            line = next
+        }
+    }
+    if !line.is_empty() {
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn block(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32, width: f64) {
+    let look = font_look(mut v, size, face, color)
+    let lines = lines_of(mut v, text, size, face, width)
+    v.col(key, ui.Box { gap: 1.0 }) { mut v =>
+        for i in 0..lines.len() {
+            v.text("l${i}", lines[i].clone(), look)
+        }
+    }
+}
+
+priv fn who_color(k: Colors, kind: u8) -> u32 {
+    if kind == WHO_AGENT { k.agent } else if kind == WHO_YOU { k.you_mark } else if kind == WHO_DONE { k.ok } else if kind == WHO_PROBLEM { k.problem } else { k.text }
+}
+
+/// Draw the column; `h` is its height.
+pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64) {
+    let st = status_of(s)
+    let blocks = approving(s)
+    // One yellow button: that of the view block by block.
+    if blocks {
+        st.next = ""
+        st.other = ""
+    }
+    // The tab Manual has its own button.
+    if s.manual_tab && st.other_act == "manual" {
+        st.other = ""
+    }
+    let inner = width - 2.0 * SIDE
+    let back = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.column, 1.0)))
+    let yellow = ui.Style.plain().with_pad_xy(14.0, 10.0).with_radius(9.0).with_font(ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)).with_bg(ui.Color.from_rgb(k.you, 1.0)).with_hover_bg(ui.Color.from_rgb(k.you_hover, 1.0)).with_color(ui.Color.from_rgb(k.you_text, 1.0))
+    let pri = v.style(if s.light { yellow.with_border(1.0, ui.Color.from_rgb(k.you_border, 1.0)) } else { yellow })
+    let sec = v.style(ui.Style.plain().with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, 9.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let staged = !blocks && card_of(s).is_empty()
+    let working = staged && (s.run.running || s.live.on) && !optimizing(s)
+    if working {
+        let who: str = if s.agent.is_empty() { "The program" } else { "The agent" }
+        st.head = if working_now(s) > 0 { "$who makes the tracks better." } else { "$who draws the tracks." }
+        st.sub = ""
+        st.other = ""
+    }
+    let changed = staged && !s.changes.is_empty()
+    let tall = h - if changed { CHANGED_H } else { 0.0 }
+    // The first size in which the yellow button shows without a scroll.
+    let g = geo(width, 0)
+    for size in 0..5u64 {
+        g = geo(width, size)
+        let text = lines_of(mut v, st.sub, 14.0, ui.FACE_REGULAR, width - g.name - g.edge).len().to_f64() * 21.0
+        if title_y(g) + g.line + 4.0 + text + 14.0 + g.yellow + g.below <= tall {
+            break
+        }
+    }
+    let lines = head_lines(mut v, st.head, g)
+    let sub_h = 4.0 + 21.0 + 12.0
+    let sign = if working { if s.agent.is_empty() { SIGN_PROGRAM } else { SIGN_AGENT } } else if st.kind == WHO_DONE || st.kind == WHO_YOU { SIGN_YOU } else if st.kind == WHO_AGENT { SIGN_AGENT } else if st.kind == WHO_PROGRAM { SIGN_PROGRAM } else if st.kind == WHO_PROBLEM { SIGN_PROBLEM } else { SIGN_RING }
+    let tree = tree_of(s, g, working, sign, lines.len(), sub_h)
+    let pri = if staged {
+        let y = yellow.with_pad_xy(14.0, ((g.yellow - 19.0) / 2.0).to_f32()).with_radius(11.0).with_font(ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center))
+        v.style(if s.light { y.with_border(1.0, ui.Color.from_rgb(k.you_border, 1.0)) } else { y })
+    } else {
+        pri
+    }
+    v.col("side", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(h.to_f32()), gap: 0.0 }) { mut v =>
+    let edges = if staged { 0.0 } else { SIDE }
+    v.scroll("column", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(tall.to_f32()), gap: if staged { 0.0 } else { 8.0 }, pad: ui.Insets { left: edges.to_f32(), top: if staged { 0.0 } else { 16.0 }, right: edges.to_f32() } }) { mut v =>
+        if staged {
+            // One column without gaps, so that the vein does not break.
+            v.col("vein", ui.Box { w: ui.Sizing.fixed(width.to_f32()), gap: 0.0 }) { mut v =>
+                draw_stages(mut v, s, k, tree, working)
+                let y = if working { g.free + g.stage * 3.0 } else { title_y(g) }
+                if working {
+                    vein_piece(mut v, "open", tree, y, g.name, g.before)
+                }
+                let y = if working { y + g.before } else { y }
+                draw_title(mut v, k, tree, y, lines)
+                if working {
+                    draw_working(mut v, s, k, tree, y + g.line * lines.len().to_f64(), sub_h, act_msg("stop"))
+                }
+            }
+        } else {
+            block(mut v, "who", st.who, 13.0, ui.FACE_SEMIBOLD, who_color(k, st.kind), inner)
+            block(mut v, "head", st.head, 22.0, ui.FACE_SEMIBOLD, k.text, inner)
+        }
+        // Words and buttons stand at the line of the names.
+        let inner = if staged { width - g.name - g.edge } else { inner }
+        v.row("state", ui.Box { w: ui.Sizing.hug(), gap: 0.0, pad: ui.Insets { top: if staged && !working { 4.0 } else { 0.0 } } }) { mut v =>
+        if staged {
+            v.spacer("beside", ui.Sizing.fixed(g.name.to_f32()), ui.Sizing.fixed(1.0))
+        }
+        v.col("words", ui.Box { w: ui.Sizing.fixed(inner.to_f32()), gap: 8.0 }) { mut v =>
+        // Open connections are never hidden.
+        if s.live.on && s.live.done < s.live.all && !optimizing(s) && !working {
+            block(mut v, "open-run", "${s.live.all - s.live.done} connections are still open", 15.0, ui.FACE_SEMIBOLD, k.problem, inner)
+        }
+        if !s.live.on && !s.run.running && s.good is .Some(m) && m.routed {
+            let open = open_wires(m)
+            if open > 0 {
+                block(mut v, "open", "${open} ${if open == 1 { "connection is" } else { "connections are" }} still open", 15.0, ui.FACE_SEMIBOLD, k.problem, inner)
+            }
+        }
+        if !st.sub.is_empty() {
+            block(mut v, "sub", st.sub, if staged { 14.0 } else { 13.0 }, ui.FACE_REGULAR, k.muted, inner)
+        }
+        if !s.locked_line.is_empty() {
+            block(mut v, "locked", s.locked_line, 13.0, ui.FACE_SEMIBOLD, k.warning, inner)
+            v.button_box("unlock", "Go there", ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, Msg.GoUnlock)
+        }
+        if !st.next.is_empty() {
+            v.spacer("air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(6.0))
+            v.button_box("next", st.next, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, pri, act_msg(st.act))
+        }
+        if !st.other.is_empty() {
+            v.button_box("other", st.other, ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, act_msg(st.other_act))
+        }
+        if st.act == "round" {
+            v.button_box("straight", "Leave them straight", ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, Msg.LeaveStraight)
+        }
+        if !s.work.error.is_empty() {
+            v.button_box("error", "Close: ${s.work.error}", ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, Msg.DropError)
+        } else {
+            let note = column_note(s)
+            if !note.is_empty() {
+                block(mut v, "note", note, 12.0, ui.FACE_REGULAR, k.warning, inner)
+            }
+        }
+        }
+        }
+        // A note is not an error: it stands below the yellow button.
+        if staged && !working && (st.kind == WHO_DONE || st.act == "round") && s.good is .Some(m) && !m.part_notes.is_empty() {
+            v.spacer("note-air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(12.0))
+            draw_note(mut v, k, g, m.part_notes, st.act == "finder" || h < 640.0)
+        }
+        // The offer to go through the schematic block by block.
+        if !blocks && card_of(s).is_empty() && on_sheet(s) && s.good is .Some(m) && !m.blocks.is_empty() {
+            let unseen = st.kind == WHO_DONE && s.sign.state != "current" && !s.looked
+            if unseen {
+                block(mut v, "unseen", "You have not looked at the schematic yet.", 12.0, ui.FACE_REGULAR, k.muted, inner)
+            }
+            if unseen || on_sheet(s) && !s.three.open && !s.show_code && !s.manual_tab {
+                v.button_box("walk", "Go through the schematic", ui.Sizing.fixed(inner.to_f32()), ui.Sizing.Hug, sec, Msg.Walk { on: true })
+            }
+        }
+        let card = card_of(s)
+        if blocks {
+            draw_blocks(mut v, s, k, inner, h - 210.0)
+        } else if !card.is_empty() {
+            draw_mini(mut v, s, k)
+            let rest = h - 330.0
+            draw_card(mut v, s, k, card, inner, std.f64.max(rest, 160.0))
+        } else {
+            let inner = width - 2.0 * SIDE
+            // What comes after the factory files, when they are there.
+            if st.act == "finder" {
+                draw_later(mut v, s, k, g)
+            }
+            let open = optimize_card(s) != "closed" && !optimize_card(s).is_empty()
+            // An open Optimize: its boxes, countdown and result must be in sight.
+            if s.track_opts || s.edit.on || open {
+                if open {
+                    draw_optimizer(mut v, s, k, inner)
+                }
+                draw_board_panel(mut v, s, k, inner)
+                if !open {
+                    draw_optimizer(mut v, s, k, inner)
+                }
+            }
+            if s.changes_open && !s.changes.is_empty() {
+                draw_changes(mut v, s, k, inner, 260.0)
+            }
+        }
+    }
+    if changed {
+        draw_changed_line(mut v, s, k, width)
+    }
+    }
+}
+
+/// What the old status line said and the sentence does not.
+priv fn column_note(s: Viewer) -> str {
+    if s.follow_state.hint {
+        return "The window shows what the agent does. Click anywhere to stay here."
+    }
+    if s.close_armed {
+        "Not saved: Cmd+S saves, close again to discard."
+    } else if s.editor.conflict {
+        "The file changed on disk (Cmd+R load, Cmd+S overwrite)."
+    } else if dirty(s.editor) {
+        "Not saved."
+    } else if !s.notice.is_empty() {
+        s.notice.clone()
+    } else if !s.broken {
+        s.message.clone()
+    } else {
+        ""
+    }
+}
+
+/// The vein in one line, and which step is now. A click closes the card.
+priv fn draw_mini(mut v: ui.View<Msg>, s: Viewer, k: Colors) {
+    let done = done_of(s)
+    let now = step_now(done)
+    let look = font_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
+    let line = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.line, 1.0)))
+    v.rect("rule", ui.Box { style: line, h: ui.Sizing.fixed(1.0) })
+    v.row("mini", ui.Box { h: ui.Sizing.fixed(24.0), gap: 10.0 }) { mut v =>
+        v.canvas_static("mini-${now}-${s.light}-${done[0]}${done[1]}${done[2]}${done[3]}", ui.Size { w: 124.0, h: 24.0 }, { ctx => paint_mini(mut ctx, done, now, k) })
+        v.col("t", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 4.0 } }) { mut v => v.text("t", if now < 4 { "Step ${now + 1} of 4" } else { "All steps done" }, look) }
+    }
+    v.rect("rule2", ui.Box { style: line, h: ui.Sizing.fixed(1.0) })
+}
+
+priv fn small_pad(i: u64) -> ui.canvas.Pt {
+    ui.canvas.Pt.new((12.0 + 33.0 * i.to_f64()).to_f32(), if i % 2 == 0 { 9.0f32 } else { 15.0f32 })
+}
+
+priv fn paint_mini(mut ctx: ui.canvas.Ctx, done: Vec<bool>, now: u64, k: Colors) {
+    for i in 0..3u64 {
+        let a = small_pad(i)
+        let b = small_pad(i + 1)
+        ctx.cubic_bezier(a, ui.canvas.Pt.new(a.x + 12.0, a.y), ui.canvas.Pt.new(b.x - 12.0, b.y), b, if i < now { pen(k.ok, 3.0) } else { pen(k.line, 1.5) })
+    }
+    for i in 0..4u64 {
+        let c = small_pad(i)
+        if done[i] {
+            ctx.arc(c, 3.0, 0.0, 6.2832, pen(k.ok, 6.0))
+        } else {
+            ctx.arc(c, 2.5, 0.0, 6.2832, pen(k.column, 5.0))
+            ctx.arc(c, 4.5, 0.0, 6.2832, pen(if i == now { k.text } else { k.muted }, 1.5))
+        }
+    }
+}
+
+fn pen(color: u32, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: width, ink: ui.Color.from_rgb(color, 1.0), dash_period: 0.0, dash_duty: 0.55, caps: 0u32 }
+}
+
+fn open_wires(m: Model) -> u64 {
+    let n = 0u64
+    for p in m.prims {
+        if p.dash && p.rgb == AIRWIRE_RGB {
+            n += 1
+        }
+    }
+    n
+}

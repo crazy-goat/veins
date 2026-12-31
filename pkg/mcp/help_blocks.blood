@@ -1,0 +1,1051 @@
+namespace mcp
+
+// Ready circuit blocks: `veins help json circuits <name>`. Each is a whole
+// board that passes the check. The numbers are typical values, not a promise.
+
+pub const BLOCK_NAMES: [str; 22] = ["temperature", "ring", "power-usb", "power-9v", "level", "level-beep", "sensor-light", "any-dry", "beep", "buzzer", "mute", "motion-light", "breathe", "timer-alarm", "one-beep", "first-press", "steps-timer", "dusk-light", "pump", "crossing-lights", "secret-code", "evening-lantern"]
+
+const BLOCK_SENSOR: str = r#"circuits sensor-light: a soil or voltage sensor, NOT a light sensor (for an LDR: motion-light); the voltage goes UP when dry (capacitive): red = dry
+{
+"name": "sensor-light", "width": 60, "height": 40,
+"parts": [ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "C1", "type": "C-5.0", "value": "100n"},
+ {"ref": "JS1", "type": "PinHeader-1x3", "value": "sensor 1"}, {"ref": "PS1", "from": "lib:R_Potentiometer_Trim", "value": "10k"}, {"ref": "U1", "from": "lib:LM339", "value": "LM339"},
+ {"ref": "RR1", "type": "R-7.62", "value": "1k"}, {"ref": "RG1", "type": "R-7.62", "value": "1k"}, {"ref": "DR1", "type": "LED-5mm", "value": "red"}, {"ref": "DG1", "type": "LED-5mm", "value": "green"} ],
+"nets": [
+ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "C1.1", "U1.V+", "JS1.2", "PS1.1", "RR1.1", "RG1.1"]},
+ {"name": "SENS1", "pins": ["JS1.3", "U1.1IN+", "U1.2IN-"]}, {"name": "REF1", "pins": ["PS1.2", "U1.1IN-", "U1.2IN+"]},
+ {"name": "RED_A1", "pins": ["RR1.2", "DR1.A"]}, {"name": "RED1", "pins": ["DR1.K", "U1.2OUT"]},
+ {"name": "GRN_A1", "pins": ["RG1.2", "DG1.A"]}, {"name": "GRN1", "pins": ["DG1.K", "U1.1OUT"]},
+ {"name": "GND", "pins": ["J1.2", "CB1.2", "C1.2", "U1.V-", "JS1.1", "PS1.3", "U1.3IN+", "U1.3IN-", "U1.4IN+", "U1.4IN-"]} ],
+"nc": ["U1.3OUT", "U1.4OUT"]
+}
+Voltage goes DOWN when dry: swap DR1.K and DG1.K. Plug order here: 1 GND, 2 5V, 3 OUT:
+it must match your module. Set PS1 between the dry and wet voltage, under 3.5 V.
+About 3 mA per light. 2 comparators per sensor: channel 2 uses comparators 3 and 4,
+3 sensors need a 2nd LM339. Unplugged reads dry: jumper OUT to GND, or leave it out."#
+
+const BLOCK_ANY: str = r#"circuits any-dry: RUN is high when at least one of 3 sensors is dry (voltage UP)
+{
+"name": "any-dry", "width": 60, "height": 45,
+"parts": [ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "C3", "type": "C-5.0", "value": "100n"},
+ {"ref": "JS1", "type": "PinHeader-1x3", "value": "sensor 1"}, {"ref": "JS2", "type": "PinHeader-1x3", "value": "sensor 2"}, {"ref": "JS3", "type": "PinHeader-1x3", "value": "sensor 3"},
+ {"ref": "PS1", "from": "lib:R_Potentiometer_Trim", "value": "10k"}, {"ref": "PS2", "from": "lib:R_Potentiometer_Trim", "value": "10k"}, {"ref": "PS3", "from": "lib:R_Potentiometer_Trim", "value": "10k"},
+ {"ref": "U3", "from": "lib:LM339", "value": "LM339"}, {"ref": "Q1", "from": "lib:BC547", "value": "BC547"}, {"ref": "RPU", "type": "R-7.62", "value": "10k"}, {"ref": "RB1", "type": "R-7.62", "value": "10k"}, {"ref": "RRUN", "type": "R-7.62", "value": "4.7k"}, {"ref": "JT1", "type": "Terminal-3.5-1x2", "value": "RUN GND"} ],
+"nets": [
+ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "C3.1", "U3.V+", "JS1.2", "JS2.2", "JS3.2", "PS1.1", "PS2.1", "PS3.1", "RPU.1", "RRUN.1"]},
+ {"name": "SENS1", "pins": ["JS1.3", "U3.1IN-"]}, {"name": "SENS2", "pins": ["JS2.3", "U3.2IN-"]}, {"name": "SENS3", "pins": ["JS3.3", "U3.3IN-"]},
+ {"name": "REF1", "pins": ["PS1.2", "U3.1IN+"]}, {"name": "REF2", "pins": ["PS2.2", "U3.2IN+"]}, {"name": "REF3", "pins": ["PS3.2", "U3.3IN+"]},
+ {"name": "ANY_N", "pins": ["U3.1OUT", "U3.2OUT", "U3.3OUT", "RPU.2", "RB1.1"]}, {"name": "Q1B", "pins": ["RB1.2", "Q1.B"]}, {"name": "RUN", "track": "power", "pins": ["Q1.C", "RRUN.2", "JT1.1"]},
+ {"name": "GND", "pins": ["J1.2", "CB1.2", "C3.2", "U3.V-", "JS1.1", "JS2.1", "JS3.1", "PS1.3", "PS2.3", "PS3.3", "Q1.E", "JT1.2", "U3.4IN+", "U3.4IN-"]} ], "nc": ["U3.4OUT"]
+}
+Own comparators: no diodes to the lights. All wet: Q1 on, RUN held low. Any dry: Q1 off,
+RRUN lifts RUN. An unplugged sensor reads dry: jumper OUT to GND, or leave it out.
+Voltage goes DOWN when dry: swap each IN+ and IN-. Join with beep: same net RUN."#
+
+const BLOCK_BEEP: str = r#"circuits beep: BEEP is high for 0.1 s about every 15 s while RUN is high
+{
+"name": "beep", "width": 55, "height": 40,
+"parts": [ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "U4", "from": "lib:NE555P", "value": "555"},
+ {"ref": "RRUN", "type": "R-7.62", "value": "4.7k"}, {"ref": "RA", "type": "R-7.62", "value": "10k"}, {"ref": "RB", "type": "R-7.62", "value": "2.2M"}, {"ref": "D1", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "CT", "type": "CP-6.3", "value": "10u 16V"}, {"ref": "CCV", "type": "C-5.0", "value": "10n"}, {"ref": "C4", "type": "C-5.0", "value": "100n"}, {"ref": "JT2", "type": "Terminal-3.5-1x2", "value": "RUN BEEP"} ],
+"nets": [
+ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "U4.VCC", "RRUN.1", "RA.1", "C4.1"]},
+ {"name": "RUN", "pins": ["JT2.1", "RRUN.2", "U4.R"]}, {"name": "DIS", "pins": ["U4.DIS", "RA.2", "RB.1", "D1.A"]},
+ {"name": "TIMING", "pins": ["U4.THR", "U4.TR", "RB.2", "D1.K", "CT.1"]}, {"name": "CV", "pins": ["U4.CV", "CCV.1"]},
+ {"name": "BEEP", "pins": ["U4.Q", "JT2.2"]}, {"name": "GND", "pins": ["J1.2", "CB1.2", "U4.GND", "CT.2", "CCV.2", "C4.2"]} ]
+}
+On 0.7 x RA x CT = 0.1 s, off 0.7 x RB x CT = 15 s (470k: 3 s). BEEP (about 3.5 V) drives the block
+buzzer, not a buzzer itself. RRUN keeps RUN high. To stop: a transistor from RUN
+to GND (as in any-dry), or a switch. A bipolar 555 reset needs more than a resistor."#
+
+const BLOCK_BUZZER: str = r#"circuits buzzer: an active buzzer on a transistor, BUZ_IN high = sound
+{
+"name": "buzzer", "width": 45, "height": 30,
+"parts": [ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "Q2", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RB2", "type": "R-7.62", "value": "4.7k"}, {"ref": "RBE2", "type": "R-7.62", "value": "100k"}, {"ref": "D2", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "BZ1", "from": "lib:Buzzer", "value": "active 5V"}, {"ref": "JT4", "type": "Terminal-3.5-1x2", "value": "BUZ_IN GND"} ],
+"nets": [
+ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "BZ1.+", "D2.K"]},
+ {"name": "BUZ_IN", "pins": ["JT4.1", "RB2.1"]}, {"name": "BASE", "pins": ["RB2.2", "Q2.B", "RBE2.1"]},
+ {"name": "BZ_LOW", "pins": ["Q2.C", "BZ1.-", "D2.A"]},
+ {"name": "GND", "pins": ["J1.2", "CB1.2", "Q2.E", "RBE2.2", "JT4.2"]} ]
+}
+No series resistor: an active buzzer needs its full voltage, about 30 mA.
+From 3.5 V: base (3.5 - 0.7) / 4.7k = 0.6 mA, times 100 = 60 mA: enough.
+Without the block mute: call BUZ_IN "BEEP". Loud: tape over the hole is quieter."#
+
+const BLOCK_MUTE: str = r#"circuits mute: a slide switch between BEEP and BUZ_IN of the block buzzer
+{
+"name": "mute", "width": 40, "height": 30,
+"parts": [ {"ref": "JT3", "type": "Terminal-3.5-1x2", "value": "BEEP BUZ_IN"},
+ {"ref": "SW1", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "sound"} ],
+"nets": [
+ {"name": "BEEP", "pins": ["JT3.1", "SW1.2"]}, {"name": "BUZ_IN", "pins": ["SW1.1", "JT3.2"]} ],
+"nc": ["SW1.3", "SW1.MP"]
+}
+Order: beep (U4.Q) - BEEP - SW1 - BUZ_IN - buzzer (RB2). The switch cuts only the
+sound. RBE2 of the buzzer holds it off. Check on your switch that pin 2 is the middle."#
+
+const BLOCK_MOTION: str = r#"circuits motion-light: 2 lights when a PIR sees motion AND it is dark
+{
+"name": "motion-light", "width": 65, "height": 45,
+"parts": [ {"ref": "J6", "type": "Terminal-3.5-1x2", "value": "4xAA"}, {"ref": "J7", "type": "PinSocket-1x3", "value": "PIR HC-SR501"},
+ {"ref": "R7", "type": "R-7.62", "value": "22k"}, {"ref": "RV7", "from": "lib:R_Potentiometer_Trim", "value": "100k"}, {"ref": "LDR7", "from": "lib:LDR07", "value": "LDR"}, {"ref": "R8", "type": "R-7.62", "value": "1k"}, {"ref": "R13", "type": "R-7.62", "value": "100k"},
+ {"ref": "R9", "type": "R-7.62", "value": "2.2k"}, {"ref": "R10", "type": "R-7.62", "value": "10k"}, {"ref": "Q8", "from": "lib:BC547", "value": "BC547"}, {"ref": "Q6", "from": "lib:BC547", "value": "BC547"}, {"ref": "Q7", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "R11", "type": "R-7.62", "value": "330"}, {"ref": "R12", "type": "R-7.62", "value": "330"}, {"ref": "DL1", "type": "LED-5mm", "value": "white"}, {"ref": "DL2", "type": "LED-5mm", "value": "white"} ],
+"nets": [
+ {"name": "+V", "track": "power", "pins": ["J6.1", "J7.1", "R7.1", "R11.1", "R12.1"]}, {"name": "SET", "pins": ["R7.2", "RV7.1"]}, {"name": "DARK", "pins": ["RV7.2", "RV7.3", "LDR7.1", "R8.1"]},
+ {"name": "PIR_OUT", "pins": ["J7.2", "R9.1", "R10.1"]}, {"name": "Q8B", "pins": ["R8.2", "Q8.B"]}, {"name": "Q6B", "pins": ["Q8.E", "Q6.B", "R13.1"]}, {"name": "Q7B", "pins": ["R9.2", "Q7.B"]},
+ {"name": "LED1", "pins": ["R11.2", "DL1.A"]}, {"name": "LED2", "pins": ["R12.2", "DL2.A"]}, {"name": "LED_K", "pins": ["DL1.K", "DL2.K", "Q6.C", "Q8.C"]}, {"name": "MID", "pins": ["Q6.E", "Q7.C", "R13.2"]},
+ {"name": "GND", "pins": ["J6.2", "J7.3", "LDR7.2", "R10.2", "Q7.E"]} ]
+}
+On when DARK is over about 1.4 V: LDR above (R7 + RV7) / 3 = 7k to 40k, set RV7 in your room.
+Each LED (6 - 3 - 0.9) / 330 = 6 mA. 2 LEDs drawn; up to 10, each with its own 330.
+Always on: under 0.3 mA and the PIR. Check the PIR pin order (VCC OUT GND)."#
+
+const BLOCK_BREATHE: str = r#"circuits breathe: 2 red lights that fade up and down, about 3 s. Red only, max 2.2 V
+{
+"name": "breathe", "width": 55, "height": 45,
+"parts": [ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "U5", "from": "lib:NE555P", "value": "555"},
+ {"ref": "RA5", "type": "R-7.62", "value": "1k"}, {"ref": "RB5", "type": "R-7.62", "value": "100k"}, {"ref": "CT5", "type": "CP-6.3", "value": "22u 16V"},
+ {"ref": "CCV5", "type": "C-5.0", "value": "10n"}, {"ref": "Q9", "from": "lib:BC547", "value": "BC547"}, {"ref": "Q10", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RBE9", "type": "R-7.62", "value": "100k"}, {"ref": "RE9", "type": "R-7.62", "value": "100"},
+ {"ref": "R91", "type": "R-7.62", "value": "47"}, {"ref": "R92", "type": "R-7.62", "value": "47"}, {"ref": "D91", "type": "LED-5mm", "value": "red"}, {"ref": "D92", "type": "LED-5mm", "value": "red"} ],
+"nets": [
+ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "U5.VCC", "U5.R", "RA5.1", "Q9.C", "R91.1", "R92.1"]},
+ {"name": "DIS", "pins": ["U5.DIS", "RA5.2", "RB5.1"]}, {"name": "TIMING", "pins": ["U5.THR", "U5.TR", "RB5.2", "CT5.1", "Q9.B"]},
+ {"name": "CV", "pins": ["U5.CV", "CCV5.1"]}, {"name": "FOLLOW", "pins": ["Q9.E", "Q10.B", "RBE9.1"]},
+ {"name": "LED1", "pins": ["R91.2", "D91.A"]}, {"name": "LED2", "pins": ["R92.2", "D92.A"]},
+ {"name": "LED_K", "pins": ["D91.K", "D92.K", "Q10.C"]}, {"name": "EMIT", "pins": ["Q10.E", "RE9.1"]},
+ {"name": "GND", "pins": ["J1.2", "CB1.2", "U5.GND", "CT5.2", "CCV5.2", "RBE9.2", "RE9.2"]} ], "nc": ["U5.Q"]
+}
+TIMING swings 1.7 to 3.3 V, each half 0.7 x RB5 x CT5 = 1.5 s. Current in RE9 =
+(TIMING - 1.4) / 100 = 3 to 19 mA. A blue or white LED, or RE9 too small: stays on."#
+
+const BLOCK_TIMER: str = r#"circuits timer-alarm: door, fridge, window or gate left open: beep and blinking light
+{
+"name": "timer-alarm", "width": 70, "height": 50,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J11", "type": "Terminal-3.5-1x2", "value": "3xAA holder", "edge": "left"},
+ {"ref": "J12", "type": "Terminal-3.5-1x2", "value": "door contact", "edge": "left"}, {"ref": "D11", "from": "lib:1N5817", "value": "1N5817"},
+ {"ref": "U6", "from": "lib:ICM7555xP", "value": "ICM7555"}, {"ref": "C62", "type": "C-5.0", "value": "100n"}, {"ref": "C63", "type": "C-5.0", "value": "10n"},
+ {"ref": "R61", "type": "R-7.62", "value": "1k"}, {"ref": "R68", "type": "R-7.62", "value": "1k"}, {"ref": "R62", "type": "R-7.62", "value": "180k"},
+ {"ref": "RV6", "from": "kicad:Potentiometer_THT:Potentiometer_Alps_RK09K_Single_Vertical", "value": "1M", "label": "TIME"},
+ {"ref": "C61", "type": "CP-6.3", "value": "150u 16V"}, {"ref": "U65", "from": "lib:ICM7555xP", "value": "ICM7555"}, {"ref": "C65", "type": "C-5.0", "value": "100n"},
+ {"ref": "C66", "type": "C-5.0", "value": "10n"}, {"ref": "RA6", "type": "R-7.62", "value": "100k"}, {"ref": "RB6", "type": "R-7.62", "value": "680k"},
+ {"ref": "CT6", "from": "lib:C_Rect_L7.2mm_W5.5mm_P5.00mm_FKS2_FKP2_MKS2_MKP2", "value": "1u film"}, {"ref": "RB65", "type": "R-7.62", "value": "4.7k"}, {"ref": "RB66", "type": "R-7.62", "value": "100k"},
+ {"ref": "Q11", "from": "lib:BC547", "value": "BC547"}, {"ref": "BZ2", "from": "lib:Buzzer", "value": "active, 3-5 V"}, {"ref": "R66", "type": "R-7.62", "value": "330"},
+ {"ref": "R67", "type": "R-7.62", "value": "4.7k"}, {"ref": "RB67", "type": "R-7.62", "value": "100k"}, {"ref": "Q12", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "D65", "type": "LED-5mm", "value": "red"} ],
+"pin_labels": {"J11": ["+", "-"], "J12": ["SW", "SW"]},
+"texts": [{"text": "TIME: TURN AND TEST", "x": 35, "y": 3, "size": 1.5}],
+"nets": [
+ {"name": "VBAT", "track": "power", "pins": ["J11.1", "D11.A"]},
+ {"name": "VCC", "track": "power", "pins": ["D11.K", "R68.1", "U6.VCC", "U6.R", "C62.1", "U65.VCC", "C65.1", "R66.1", "RA6.1", "BZ2.+"]},
+ {"name": "DOOR_V", "pins": ["R68.2", "J12.1"]}, {"name": "DOOR", "pins": ["J12.2", "R61.1"]}, {"name": "TIMING", "pins": ["R61.2", "U6.TR", "U6.THR", "C61.1", "R62.1"]}, {"name": "TIME", "pins": ["R62.2", "RV6.1"]},
+ {"name": "CTRL", "pins": ["U6.CV", "C63.1"]}, {"name": "ALARM", "pins": ["U6.Q", "U65.R"]}, {"name": "DIS", "pins": ["U65.DIS", "RA6.2", "RB6.1"]},
+ {"name": "SLOW", "pins": ["U65.THR", "U65.TR", "RB6.2", "CT6.1"]}, {"name": "CV", "pins": ["U65.CV", "C66.1"]}, {"name": "BLINK", "pins": ["U65.Q", "RB65.1", "R67.1"]},
+ {"name": "BZ_BASE", "pins": ["RB65.2", "RB66.1", "Q11.B"]}, {"name": "BZ_LOW", "pins": ["Q11.C", "BZ2.-"]}, {"name": "LED_A", "pins": ["R66.2", "D65.A"]},
+ {"name": "LED_K", "pins": ["D65.K", "Q12.C"]}, {"name": "LED_BASE", "pins": ["R67.2", "RB67.1", "Q12.B"]},
+ {"name": "GND", "pins": ["J11.2", "U6.GND", "U65.GND", "Q11.E", "Q12.E", "RB66.2", "RB67.2", "C61.2", "C62.2", "C63.2", "C65.2", "C66.2", "CT6.2", "RV6.2", "RV6.3"]} ],
+"nc": ["U6.DIS", "RV6.MP"]
+}
+Door open longer than the set time: beeps and blinks about once a second until it is shut.
+Time = 1.1 x (R62 + RV6) x C61: 30 s to 3 min, about 20 % off (capacitor). Clockwise
+should be longer (usual pot numbering, not tested): turn and test.
+Contact: it must be CLOSED while the magnet is near. Test with a meter or a lamp; shops
+name such parts NO or NC differently.
+First power-on: door shut, one short chirp is normal (door open: it sounds at once).
+3 AA, door shut about 0.15 mA: more than a year. Works down to 3.3 V; no switch is needed.
+"#
+
+const BLOCK_PLANT: str = r#"circuits plant-watch: 3 soil sensors, 3 trimmers, red/green lights, beep, mute (the ready blocks joined)
+{
+"name": "plant-watch", "width": 80, "height": 60,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"},
+ {"ref": "H2", "type": "M3", "corner": "top-right"},
+ {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"},
+ {"ref": "J1", "from": "lib:Barrel_Jack", "value": "5V only", "edge": "bottom"},
+ {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"},
+ {"ref": "JS1", "type": "PinHeader-1x3", "value": "sensor 1", "edge": "top"},
+ {"ref": "PS1", "from": "lib:R_Potentiometer_Trim", "value": "10k"},
+ {"ref": "RR1", "type": "R-7.62", "value": "1k"},
+ {"ref": "RG1", "type": "R-7.62", "value": "1k"},
+ {"ref": "DR1", "type": "LED-5mm", "value": "red"},
+ {"ref": "DG1", "type": "LED-5mm", "value": "green"},
+ {"ref": "JS2", "type": "PinHeader-1x3", "value": "sensor 2", "edge": "top"},
+ {"ref": "PS2", "from": "lib:R_Potentiometer_Trim", "value": "10k"},
+ {"ref": "RR2", "type": "R-7.62", "value": "1k"},
+ {"ref": "RG2", "type": "R-7.62", "value": "1k"},
+ {"ref": "DR2", "type": "LED-5mm", "value": "red"},
+ {"ref": "DG2", "type": "LED-5mm", "value": "green"},
+ {"ref": "JS3", "type": "PinHeader-1x3", "value": "sensor 3", "edge": "top"},
+ {"ref": "PS3", "from": "lib:R_Potentiometer_Trim", "value": "10k"},
+ {"ref": "RR3", "type": "R-7.62", "value": "1k"},
+ {"ref": "RG3", "type": "R-7.62", "value": "1k"},
+ {"ref": "DR3", "type": "LED-5mm", "value": "red"},
+ {"ref": "DG3", "type": "LED-5mm", "value": "green"},
+ {"ref": "U1", "from": "lib:LM339", "value": "LM339"},
+ {"ref": "C1", "type": "C-5.0", "value": "100n", "near": {"pin": "U1.V+", "max": 10}},
+ {"ref": "U2", "from": "lib:LM339", "value": "LM339"},
+ {"ref": "C2", "type": "C-5.0", "value": "100n", "near": {"pin": "U2.V+", "max": 10}},
+ {"ref": "U3", "from": "lib:LM339", "value": "LM339"},
+ {"ref": "C3", "type": "C-5.0", "value": "100n", "near": {"pin": "U3.V+", "max": 10}},
+ {"ref": "Q1", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RPU", "type": "R-7.62", "value": "10k"},
+ {"ref": "RB1", "type": "R-7.62", "value": "10k"},
+ {"ref": "RRUN", "type": "R-7.62", "value": "4.7k"},
+ {"ref": "U4", "from": "lib:NE555P", "value": "555"},
+ {"ref": "RA", "type": "R-7.62", "value": "10k"},
+ {"ref": "RB", "type": "R-7.62", "value": "2.2M"},
+ {"ref": "D1", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "CT", "type": "CP-6.3", "value": "10u 16V"},
+ {"ref": "CCV", "type": "C-5.0", "value": "10n"},
+ {"ref": "C4", "type": "C-5.0", "value": "100n", "near": {"pin": "U4.VCC", "max": 10}},
+ {"ref": "SW1", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "sound"},
+ {"ref": "Q2", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RB2", "type": "R-7.62", "value": "4.7k"},
+ {"ref": "RBE2", "type": "R-7.62", "value": "100k"},
+ {"ref": "D2", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "BZ1", "from": "lib:Buzzer", "value": "active 5V"} ],
+"nets": [
+ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "RPU.1", "RRUN.1", "U4.VCC", "RA.1", "C4.1", "BZ1.+", "D2.K", "JS1.2", "PS1.1", "RR1.1", "RG1.1", "U1.V+", "C1.1", "JS2.2", "PS2.1", "RR2.1", "RG2.1", "U2.V+", "C2.1", "JS3.2", "PS3.1", "RR3.1", "RG3.1", "U3.V+", "C3.1"]},
+ {"name": "SENS1", "pins": ["JS1.3", "U1.1IN+", "U1.2IN-", "U3.1IN-"]},
+ {"name": "REF1", "pins": ["PS1.2", "U1.1IN-", "U1.2IN+", "U3.1IN+"]},
+ {"name": "RED_A1", "pins": ["RR1.2", "DR1.A"]},
+ {"name": "RED1", "pins": ["DR1.K", "U1.2OUT"]},
+ {"name": "GRN_A1", "pins": ["RG1.2", "DG1.A"]},
+ {"name": "GRN1", "pins": ["DG1.K", "U1.1OUT"]},
+ {"name": "SENS2", "pins": ["JS2.3", "U1.3IN+", "U1.4IN-", "U3.2IN-"]},
+ {"name": "REF2", "pins": ["PS2.2", "U1.3IN-", "U1.4IN+", "U3.2IN+"]},
+ {"name": "RED_A2", "pins": ["RR2.2", "DR2.A"]},
+ {"name": "RED2", "pins": ["DR2.K", "U1.4OUT"]},
+ {"name": "GRN_A2", "pins": ["RG2.2", "DG2.A"]},
+ {"name": "GRN2", "pins": ["DG2.K", "U1.3OUT"]},
+ {"name": "SENS3", "pins": ["JS3.3", "U2.1IN+", "U2.2IN-", "U3.3IN-"]},
+ {"name": "REF3", "pins": ["PS3.2", "U2.1IN-", "U2.2IN+", "U3.3IN+"]},
+ {"name": "RED_A3", "pins": ["RR3.2", "DR3.A"]},
+ {"name": "RED3", "pins": ["DR3.K", "U2.2OUT"]},
+ {"name": "GRN_A3", "pins": ["RG3.2", "DG3.A"]},
+ {"name": "GRN3", "pins": ["DG3.K", "U2.1OUT"]},
+ {"name": "ANY_N", "pins": ["U3.1OUT", "U3.2OUT", "U3.3OUT", "RPU.2", "RB1.1"]},
+ {"name": "Q1B", "pins": ["RB1.2", "Q1.B"]},
+ {"name": "RUN", "track": "power", "pins": ["Q1.C", "RRUN.2", "U4.R"]},
+ {"name": "DIS", "pins": ["U4.DIS", "RA.2", "RB.1", "D1.A"]},
+ {"name": "TIMING", "pins": ["U4.THR", "U4.TR", "RB.2", "D1.K", "CT.1"]},
+ {"name": "CV", "pins": ["U4.CV", "CCV.1"]},
+ {"name": "BEEP", "pins": ["U4.Q", "SW1.2"]},
+ {"name": "BUZ_IN", "pins": ["SW1.1", "RB2.1"]},
+ {"name": "BASE", "pins": ["RB2.2", "Q2.B", "RBE2.1"]},
+ {"name": "BZ_LOW", "pins": ["Q2.C", "BZ1.-", "D2.A"]},
+ {"name": "GND", "pins": ["J1.2", "CB1.2", "Q1.E", "U4.GND", "CT.2", "CCV.2", "C4.2", "Q2.E", "RBE2.2", "U2.3IN+", "U2.3IN-", "U2.4IN+", "U2.4IN-", "U3.4IN+", "U3.4IN-", "JS1.1", "PS1.3", "U1.V-", "C1.2", "JS2.1", "PS2.3", "U2.V-", "C2.2", "JS3.1", "PS3.3", "U3.V-", "C3.2"]} ],
+"panel": [{"label": "1", "parts": ["DR1", "DG1"]}, {"label": "2", "parts": ["DR2", "DG2"]}, {"label": "3", "parts": ["DR3", "DG3"]}],
+"nc": ["U2.3OUT", "U2.4OUT", "U3.4OUT", "SW1.3", "SW1.MP", "J1.MP"]
+}
+Lights: red = dry, green = wet (voltage UP when dry). Any dry: a beep every 15 s
+(RB 470k: 3 s); SW1 cuts the sound. The buzzer is loud: tape over its hole is quieter.
+An unplugged sensor reads dry: jumper its OUT to GND (pins 3 and 1), or leave it out.
+J1: barrel jack, centre +5V, a 5 V adapter ONLY. USB-C instead: J1 from
+lib:USB_C_Receptacle_PowerOnly_6P, VBUS +5V, GND and SHIELD GND, 5.1k from CC1 and CC2 to GND.
+ Sensor plugs: 1 GND, 2 5V, 3 OUT: match your module.
+Set each PS between the dry and the wet voltage, under 3.5 V. 9 comparators: 3 x LM339."#
+
+const LUA_PLANT: str = r#"circuits plant-watch as a Lua script (notes: help json circuits plant-watch)
+board{name="plant-watch", width=80, height=60}
+part("H1", "M3", {corner="top-left"})
+part("H2", "M3", {corner="top-right"})
+part("H3", "M3", {corner="bottom-left"})
+part("H4", "M3", {corner="bottom-right"})
+part("J1", "lib:Barrel_Jack", {value="5V only", edge="bottom"})
+part("CB1", "CP-6.3", {value="100u 16V"})
+part("U1", "lib:LM339", {value="LM339"})
+part("C1", "C-5.0", {value="100n", near={pin="U1.V+", max=10}})
+part("U2", "lib:LM339", {value="LM339"})
+part("C2", "C-5.0", {value="100n", near={pin="U2.V+", max=10}})
+part("U3", "lib:LM339", {value="LM339"})
+part("C3", "C-5.0", {value="100n", near={pin="U3.V+", max=10}})
+part("Q1", "lib:BC547", {value="BC547"})
+part("RPU", "R-7.62", {value="10k"})
+part("RB1", "R-7.62", {value="10k"})
+part("RRUN", "R-7.62", {value="4.7k"})
+part("U4", "lib:NE555P", {value="555"})
+part("RA", "R-7.62", {value="10k"})
+part("RB", "R-7.62", {value="2.2M"})
+part("D1", "D-7.62", {value="1N4148"})
+part("CT", "CP-6.3", {value="10u 16V"})
+part("CCV", "C-5.0", {value="10n"})
+part("C4", "C-5.0", {value="100n", near={pin="U4.VCC", max=10}})
+part("SW1", "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", {value="sound"})
+part("Q2", "lib:BC547", {value="BC547"})
+part("RB2", "R-7.62", {value="4.7k"})
+part("RBE2", "R-7.62", {value="100k"})
+part("D2", "D-7.62", {value="1N4148"})
+part("BZ1", "lib:Buzzer", {value="active 5V"})
+local plus = {"J1.1", "CB1.1", "RPU.1", "RRUN.1", "U4.VCC", "RA.1", "C4.1", "BZ1.+", "D2.K", "U1.V+", "U2.V+", "U3.V+", "C1.1", "C2.1", "C3.1"}
+local gnd = {"J1.2", "CB1.2", "Q1.E", "U4.GND", "CT.2", "CCV.2", "C4.2", "Q2.E", "RBE2.2", "U2.3IN+", "U2.3IN-", "U2.4IN+", "U2.4IN-", "U3.4IN+", "U3.4IN-", "U1.V-", "C1.2", "U2.V-", "C2.2", "U3.V-", "C3.2"}
+-- one channel: sensor k, chip u, comparators g (green) and r (red)
+local function channel(k, u, g, r)
+  local function ref(name) return name .. k end
+  part(ref("JS"), "PinHeader-1x3", {value="sensor " .. k, edge="top"})
+  part(ref("PS"), "lib:R_Potentiometer_Trim", {value="10k"})
+  part(ref("RR"), "R-7.62", {value="1k"})
+  part(ref("RG"), "R-7.62", {value="1k"})
+  part(ref("DR"), "LED-5mm", {value="red"})
+  part(ref("DG"), "LED-5mm", {value="green"})
+  net(ref("SENS"), {ref("JS") .. ".3", u .. "." .. g .. "IN+", u .. "." .. r .. "IN-", "U3." .. k .. "IN-"})
+  net(ref("REF"), {ref("PS") .. ".2", u .. "." .. g .. "IN-", u .. "." .. r .. "IN+", "U3." .. k .. "IN+"})
+  net(ref("RED_A"), {ref("RR") .. ".2", ref("DR") .. ".A"})
+  net(ref("RED"), {ref("DR") .. ".K", u .. "." .. r .. "OUT"})
+  net(ref("GRN_A"), {ref("RG") .. ".2", ref("DG") .. ".A"})
+  net(ref("GRN"), {ref("DG") .. ".K", u .. "." .. g .. "OUT"})
+  for _, pin in ipairs({ref("JS") .. ".2", ref("PS") .. ".1", ref("RR") .. ".1", ref("RG") .. ".1"}) do plus[#plus + 1] = pin end
+  gnd[#gnd + 1] = ref("JS") .. ".1"
+  gnd[#gnd + 1] = ref("PS") .. ".3"
+end
+channel(1, "U1", 1, 2)
+channel(2, "U1", 3, 4)
+channel(3, "U2", 1, 2)
+for k = 1, 3 do panel(tostring(k), {"DR" .. k, "DG" .. k}) end
+net("ANY_N", {"U3.1OUT", "U3.2OUT", "U3.3OUT", "RPU.2", "RB1.1"})
+net("Q1B", {"RB1.2", "Q1.B"})
+net("RUN", {"Q1.C", "RRUN.2", "U4.R"}, {track="power"})
+net("DIS", {"U4.DIS", "RA.2", "RB.1", "D1.A"})
+net("TIMING", {"U4.THR", "U4.TR", "RB.2", "D1.K", "CT.1"})
+net("CV", {"U4.CV", "CCV.1"})
+net("BEEP", {"U4.Q", "SW1.2"})
+net("BUZ_IN", {"SW1.1", "RB2.1"})
+net("BASE", {"RB2.2", "Q2.B", "RBE2.1"})
+net("BZ_LOW", {"Q2.C", "BZ1.-", "D2.A"})
+net("+5V", plus, {track="power"})
+net("GND", gnd)
+nc{"U2.3OUT", "U2.4OUT", "U3.4OUT", "SW1.3", "SW1.MP", "J1.MP"}
+-- end"#
+
+const BLOCK_RING: str = r#"circuits ring: a button on a long cable starts blinking lights and a buzzer for 30 s
+{
+"name": "ring", "width": 80, "height": 60,
+"parts": [ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "J21", "type": "Terminal-3.5-1x2", "value": "door button"}, {"ref": "SW21", "type": "Button-12mm", "value": "stop"},
+ {"ref": "U21", "from": "lib:NE555P", "value": "30 s"}, {"ref": "U22", "from": "lib:NE555P", "value": "blink"}, {"ref": "R21", "type": "R-7.62", "value": "1k"}, {"ref": "RPU21", "type": "R-7.62", "value": "10k"}, {"ref": "RPU22", "type": "R-7.62", "value": "10k"}, {"ref": "CR21", "type": "CP-6.3", "value": "10u 16V"},
+ {"ref": "RT21", "type": "R-7.62", "value": "56k"}, {"ref": "CT21", "from": "kicad:Capacitor_THT:CP_Radial_D8.0mm_P3.50mm", "value": "470u 16V"}, {"ref": "RA2", "type": "R-7.62", "value": "10k"}, {"ref": "RB22", "type": "R-7.62", "value": "68k"}, {"ref": "CT22", "type": "CP-6.3", "value": "10u 16V"},
+ {"ref": "C21", "type": "C-5.0", "value": "100n"}, {"ref": "C22", "type": "C-5.0", "value": "100n"}, {"ref": "C23", "type": "C-5.0", "value": "100n"}, {"ref": "CCV21", "type": "C-5.0", "value": "10n"}, {"ref": "CCV22", "type": "C-5.0", "value": "10n"},
+ {"ref": "Q21", "from": "lib:BC547", "value": "BC547"}, {"ref": "RB21", "type": "R-7.62", "value": "1k"}, {"ref": "RBE21", "type": "R-7.62", "value": "100k"}, {"ref": "R22", "type": "R-7.62", "value": "150"}, {"ref": "R23", "type": "R-7.62", "value": "150"}, {"ref": "D21", "type": "LED-5mm", "value": "red"}, {"ref": "D22", "type": "LED-5mm", "value": "red"},
+ {"ref": "Q22", "from": "lib:BC547", "value": "BC547"}, {"ref": "RB23", "type": "R-7.62", "value": "4.7k"}, {"ref": "RBE22", "type": "R-7.62", "value": "100k"}, {"ref": "D24", "type": "D-7.62", "value": "1N4148"}, {"ref": "BZ21", "from": "lib:Buzzer", "value": "active 5V"} ],
+"nets": [ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "U21.VCC", "U22.VCC", "C22.1", "C23.1", "RPU21.1", "RPU22.1", "RT21.1", "RA2.1", "R22.1", "R23.1", "BZ21.+", "D24.K"]},
+ {"name": "CABLE", "pins": ["J21.1", "R21.1"]}, {"name": "DOOR", "pins": ["R21.2", "RPU21.2", "C21.1", "U21.TR"]}, {"name": "RESET", "pins": ["U21.R", "RPU22.2", "CR21.1", "SW21.1"]}, {"name": "TIME", "pins": ["RT21.2", "CT21.1", "U21.THR", "U21.DIS"]}, {"name": "CV1", "pins": ["U21.CV", "CCV21.1"]},
+ {"name": "ON", "pins": ["U21.Q", "U22.R", "RB23.1"]}, {"name": "DIS2", "pins": ["RA2.2", "U22.DIS", "RB22.1"]}, {"name": "TIM2", "pins": ["RB22.2", "U22.THR", "U22.TR", "CT22.1"]}, {"name": "CV2", "pins": ["U22.CV", "CCV22.1"]}, {"name": "BLINK", "pins": ["U22.Q", "RB21.1"]},
+ {"name": "B21", "pins": ["RB21.2", "RBE21.1", "Q21.B"]}, {"name": "LED21", "pins": ["R22.2", "D21.A"]}, {"name": "LED22", "pins": ["R23.2", "D22.A"]}, {"name": "LOAD", "pins": ["D21.K", "D22.K", "Q21.C"]}, {"name": "B22", "pins": ["RB23.2", "RBE22.1", "Q22.B"]}, {"name": "BUZ_LOW", "pins": ["Q22.C", "BZ21.-", "D24.A"]},
+ {"name": "GND", "pins": ["J1.2", "CB1.2", "J21.2", "SW21.2", "U21.GND", "U22.GND", "CR21.2", "CT21.2", "CT22.2", "C21.2", "C22.2", "C23.2", "CCV21.2", "CCV22.2", "Q21.E", "RBE21.2", "Q22.E", "RBE22.2"]} ]
+}
+About 30 s (25-40 s in reality) = 1.1 x RT21 x CT21. RT21 27k: 14 s; 220k: 2 min. CR21 holds reset at power-on
+(0.7 V after 15 ms, TR is up after 1 ms): no ring. R21 1k and C21 guard the cable.
+Lights 19 mA each. Two 555 take about 10 mA all the time: mains or USB, not battery."#
+
+const BLOCK_USB: str = r#"circuits power-usb: 5 V from a USB charger, safe against swapped wires
+{
+"name": "power-usb", "width": 40, "height": 30,
+"parts": [ {"ref": "J31", "from": "lib:Barrel_Jack", "value": "5V only"}, {"ref": "D31", "from": "lib:1N5817", "value": "1N5817"},
+ {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "C32", "type": "C-5.0", "value": "100n"}, {"ref": "JT31", "type": "Terminal-3.5-1x2", "value": "5V out"} ],
+"nets": [
+ {"name": "VIN", "track": "power", "pins": ["J31.1", "D31.A"]},
+ {"name": "+5V", "track": "power", "pins": ["D31.K", "CB1.1", "C32.1", "JT31.1"]},
+ {"name": "GND", "pins": ["J31.2", "CB1.2", "C32.2", "JT31.2"]} ],
+"nc": ["J31.MP"]
+}
++5V is 4.4 to 4.75 V (D31). Keep LM339 inputs under about 3 V; a buzzer goes on a
+transistor. Swapped wires: nothing flows, no damage.
+Socket with legs, centre plus (USB to barrel cable). A cut USB cable: J31 =
+"Terminal-3.5-1x2", red to pin 1, black to pin 2, then drop "nc". Never 9 or 12 V.
+Join: this replaces J1 of the other blocks."#
+
+const BLOCK_9V: str = r#"circuits power-9v: 9 V battery clip, main switch, 5 V regulator
+{
+"name": "power-9v", "width": 45, "height": 35,
+"parts": [ {"ref": "J41", "type": "Terminal-3.5-1x2", "value": "9V battery"}, {"ref": "SW41", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "on"},
+ {"ref": "D41", "from": "lib:1N5817", "value": "1N5817"}, {"ref": "U41", "from": "lib:L78L05_TO92", "value": "78L05"}, {"ref": "C41", "type": "C-5.0", "value": "100n"},
+ {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "C42", "type": "C-5.0", "value": "100n"}, {"ref": "JT41", "type": "Terminal-3.5-1x2", "value": "5V out"} ],
+"nets": [
+ {"name": "BAT", "track": "power", "pins": ["J41.1", "SW41.2"]}, {"name": "SWITCHED", "track": "power", "pins": ["SW41.1", "D41.A"]},
+ {"name": "VIN", "track": "power", "pins": ["D41.K", "U41.VI", "C41.1"]}, {"name": "+5V", "track": "power", "pins": ["U41.VO", "CB1.1", "C42.1", "JT41.1"]},
+ {"name": "GND", "pins": ["J41.2", "U41.GND", "C41.2", "CB1.2", "C42.2", "JT41.2"]} ],
+"nc": ["SW41.3", "SW41.MP"]
+}
+Red wire to J41 pin 1. Hours = 500 / mA; the 78L05 itself takes 4 mA: at most
+125 h. 100 mA at most. A 9 V part needs no U41: leave it out, VIN is the supply.
+3.3 V: HT7333, pin order differs (check its sheet). Join: replaces J1.
+Below about 7 V on the battery the 5 V falls. Not together with "ring" (mains only)."#
+
+const BLOCK_LEVEL: str = r#"circuits level: water at 1/3, 2/3, full; 3 lights, a 9 V battery, press to look
+{
+"name": "level", "width": 60, "height": 50,
+"parts": [ {"ref": "RC51", "type": "R-7.62", "value": "1k"}, {"ref": "J51", "type": "Terminal-3.5-1x2", "value": "9V battery"}, {"ref": "SW51", "type": "Button-12mm", "value": "look"}, {"ref": "J52", "type": "Terminal-3.5-1x4", "value": "water wires"},
+ {"ref": "Q51", "from": "lib:2N7000", "value": "2N7000"}, {"ref": "Q52", "from": "lib:2N7000", "value": "2N7000"}, {"ref": "Q53", "from": "lib:2N7000", "value": "2N7000"},
+ {"ref": "RP51", "type": "R-7.62", "value": "470k"}, {"ref": "RP52", "type": "R-7.62", "value": "470k"}, {"ref": "RP53", "type": "R-7.62", "value": "470k"}, {"ref": "RG51", "type": "R-7.62", "value": "100k"}, {"ref": "RG52", "type": "R-7.62", "value": "100k"}, {"ref": "RG53", "type": "R-7.62", "value": "100k"},
+ {"ref": "CG51", "type": "C-5.0", "value": "100n"}, {"ref": "CG52", "type": "C-5.0", "value": "100n"}, {"ref": "CG53", "type": "C-5.0", "value": "100n"}, {"ref": "RL51", "type": "R-7.62", "value": "1k"}, {"ref": "RL52", "type": "R-7.62", "value": "1k"}, {"ref": "RL53", "type": "R-7.62", "value": "1k"},
+ {"ref": "D51", "type": "LED-5mm", "value": "yellow"}, {"ref": "D52", "type": "LED-5mm", "value": "yellow"}, {"ref": "D53", "type": "LED-5mm", "value": "green"} ],
+"pin_labels": {"J52": ["common", "1/3", "2/3", "full"]},
+"nets": [ {"name": "PROBE", "pins": ["RC51.2", "J52.1"]}, {"name": "BAT", "track": "power", "pins": ["J51.1", "SW51.1"]}, {"name": "+9V", "track": "power", "pins": ["SW51.2", "RC51.1", "RL51.1", "RL52.1", "RL53.1"]},
+ {"name": "P1", "pins": ["J52.2", "RP51.1", "RG51.1"]}, {"name": "P2", "pins": ["J52.3", "RP52.1", "RG52.1"]}, {"name": "P3", "pins": ["J52.4", "RP53.1", "RG53.1"]},
+ {"name": "G1", "pins": ["RG51.2", "CG51.1", "Q51.G"]}, {"name": "G2", "pins": ["RG52.2", "CG52.1", "Q52.G"]}, {"name": "G3", "pins": ["RG53.2", "CG53.1", "Q53.G"]},
+ {"name": "A1", "pins": ["RL51.2", "D51.A"]}, {"name": "A2", "pins": ["RL52.2", "D52.A"]}, {"name": "A3", "pins": ["RL53.2", "D53.A"]}, {"name": "K1", "pins": ["D51.K", "Q51.D"]}, {"name": "K2", "pins": ["D52.K", "Q52.D"]}, {"name": "K3", "pins": ["D53.K", "Q53.D"]},
+ {"name": "GND", "pins": ["J51.2", "RP51.2", "RP52.2", "RP53.2", "CG51.2", "CG52.2", "CG53.2", "Q51.S", "Q52.S", "Q53.S"]} ]
+}
+Water 10k to 200k from common to a probe: gate 9 x 470k / (470k + 200k) = 6.3 V, on.
+7 mA per light; not pressed: 0 mA, no corrosion. A switch in place of SW51 watches
+always: dry under 0.01 mA, wet probes corrode (19 uA): stainless wire, no copper."#
+
+const BLOCK_LEVEL_BEEP: str = r#"circuits level-beep: level that also watches and beeps now and then when full
+{
+"name": "level-beep", "width": 70, "height": 55,
+"parts": [ {"ref": "RC51", "type": "R-7.62", "value": "1k"}, {"ref": "J51", "type": "Terminal-3.5-1x2", "value": "9V battery"}, {"ref": "SW51", "type": "Button-12mm", "value": "look"}, {"ref": "SW55", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "watch"}, {"ref": "J52", "type": "Terminal-3.5-1x4", "value": "water wires"},
+ {"ref": "D54", "type": "D-7.62", "value": "1N4148"}, {"ref": "D55", "type": "D-7.62", "value": "1N4148"}, {"ref": "Q51", "from": "lib:2N7000", "value": "2N7000"}, {"ref": "Q52", "from": "lib:2N7000", "value": "2N7000"}, {"ref": "Q53", "from": "lib:2N7000", "value": "2N7000"},
+ {"ref": "RP51", "type": "R-7.62", "value": "470k"}, {"ref": "RP52", "type": "R-7.62", "value": "470k"}, {"ref": "RP53", "type": "R-7.62", "value": "470k"}, {"ref": "RG51", "type": "R-7.62", "value": "100k"}, {"ref": "RG52", "type": "R-7.62", "value": "100k"}, {"ref": "RG53", "type": "R-7.62", "value": "100k"},
+ {"ref": "CG51", "type": "C-5.0", "value": "100n"}, {"ref": "CG52", "type": "C-5.0", "value": "100n"}, {"ref": "CG53", "type": "C-5.0", "value": "100n"}, {"ref": "RL51", "type": "R-7.62", "value": "1k"}, {"ref": "RL52", "type": "R-7.62", "value": "1k"}, {"ref": "RL53", "type": "R-7.62", "value": "1k"},
+ {"ref": "D51", "type": "LED-5mm", "value": "yellow"}, {"ref": "D52", "type": "LED-5mm", "value": "yellow"}, {"ref": "D53", "type": "LED-5mm", "value": "green"}, {"ref": "U55", "from": "lib:ICM7555xP", "value": "ICM7555"}, {"ref": "C55", "type": "C-5.0", "value": "100n"}, {"ref": "C56", "type": "C-5.0", "value": "10n"},
+ {"ref": "RA55", "type": "R-7.62", "value": "10k"}, {"ref": "RB55", "type": "R-7.62", "value": "1M"}, {"ref": "D56", "type": "D-7.62", "value": "1N4148"}, {"ref": "CT55", "type": "CP-6.3", "value": "22u 16V"}, {"ref": "Q54", "from": "lib:2N7000", "value": "2N7000"}, {"ref": "D57", "type": "D-7.62", "value": "1N4148"}, {"ref": "BZ55", "from": "lib:Buzzer", "value": "active 9V"}, {"ref": "RS55", "type": "R-7.62", "value": "1M"} ],
+"pin_labels": {"J52": ["common", "1/3", "2/3", "full"]},
+"nets": [ {"name": "PROBE", "pins": ["RC51.2", "J52.1"]}, {"name": "BAT", "track": "power", "pins": ["J51.1", "SW51.1", "SW55.2"]}, {"name": "+LOOK", "track": "power", "pins": ["SW51.2", "D55.A", "RL51.1", "RL52.1", "RL53.1"]}, {"name": "+WATCH", "track": "power", "pins": ["SW55.1", "D54.A", "U55.VCC", "C55.1", "BZ55.+", "D57.K"]}, {"name": "COMMON", "pins": ["D54.K", "D55.K", "RC51.1"]},
+ {"name": "P1", "pins": ["J52.2", "RP51.1", "RG51.1"]}, {"name": "P2", "pins": ["J52.3", "RP52.1", "RG52.1"]}, {"name": "P3", "pins": ["J52.4", "RP53.1", "RG53.1"]}, {"name": "G1", "pins": ["RG51.2", "CG51.1", "Q51.G"]}, {"name": "G2", "pins": ["RG52.2", "CG52.1", "Q52.G"]}, {"name": "G3", "pins": ["RG53.2", "CG53.1", "Q53.G", "RS55.1"]}, {"name": "R55", "pins": ["RS55.2", "U55.R"]},
+ {"name": "A1", "pins": ["RL51.2", "D51.A"]}, {"name": "A2", "pins": ["RL52.2", "D52.A"]}, {"name": "A3", "pins": ["RL53.2", "D53.A"]}, {"name": "K1", "pins": ["D51.K", "Q51.D"]}, {"name": "K2", "pins": ["D52.K", "Q52.D"]}, {"name": "K3", "pins": ["D53.K", "Q53.D"]},
+ {"name": "OUT", "pins": ["U55.Q", "D56.A", "RB55.1", "Q54.G"]}, {"name": "CHARGE", "pins": ["D56.K", "RA55.1"]}, {"name": "TIMING", "pins": ["RA55.2", "RB55.2", "CT55.1", "U55.THR", "U55.TR"]}, {"name": "CV", "pins": ["U55.CV", "C56.1"]}, {"name": "BZ_LOW", "pins": ["Q54.D", "BZ55.-", "D57.A"]},
+ {"name": "GND", "pins": ["J51.2", "RP51.2", "RP52.2", "RP53.2", "CG51.2", "CG52.2", "CG53.2", "Q51.S", "Q52.S", "Q53.S", "Q54.S", "U55.GND", "C55.2", "C56.2", "CT55.2"]} ],
+"nc": ["U55.DIS", "SW55.3", "SW55.MP"]
+}
+Full: a 0.2 s beep every 15 s (0.7 x RB55 x CT55). Lights only while look is pressed: tell the person. For lights all the time use USB
+power and leave the button out. With USB: BZ55 a 5 V buzzer, RP51-53 1M, connect
++LOOK to the supply. RS55: the unpowered 555 (watch off) takes under 8 uA.
+Watch on, dry: about 0.1 mA (CMOS 555), 500 mAh = 5000 h. Full: about 0.5 mA, 1000 h.
+Watching puts DC on wet probes (19 uA each): stainless wire, no copper. CT55: low leakage. Off: 0 mA."#
+
+const BLOCK_TEMPERATURE: str = r#"circuits temperature: NTC, two knobs: blue too cold, green right, red too warm
+{
+"name": "temperature", "width": 80, "height": 60,
+"parts": [ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "J71", "type": "Terminal-3.5-1x2", "value": "NTC 10k B3950"}, {"ref": "RF7", "type": "R-7.62", "value": "6.8k"}, {"ref": "C71", "type": "C-5.0", "value": "100n"}, {"ref": "C72", "type": "C-5.0", "value": "100n"}, {"ref": "U7", "from": "lib:LM339", "value": "LM339"},
+ {"ref": "PC7", "from": "kicad:Potentiometer_THT:Potentiometer_Alps_RK09K_Single_Vertical", "value": "10k cold"}, {"ref": "PH7", "from": "kicad:Potentiometer_THT:Potentiometer_Alps_RK09K_Single_Vertical", "value": "10k warm"}, {"ref": "RB71", "type": "R-7.62", "value": "3.9k"}, {"ref": "RT71", "type": "R-7.62", "value": "8.2k"}, {"ref": "RB72", "type": "R-7.62", "value": "3.9k"}, {"ref": "RT72", "type": "R-7.62", "value": "8.2k"},
+ {"ref": "RH71", "type": "R-7.62", "value": "470k"}, {"ref": "RH72", "type": "R-7.62", "value": "470k"}, {"ref": "RLB7", "type": "R-7.62", "value": "1k"}, {"ref": "RLR7", "type": "R-7.62", "value": "1k"}, {"ref": "RLG7", "type": "R-7.62", "value": "1k"}, {"ref": "DB7", "type": "LED-5mm", "value": "blue"}, {"ref": "DR7", "type": "LED-5mm", "value": "red"}, {"ref": "DG7", "type": "LED-5mm", "value": "green"},
+ {"ref": "QG7", "from": "lib:BC547", "value": "BC547"}, {"ref": "RBG7", "type": "R-7.62", "value": "4.7k"}, {"ref": "RBE7", "type": "R-7.62", "value": "100k"}, {"ref": "Q1", "from": "lib:BC547", "value": "BC547"}, {"ref": "RPU", "type": "R-7.62", "value": "10k"}, {"ref": "RB1", "type": "R-7.62", "value": "10k"}, {"ref": "RRUN", "type": "R-7.62", "value": "4.7k"}, {"ref": "JT1", "type": "Terminal-3.5-1x2", "value": "RUN GND"} ],
+"nets": [ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "C72.1", "U7.V+", "J71.1", "RT71.1", "RT72.1", "RLB7.1", "RLR7.1", "RLG7.1", "RPU.1", "RRUN.1"]},
+ {"name": "SENS", "pins": ["J71.2", "RF7.1", "C71.1", "U7.1IN-", "U7.2IN-", "U7.3IN+", "U7.4IN-"]}, {"name": "COLD", "pins": ["PC7.2", "U7.1IN+", "U7.3IN-", "RH71.1"]}, {"name": "WARM", "pins": ["PH7.2", "U7.2IN+", "U7.4IN+", "RH72.1"]},
+ {"name": "C_LOW", "pins": ["PC7.1", "RB71.1"]}, {"name": "C_HIGH", "pins": ["PC7.3", "RT71.2"]}, {"name": "W_LOW", "pins": ["PH7.1", "RB72.1"]}, {"name": "W_HIGH", "pins": ["PH7.3", "RT72.2"]},
+ {"name": "BLUE", "pins": ["RLB7.2", "DB7.A", "U7.1OUT", "RH71.2"]}, {"name": "RED", "pins": ["DR7.K", "U7.2OUT", "RH72.2"]}, {"name": "RED_A", "pins": ["RLR7.2", "DR7.A"]}, {"name": "GRN_A", "pins": ["RLG7.2", "DG7.A"]}, {"name": "GRN_K", "pins": ["DG7.K", "QG7.C"]},
+ {"name": "OK", "pins": ["U7.3OUT", "U7.4OUT", "RPU.2", "RB1.1", "RBG7.1"]}, {"name": "BG", "pins": ["RBG7.2", "RBE7.1", "QG7.B"]}, {"name": "Q1B", "pins": ["RB1.2", "Q1.B"]}, {"name": "RUN", "track": "power", "pins": ["Q1.C", "RRUN.2", "JT1.1"]},
+ {"name": "GND", "pins": ["J1.2", "CB1.2", "C71.2", "C72.2", "U7.V-", "RF7.2", "RB71.2", "RB72.2", "DB7.K", "QG7.E", "RBE7.2", "Q1.E", "JT1.2"]} ], "nc": ["PC7.MP", "PH7.MP"]
+}
+Knobs: clockwise = warmer limit, 1 to 47 C; warm knob above cold knob. Hysteresis 0.7 C.
+Sensor on a cable outside the box; buy "NTC temperature sensor 10k at 25 C, B 3950".
+RUN is high outside the limits. Unplugged sensor reads cold. Join with beep: keep one
+J1, one CB1, one RRUN; delete JT1 and JT2; Q1.C and U4.R share net RUN.
+Only one limit: turn the other knob fully (cold: left, warm: right). Inputs under 3.3 V."#
+
+const BLOCK_GREENHOUSE: str = r#"circuits greenhouse: temperature lights and a beep when too cold or warm, USB power
+{
+"name": "greenhouse", "width": 80, "height": 60,
+"parts": [
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"},
+ {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H2", "type": "M3", "corner": "top-right"},
+ {"ref": "H1", "type": "M3", "corner": "top-left"},
+ {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"},
+ {"ref": "J71", "type": "Terminal-3.5-1x2", "value": "NTC 10k B3950", "edge": "top"},
+ {"ref": "RF7", "type": "R-7.62", "value": "6.8k"},
+ {"ref": "C71", "type": "C-5.0", "value": "100n"},
+ {"ref": "C72", "type": "C-5.0", "value": "100n", "near": {"pin": "U7.V+", "max": 10}},
+ {"ref": "U7", "from": "lib:LM339", "value": "LM339"},
+ {"ref": "PC7", "from": "kicad:Potentiometer_THT:Potentiometer_Alps_RK09K_Single_Vertical", "value": "10k cold"},
+ {"ref": "PH7", "from": "kicad:Potentiometer_THT:Potentiometer_Alps_RK09K_Single_Vertical", "value": "10k warm"},
+ {"ref": "RB71", "type": "R-7.62", "value": "3.9k"},
+ {"ref": "RT71", "type": "R-7.62", "value": "8.2k"},
+ {"ref": "RB72", "type": "R-7.62", "value": "3.9k"},
+ {"ref": "RT72", "type": "R-7.62", "value": "8.2k"},
+ {"ref": "RH71", "type": "R-7.62", "value": "470k"},
+ {"ref": "RH72", "type": "R-7.62", "value": "470k"},
+ {"ref": "RLB7", "type": "R-7.62", "value": "1k"},
+ {"ref": "RLR7", "type": "R-7.62", "value": "1k"},
+ {"ref": "RLG7", "type": "R-7.62", "value": "1k"},
+ {"ref": "DB7", "type": "LED-5mm", "value": "blue"},
+ {"ref": "DR7", "type": "LED-5mm", "value": "red"},
+ {"ref": "DG7", "type": "LED-5mm", "value": "green"},
+ {"ref": "QG7", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RBG7", "type": "R-7.62", "value": "4.7k"},
+ {"ref": "RBE7", "type": "R-7.62", "value": "100k"},
+ {"ref": "Q1", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RPU", "type": "R-7.62", "value": "10k"},
+ {"ref": "RB1", "type": "R-7.62", "value": "10k"},
+ {"ref": "RRUN", "type": "R-7.62", "value": "4.7k"},
+ {"ref": "U4", "from": "lib:NE555P", "value": "555"},
+ {"ref": "RA", "type": "R-7.62", "value": "10k"},
+ {"ref": "RB", "type": "R-7.62", "value": "2.2M"},
+ {"ref": "D1", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "CT", "type": "CP-6.3", "value": "10u 16V"},
+ {"ref": "CCV", "type": "C-5.0", "value": "10n"},
+ {"ref": "C4", "type": "C-5.0", "value": "100n", "near": {"pin": "U4.VCC", "max": 10}},
+ {"ref": "Q2", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RB2", "type": "R-7.62", "value": "4.7k"},
+ {"ref": "RBE2", "type": "R-7.62", "value": "100k"},
+ {"ref": "D2", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "BZ1", "from": "lib:Buzzer", "value": "active 5V"},
+ {"ref": "SW1", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "sound"},
+ {"ref": "J31", "from": "lib:Barrel_Jack", "value": "5V only", "edge": "bottom"},
+ {"ref": "D31", "from": "lib:1N5817", "value": "1N5817"},
+ {"ref": "C32", "type": "C-5.0", "value": "100n"} ],
+"panel": [{"label": "COLD OK WARM", "parts": ["DB7", "DG7", "DR7"]}],
+"nets": [
+ {"name": "+5V", "pins": ["CB1.1", "C72.1", "U7.V+", "J71.1", "RT71.1", "RT72.1", "RLB7.1", "RLR7.1", "RLG7.1", "RPU.1", "RRUN.1", "U4.VCC", "RA.1", "C4.1", "BZ1.+", "D2.K", "D31.K", "C32.1"], "track": "power"},
+ {"name": "SENS", "pins": ["J71.2", "RF7.1", "C71.1", "U7.1IN-", "U7.2IN-", "U7.3IN+", "U7.4IN-"]},
+ {"name": "COLD", "pins": ["PC7.2", "U7.1IN+", "U7.3IN-", "RH71.1"]},
+ {"name": "WARM", "pins": ["PH7.2", "U7.2IN+", "U7.4IN+", "RH72.1"]},
+ {"name": "C_LOW", "pins": ["PC7.1", "RB71.1"]},
+ {"name": "C_HIGH", "pins": ["PC7.3", "RT71.2"]},
+ {"name": "W_LOW", "pins": ["PH7.1", "RB72.1"]},
+ {"name": "W_HIGH", "pins": ["PH7.3", "RT72.2"]},
+ {"name": "BLUE", "pins": ["RLB7.2", "DB7.A", "U7.1OUT", "RH71.2"]},
+ {"name": "RED", "pins": ["DR7.K", "U7.2OUT", "RH72.2"]},
+ {"name": "RED_A", "pins": ["RLR7.2", "DR7.A"]},
+ {"name": "GRN_A", "pins": ["RLG7.2", "DG7.A"]},
+ {"name": "GRN_K", "pins": ["DG7.K", "QG7.C"]},
+ {"name": "OK", "pins": ["U7.3OUT", "U7.4OUT", "RPU.2", "RB1.1", "RBG7.1"]},
+ {"name": "BG", "pins": ["RBG7.2", "RBE7.1", "QG7.B"]},
+ {"name": "Q1B", "pins": ["RB1.2", "Q1.B"]},
+ {"name": "RUN", "pins": ["Q1.C", "RRUN.2", "U4.R"], "track": "power"},
+ {"name": "GND", "pins": ["CB1.2", "C71.2", "C72.2", "U7.V-", "RF7.2", "RB71.2", "RB72.2", "DB7.K", "QG7.E", "RBE7.2", "Q1.E", "U4.GND", "CT.2", "CCV.2", "C4.2", "Q2.E", "RBE2.2", "J31.2", "C32.2"]},
+ {"name": "DIS", "pins": ["U4.DIS", "RA.2", "RB.1", "D1.A"]},
+ {"name": "TIMING", "pins": ["U4.THR", "U4.TR", "RB.2", "D1.K", "CT.1"]},
+ {"name": "CV", "pins": ["U4.CV", "CCV.1"]},
+ {"name": "BEEP", "pins": ["U4.Q", "SW1.2"]},
+ {"name": "BUZ_IN", "pins": ["RB2.1", "SW1.1"]},
+ {"name": "BASE", "pins": ["RB2.2", "Q2.B", "RBE2.1"]},
+ {"name": "BZ_LOW", "pins": ["Q2.C", "BZ1.-", "D2.A"]},
+ {"name": "VIN", "pins": ["J31.1", "D31.A"], "track": "power"} ],
+"nc": ["PC7.MP", "PH7.MP", "SW1.3", "SW1.MP", "J31.MP"]
+}
+Lights: blue cold, green right, red warm. Outside the limits a 0.1 s beep every 15 s
+(RB 470k: 3 s); SW1 cuts the sound. Knobs: clockwise = warmer, warm knob above cold.
+Sensor on a cable outside the box: "NTC temperature sensor 10k at 25 C, B 3950".
+Power: USB to barrel cable, 5 V only, centre plus."#
+
+const BLOCK_JOINING: str = r#"circuits joining: how to join ready blocks into one board
+1. One supply: keep one J1 (or a power block in its place) and one CB1.
+2. Same net name = one net: join the pin lists. At a joint give both sides one name
+   (beep BEEP - mute - BUZ_IN - buzzer; any-dry or temperature RUN - beep U4.R).
+3. Delete the JT plugs and their pins: they are only for a block alone.
+4. Keep the refs: the same ref in two blocks is the same part, take it once (RRUN).
+5. Run check, then review (and simulate, if the program has it); read what each
+   light and sound does. Ready examples: plant-watch, greenhouse."#
+
+const BLOCK_ONE_BEEP: str = r#"circuits one-beep: one 0.3 s beep each time IN goes high
+{
+"name": "one-beep", "width": 65, "height": 45,
+"parts": [
+ {"ref": "J1", "type": "Terminal-3.5-1x2", "value": "5V"}, {"ref": "J81", "type": "Terminal-3.5-1x2", "value": "IN GND"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"},
+ {"ref": "RIN8", "type": "R-7.62", "value": "10k"}, {"ref": "RPD8", "type": "R-7.62", "value": "100k"}, {"ref": "Q8", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RC8", "type": "R-7.62", "value": "10k"}, {"ref": "CTR8", "type": "C-5.0", "value": "100n"}, {"ref": "RTR8", "type": "R-7.62", "value": "100k"},
+ {"ref": "D8", "type": "D-7.62", "value": "1N4148"}, {"ref": "U8", "from": "lib:ICM7555xP", "value": "ICM7555"}, {"ref": "RT8", "type": "R-7.62", "value": "27k"},
+ {"ref": "CT8", "type": "CP-6.3", "value": "10u 16V"}, {"ref": "CV8", "type": "C-5.0", "value": "10n"}, {"ref": "C84", "type": "C-5.0", "value": "100n"},
+ {"ref": "Q2", "from": "lib:BC547", "value": "BC547"}, {"ref": "RB2", "type": "R-7.62", "value": "4.7k"}, {"ref": "RBE2", "type": "R-7.62", "value": "100k"},
+ {"ref": "D2", "type": "D-7.62", "value": "1N4148"}, {"ref": "BZ8", "from": "lib:Buzzer", "value": "active, 3-5 V"} ],
+"nets": [
+ {"name": "+5V", "track": "power", "pins": ["J1.1", "CB1.1", "U8.VCC", "U8.R", "RC8.1", "RTR8.1", "RT8.1", "D8.K", "C84.1", "BZ8.+", "D2.K"]}, {"name": "IN", "pins": ["J81.1", "RIN8.1"]},
+ {"name": "B8", "pins": ["RIN8.2", "Q8.B", "RPD8.1"]}, {"name": "INV", "pins": ["Q8.C", "RC8.2", "CTR8.1"]},
+ {"name": "TRIG", "pins": ["CTR8.2", "RTR8.2", "U8.TR", "D8.A"]}, {"name": "TIME", "pins": ["RT8.2", "U8.THR", "U8.DIS", "CT8.1"]},
+ {"name": "CV", "pins": ["U8.CV", "CV8.1"]}, {"name": "BUZ_IN", "pins": ["U8.Q", "RB2.1"]},
+ {"name": "BASE", "pins": ["RB2.2", "Q2.B", "RBE2.1"]}, {"name": "BZ_LOW", "pins": ["Q2.C", "BZ8.-", "D2.A"]},
+ {"name": "GND", "pins": ["J1.2", "J81.2", "CB1.2", "RPD8.2", "Q8.E", "U8.GND", "CT8.2", "CV8.2", "C84.2", "Q2.E", "RBE2.2"]} ]
+}
+Beep 1.1 x 27k x 10u = 0.3 s (RT8 100k: 1.1 s). No beep when IN falls; IN held high: no repeat.
+IN high = 2 to 5 V, draws 0.5 mA. May beep once at power-on if IN is high already.
+Idle about 0.1 mA (CMOS 555), works from 3.3 to 5 V.
+Join: IN = the RUN of temperature/any-dry. To first-press: see there (or ready: quiz).
+"#
+
+const BLOCK_FIRST_PRESS: str = r#"circuits first-press: two buttons, the first one wins, its light stays until clear
+{
+"name": "first-press", "width": 68, "height": 50,
+"parts": [
+ {"ref": "RC64", "type": "R-7.62", "value": "1k"},
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J61", "type": "Terminal-3.5-1x2", "value": "3xAA holder", "edge": "left"},
+ {"ref": "SW61", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "on"}, {"ref": "U61", "from": "lib:4013", "value": "CD4013"},
+ {"ref": "CD61", "type": "C-5.0", "value": "100n"}, {"ref": "J62", "type": "Terminal-3.5-1x2", "value": "button A", "label": "TEAM A", "edge": "bottom"},
+ {"ref": "J63", "type": "Terminal-3.5-1x2", "value": "button B", "label": "TEAM B", "edge": "bottom"}, {"ref": "J64", "type": "Terminal-3.5-1x2", "value": "button clear", "label": "CLEAR", "edge": "bottom"},
+ {"ref": "RP62", "type": "R-7.62", "value": "100k"}, {"ref": "RP63", "type": "R-7.62", "value": "100k"}, {"ref": "RP64", "type": "R-7.62", "value": "100k"},
+ {"ref": "RS62", "type": "R-7.62", "value": "10k"}, {"ref": "RS63", "type": "R-7.62", "value": "10k"}, {"ref": "CF1", "type": "C-5.0", "value": "100n"},
+ {"ref": "CF2", "type": "C-5.0", "value": "100n"}, {"ref": "CF3", "type": "CP-6.3", "value": "1u 16V"}, {"ref": "RB61", "type": "R-7.62", "value": "22k"},
+ {"ref": "RB62", "type": "R-7.62", "value": "22k"}, {"ref": "Q61", "from": "lib:BC547", "value": "BC547"}, {"ref": "Q62", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RL61", "type": "R-7.62", "value": "470"}, {"ref": "RL62", "type": "R-7.62", "value": "470"}, {"ref": "D61", "type": "LED-5mm", "value": "red"},
+ {"ref": "D62", "type": "LED-5mm", "value": "green"}, {"ref": "RK62", "type": "R-7.62", "value": "1k"}, {"ref": "RK63", "type": "R-7.62", "value": "1k"} ],
+"panel": [{"label": "TEAM A", "parts": ["J62", "D61"]}, {"label": "TEAM B", "parts": ["J63", "D62"]}, {"label": "CLEAR", "parts": ["J64"]}],
+"nets": [
+ {"name": "VBAT", "track": "power", "pins": ["J61.1", "SW61.2"]},
+ {"name": "VCC", "track": "power", "pins": ["SW61.1", "U61.VDD", "CD61.1", "RC64.1", "CF3.1", "RL61.1", "RL62.1"]}, {"name": "FEED_A", "pins": ["U61.2~{Q}", "RK62.1"]}, {"name": "A_OUT", "pins": ["RK62.2", "J62.1"]},
+ {"name": "PIN_A", "pins": ["J62.2", "RP62.1", "RS62.1"]}, {"name": "SET_A", "pins": ["RS62.2", "CF1.1", "U61.1S"]}, {"name": "FEED_B", "pins": ["U61.1~{Q}", "RK63.1"]}, {"name": "B_OUT", "pins": ["RK63.2", "J63.1"]},
+ {"name": "PIN_B", "pins": ["J63.2", "RP63.1", "RS63.1"]}, {"name": "SET_B", "pins": ["RS63.2", "CF2.1", "U61.2S"]},
+ {"name": "CLEAR_V", "pins": ["RC64.2", "J64.1"]}, {"name": "CLEAR", "pins": ["J64.2", "RP64.1", "CF3.2", "U61.1R", "U61.2R"]}, {"name": "Q_A", "pins": ["U61.1Q", "RB61.1"]}, {"name": "Q_B", "pins": ["U61.2Q", "RB62.1"]},
+ {"name": "B_A", "pins": ["RB61.2", "Q61.B"]}, {"name": "B_B", "pins": ["RB62.2", "Q62.B"]}, {"name": "A_RL", "pins": ["RL61.2", "D61.A"]},
+ {"name": "B_RL", "pins": ["RL62.2", "D62.A"]}, {"name": "A_LOW", "pins": ["D61.K", "Q61.C"]}, {"name": "B_LOW", "pins": ["D62.K", "Q62.C"]},
+ {"name": "GND", "pins": ["J61.2", "U61.VSS", "CD61.2", "RP62.2", "RP63.2", "RP64.2", "CF1.2", "CF2.2", "Q61.E", "Q62.E", "U61.1C", "U61.1D", "U61.2C", "U61.2D"]} ],
+"nc": ["SW61.3", "SW61.MP"]
+}
+Each button gets its supply from the other side's ~Q: after a win the other button is dead.
+CF3 clears at power-on. 10k + 100n and 100k to GND keep noise of long cables out.
+Idle under 0.01 mA; a light on: about 5 mA (3.6 to 4.5 V). Leave SW61 off when not in use.
+Beep with one-beep (ready: quiz): delete J1 and J81, +5V to VCC after SW61, two 1N4148
+with anodes at U61.1Q and U61.2Q, both cathodes at RIN8.1.
+"#
+
+const BLOCK_QUIZ: str = r#"circuits quiz: two team buttons, the first one lights and beeps, clear button, 3 AA
+{
+"name": "quiz", "width": 75, "height": 50,
+"parts": [
+ {"ref": "RC64", "type": "R-7.62", "value": "1k"},
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J61", "type": "Terminal-3.5-1x2", "value": "3xAA holder", "edge": "left"},
+ {"ref": "SW61", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "on"}, {"ref": "U61", "from": "lib:4013", "value": "CD4013"},
+ {"ref": "CD61", "type": "C-5.0", "value": "100n"}, {"ref": "J62", "type": "Terminal-3.5-1x2", "value": "button A", "label": "TEAM A", "edge": "bottom"},
+ {"ref": "J63", "type": "Terminal-3.5-1x2", "value": "button B", "label": "TEAM B", "edge": "bottom"}, {"ref": "J64", "type": "Terminal-3.5-1x2", "value": "button clear", "label": "CLEAR", "edge": "bottom"},
+ {"ref": "RP62", "type": "R-7.62", "value": "100k"}, {"ref": "RP63", "type": "R-7.62", "value": "100k"}, {"ref": "RP64", "type": "R-7.62", "value": "100k"},
+ {"ref": "RS62", "type": "R-7.62", "value": "10k"}, {"ref": "RS63", "type": "R-7.62", "value": "10k"}, {"ref": "CF1", "type": "C-5.0", "value": "100n"},
+ {"ref": "CF2", "type": "C-5.0", "value": "100n"}, {"ref": "CF3", "type": "CP-6.3", "value": "1u 16V"}, {"ref": "RB61", "type": "R-7.62", "value": "22k"},
+ {"ref": "RB62", "type": "R-7.62", "value": "22k"}, {"ref": "Q61", "from": "lib:BC547", "value": "BC547"}, {"ref": "Q62", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RL61", "type": "R-7.62", "value": "470"}, {"ref": "RL62", "type": "R-7.62", "value": "470"}, {"ref": "D61", "type": "LED-5mm", "value": "red"},
+ {"ref": "D62", "type": "LED-5mm", "value": "green"}, {"ref": "RK62", "type": "R-7.62", "value": "1k"}, {"ref": "RK63", "type": "R-7.62", "value": "1k"},
+ {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "RIN8", "type": "R-7.62", "value": "10k"}, {"ref": "RPD8", "type": "R-7.62", "value": "100k"},
+ {"ref": "Q8", "from": "lib:BC547", "value": "BC547"}, {"ref": "RC8", "type": "R-7.62", "value": "10k"}, {"ref": "CTR8", "type": "C-5.0", "value": "100n"},
+ {"ref": "RTR8", "type": "R-7.62", "value": "100k"}, {"ref": "D8", "type": "D-7.62", "value": "1N4148"}, {"ref": "U8", "from": "lib:ICM7555xP", "value": "ICM7555"},
+ {"ref": "RT8", "type": "R-7.62", "value": "27k"}, {"ref": "CT8", "type": "CP-6.3", "value": "10u 16V"}, {"ref": "CV8", "type": "C-5.0", "value": "10n"},
+ {"ref": "C84", "type": "C-5.0", "value": "100n"}, {"ref": "Q2", "from": "lib:BC547", "value": "BC547"}, {"ref": "RB2", "type": "R-7.62", "value": "4.7k"},
+ {"ref": "RBE2", "type": "R-7.62", "value": "100k"}, {"ref": "D2", "type": "D-7.62", "value": "1N4148"}, {"ref": "BZ8", "from": "lib:Buzzer", "value": "active, 3-5 V"},
+ {"ref": "D63", "type": "D-7.62", "value": "1N4148"}, {"ref": "D64", "type": "D-7.62", "value": "1N4148"} ],
+"panel": [{"label": "TEAM A", "parts": ["J62", "D61"]}, {"label": "TEAM B", "parts": ["J63", "D62"]}, {"label": "CLEAR", "parts": ["J64"]}],
+"nets": [
+ {"name": "VBAT", "track": "power", "pins": ["J61.1", "SW61.2"]},
+ {"name": "VCC", "track": "power", "pins": ["SW61.1", "U61.VDD", "CD61.1", "RC64.1", "CF3.1", "RL61.1", "RL62.1", "CB1.1", "U8.VCC", "U8.R", "RC8.1", "RTR8.1", "RT8.1", "D8.K", "C84.1", "BZ8.+", "D2.K"]},
+ {"name": "FEED_A", "pins": ["U61.2~{Q}", "RK62.1"]}, {"name": "A_OUT", "pins": ["RK62.2", "J62.1"]}, {"name": "PIN_A", "pins": ["J62.2", "RP62.1", "RS62.1"]},
+ {"name": "SET_A", "pins": ["RS62.2", "CF1.1", "U61.1S"]}, {"name": "FEED_B", "pins": ["U61.1~{Q}", "RK63.1"]}, {"name": "B_OUT", "pins": ["RK63.2", "J63.1"]},
+ {"name": "PIN_B", "pins": ["J63.2", "RP63.1", "RS63.1"]}, {"name": "SET_B", "pins": ["RS63.2", "CF2.1", "U61.2S"]},
+ {"name": "CLEAR_V", "pins": ["RC64.2", "J64.1"]}, {"name": "CLEAR", "pins": ["J64.2", "RP64.1", "CF3.2", "U61.1R", "U61.2R"]}, {"name": "Q_A", "pins": ["U61.1Q", "RB61.1", "D63.A"]},
+ {"name": "Q_B", "pins": ["U61.2Q", "RB62.1", "D64.A"]}, {"name": "B_A", "pins": ["RB61.2", "Q61.B"]}, {"name": "B_B", "pins": ["RB62.2", "Q62.B"]},
+ {"name": "A_RL", "pins": ["RL61.2", "D61.A"]}, {"name": "B_RL", "pins": ["RL62.2", "D62.A"]}, {"name": "A_LOW", "pins": ["D61.K", "Q61.C"]},
+ {"name": "B_LOW", "pins": ["D62.K", "Q62.C"]},
+ {"name": "GND", "pins": ["J61.2", "U61.VSS", "CD61.2", "RP62.2", "RP63.2", "RP64.2", "CF1.2", "CF2.2", "Q61.E", "Q62.E", "U61.1C", "U61.1D", "U61.2C", "U61.2D", "CB1.2", "RPD8.2", "Q8.E", "U8.GND", "CT8.2", "CV8.2", "C84.2", "Q2.E", "RBE2.2"]},
+ {"name": "IN", "pins": ["RIN8.1", "D63.K", "D64.K"]}, {"name": "B8", "pins": ["RIN8.2", "Q8.B", "RPD8.1"]}, {"name": "INV", "pins": ["Q8.C", "RC8.2", "CTR8.1"]},
+ {"name": "TRIG", "pins": ["CTR8.2", "RTR8.2", "U8.TR", "D8.A"]}, {"name": "TIME", "pins": ["RT8.2", "U8.THR", "U8.DIS", "CT8.1"]},
+ {"name": "CV", "pins": ["U8.CV", "CV8.1"]}, {"name": "BUZ_IN", "pins": ["U8.Q", "RB2.1"]}, {"name": "BASE", "pins": ["RB2.2", "Q2.B", "RBE2.1"]},
+ {"name": "BZ_LOW", "pins": ["Q2.C", "BZ8.-", "D2.A"]} ],
+"nc": ["SW61.3", "SW61.MP"]
+}
+First press wins: its light stays, one 0.3 s beep, the other button is dead until CLEAR.
+Idle about 0.1 mA, a light on about 5 mA. Switch off after the game.
+Buy: 3xAA holder with wires, 2 team buttons and 1 clear button on cables, buzzer
+"active, 3-5 V". How it works: help json circuits first-press and one-beep.
+"#
+
+const BLOCK_STEPS: str = r#"circuits steps-timer: press: 4 lights, one goes out each 30 s, beep, then off
+{
+"name": "steps-timer", "width": 80, "height": 55,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J91", "type": "Terminal-3.5-1x2", "value": "3xAA holder", "edge": "left"},
+ {"ref": "S91", "type": "Button-12mm", "value": "start", "label": "START"}, {"ref": "Q91", "from": "lib:BC557", "value": "BC557"},
+ {"ref": "RP91", "type": "R-7.62", "value": "100k"}, {"ref": "RB91", "type": "R-7.62", "value": "2.2k"}, {"ref": "Q92", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RH91", "type": "R-7.62", "value": "22k"}, {"ref": "RH92", "type": "R-7.62", "value": "100k"}, {"ref": "Q93", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "DH9", "type": "D-7.62", "value": "1N4148"}, {"ref": "RS91", "type": "R-7.62", "value": "1k"}, {"ref": "CH9", "type": "CP-6.3", "value": "47u 16V"},
+ {"ref": "RS92", "type": "R-7.62", "value": "10k"}, {"ref": "RBL9", "type": "R-7.62", "value": "10k"}, {"ref": "CB9", "type": "CP-6.3", "value": "10u 16V"},
+ {"ref": "U91", "from": "lib:ICM7555xP", "value": "ICM7555"}, {"ref": "RA9", "type": "R-7.62", "value": "10k"}, {"ref": "RT9", "type": "R-7.62", "value": "8.2M"},
+ {"ref": "CT91", "from": "lib:C_Rect_L7.2mm_W7.2mm_P5.00mm_FKS2_FKP2_MKS2_MKP2", "value": "2.2u film"}, {"ref": "CT92", "from": "lib:C_Rect_L7.2mm_W5.5mm_P5.00mm_FKS2_FKP2_MKS2_MKP2", "value": "470n film"}, {"ref": "DT9", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "CV9", "type": "C-5.0", "value": "10n"}, {"ref": "C91", "type": "C-5.0", "value": "100n"}, {"ref": "U92", "from": "lib:74HC164", "value": "74HC164"},
+ {"ref": "C92", "type": "C-5.0", "value": "100n"}, {"ref": "RM9", "type": "R-7.62", "value": "100k"}, {"ref": "CM9", "type": "CP-6.3", "value": "1u 16V"},
+ {"ref": "RL91", "type": "R-7.62", "value": "620"}, {"ref": "D91", "type": "LED-5mm", "value": "red"}, {"ref": "RL92", "type": "R-7.62", "value": "620"},
+ {"ref": "D92", "type": "LED-5mm", "value": "red"}, {"ref": "RL93", "type": "R-7.62", "value": "620"}, {"ref": "D93", "type": "LED-5mm", "value": "red"},
+ {"ref": "RL94", "type": "R-7.62", "value": "620"}, {"ref": "D94", "type": "LED-5mm", "value": "red"}, {"ref": "CBP9", "type": "CP-6.3", "value": "47u 16V"},
+ {"ref": "RBP9", "type": "R-7.62", "value": "4.7k"}, {"ref": "DBP9", "type": "D-7.62", "value": "1N4148"}, {"ref": "Q94", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RBE9", "type": "R-7.62", "value": "100k"}, {"ref": "DF9", "type": "D-7.62", "value": "1N4148"}, {"ref": "BZ9", "from": "lib:Buzzer", "value": "active, 3-5 V"} ],
+"pin_labels": {"J91": ["+", "-"]},
+"panel": [{"label": "TIME LEFT", "parts": ["D91", "D92", "D93", "D94"]}],
+"nets": [
+ {"name": "VBAT", "track": "power", "pins": ["J91.1", "Q91.E", "RP91.1"]}, {"name": "PB_BASE", "pins": ["Q91.B", "RP91.2", "RB91.1"]},
+ {"name": "PRESS", "pins": ["RB91.2", "S91.1", "Q92.C"]},
+ {"name": "VCC", "track": "power", "pins": ["Q91.C", "RH91.1", "RBL9.1", "CB9.1", "U91.VCC", "U91.R", "RA9.1", "CT92.1", "DT9.K", "C91.1", "U92.VCC", "C92.1", "U92.DSA", "U92.DSB", "RM9.1", "RL91.1", "RL92.1", "RL93.1", "RL94.1", "BZ9.+", "DF9.K"]},
+ {"name": "HOLD", "pins": ["RH91.2", "RH92.1", "Q92.B", "Q93.C"]}, {"name": "OFF", "pins": ["U92.Q4", "DH9.A"]}, {"name": "OFF_D", "pins": ["DH9.K", "RS91.1"]},
+ {"name": "OFF_C", "pins": ["RS91.2", "CH9.1", "RS92.1"]}, {"name": "OFF_B", "pins": ["RS92.2", "Q93.B"]}, {"name": "DIS", "pins": ["RA9.2", "RT9.1", "U91.DIS"]},
+ {"name": "TIME", "pins": ["RT9.2", "U91.THR", "U91.TR", "CT91.1", "CT92.2", "DT9.A"]}, {"name": "CV", "pins": ["U91.CV", "CV9.1"]},
+ {"name": "STEP", "pins": ["U91.Q", "U92.CP"]}, {"name": "START", "pins": ["RM9.2", "CM9.1", "U92.~{MR}"]}, {"name": "A1", "pins": ["RL91.2", "D91.A"]},
+ {"name": "K1", "pins": ["D91.K", "U92.Q0"]}, {"name": "A2", "pins": ["RL92.2", "D92.A"]}, {"name": "K2", "pins": ["D92.K", "U92.Q1"]},
+ {"name": "A3", "pins": ["RL93.2", "D93.A"]}, {"name": "K3", "pins": ["D93.K", "U92.Q2"]}, {"name": "A4", "pins": ["RL94.2", "D94.A"]},
+ {"name": "K4", "pins": ["D94.K", "U92.Q3", "CBP9.1"]}, {"name": "BEEP_C", "pins": ["CBP9.2", "RBP9.1", "DBP9.K"]}, {"name": "BEEP_B", "pins": ["RBP9.2", "Q94.B", "RBE9.1"]},
+ {"name": "BZ_LOW", "pins": ["Q94.C", "BZ9.-", "DF9.A"]},
+ {"name": "GND", "pins": ["J91.2", "S91.2", "RH92.2", "Q92.E", "Q93.E", "CH9.2", "RBL9.2", "CB9.2", "U91.GND", "CT91.2", "CV9.2", "C91.2", "U92.GND", "C92.2", "CM9.2", "DBP9.A", "Q94.E", "RBE9.2"]} ],
+"nc": ["U92.Q5", "U92.Q6", "U92.Q7"]
+}
+Press START: lights on; one goes out every 30 s and stays out; a short beep with the last;
+30 s later the box cuts its own supply (off: only leakage, microamps).
+Step = 0.69 x (10k + 2 x RT9) x 2.67u; the first step is 1.15 x longer. RT9 8.2M: 30 s
+(first 35 s); 12M: 45 s; 4.7M: 18 s. CT91, CT92 film: electrolytic leakage would stop it.
+Long press, or a press during the run: nothing. New start: 3 s after the end (weak cells 10 s).
+Nothing protects against swapped battery wires. A light: 2 to 4 mA.
+"#
+
+const BLOCK_DUSK: str = r#"circuits dusk-light: up to 6 white lights on by themselves when it is dark, USB
+{
+"name": "dusk-light", "width": 90, "height": 65,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J31", "from": "lib:Barrel_Jack", "value": "5V only", "edge": "left"},
+ {"ref": "D31", "from": "lib:1N5817", "value": "1N5817"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "C32", "type": "C-5.0", "value": "100n"},
+ {"ref": "J86", "type": "Terminal-3.5-1x2", "value": "light sensor", "edge": "top"}, {"ref": "RS81", "type": "R-7.62", "value": "10k"},
+ {"ref": "CS81", "type": "C-5.0", "value": "100n"}, {"ref": "RT81", "type": "R-7.62", "value": "6.8k"}, {"ref": "RSN8", "type": "R-7.62", "value": "1k"},
+ {"ref": "PK81", "from": "kicad:Potentiometer_THT:Potentiometer_Alps_RK09K_Single_Vertical", "value": "10k", "label": "DARK LEVEL"},
+ {"ref": "RR81", "type": "R-7.62", "value": "10k"}, {"ref": "RH81", "type": "R-7.62", "value": "100k"}, {"ref": "RU81", "type": "R-7.62", "value": "10k"},
+ {"ref": "RM81", "type": "R-7.62", "value": "10k"}, {"ref": "RM82", "type": "R-7.62", "value": "10k"}, {"ref": "U81", "from": "lib:LM339", "value": "LM339"},
+ {"ref": "C81", "type": "C-5.0", "value": "100n"}, {"ref": "RU82", "type": "R-7.62", "value": "1k"}, {"ref": "RON8", "type": "R-7.62", "value": "1k"},
+ {"ref": "J83", "type": "Terminal-3.5-1x3", "value": "switch ON-OFF-ON", "edge": "top"}, {"ref": "RB81", "type": "R-7.62", "value": "220"},
+ {"ref": "RBE8", "type": "R-7.62", "value": "10k"}, {"ref": "Q81", "from": "lib:BC337", "value": "BC337"}, {"ref": "RL81", "type": "R-7.62", "value": "120"},
+ {"ref": "RL82", "type": "R-7.62", "value": "120"}, {"ref": "RL83", "type": "R-7.62", "value": "120"}, {"ref": "RL84", "type": "R-7.62", "value": "120"},
+ {"ref": "RL85", "type": "R-7.62", "value": "120"}, {"ref": "RL86", "type": "R-7.62", "value": "120"},
+ {"ref": "TL1", "type": "Terminal-3.5-1x2", "value": "LED1 long leg +", "edge": "bottom"},
+ {"ref": "TL2", "type": "Terminal-3.5-1x2", "value": "LED2 long leg +", "edge": "bottom"},
+ {"ref": "TL3", "type": "Terminal-3.5-1x2", "value": "LED3 long leg +", "edge": "bottom"},
+ {"ref": "TL4", "type": "Terminal-3.5-1x2", "value": "LED4 long leg +", "edge": "bottom"},
+ {"ref": "TL5", "type": "Terminal-3.5-1x2", "value": "LED5 long leg +", "edge": "bottom"},
+ {"ref": "TL6", "type": "Terminal-3.5-1x2", "value": "LED6 long leg +", "edge": "bottom"} ],
+"pin_labels": {"J86": ["LDR", "LDR"], "J83": ["ON", "MID", "AUTO"], "TL1": ["+", "-"], "TL2": ["+", "-"], "TL3": ["+", "-"], "TL4": ["+", "-"], "TL5": ["+", "-"], "TL6": ["+", "-"]},
+"texts": [{"text": "LED: long leg to +", "x": 68, "y": 8, "size": 1.8}, {"text": "NO SWITCH: WIRE MID-AUTO", "x": 46, "y": 13, "size": 1.8}],
+"nets": [
+ {"name": "VIN", "track": "power", "pins": ["J31.1", "D31.A"]},
+ {"name": "+5V", "track": "power", "pins": ["D31.K", "CB1.1", "C32.1", "RSN8.1", "RT81.1", "RU81.1", "U81.V+", "C81.1", "RM81.1", "RU82.1", "RON8.1", "RL81.1", "RL82.1", "RL83.1", "RL84.1", "RL85.1", "RL86.1"]},
+ {"name": "SENS_V", "pins": ["RSN8.2", "J86.1"]}, {"name": "SENS", "pins": ["J86.2", "RS81.1", "CS81.1", "U81.1IN-"]}, {"name": "TOP", "pins": ["RT81.2", "PK81.3"]}, {"name": "KNOB", "pins": ["PK81.2", "RR81.1"]},
+ {"name": "REF", "pins": ["RR81.2", "RH81.1", "U81.1IN+"]}, {"name": "DARK", "pins": ["U81.1OUT", "RH81.2", "RU81.2", "U81.2IN+"]},
+ {"name": "HALF", "pins": ["RM81.2", "RM82.1", "U81.2IN-"]}, {"name": "AUTO", "pins": ["U81.2OUT", "RU82.2", "J83.3"]}, {"name": "ON", "pins": ["RON8.2", "J83.1"]},
+ {"name": "COM", "pins": ["J83.2", "RB81.1"]}, {"name": "BASE", "pins": ["RB81.2", "RBE8.1", "Q81.B"]},
+ {"name": "RET", "track": "relay_contact", "pins": ["Q81.C", "TL1.2", "TL2.2", "TL3.2", "TL4.2", "TL5.2", "TL6.2"]}, {"name": "LED1", "pins": ["RL81.2", "TL1.1"]},
+ {"name": "LED2", "pins": ["RL82.2", "TL2.1"]}, {"name": "LED3", "pins": ["RL83.2", "TL3.1"]}, {"name": "LED4", "pins": ["RL84.2", "TL4.1"]},
+ {"name": "LED5", "pins": ["RL85.2", "TL5.1"]}, {"name": "LED6", "pins": ["RL86.2", "TL6.1"]},
+ {"name": "GND", "pins": ["J31.2", "CB1.2", "C32.2", "RS81.2", "CS81.2", "PK81.1", "RM82.2", "U81.V-", "C81.2", "RBE8.2", "Q81.E", "U81.3IN+", "U81.3IN-", "U81.4IN+", "U81.4IN-"]} ],
+"nc": ["J31.MP", "PK81.MP", "U81.3OUT", "U81.4OUT"]
+}
+Sensor on two wires, outside, out of the light of the lamps: LDR GL5528, either way round.
+DARK LEVEL clockwise: on earlier. On at an LDR of about 170k (knob low), 27k (middle,
+dusk), 8k (full); off again at 0.6 of that. Unplugged: lights on. A light 8.5 to 14 mA.
+Switch on 3 wires: toggle ON-OFF-ON, middle leg to MID: on, off, automatic. No switch:
+a short wire from MID to AUTO (printed). USB to barrel cable, 5 V only, centre plus.
+"#
+
+const BLOCK_PUMP: str = r#"circuits pump: water a plant when the soil is dry: 10 s runs, about 5 min pause
+{
+"name": "pump", "width": 90, "height": 65,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J31", "from": "lib:Barrel_Jack", "value": "5V only", "edge": "left"},
+ {"ref": "D31", "from": "lib:1N5817", "value": "1N5817"}, {"ref": "CB101", "from": "lib:C_Polarized_CP_Radial_D10.0mm_P5.00mm", "value": "1000u 16V"},
+ {"ref": "C32", "type": "C-5.0", "value": "100n"}, {"ref": "J101", "type": "Terminal-3.5-1x3", "value": "soil sensor", "edge": "top"},
+ {"ref": "RP101", "type": "R-7.62", "value": "100k"}, {"ref": "CS101", "type": "C-5.0", "value": "100n"}, {"ref": "RS101", "type": "R-7.62", "value": "47k"},
+ {"ref": "RH101", "type": "R-7.62", "value": "1M"}, {"ref": "RT101", "type": "R-7.62", "value": "6.8k"}, {"ref": "RF101", "type": "R-7.62", "value": "3.3k"},
+ {"ref": "PK101", "from": "kicad:Potentiometer_THT:Potentiometer_Alps_RK09K_Single_Vertical", "value": "10k", "label": "DRY LEVEL"},
+ {"ref": "U101", "from": "lib:LM339", "value": "LM339"}, {"ref": "C101", "type": "C-5.0", "value": "100n"}, {"ref": "RU101", "type": "R-7.62", "value": "10k"},
+ {"ref": "RU102", "type": "R-7.62", "value": "10k"}, {"ref": "DA1", "type": "D-7.62", "value": "1N4148"}, {"ref": "DA2", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "RM101", "type": "R-7.62", "value": "10k"}, {"ref": "RM102", "type": "R-7.62", "value": "10k"}, {"ref": "RU103", "type": "R-7.62", "value": "10k"},
+ {"ref": "RL101", "type": "R-7.62", "value": "1k"}, {"ref": "DL101", "type": "LED-5mm", "value": "yellow", "label": "DRY"},
+ {"ref": "U102", "from": "lib:74HC4060", "value": "74HC4060"}, {"ref": "C102", "type": "C-5.0", "value": "100n"}, {"ref": "RT102", "type": "R-7.62", "value": "150k"},
+ {"ref": "CT102", "type": "C-5.0", "value": "100n"}, {"ref": "RS102", "type": "R-7.62", "value": "1M"}, {"ref": "DQ1", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "U103", "from": "lib:ICM7555xP", "value": "ICM7555"}, {"ref": "C103", "type": "C-5.0", "value": "100n"}, {"ref": "CV103", "type": "C-5.0", "value": "10n"},
+ {"ref": "RM103", "type": "R-7.62", "value": "4.3M"}, {"ref": "CM103", "from": "lib:C_Rect_L7.2mm_W7.2mm_P5.00mm_FKS2_FKP2_MKS2_MKP2", "value": "2.2u film"}, {"ref": "RTR1", "type": "R-7.62", "value": "100k"},
+ {"ref": "CA1", "type": "C-5.0", "value": "100n"}, {"ref": "CB103", "type": "C-5.0", "value": "100n"}, {"ref": "DTR1", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "RBT1", "type": "R-7.62", "value": "100k"}, {"ref": "S101", "type": "Button-12mm", "value": "pump by hand", "label": "PUMP NOW"},
+ {"ref": "RG101", "type": "R-7.62", "value": "100"}, {"ref": "RGP1", "type": "R-7.62", "value": "100k"}, {"ref": "Q101", "from": "lib:IRLZ44N", "value": "IRLZ44N"},
+ {"ref": "DF101", "from": "lib:1N5817", "value": "1N5817"}, {"ref": "RL102", "type": "R-7.62", "value": "1k"},
+ {"ref": "DL102", "type": "LED-5mm", "value": "green", "label": "PUMP"}, {"ref": "J102", "type": "Terminal-3.5-1x2", "value": "pump 5V, max 0.5A", "edge": "right"} ],
+"pin_labels": {"J101": ["VCC", "GND", "AO"], "J102": ["+", "-"]},
+"nets": [
+ {"name": "VIN", "track": "power", "pins": ["J31.1", "D31.A"]},
+ {"name": "+5V", "track": "power", "pins": ["D31.K", "CB101.1", "C32.1", "J101.1", "RT101.1", "U101.V+", "C101.1", "RU101.1", "RU102.1", "RM101.1", "RU103.1", "RL101.1", "U102.VDD", "C102.1", "U103.VCC", "U103.R", "C103.1", "RM103.1", "RTR1.1", "DTR1.K", "RBT1.1", "DF101.K", "J102.1"]},
+ {"name": "AO", "pins": ["J101.3", "RP101.1", "CS101.1", "RS101.1"]}, {"name": "SENS", "pins": ["RS101.2", "RH101.1", "U101.1IN+"]},
+ {"name": "TOP", "pins": ["RT101.2", "PK101.3"]}, {"name": "FLOOR", "pins": ["PK101.1", "RF101.1"]}, {"name": "REF", "pins": ["PK101.2", "U101.1IN-"]},
+ {"name": "DRY", "pins": ["U101.1OUT", "RH101.2", "RU101.2", "DA1.K", "U101.3IN-"]}, {"name": "AUTO", "pins": ["RU102.2", "DA1.A", "DA2.A", "U101.2IN-"]},
+ {"name": "HALF", "pins": ["RM101.2", "RM102.1", "U101.2IN+", "U101.3IN+"]}, {"name": "LAMP", "pins": ["U101.3OUT", "DL101.K"]},
+ {"name": "LAMP_A", "pins": ["RL101.2", "DL101.A"]}, {"name": "EXPIRED", "pins": ["U102.Q14", "DA2.K", "DQ1.A"]}, {"name": "OSC_R", "pins": ["U102.\u03a60", "RT102.1"]},
+ {"name": "OSC_C", "pins": ["U102.~{\u03a60}", "CT102.1"]}, {"name": "OSC_X", "pins": ["RT102.2", "CT102.2", "RS102.1"]},
+ {"name": "OSC_IN", "pins": ["RS102.2", "U102.~{\u03a61}", "DQ1.K"]}, {"name": "EDGE", "pins": ["U101.2OUT", "RU103.2", "CA1.1"]},
+ {"name": "BTN", "pins": ["RBT1.2", "S101.1", "CB103.1"]}, {"name": "TRIG", "pins": ["CA1.2", "CB103.2", "RTR1.2", "U103.TR", "DTR1.A"]},
+ {"name": "TIME", "pins": ["RM103.2", "U103.THR", "U103.DIS", "CM103.1"]}, {"name": "CV", "pins": ["U103.CV", "CV103.1"]},
+ {"name": "RUN", "pins": ["U103.Q", "U102.CLR", "RG101.1", "RL102.1"]}, {"name": "GATE", "pins": ["RG101.2", "RGP1.1", "Q101.G"]},
+ {"name": "PUMP_NEG", "track": "relay_contact", "pins": ["Q101.D", "DF101.A", "J102.2"]}, {"name": "GRN", "pins": ["RL102.2", "DL102.A"]},
+ {"name": "GND", "track": "ground", "pins": ["J31.2", "CB101.2", "C32.2", "J101.2", "RP101.2", "CS101.2", "RF101.2", "U101.V-", "C101.2", "RM102.2", "U101.4IN+", "U101.4IN-", "U102.VSS", "C102.2", "U103.GND", "C103.2", "CV103.2", "CM103.2", "S101.2", "RGP1.2", "Q101.S", "DL102.K"]} ],
+"nc": ["J31.MP", "PK101.MP", "U101.4OUT", "U102.Q4", "U102.Q5", "U102.Q6", "U102.Q7", "U102.Q8", "U102.Q9", "U102.Q10", "U102.Q12", "U102.Q13"]
+}
+Sensor: soil module with an analog pin AO, high = dry (turn and test). Sensor out of the soil
+reads "dry": fix it well. Unplugged AO reads "wet" (0.6 V, knob not below 0.75 V). A broken
+GND wire can read "dry". Set the knob: sensor in soil just dry enough, turn until DRY lights.
+Run 10 s: 1.1 x RM103 x CM103 (CM103 film, not electrolytic). Button: one run, skips the
+pause. Pause 8192 x 2.5 x RT102 x CT102: 150k 5 min, 330k 11 min. May pump at power-on.
+Water: a canister that holds only what may spill, a tray under the pot, board above the water.
+Keep the hose end ABOVE the water level of the canister, else it can empty itself without
+power. A shorted transistor pumps without end: only the canister size limits the water.
+Pump: 5 V, up to 0.5 A (start 1 A); USB supply 1 A or more, barrel cable, centre plus.
+"#
+
+const BLOCK_CROSSING: str = r#"circuits crossing-lights: train passes start: two red light groups blink in turn until stop
+{
+"name": "crossing-lights", "width": 95, "height": 70,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J31", "from": "lib:Barrel_Jack", "value": "5V only", "edge": "left"},
+ {"ref": "D31", "from": "lib:1N5817", "value": "1N5817"}, {"ref": "CB1", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "C32", "type": "C-5.0", "value": "100n"},
+ {"ref": "J121", "type": "Terminal-3.5-1x2", "value": "start contact", "edge": "top"}, {"ref": "J122", "type": "Terminal-3.5-1x2", "value": "stop contact", "edge": "top"},
+ {"ref": "RS121", "type": "R-7.62", "value": "220"}, {"ref": "RS122", "type": "R-7.62", "value": "220"}, {"ref": "RP121", "type": "R-7.62", "value": "100k"},
+ {"ref": "RP122", "type": "R-7.62", "value": "100k"}, {"ref": "CS121", "type": "C-5.0", "value": "100n"}, {"ref": "CS122", "type": "C-5.0", "value": "100n"},
+ {"ref": "CF121", "type": "CP-6.3", "value": "1u 16V"}, {"ref": "U121", "from": "lib:4013", "value": "CD4013"}, {"ref": "C121", "type": "C-5.0", "value": "100n"},
+ {"ref": "U122", "from": "lib:ICM7555xP", "value": "ICM7555"}, {"ref": "C122", "type": "C-5.0", "value": "100n"}, {"ref": "CV122", "type": "C-5.0", "value": "10n"},
+ {"ref": "RA121", "type": "R-7.62", "value": "6.8k"}, {"ref": "RB121", "type": "R-7.62", "value": "150k"}, {"ref": "DT121", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "CT121", "type": "CP-6.3", "value": "4.7u 16V"}, {"ref": "U123", "from": "lib:4081", "value": "CD4081"}, {"ref": "C123", "type": "C-5.0", "value": "100n"},
+ {"ref": "RBL1", "type": "R-7.62", "value": "4.7k"}, {"ref": "RBL2", "type": "R-7.62", "value": "4.7k"}, {"ref": "RBE121", "type": "R-7.62", "value": "100k"},
+ {"ref": "RBE122", "type": "R-7.62", "value": "100k"}, {"ref": "Q121", "from": "lib:BC547", "value": "BC547"}, {"ref": "Q122", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RLL1", "type": "R-7.62", "value": "330"}, {"ref": "RLL2", "type": "R-7.62", "value": "330"}, {"ref": "RLL3", "type": "R-7.62", "value": "330"},
+ {"ref": "RLL4", "type": "R-7.62", "value": "330"}, {"ref": "RLR1", "type": "R-7.62", "value": "330"}, {"ref": "RLR2", "type": "R-7.62", "value": "330"},
+ {"ref": "RLR3", "type": "R-7.62", "value": "330"}, {"ref": "RLR4", "type": "R-7.62", "value": "330"},
+ {"ref": "J123", "type": "Terminal-3.5-1x5", "value": "left lights", "edge": "bottom"},
+ {"ref": "J124", "type": "Terminal-3.5-1x5", "value": "right lights", "edge": "bottom"},
+ {"ref": "SW121", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "tick"}, {"ref": "RZ121", "type": "R-7.62", "value": "1k"},
+ {"ref": "BZ121", "from": "lib:Buzzer", "value": "bare piezo disc"} ],
+"pin_labels": {"J121": ["SW", "SW"], "J122": ["SW", "SW"], "J123": ["+", "1", "2", "3", "4"], "J124": ["+", "1", "2", "3", "4"]},
+"texts": [{"text": "LED: long leg to +", "x": 47, "y": 4, "size": 1.8}],
+"nets": [
+ {"name": "VIN", "track": "power", "pins": ["J31.1", "D31.A"]},
+ {"name": "+5V", "track": "power", "pins": ["D31.K", "CB1.1", "C32.1", "RS121.1", "RS122.1", "CF121.1", "U121.VDD", "C121.1", "U122.VCC", "C122.1", "RA121.1", "U123.VDD", "C123.1", "J123.1", "J124.1"]},
+ {"name": "SW_A", "pins": ["RS121.2", "J121.1"]}, {"name": "SW_B", "pins": ["RS122.2", "J122.1"]}, {"name": "SET", "pins": ["J121.2", "RP121.1", "CS121.1", "U121.1S"]},
+ {"name": "RST", "pins": ["J122.2", "RP122.1", "CS122.1", "CF121.2", "U121.1R"]}, {"name": "ON", "pins": ["U121.1Q", "U122.R", "U123.1IN1", "U123.2IN1"]},
+ {"name": "DIS", "pins": ["U122.DIS", "RA121.2", "RB121.1", "DT121.A"]}, {"name": "TIMING", "pins": ["U122.THR", "U122.TR", "RB121.2", "DT121.K", "CT121.1"]},
+ {"name": "CV", "pins": ["U122.CV", "CV122.1"]}, {"name": "TICK", "pins": ["U122.Q", "U121.2C", "SW121.2"]}, {"name": "NQ", "pins": ["U121.2~{Q}", "U121.2D", "U123.2IN2"]},
+ {"name": "Q", "pins": ["U121.2Q", "U123.1IN2"]}, {"name": "LEFT", "pins": ["U123.1OUT", "RBL1.1"]}, {"name": "BASE_L", "pins": ["RBL1.2", "Q121.B", "RBE121.1"]},
+ {"name": "RIGHT", "pins": ["U123.2OUT", "RBL2.1"]}, {"name": "BASE_R", "pins": ["RBL2.2", "Q122.B", "RBE122.1"]},
+ {"name": "RET_L", "pins": ["Q121.C", "RLL1.2", "RLL2.2", "RLL3.2", "RLL4.2"]}, {"name": "RET_R", "pins": ["Q122.C", "RLR1.2", "RLR2.2", "RLR3.2", "RLR4.2"]},
+ {"name": "L1", "pins": ["J123.2", "RLL1.1"]}, {"name": "L2", "pins": ["J123.3", "RLL2.1"]}, {"name": "L3", "pins": ["J123.4", "RLL3.1"]},
+ {"name": "L4", "pins": ["J123.5", "RLL4.1"]}, {"name": "R1", "pins": ["J124.2", "RLR1.1"]}, {"name": "R2", "pins": ["J124.3", "RLR2.1"]},
+ {"name": "R3", "pins": ["J124.4", "RLR3.1"]}, {"name": "R4", "pins": ["J124.5", "RLR4.1"]}, {"name": "SND", "pins": ["SW121.1", "RZ121.1"]},
+ {"name": "PIEZO", "pins": ["RZ121.2", "BZ121.+"]},
+ {"name": "GND", "pins": ["J31.2", "CB1.2", "C32.2", "RP121.2", "RP122.2", "CS121.2", "CS122.2", "U121.VSS", "U121.1C", "U121.1D", "U121.2S", "U121.2R", "C121.2", "U122.GND", "C122.2", "CV122.2", "CT121.2", "U123.VSS", "U123.3IN1", "U123.3IN2", "U123.4IN1", "U123.4IN2", "C123.2", "Q121.E", "Q122.E", "RBE121.2", "RBE122.2", "BZ121.-"]} ],
+"nc": ["J31.MP", "U121.1~{Q}", "U123.3OUT", "U123.4OUT", "SW121.3", "SW121.MP"]
+}
+Start contact: blink. Stop contact: off. Each side lights 0.5 s in turn (CT121 10u: 1 s).
+Lights: red LEDs, long leg to "+", short leg to 1, 2, 3 or 4; about 7 mA each, unused stay empty.
+Each mast: one LED on J123 and one on J124. BZ121: a bare piezo disc or a piezo without
+electronics, not a magnetic buzzer. RZ121 larger: softer; SW121 off.
+Contacts: reed contacts; 220 ohm in the +5 V wire. Magnet under the engine: put the stop
+contact past the road by more than the train length. A train that stops with its magnet
+above START keeps the lights on; above STOP it blocks the start.
+ONE direction only. A second pair in parallel does not work: the train would pass the other
+pair's stop before the road. USB to barrel cable, 5 V only, centre plus.
+"#
+
+const BLOCK_CODE: str = r#"circuits secret-code: five switches must show the code, then green light and beep
+{
+"name": "secret-code", "width": 80, "height": 60,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J131", "type": "Terminal-3.5-1x2", "value": "3xAA holder", "edge": "left"},
+ {"ref": "J137", "type": "Terminal-3.5-1x2", "value": "try button", "edge": "left"}, {"ref": "J132", "type": "Terminal-3.5-1x3", "value": "switch 1", "edge": "top"},
+ {"ref": "J133", "type": "Terminal-3.5-1x3", "value": "switch 2", "edge": "top"}, {"ref": "J134", "type": "Terminal-3.5-1x3", "value": "switch 3", "edge": "top"},
+ {"ref": "J135", "type": "Terminal-3.5-1x3", "value": "switch 4", "edge": "top"}, {"ref": "J136", "type": "Terminal-3.5-1x3", "value": "switch 5", "edge": "top"},
+ {"ref": "JP131", "type": "PinHeader-1x3", "value": "code 1"}, {"ref": "JP132", "type": "PinHeader-1x3", "value": "code 2"},
+ {"ref": "JP133", "type": "PinHeader-1x3", "value": "code 3"}, {"ref": "JP134", "type": "PinHeader-1x3", "value": "code 4"},
+ {"ref": "JP135", "type": "PinHeader-1x3", "value": "code 5"}, {"ref": "R131", "type": "R-7.62", "value": "330"}, {"ref": "R132", "type": "R-7.62", "value": "330"},
+ {"ref": "R133", "type": "R-7.62", "value": "10k"}, {"ref": "R134", "type": "R-7.62", "value": "100k"}, {"ref": "Q131", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "BZ131", "from": "lib:Buzzer", "value": "active, 3-5 V"}, {"ref": "J138", "type": "Terminal-3.5-1x2", "value": "green light", "label": "GREEN", "edge": "bottom"},
+ {"ref": "J139", "type": "Terminal-3.5-1x2", "value": "red light", "label": "RED", "edge": "bottom"} ],
+"panel": [{"label": "CODE 1-5", "parts": ["JP131", "JP132", "JP133", "JP134", "JP135"]}],
+"pin_labels": {"J131": ["+", "-"], "J137": ["BTN", "BTN"], "J132": ["0", "MID", "1"], "JP131": ["0", "PIN", "1"], "J133": ["0", "MID", "1"], "JP132": ["0", "PIN", "1"], "J134": ["0", "MID", "1"], "JP133": ["0", "PIN", "1"], "J135": ["0", "MID", "1"], "JP134": ["0", "PIN", "1"], "J136": ["0", "MID", "1"], "JP135": ["0", "PIN", "1"], "J138": ["+", "-"], "J139": ["+", "-"]},
+"nets": [
+ {"name": "VBAT", "track": "power", "pins": ["J131.1", "J137.1"]}, {"name": "+TRY", "track": "power", "pins": ["J137.2", "J132.2", "R132.1"]},
+ {"name": "A1", "pins": ["J132.1", "JP131.1"]}, {"name": "B1", "pins": ["J132.3", "JP131.3"]}, {"name": "X1", "pins": ["JP131.2", "J133.2"]},
+ {"name": "A2", "pins": ["J133.1", "JP132.1"]}, {"name": "B2", "pins": ["J133.3", "JP132.3"]}, {"name": "X2", "pins": ["JP132.2", "J134.2"]},
+ {"name": "A3", "pins": ["J134.1", "JP133.1"]}, {"name": "B3", "pins": ["J134.3", "JP133.3"]}, {"name": "X3", "pins": ["JP133.2", "J135.2"]},
+ {"name": "A4", "pins": ["J135.1", "JP134.1"]}, {"name": "B4", "pins": ["J135.3", "JP134.3"]}, {"name": "X4", "pins": ["JP134.2", "J136.2"]},
+ {"name": "A5", "pins": ["J136.1", "JP135.1"]}, {"name": "B5", "pins": ["J136.3", "JP135.3"]},
+ {"name": "ALL_OK", "pins": ["JP135.2", "R131.1", "BZ131.+", "R133.1", "R134.1"]}, {"name": "GRN", "pins": ["R131.2", "J138.1"]},
+ {"name": "BASE", "pins": ["R133.2", "Q131.B"]}, {"name": "RED", "track": "relay_contact", "pins": ["R132.2", "Q131.C", "J139.1"]},
+ {"name": "GND", "pins": ["J131.2", "J138.2", "J139.2", "BZ131.-", "R134.2", "Q131.E"]} ]
+}
+No chips: each switch and its code jumper pass the power on only when both say the same.
+All five in series: green and beep. Any one wrong: red. Nothing draws power until TRY.
+Switches: five two-position (SPDT) switches on 3 wires, middle leg to MID; TRY is a push
+button on 2 wires. LEDs on wires, long leg to "+". Green: yellow-green, about 2.1 V
+(a 3 V pure green one is dim with old batteries). Board and jumpers INSIDE the box.
+Code: help json circuits change-code. 3 AA only (4 AA is too much for the buzzer).
+"#
+
+const BLOCK_CHANGE_CODE: str = r#"circuits change-code: how to change the code of secret-code (no soldering)
+1. Open the box. Each switch k has a jumper JP13k with three pins: 0, PIN, 1.
+2. Put the plastic jumper cap on PIN and 0, or on PIN and 1. That is the code of switch k.
+3. Which side of a switch is 0: with a meter, the lever position that joins MID and the wire
+   on "0" is 0. Mark 0 and 1 on the front panel at each switch.
+4. No cap on a jumper: the box never opens (red). Do not put two caps on one jumper.
+5. Test: set the new code, press TRY (green); move one switch, press TRY (red), move it back.
+3 to 8 switches: repeat one plug and one jumper for each. Chain: PIN of jumper k goes to MID
+of switch k+1; the last PIN goes to the green light, buzzer and R133, R134.
+"#
+
+const BLOCK_LANTERN: str = r#"circuits evening-lantern: at dusk 3 flickering lights for 4 h, again the next evening
+{
+"name": "evening-lantern", "width": 95, "height": 70,
+"parts": [
+ {"ref": "H1", "type": "M3", "corner": "top-left"}, {"ref": "H2", "type": "M3", "corner": "top-right"}, {"ref": "H3", "type": "M3", "corner": "bottom-left"},
+ {"ref": "H4", "type": "M3", "corner": "bottom-right"}, {"ref": "J141", "type": "Terminal-3.5-1x2", "value": "3xAA holder", "edge": "left"},
+ {"ref": "SW141", "from": "kicad:Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q", "value": "on"}, {"ref": "D141", "from": "lib:1N5817", "value": "1N5817"},
+ {"ref": "CB141", "type": "CP-6.3", "value": "100u 16V"}, {"ref": "J142", "type": "Terminal-3.5-1x2", "value": "light sensor", "edge": "top"},
+ {"ref": "RS141", "type": "R-7.62", "value": "47k"},
+ {"ref": "PL141", "from": "kicad:Potentiometer_THT:Potentiometer_Alps_RK09K_Single_Vertical", "value": "220k", "label": "DUSK"},
+ {"ref": "CS141", "type": "C-5.0", "value": "100n"}, {"ref": "U141", "from": "lib:ICM7555xP", "value": "ICM7555"}, {"ref": "C141", "type": "C-5.0", "value": "100n"},
+ {"ref": "CV141", "type": "C-5.0", "value": "10n"}, {"ref": "U142", "from": "lib:4060", "value": "CD4060"}, {"ref": "C142", "type": "C-5.0", "value": "100n"},
+ {"ref": "RT141", "type": "R-7.62", "value": "330k"}, {"ref": "CT141", "type": "C-5.0", "value": "10n film"}, {"ref": "RS142", "type": "R-7.62", "value": "1M"},
+ {"ref": "U143", "from": "lib:4040", "value": "CD4040"}, {"ref": "C143", "type": "C-5.0", "value": "100n"}, {"ref": "DN1", "type": "D-7.62", "value": "1N4148"},
+ {"ref": "CP141", "from": "lib:C_Rect_L7.2mm_W5.5mm_P5.00mm_FKS2_FKP2_MKS2_MKP2", "value": "1u film"}, {"ref": "RP141", "type": "R-7.62", "value": "100k"},
+ {"ref": "U144", "from": "lib:4040", "value": "CD4040"}, {"ref": "C144", "type": "C-5.0", "value": "100n"}, {"ref": "RHC1", "type": "R-7.62", "value": "100k"},
+ {"ref": "DH1", "type": "D-7.62", "value": "1N4148"}, {"ref": "JH141", "type": "PinHeader-1x6", "value": "2h 4h 8h"}, {"ref": "RTO1", "type": "R-7.62", "value": "100k"},
+ {"ref": "RQT1", "type": "R-7.62", "value": "47k"}, {"ref": "Q142", "from": "lib:BC547", "value": "BC547"}, {"ref": "RQM1", "type": "R-7.62", "value": "10k"},
+ {"ref": "RBM1", "type": "R-7.62", "value": "100k"}, {"ref": "Q141", "from": "lib:BC547", "value": "BC547"}, {"ref": "DL141", "type": "LED-5mm", "value": "yellow"},
+ {"ref": "RF141", "type": "R-7.62", "value": "470"}, {"ref": "RV141", "type": "R-7.62", "value": "470"}, {"ref": "Q143", "from": "lib:BC547", "value": "BC547"},
+ {"ref": "RB141", "type": "R-7.62", "value": "47k"}, {"ref": "DL142", "type": "LED-5mm", "value": "yellow"}, {"ref": "RF142", "type": "R-7.62", "value": "470"},
+ {"ref": "RV142", "type": "R-7.62", "value": "470"}, {"ref": "Q144", "from": "lib:BC547", "value": "BC547"}, {"ref": "RB142", "type": "R-7.62", "value": "47k"},
+ {"ref": "DL143", "type": "LED-5mm", "value": "yellow"}, {"ref": "RF143", "type": "R-7.62", "value": "470"}, {"ref": "RV143", "type": "R-7.62", "value": "470"},
+ {"ref": "Q145", "from": "lib:BC547", "value": "BC547"}, {"ref": "RB143", "type": "R-7.62", "value": "47k"} ],
+"pin_labels": {"J141": ["+", "-"], "J142": ["LDR", "LDR"], "JH141": ["2h", "2h", "4h", "4h", "8h", "8h"]},
+"nets": [
+ {"name": "VBAT", "track": "power", "pins": ["J141.1", "SW141.2"]}, {"name": "SWITCHED", "track": "power", "pins": ["SW141.1", "D141.A"]},
+ {"name": "+V", "track": "power", "pins": ["D141.K", "CB141.1", "J142.1", "U141.VCC", "U141.R", "C141.1", "U142.VDD", "C142.1", "U143.VDD", "C143.1", "CP141.1", "U144.VDD", "C144.1", "DL141.A", "DL142.A", "DL143.A"]},
+ {"name": "LIGHT", "pins": ["J142.2", "RS141.1", "CS141.1", "U141.THR", "U141.TR"]}, {"name": "KNOB", "pins": ["RS141.2", "PL141.2", "PL141.3"]},
+ {"name": "CV", "pins": ["U141.CV", "CV141.1"]}, {"name": "DARK", "pins": ["U141.Q", "U143.Reset", "RQM1.1"]}, {"name": "OSC_R", "pins": ["U142.\u03a60", "RT141.1"]},
+ {"name": "OSC_C", "pins": ["U142.~{\u03a60}", "CT141.1"]}, {"name": "OSC_X", "pins": ["RT141.2", "CT141.2", "RS142.1"]},
+ {"name": "OSC_IN", "pins": ["RS142.2", "U142.~{\u03a61}"]}, {"name": "HALFMIN", "pins": ["U142.Q12", "U143.CLK"]}, {"name": "TWOMIN", "pins": ["U142.Q14", "RHC1.1"]},
+ {"name": "NEWDAY", "pins": ["U143.Q3", "DN1.A"]}, {"name": "CLEAR", "pins": ["DN1.K", "CP141.2", "RP141.1", "U144.Reset"]},
+ {"name": "HCLK", "pins": ["RHC1.2", "DH1.K", "U144.CLK"]}, {"name": "H2", "pins": ["U144.Q6", "JH141.1"]}, {"name": "H4", "pins": ["U144.Q7", "JH141.3"]},
+ {"name": "H8", "pins": ["U144.Q8", "JH141.5"]}, {"name": "TIMEOUT", "pins": ["JH141.2", "JH141.4", "JH141.6", "RTO1.1", "DH1.A", "RQT1.1"]},
+ {"name": "STOP", "pins": ["RQT1.2", "Q142.B"]}, {"name": "BASE", "pins": ["RQM1.2", "RBM1.1", "Q142.C", "Q141.B"]},
+ {"name": "MAIN", "pins": ["Q141.C", "RF141.2", "RF142.2", "RF143.2", "Q143.E", "Q144.E", "Q145.E"]}, {"name": "K1", "pins": ["DL141.K", "RF141.1", "RV141.1"]},
+ {"name": "FK1", "pins": ["RV141.2", "Q143.C"]}, {"name": "FL1", "pins": ["U142.Q4", "RB141.1"]}, {"name": "FB1", "pins": ["RB141.2", "Q143.B"]},
+ {"name": "K2", "pins": ["DL142.K", "RF142.1", "RV142.1"]}, {"name": "FK2", "pins": ["RV142.2", "Q144.C"]}, {"name": "FL2", "pins": ["U142.Q5", "RB142.1"]},
+ {"name": "FB2", "pins": ["RB142.2", "Q144.B"]}, {"name": "K3", "pins": ["DL143.K", "RF143.1", "RV143.1"]}, {"name": "FK3", "pins": ["RV143.2", "Q145.C"]},
+ {"name": "FL3", "pins": ["U142.Q6", "RB143.1"]}, {"name": "FB3", "pins": ["RB143.2", "Q145.B"]},
+ {"name": "GND", "pins": ["J141.2", "CB141.2", "PL141.1", "CS141.2", "U141.GND", "C141.2", "CV141.2", "U142.VSS", "U142.CLR", "C142.2", "U143.VSS", "C143.2", "RP141.2", "U144.VSS", "C144.2", "RTO1.2", "Q142.E", "RBM1.2", "Q141.E"]} ],
+"nc": ["SW141.3", "SW141.MP", "PL141.MP", "U141.DIS", "U142.Q7", "U142.Q8", "U142.Q9", "U142.Q10", "U142.Q13", "U143.Q0", "U143.Q1", "U143.Q2", "U143.Q4", "U143.Q5", "U143.Q6", "U143.Q7", "U143.Q8", "U143.Q9", "U143.Q10", "U143.Q11", "U144.Q0", "U144.Q1", "U144.Q2", "U144.Q3", "U144.Q4", "U144.Q5", "U144.Q9", "U144.Q10", "U144.Q11"]
+}
+Hours: put the jumper cap on the two "2h", "4h" or "8h" pins of JH141 (no cap: all night).
+Buy: LDR GL5549 (on 2 wires, out of the light of the lantern), 3xAA holder, 1 jumper cap.
+Lights: YELLOW 5 mm (about 2 V): warm like a candle and still lit at 3.3 V; white needs 3 V.
+They flicker, never go dark. New evening: after about 4 minutes of daylight without a break.
+DUSK knob: turn and test (on the board: dark when the LDR is above 2 x (47k + knob)).
+3 AA, 4 h each evening: about 4 weeks; in the day about 0.1 mA. Switch off to store it.
+"#
+
+/// The block of a name, "-" and " " alike.
+pub fn circuit_block(name: str) -> Option<str> {
+    let t = name.replace(" ", "-").replace("_", "-").trim().clone()
+    let text = if t == "sensor-light" { BLOCK_SENSOR }
+    else if t == "any-dry" { BLOCK_ANY }
+    else if t == "beep" { BLOCK_BEEP }
+    else if t == "buzzer" { BLOCK_BUZZER }
+    else if t == "mute" { BLOCK_MUTE }
+    else if t == "one-beep" { BLOCK_ONE_BEEP }
+    else if t == "quiz" { BLOCK_QUIZ }
+    else if t == "steps-timer" { BLOCK_STEPS }
+    else if t == "dusk-light" { BLOCK_DUSK }
+    else if t == "pump" { BLOCK_PUMP }
+    else if t == "evening-lantern" { BLOCK_LANTERN }
+    else if t == "secret-code" { BLOCK_CODE }
+    else if t == "change-code" { BLOCK_CHANGE_CODE }
+    else if t == "crossing-lights" { BLOCK_CROSSING }
+    else if t == "first-press" { BLOCK_FIRST_PRESS }
+    else if t == "motion-light" { BLOCK_MOTION }
+    else if t == "breathe" { BLOCK_BREATHE }
+    else if t == "timer-alarm" || t == "door-open" { BLOCK_TIMER }
+    else if t == "ring" { BLOCK_RING }
+    else if t == "power-usb" { BLOCK_USB }
+    else if t == "power-9v" { BLOCK_9V }
+    else if t == "level" { BLOCK_LEVEL }
+    else if t == "temperature" { BLOCK_TEMPERATURE }
+    else if t == "level-beep" { BLOCK_LEVEL_BEEP }
+    else if t == "plant-watch" { BLOCK_PLANT }
+    else if t == "greenhouse" { BLOCK_GREENHOUSE }
+    else if t == "joining" { BLOCK_JOINING }
+    else { return .None }
+    .Some(text.clone())
+}
+
+fn lua_text(v: std.json.Value, key: str) -> str {
+    std.json.encode(text_or(v, key, ""))
+}
+
+fn lua_list(v: std.json.Value, key: str) -> str {
+    let out = Vec.new<str>()
+    for item in list_of(v, key) {
+        out.push(std.json.encode(item.as_str() ?? ""))
+    }
+    std.text.join(out, ", ")
+}
+
+/// The same block as a Lua script, made from its JSON.
+fn circuit_lua(name: str) -> Option<str> {
+    if name.replace(" ", "-").trim() == "plant-watch" {
+        return .Some(LUA_PLANT.clone())
+    }
+    let .Some(text) = circuit_block(name) else { return .None }
+    if !text.contains("\n{\n") {
+        return .Some(text.clone())
+    }
+    let body: str = text.split("\n{\n")[1].split("\n}\n")[0].clone()
+    let open = "{"
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse("${open}${body}}")?) } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = value else { return .None }
+    let out = Vec.new<str>()
+    out.push("circuits ${name} as a Lua script (notes and numbers: help json circuits ${name})")
+    out.push("board{name=${lua_text(v, "name")}, width=${whole_at(v, "width")}, height=${whole_at(v, "height")}}")
+    for p in list_of(v, "parts") {
+        let from = text_or(p, "from", "")
+        let kind: str = if from.is_empty() { text_or(p, "type", "") } else { from }
+        let options = ["value=${lua_text(p, "value")}"].to_vec()
+        for key in ["corner", "edge", "label"] {
+            if !text_or(p, key, "").is_empty() {
+                options.push("${key}=${lua_text(p, key)}")
+            }
+        }
+        if p.get_view("near") is .Some(near) {
+            let n = near.to_owned()
+            options.push("near={pin=${lua_text(n, "pin")}, max=${whole_at(n, "max")}}")
+        }
+        out.push("part(${lua_text(p, "ref")}, ${std.json.encode(kind)}, {${std.text.join(options, ", ")}})")
+    }
+    for t in list_of(v, "texts") {
+        out.push("text({text=${lua_text(t, "text")}, x=${whole_at(t, "x")}, y=${whole_at(t, "y")}, size=1.8})")
+    }
+    for n in list_of(v, "nets") {
+        out.push("net(${lua_text(n, "name")}, {${lua_list(n, "pins")}})")
+    }
+    if v.get_view("pin_labels") is .Some(labels) {
+        let all = labels.to_owned()
+        for p in list_of(v, "parts") {
+            let words = lua_list(all.clone(), text_or(p, "ref", ""))
+            if !words.is_empty() {
+                out.push("pin_labels(${lua_text(p, "ref")}, {${words}})")
+            }
+        }
+    }
+    for row in list_of(v, "panel") {
+        out.push("panel(${lua_text(row, "label")}, {${lua_list(row, "parts")}})")
+    }
+    let free = lua_list(v, "nc")
+    if !free.is_empty() {
+        out.push("nc{${free}}")
+    }
+    out.push("-- end")
+    .Some(std.text.join(out, "\n"))
+}
+
+/// The topics "json circuits <name>" and "lua circuits <name>".
+pub fn block_topic(topic: str) -> Option<str> {
+    if topic.starts_with("json circuits ") {
+        return circuit_block(topic[14..topic.len()].clone())
+    }
+    if topic.starts_with("lua circuits ") {
+        return circuit_lua(topic[13..topic.len()].clone())
+    }
+    .None
+}

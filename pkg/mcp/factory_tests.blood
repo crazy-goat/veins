@@ -1,0 +1,59 @@
+namespace mcp
+
+test "the factory tools refuse a board without routing and a wrong profile" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-mcp/tests/factory-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/t.board.json"
+        try save(path, new_file("t", 30.0, 20.0))
+        let args = try std.json.Value.parse("{\"file\":${std.json.encode(path)}}")
+        match args {
+            .Ok(a) => {
+                assert board_export(a).is_error
+                assert board_factory(a).text.contains("no routing")
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "the built-in rules are the files in rules/" {
+    provide { std.sys.Host } {
+        for name in PROFILES {
+            let file = read_maybe("rules/${name}-2layer.json")
+            assert file.is_some() && built_in_rules(name) == file
+        }
+    }
+}
+
+test "export says that unrounded tracks are not rounded, and not after bend" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let home = std.sys.Env.var_non_empty("HOME") ?? "."
+            let dir = "${home}/tmp/veins-mcp/tests/factory-round-${std.sys.Process.pid()}"
+            try std.sys.Fs.make_dir_all(dir)
+            let path = "${dir}/r.board.json"
+            flow_call(path, "board_new", ",\"name\":\"r\"")
+            flow_call(path, "part_add", ",\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"1k\"")
+            flow_call(path, "part_add", ",\"ref\":\"R2\",\"type\":\"R-7.62\",\"value\":\"1k\"")
+            flow_call(path, "net_add", ",\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]")
+            flow_call(path, "net_add", ",\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]")
+            flow_call(path, "board_set", ",\"width\":40,\"height\":30")
+            flow_call(path, "part_move", ",\"ref\":\"R1\",\"x\":8,\"y\":8")
+            flow_call(path, "part_move", ",\"ref\":\"R2\",\"x\":30,\"y\":21")
+            assert run_worker(path, "full") == 0
+            let args = try std.json.Value.parse("{\"file\":${std.json.encode(path)}}")
+            match args {
+                .Ok(a) => {
+                    assert export_now(a).text.starts_with("{\"first\": ")
+                    assert run_worker(path, "bend") == 0
+                    let after = export_now(a)
+                    assert !after.is_error && !after.text.starts_with("{\"first\": ")
+                }
+                .Err(_) => assert false,
+            }
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}

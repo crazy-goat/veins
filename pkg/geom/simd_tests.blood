@@ -1,0 +1,52 @@
+namespace geom
+
+priv fn rnd(s: u64) -> u64 {
+    (s * 48271) % 2147483647
+}
+
+priv fn val(s: u64, span: f64) -> f64 {
+    s.to_f64() / 2147483647.0 * span - span / 2.0
+}
+
+priv fn check4(px: f64, py: f64, ax: [f64; 4], ay: [f64; 4], bx: [f64; 4], by: [f64; 4]) {
+    let got = pt_seg_dists4(px, py, ax, ay, bx, by)
+    for i in 0..4 {
+        let want = pt_seg_dist(Pt { x: px, y: py }, Pt { x: ax[i], y: ay[i] }, Pt { x: bx[i], y: by[i] })
+        assert std.f64.abs(got[i] - want) < 1e-9
+    }
+}
+
+test "simd distances match scalar on random segments" {
+    let s: u64 = 4242
+    for n in 0..20000 {
+        let span = if n % 2 == 0 { 5.0 } else { 200.0 }
+        let v = [0.0f64, 0.0, 0.0, 0.0]
+        let w = [0.0f64, 0.0, 0.0, 0.0]
+        let x = [0.0f64, 0.0, 0.0, 0.0]
+        let y = [0.0f64, 0.0, 0.0, 0.0]
+        for i in 0..4 {
+            s = rnd(s)
+            v[i] = val(s, span)
+            s = rnd(s)
+            w[i] = val(s, span)
+            s = rnd(s)
+            x[i] = val(s, span)
+            s = rnd(s)
+            y[i] = val(s, span)
+        }
+        s = rnd(s)
+        let px = val(s, span)
+        s = rnd(s)
+        let py = val(s, span)
+        check4(px, py, v, w, x, y)
+    }
+}
+
+test "simd distances match scalar on edge cases" {
+    // Lanes: zero length, point on segment, beyond the a end, beyond the b end.
+    check4(1.0, 0.0, [3.0, 0.0, 2.0, -5.0], [4.0, 0.0, 0.0, 0.0], [3.0, 2.0, 5.0, -1.0], [4.0, 0.0, 0.0, 0.0])
+    // Point on the degenerate segment and on segment endpoints.
+    check4(0.0, 0.0, [0.0, 0.0, -1.0, 1.0], [0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 2.0], [0.0, 1.0, 0.0, 2.0])
+    // Squares overflow or underflow: the hypot fallback applies.
+    check4(0.0, 0.0, [3e200, 3e-200, 1.0, 0.0], [4e200, 4e-200, 1.0, 0.0], [3e200, 3e-200, 2.0, 1e-170], [4e200, 4e-200, 1.0, 0.0])
+}

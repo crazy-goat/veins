@@ -1,0 +1,185 @@
+namespace mcp
+
+// The texts of the tool `help` and of `veins help <topic>`: one source. A line
+// that starts with two spaces is a real call: a tool name and its arguments.
+// howto_tests.blood runs or checks each of them.
+
+const HOWTO_STAGES: str = r#"Veins makes a circuit board in five stages. Do them in this order. Replace led.board.json with your file.
+1 parts: put each part in the board file.
+  board_new {"file":"led.board.json","name":"led","width":30,"height":20}
+2 schematic: connect each pin to a net, or mark it as not connected.
+  net_add {"file":"led.board.json","name":"VCC","pins":["J1.1","R1.1"]}
+3 board: size and placement.
+  board_place {"file":"led.board.json"}
+4 tracks: route; bend is optional.
+  board_route {"file":"led.board.json"}
+5 factory files: check, then write them.
+  board_export {"file":"led.board.json"}
+Each answer ends with `next`. Do that call until you read ALL DONE.
+More: help with a topic: schematic, find a part, new part, board, place, route, check, factory, notes, change a finished board, errors."#
+
+/// The short way, first in the help.
+const SHORT_WAY: str = r#"Three ways, same result. JSON, the usual way for a new board: write the whole design (board_design), check, repair until 0 errors. A Lua script (shell: veins build), for many repeats or calculated places. Single calls, for small changes. Read: help topic json start, or lua start.
+SHORT WAY: the whole design in one call, then place and route. Example, a lamp:
+  board_design {"file":"led.board.json","name":"lamp","width":40,"height":30,"parts":[{"ref":"J1","type":"Terminal-3.5-1x2","value":"5V"},{"ref":"R1","type":"R-7.62","value":"330"},{"ref":"D1","type":"LED-5mm","value":"red"}],"nets":[{"name":"+5V","pins":["J1.1","R1.1"]},{"name":"LED","pins":["R1.2","D1.A"]},{"name":"GND","pins":["D1.K","J1.2"]}]}
+  board_place {"file":"led.board.json"}
+Then do what each `next` says.
+Many equal parts: {"refs":"M1-M60","from":"lib:WS2812B-2020"}; a circle: "circles":[{"refs":"M1-M60","cx":55,"cy":55,"radius":45}];
+a chain: "chains":[{"parts":"M1-M60","from":"DOUT","to":"DIN","name":"DATA"}]; the same pin of each: "M1-M60.VDD". Pins by NAME.
+"#
+
+const HOWTO_SCHEMATIC: str = r#"Use when the parts exist and pins are not connected. Order:
+  part_add {"file":"led.board.json","ref":"J1","type":"PinHeader-1x2","value":"5V"}
+  part_add {"file":"led.board.json","ref":"R1","type":"R-7.62","value":"330"}
+  part_add {"file":"led.board.json","ref":"D1","type":"LED-5mm","value":"red"}
+  net_add {"file":"led.board.json","name":"VCC","pins":["J1.1","R1.1"]}
+  net_add {"file":"led.board.json","name":"LED_A","pins":["R1.2","D1.A"]}
+  net_add {"file":"led.board.json","name":"GND","pins":["D1.K","J1.2"]}
+  net_set {"file":"led.board.json","name":"VCC","track":"power"}
+  board_check {"file":"led.board.json"}
+A pin that stays free: pin_nc with its name, or rest true for all others.
+Mistake 1: a pin name that the part does not have. board_check lists the pins.
+Mistake 2: one pin in two nets. Use one net for all that is connected."#
+
+const HOWTO_FIND: str = r#"Use when you need a real part and do not know its type. Order:
+  part_search {"words":"resistor 0805"}
+  part_find {"words":"NE555","limit":3}
+part_search looks in the libraries. part_find asks the web for stock and data sheet.
+Then part_add with the `from` or `component` text of the answer.
+Mistake 1: you invent a type name. Only use a name from an answer.
+Mistake 2: you give pins. The order comes from the library: add a transistor with from (lib:BC547) and footprint TO92-Wide."#
+
+const HOWTO_NEW_PART: str = r#"Use only when part_search and part_find give no component. Order:
+  component_create {"file":"led.board.json","name":"R-AX10","template":"axial","params":{"pitch":10.16,"diameter":2.5,"length":6.5},"pins":[{"number":"1","name":"1","type":"passive"},{"number":"2","name":"2","type":"passive"}],"source":"measured by the person","confidence":"estimated"}
+  part_add {"file":"led.board.json","ref":"R9","from":"file:parts/R-AX10.part.json","value":"1k"}
+Compare the picture of the answer with the data sheet. confidence: datasheet or estimated.
+Mistake 1: dimensions from memory. Take them from the data sheet or ask the person to measure.
+Mistake 2: you make a component that a library has."#
+
+const HOWTO_BOARD: str = r#"Use to set the size, the holes and fixed places, after the schematic. Order:
+  board_set {"file":"led.board.json","width":30,"height":20}
+  part_add {"file":"led.board.json","ref":"H1","type":"M3","corner":"top-right"}
+  part_move {"file":"led.board.json","ref":"J1","x":4,"y":6}
+Sizes are in mm. x goes right, y goes down, from the top left corner.
+Mistake 1: you give x and y to each part. Give them only to connectors, holes and sensors.
+Mistake 2: the board is too small. board_check tells it; give a larger size."#
+
+const HOWTO_PLACE: str = r#"First: you can see the board. board_show {"file":"led.board.json"} gives the picture (led.board.png).
+Use when the schematic is complete. Order:
+  board_place {"file":"led.board.json"}
+  board_show {"file":"led.board.json","view":"placement"}
+  board_check {"file":"led.board.json"}
+board_place with all true moves all parts again, except holes and fixed parts.
+Mistake 1: you place each part by hand with part_move. board_place does it.
+Mistake 2: you do not look at the picture after it."#
+
+const HOWTO_ROUTE: str = r#"Use when all parts have a place. Order:
+  board_route {"file":"led.board.json"}
+  route_status {"file":"led.board.json"}
+  board_finish {"file":"led.board.json"}    (only when you are content; optional)
+  route_status {"file":"led.board.json"}
+  board_optimize {"file":"led.board.json","goal":"both","minutes":2}   (optional; ask the person first)
+board_route connects the pins: that is enough to make the board. board_finish removes vias,
+shortens and rounds. Not content with the picture: move parts, board_route again.
+board_route and board_finish run in the background. Call route_status until state is not running.
+Open connections: move parts apart with part_move or board_place, then route again.
+Mistake 1: you call the next tool while a run is active.
+Mistake 2: you make a power net narrow to close it. Ask the person first."#
+
+const HOWTO_CHECK: str = r#"Use after each change, and when you do not know what is wrong. Order:
+  board_check {"file":"led.board.json"}
+  board_measure {"file":"led.board.json"}
+Repair errors first. A warning can stay when you have a reason:
+erc_accept writes the reason. Use it only for an electrical warning.
+Mistake 1: you go on with errors in the list.
+Mistake 2: you accept a warning without a reason that is true."#
+
+const HOWTO_FACTORY: str = r#"Use when the tracks are complete. Order:
+  board_factory {"file":"led.board.json"}
+  board_export {"file":"led.board.json"}
+  board_manual {"file":"led.board.json","lang":"en"}
+Upload <name>-upload-to-factory.zip (beside the board file) to the factory. The single files are in <name>-gerber. -parts.csv is to buy, -positions.csv is for assembly.
+Another factory: add "rules":"pcbway".
+Mistake 1: you export a board with open connections. It is refused: route first.
+Mistake 2: you change the board and do not export again."#
+
+const HOWTO_NOTES: str = r#"The person writes notes in the window. An answer has them in notes_from_the_person.
+Do what a note says, then answer it with its number:
+  note_answer {"file":"led.board.json","id":1,"text":"Done: the LED is at the edge now."}
+The person sees the work with: veins open led.board.json
+For the assembly manual, add the words of the person (never write "overrides"
+new by hand; shell: veins note <file> '{...}'):
+  manual_note {"file":"led.board.json","ref":"D1","text":"The short leg goes to GND."}
+Mistake 1: you do not answer a note.
+Mistake 2: you write a long answer. Use short plain words."#
+
+const HOWTO_CHANGE: str = r#"Use when the board is routed and something must change. Change it with the same tools:
+  part_set {"file":"led.board.json","ref":"R1","value":"470"}
+  part_move {"file":"led.board.json","ref":"D1","x":20,"y":10}
+  board_check {"file":"led.board.json"}
+  board_route {"file":"led.board.json"}
+After a change of parts, nets or places, route, bend and export again. `next` says it.
+Go back only when the person asks: board_history, then board_back with a number of its list.
+Mistake 1: you make a new file for a small change.
+Mistake 2: you give the old factory files to the person."#
+
+const HOWTO_ERRORS: str = r#"Each error has a place, a reason and a hint. Do the hint. Then:
+  board_check {"file":"led.board.json"}
+"not done: ..." means that the call changed nothing. Read the reason, correct the arguments.
+unconnected pin: net_add or pin_nc. No legal place: a larger board (board_set).
+Open connection: move parts apart, then board_route. A run is active: route_status or route_stop.
+Mistake 1: you send the same call again without a change.
+Mistake 2: you edit the board file by hand. Always use the tools."#
+
+const HOWTO_TOPICS: [str; 11] = ["schematic", "find a part", "new part", "board", "place", "route", "check", "factory", "notes", "change a finished board", "errors"]
+
+/// The text of a topic; "" is the five stages. None: no such topic.
+pub fn howto(topic: str) -> Option<str> {
+    if json_chapter(topic) is .Some(text) {
+        return .Some(text)
+    }
+    if lua_chapter(topic) is .Some(text) {
+        return .Some(text)
+    }
+    let t = topic.replace("-", " ").replace("_", " ").trim().clone()
+    let text = if t.is_empty() { HOWTO_STAGES }
+    else if t == "schematic" { HOWTO_SCHEMATIC }
+    else if t == "find a part" { HOWTO_FIND }
+    else if t == "new part" { HOWTO_NEW_PART }
+    else if t == "board" { HOWTO_BOARD }
+    else if t == "place" { HOWTO_PLACE }
+    else if t == "route" { HOWTO_ROUTE }
+    else if t == "check" { HOWTO_CHECK }
+    else if t == "factory" { HOWTO_FACTORY }
+    else if t == "notes" { HOWTO_NOTES }
+    else if t == "change a finished board" { HOWTO_CHANGE }
+    else if t == "errors" { HOWTO_ERRORS }
+    else if t == "repair" { HOWTO_REPAIR }
+    else if t == "own part" { HOWTO_OWN_PART }
+    else if t == "change" { HOWTO_CHANGE_PROJECT }
+    else { return .None }
+    .Some(text.clone())
+}
+
+/// The step before all others, shown by the start chapters while the part
+/// library is not there; else "".
+pub fn step_zero(topic: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if ["", "start", "json start", "lua start"].to_vec().contains(topic) && parts.library_missing(parts.default_dir()) {
+        "Step 0: ${parts.LIBRARY_GET}\n\n"
+    } else {
+        ""
+    }
+}
+
+fn help_tool(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env } {
+    let topic = arg_text(args, "topic") ?? ""
+    let topics = "${std.text.join(HOWTO_TOPICS.to_vec(), ", ")}, json, lua"
+    if topic.is_empty() && !arg_path(args).is_empty() {
+        return ToolOut { text: "The last lines of this answer say the stage of this board and the next call. A line `problems`, when there is one, says why. Do the call of `next`. Topics of help: ${topics}.", is_error: false, image: "" }
+    }
+    match howto(topic) {
+        // Without a topic the short way comes first.
+        .Some(text) => ToolOut { text: "${step_zero(topic)}${if topic.is_empty() { "${SHORT_WAY}\n" } else { "" }}${text}", is_error: false, image: "" },
+        .None => tool_error("not done: there is no help topic '${topic}'; topics: ${topics}"),
+    }
+}

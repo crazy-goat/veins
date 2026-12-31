@@ -1,0 +1,116 @@
+namespace desktop
+
+/// What the files of a routing run say about the present board.
+pub struct Routing {
+    /// Text of <name>.routed.json, "" when there is no file.
+    routed: str
+    /// Text of <name>.route-status.json, "" when there is no file.
+    status: str
+    /// The board with its GND fill, from the cache; None: no fill.
+    filled: Option<board.Board> = .None
+    /// False: the copper is known to connect all, or not known yet.
+    wires: bool = true
+    /// True for the light theme.
+    light: bool = false
+    /// The component files of the parts that are not built in: (path, text).
+    components: Vec<(str, str)> = []
+    /// The drawing of the schematic of the last board, with its key: it takes
+    /// long to draw and a move or new tracks do not change it.
+    kept: Option<(str, Sheet)> = .None
+}
+
+/// The three states of the GND fill, and their size.
+pub fn fill_size(choice: str) -> f64 {
+    mcp.fill_mm(choice)
+}
+
+pub fn next_fill(choice: str) -> str {
+    if choice == "patches" || choice == "small" { "full" } else if choice == "full" { "off" } else { "patches" }
+}
+
+/// The file beside the board that keeps the choice of the fill.
+pub fn fill_path(path: str) -> str {
+    "${run_base(path)}.fill"
+}
+
+/// The path of a board file without .board.json.
+pub fn run_base(path: str) -> str {
+    if std.text.ends_with(path, BOARD_SUFFIX) {
+        path[0..path.len() - BOARD_SUFFIX.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+pub fn routed_path(path: str) -> str {
+    "${run_base(path)}.routed.json"
+}
+
+pub fn status_path(path: str) -> str {
+    "${run_base(path)}.route-status.json"
+}
+
+/// The routed board when its input hash is the hash of the present board.
+/// None when the text is not a routed board or belongs to another board.
+pub fn routed_board(text: str, hash: str) -> Option<board.Board> {
+    try {
+        let root = std.json.Value.parse(text)?
+        match root.get_view("input_hash") {
+            .Some(.Str(found)) => if found == hash { .Some(board.parse(text)?) } else { .None },
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The shortest lines that the copper still needs: for each net, a tree between
+/// the groups of pads that copper already joins. groups[i] belongs to b.pads[i].
+pub fn missing_wires(b: board.Board, groups: Vec<u64>) -> Vec<(geom.Pt, geom.Pt)> {
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
+    for net in b.nets {
+        let done = Vec.new<u64>()
+        let open = Vec.new<u64>()
+        for i in 0..b.pads.len() {
+            if b.pads[i].net == net {
+                open.push(i)
+            }
+        }
+        if open.is_empty() {
+            continue
+        }
+        join_group(mut done, mut open, groups, groups[open[0]])
+        while !open.is_empty() {
+            let best = 1.0e30
+            let from: u64 = 0
+            let to: u64 = 0
+            for i in open {
+                let at = geom.Pt { x: b.pads[i].x, y: b.pads[i].y }
+                for j in done {
+                    let d = geom.dist(geom.Pt { x: b.pads[j].x, y: b.pads[j].y }, at)
+                    if d < best {
+                        best = d
+                        from = j
+                        to = i
+                    }
+                }
+            }
+            out.push((geom.Pt { x: b.pads[from].x, y: b.pads[from].y }, geom.Pt { x: b.pads[to].x, y: b.pads[to].y }))
+            join_group(mut done, mut open, groups, groups[to])
+        }
+    }
+    out
+}
+
+/// Move all open pads of one copper group to done.
+priv fn join_group(mut done: Vec<u64>, mut open: Vec<u64>, groups: Vec<u64>, group: u64) {
+    let rest = Vec.new<u64>()
+    for i in open {
+        if groups[i] == group {
+            done.push(i)
+        } else {
+            rest.push(i)
+        }
+    }
+    open = rest
+}

@@ -1,0 +1,53 @@
+namespace mcp
+
+// A narrow pad between two others, and a wide net that must reach it.
+
+priv fn neck_pad_at(id: str, net: str, x: f64, y: f64, w: f64, h: f64) -> board.Pad {
+    board.Pad { id: id.clone(), x: x, y: y, w: w, h: h, shape: "rect", side: "top", net: net.clone() }
+}
+
+priv fn tight(current: f64, width: f64) -> (BoardFile, board.Board) {
+    let f = new_file("n", 30.0, 20.0)
+    f.track_types.push(TrackType { name: "battery", width: width, current: current })
+    let n = Net { name: "A", pins: ["U2.2", "J1.1"].to_vec() }
+    n.track = "battery"
+    let least = neck_width(f, n, width)
+    f.nets.push(n)
+    let pads = Vec.new<board.Pad>()
+    pads.push(neck_pad_at("U2.1", "B", 10.0, 9.05, 1.325, 0.6))
+    pads.push(neck_pad_at("U2.2", "A", 10.0, 10.0, 1.325, 0.6))
+    pads.push(neck_pad_at("U2.3", "C", 10.0, 10.95, 1.325, 0.6))
+    pads.push(neck_pad_at("J1.1", "A", 20.0, 10.0, 3.5, 3.5))
+    let rules = [board.NetRule { net: "A", width: width, clearance: 0.2, neck: least }].to_vec()
+    let b = board.Board { name: "n", width: 30.0, height: 20.0, pads: pads, nets: ["A", "B", "C"].to_vec(), routes: Vec.new<board.Route>(), net_rules: rules }
+    (f, b)
+}
+
+test "at 2.5 A a short neck of the pad width closes the net, with a hint" {
+    provide { std.tasks.PoolTasks, route.Timer.Null } {
+        let (f, b) = tight(2.5, 1.1)
+        let done = router.route_parallel(b, "")
+        assert router.net_missing(done, "A") == 0
+        let smooth = done.clone()
+        let _ = drops.add_drops(mut smooth)
+        let steps: u64 = 0
+        for r in smooth.routes {
+            if r.kind == "drop" && r.width > 0.6 && r.width < 1.1 { steps += 1 }
+        }
+        assert steps >= 1 && board.drc(smooth).len() == board.drc(done).len()
+        let notes = neck_notes(f, done)
+        assert notes.0.len() == 1 && notes.1.is_empty()
+        assert notes.0[0].1.contains("2.5 A needs 0.7 mm, the neck is 0.6 mm wide")
+    }
+}
+
+test "at 5 A the narrow pad stays open and the text says why" {
+    provide { std.tasks.PoolTasks, route.Timer.Null } {
+        let (f, b) = tight(5.0, 3.0)
+        let done = router.route_parallel(b, "")
+        assert router.net_missing(done, "A") == 1
+        let notes = neck_notes(f, done)
+        assert notes.0.is_empty() && notes.1.len() == 1
+        assert notes.1[0].1.contains("pad U2.2 is 0.6 mm wide") && notes.1[0].1.contains("wider pads or more pins")
+    }
+}

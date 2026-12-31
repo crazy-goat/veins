@@ -1,0 +1,633 @@
+namespace desktop
+
+// The left side of the board window: one vein through the stages of a design,
+// from the parts to the factory files (out/show/board-design/b-spec.md). The
+// heights are fixed, so each row draws its own slice of the one vein.
+
+/// The sizes of one column; the first that fits into the height is taken.
+@derive(Copy) pub struct Geo {
+    width: f64
+    /// The middle of the trunk, the pads of the steps, the names of the stages.
+    tx: f64
+    pad: f64
+    name: f64
+    /// The free space at the right of all texts.
+    edge: f64
+    stage: f64
+    step: f64
+    free: f64
+    before: f64
+    below: f64
+    head: f32
+    line: f64
+    yellow: f64
+    stop: f64
+}
+
+/// The geometry of a column; `size` is 0 (roomy) to 4 (low window).
+pub fn geo(width: f64, size: u64) -> Geo {
+    let narrow = width < 320.0
+    let low = size >= 3
+    Geo {
+        width: width,
+        tx: if narrow { 34.0 } else { 40.0 },
+        pad: if narrow { 74.0 } else { 86.0 },
+        name: if narrow { 62.0 } else { 74.0 },
+        edge: if narrow { 18.0 } else { 24.0 },
+        stage: if size == 0 { 50.0 } else if size == 1 { 42.0 } else if size == 2 { 36.0 } else if size == 3 { 32.0 } else { 31.0 },
+        step: if size == 0 { 32.0 } else if size == 1 { 28.0 } else if size == 2 { 26.0 } else if size == 3 { 24.0 } else { 23.0 },
+        free: if size == 0 { 34.0 } else if size == 1 { 28.0 } else if size == 2 { 20.0 } else if size == 3 { 13.0 } else { 11.0 },
+        before: if size == 0 { 20.0 } else if size == 1 { 14.0 } else if size == 2 { 10.0 } else if size == 3 { 6.0 } else { 5.0 },
+        below: if size == 0 { 30.0 } else if size == 1 { 20.0 } else if size == 2 { 15.0 } else if size == 3 { 10.0 } else { 7.0 },
+        head: if low { 21.0 } else { 24.0 },
+        line: if low { 27.0 } else { 30.0 },
+        yellow: if low { 40.0 } else { 46.0 },
+        stop: if low { 34.0 } else { 40.0 },
+    }
+}
+
+/// The signs on the vein.
+pub const SIGN_NONE: u8 = 0
+pub const SIGN_CHECK: u8 = 1
+pub const SIGN_RING: u8 = 2
+pub const SIGN_YOU: u8 = 3
+pub const SIGN_AGENT: u8 = 4
+pub const SIGN_PROGRAM: u8 = 5
+pub const SIGN_PROBLEM: u8 = 6
+
+/// The pads of the steps.
+const PAD_TODO: u8 = 0
+const PAD_DONE: u8 = 1
+const PAD_LIVE: u8 = 2
+const PAD_PROGRAM: u8 = 3
+
+/// The whole vein of one state: all heights from the top of the column.
+@derive(Copy) pub struct Tree {
+    g: Geo
+    light: bool
+    /// The stops of the trunk: the top, then each sign; how wide each is.
+    stops: [f64; 8]
+    radius: [f64; 8]
+    sign: [u8; 8]
+    n: u64
+    /// The pads of the five steps; `steps` false: no branch.
+    steps: bool = true
+    at: [f64; 5]
+    pads: [u8; 5]
+    /// The copper ends here; a thin line goes on below.
+    copper: f64
+}
+
+priv fn root(g: Geo, light: bool) -> Tree {
+    Tree { g: g, light: light, stops: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], radius: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], sign: [0, 0, 0, 0, 0, 0, 0, 0], n: 1, at: [0.0, 0.0, 0.0, 0.0, 0.0], pads: [0, 0, 0, 0, 0], copper: 0.0 }
+}
+
+priv fn add_sign(mut t: Tree, y: f64, sign: u8) {
+    let i = t.n
+    t.stops[i] = y
+    t.sign[i] = sign
+    t.radius[i] = if sign == SIGN_CHECK { 10.0 } else if sign == SIGN_YOU || sign == SIGN_PROBLEM { 13.0 } else if sign == SIGN_AGENT || sign == SIGN_PROGRAM { 9.0 } else { 0.0 }
+    t.n = i + 1
+}
+
+/// The middle of the trunk at `y`: straight at each sign, a small swing between.
+priv fn trunk_x(t: Tree, y: f64) -> f64 {
+    for i in 1..t.n {
+        let (a, b) = (t.stops[i - 1], t.stops[i])
+        if y >= a && y < b && i > 1 {
+            let u = (y - a) / (b - a)
+            let size = std.f64.min(5.0, (b - a) / 12.0)
+            let way = if i % 2 == 0 { 1.0 } else { -1.0 }
+            return t.g.tx + 3.0 * way * size * u * (1.0 - u)
+        }
+    }
+    t.g.tx
+}
+
+/// The width `d` away from the middle of a sign of size `r` with reach `reach`.
+priv fn drop(d: f64, r: f64, reach: f64, w: f64) -> f64 {
+    if r <= 0.0 || d >= reach {
+        return w
+    }
+    let k = 1.0 - d / reach
+    w + (1.7 * r - w) * k * k * (1.6 - 0.6 * k)
+}
+
+/// The part of the vein that lies in a row from `y0`, `h` high.
+pub fn slice(mut ctx: ui.canvas.Ctx, t: Tree, y0: f64, h: f64) {
+    let c = tones_of(t.light)
+    let k = colors(t.light)
+    let end = y0 + h
+    for i in 1..t.n {
+        let (a, b) = (t.stops[i - 1], t.stops[i])
+        let (ra, rb) = (t.radius[i - 1], t.radius[i])
+        let part = if ra > 0.0 && rb > 0.0 { 0.36 } else { 0.7 }
+        let near_a = std.f64.min(3.4 * ra, part * (b - a))
+        let near_b = std.f64.min(3.4 * rb, part * (b - a))
+        let y = if ra > 0.0 { a + 4.0 } else { a }
+        let last = std.f64.min(if rb > 0.0 { b - 4.0 } else { b }, t.copper)
+        while y < last {
+            let near = y - a < near_a || rb > 0.0 && b - y <= near_b + 6.0
+            let z = std.f64.min(last, y + if near { 1.5 } else { 6.0 })
+            let m = (y + z) / 2.0
+            if m >= y0 && m < end {
+                let wide = std.f64.max(drop(m - a, ra, near_a, 5.0), drop(b - m, rb, near_b, 5.0))
+                ctx.line(point(trunk_x(t, y), y - y0), point(trunk_x(t, z), z - y0), stroke_of(wide, c.copper))
+            }
+            y = z
+        }
+        // What is still to do is a thin line.
+        let y = std.f64.max(a + 13.0, t.copper + 10.0)
+        while y < b - 12.0 {
+            let z = std.f64.min(b - 12.0, y + 6.0)
+            if (y + z) / 2.0 >= y0 && (y + z) / 2.0 < end {
+                ctx.line(point(trunk_x(t, y), y - y0), point(trunk_x(t, z), z - y0), stroke_of(2.5, k.line))
+            }
+            y = z
+        }
+    }
+    if t.steps {
+        for i in 0..5u64 {
+            branch(mut ctx, t, i, y0, h)
+        }
+    }
+    for i in 1..t.n {
+        let y = t.stops[i]
+        if y >= y0 && y < end {
+            vein_sign(mut ctx, t.g.tx, y - y0, t.sign[i], t.light)
+        }
+    }
+}
+
+/// A branch starts inside the trunk, in its direction, and turns to its pad.
+priv fn branch(mut ctx: ui.canvas.Ctx, t: Tree, i: u64, y0: f64, h: f64) {
+    let c = tones_of(t.light)
+    let k = colors(t.light)
+    let pad = t.pads[i]
+    let yp = t.at[i]
+    let y1 = yp - std.f64.min(30.0, 0.95 * t.g.step)
+    let d = yp - y1
+    let ax = trunk_x(t, y1)
+    let (bx, by) = (trunk_x(t, y1 + d / 2.0), y1 + 0.72 * d)
+    let (cx, cy) = (ax + 0.3 * (t.g.pad - ax), yp)
+    let dx = if pad == PAD_TODO { t.g.pad - 9.0 } else { t.g.pad }
+    let r = if pad == PAD_DONE { 5.0 } else { 7.0 }
+    let (px, py) = (ax, y1)
+    for j in 1..31u64 {
+        let u = j.to_f64() / 30.0
+        let qx = bend(u, ax, bx, cx, t.g.pad)
+        let qy = bend(u, y1, by, cy, yp)
+        let m = (py + qy) / 2.0
+        if m >= y0 && m < y0 + h && (pad != PAD_TODO || qx <= dx) {
+            let away = std.f64.sqrt((t.g.pad - qx) * (t.g.pad - qx) + (yp - qy) * (yp - qy))
+            let wide = if pad == PAD_TODO { 2.0 } else { drop(away, r, 3.4 * r, 5.0 - 2.4 * u) }
+            ctx.line(point(px, py - y0), point(qx, qy - y0), stroke_of(wide, if pad == PAD_TODO { k.line } else { c.copper }))
+        }
+        px = qx
+        py = qy
+    }
+    if yp >= y0 && yp < y0 + h {
+        let (x, y) = (t.g.pad, yp - y0)
+        if pad == PAD_DONE {
+            disc(mut ctx, x, y, 5.2, c.pad)
+            disc(mut ctx, x, y, 2.0, k.column)
+        } else if pad == PAD_LIVE {
+            hexagon(mut ctx, x, y, 19.0 / 14.0, k.agent, k.column)
+        } else if pad == PAD_PROGRAM {
+            disc(mut ctx, x, y, 8.0, c.copper)
+            disc(mut ctx, x, y, 3.0, k.column)
+        } else {
+            disc(mut ctx, x, y, 4.0, k.column)
+            stroke_circle(mut ctx, x, y, 4.0, 1.7, k.off_text)
+        }
+    }
+}
+
+priv fn disc(mut ctx: ui.canvas.Ctx, x: f64, y: f64, r: f64, color: u32) {
+    stroke_circle(mut ctx, x, y, r / 2.0, r, color)
+}
+
+priv fn hexagon(mut ctx: ui.canvas.Ctx, x: f64, y: f64, scale: f64, color: u32, hole: u32) {
+    stroke_path(mut ctx, "M0 -4.6L4 -2.3L4 2.3L0 4.6L-4 2.3L-4 -2.3Z", x, y, scale, 3.4 * scale, color)
+    disc(mut ctx, x, y, 4.0 * scale, color)
+    disc(mut ctx, x, y, 2.0 * scale, hole)
+}
+
+priv fn vein_sign(mut ctx: ui.canvas.Ctx, x: f64, y: f64, sign: u8, light: bool) {
+    let k = colors(light)
+    let c = tones_of(light)
+    if sign == SIGN_CHECK {
+        disc(mut ctx, x, y, 9.3, k.ok)
+        stroke_path(mut ctx, "M-2.8 0.2L-0.8 2.2L2.9 -1.9", x, y, 1.5, 2.5, k.column)
+    } else if sign == SIGN_RING {
+        disc(mut ctx, x, y, 7.0, k.column)
+        stroke_circle(mut ctx, x, y, 7.0, 1.7, k.off_text)
+    } else if sign == SIGN_YOU {
+        if light {
+            disc(mut ctx, x, y, 12.4, k.you_border)
+        }
+        disc(mut ctx, x, y, 11.6, k.you)
+        disc(mut ctx, x, y, 3.9, k.you_text)
+    } else if sign == SIGN_AGENT {
+        hexagon(mut ctx, x, y, 27.0 / 14.0, k.agent, k.column)
+    } else if sign == SIGN_PROGRAM {
+        disc(mut ctx, x, y, 11.4, c.copper)
+        disc(mut ctx, x, y, 4.2, k.column)
+    } else if sign == SIGN_PROBLEM {
+        disc(mut ctx, x, y, 11.6, k.problem)
+        disc(mut ctx, x, y, 3.9, k.column)
+    }
+}
+
+/// A piece of the column: its slice of the vein, `wide` across.
+pub fn vein_piece(mut v: ui.View<Msg>, key: str, t: Tree, y0: f64, wide: f64, h: f64) {
+    let sig = "${t.n}-${t.sign[1]}${t.sign[2]}${t.sign[3]}${t.sign[4]}${t.sign[5]}${t.sign[6]}-${t.stops[1]}-${t.stops[t.n - 1]}-${t.pads[0]}${t.pads[1]}${t.pads[2]}${t.pads[3]}${t.pads[4]}-${t.at[0]}-${t.copper}-${t.steps}-${t.g.tx}-${t.light}"
+    v.canvas_static("$key-$y0-$wide-$h-$sig", ui.Size { w: wide.to_f32(), h: h.to_f32() }, { ctx => slice(mut ctx, t, y0, h) })
+}
+
+priv fn side_look(mut v: ui.View<Msg>, k: Colors, size: f32, face: u8, color: u32, h: f64) -> ui.StyleId {
+    v.style(ui.Style.plain().with_pad_xy(0.0, ((h - size.to_f64() * 1.3) / 2.0).to_f32()).with_radius(7.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(color, 1.0)).with_font(ui.Font.sized(size, face)))
+}
+
+priv fn counted(n: u64, one: str) -> str {
+    if n == 1 { "1 $one" } else { "$n ${one}s" }
+}
+
+priv fn side_w(w: f64) -> ui.Sizing {
+    ui.Sizing.fixed(w.to_f32())
+}
+
+/// Words that end at the right edge of their column, in the middle of `h`.
+priv fn right_words(mut v: ui.View<Msg>, key: str, said: str, look: ui.StyleId, size: f32, face: u8, width: f64, h: f64) {
+    let left = std.f64.max(width - wide_of(mut v, said, ui.Font.sized(size, face)) - 1.0, 0.0)
+    v.col(key, ui.Box { w: side_w(width), pad: ui.Insets { left: left.to_f32(), top: (h / 2.0 - size.to_f64() * 0.65).to_f32() } }) { mut v =>
+        v.text("t", said, look)
+    }
+}
+
+/// The tracks while they are drawn: the living step and the program or agent.
+pub fn working_now(s: Viewer) -> u64 {
+    let circles = window_circles(s)
+    // The living step: the one that the circles mark, else that of the live run.
+    let now = if s.live.on { s.live.step } else { 0u64 }
+    for i in 0..5u64 {
+        if circles[i].state == NOW {
+            now = i
+        }
+    }
+    now
+}
+
+/// The vein of the present state. `head` is the height of the headline,
+/// `sign` the sign at the headline, `tail` the place of the ring of
+/// "Factory files" while the tracks are drawn.
+pub fn tree_of(s: Viewer, g: Geo, working: bool, sign: u8, lines: u64, sub_h: f64) -> Tree {
+    let done = done_of(s)
+    let t = root(g, s.light)
+    let ready = [s.good is .Some(m) && !m.info.is_empty(), done[0], done[1], done[2]]
+    let reach = 0.0
+    let chain = true
+    for i in 0..if working { 3u64 } else { 4u64 } {
+        let y = g.free + g.stage * i.to_f64() + g.stage / 2.0
+        add_sign(mut t, y, if ready[i] { SIGN_CHECK } else { SIGN_RING })
+        if chain {
+            reach = y
+        }
+        chain = chain && ready[i]
+    }
+    let circles = window_circles(s)
+    if working {
+        let top = g.free + g.stage * 3.0 + g.before
+        add_sign(mut t, top + g.line / 2.0, sign)
+        let first = top + g.line * lines.to_f64() + sub_h
+        let now = working_now(s)
+        for i in 0..5u64 {
+            t.at[i] = first + g.step * i.to_f64() + g.step / 2.0
+            t.pads[i] = if i == now { if s.agent.is_empty() { PAD_PROGRAM } else { PAD_LIVE } } else if i < now { PAD_DONE } else { PAD_TODO }
+        }
+        // The trunk ends in the branch of the living step.
+        t.copper = t.at[now] - std.f64.min(30.0, 0.95 * g.step)
+        add_sign(mut t, factory_y(g, lines, sub_h) + g.stage / 2.0, SIGN_RING)
+    } else {
+        let stages = g.free + g.stage * 4.0
+        for i in 0..5u64 {
+            t.at[i] = stages + 2.0 + g.step * i.to_f64() + g.step / 2.0
+            t.pads[i] = if done[1] && circles[i].state == DONE { PAD_DONE } else { PAD_TODO }
+        }
+        let y = title_y(g) + g.line / 2.0
+        add_sign(mut t, y, sign)
+        t.copper = if chain { y } else { reach }
+    }
+    t
+}
+
+/// Where the headline starts below the ground line.
+pub fn title_y(g: Geo) -> f64 {
+    g.free + g.stage * 4.0 + 2.0 + g.step * 5.0 + 12.0 + g.step + g.before + 14.0
+}
+
+/// Where the row "Factory files" starts while the tracks are drawn.
+priv fn factory_y(g: Geo, lines: u64, sub_h: f64) -> f64 {
+    g.free + g.stage * 3.0 + g.before + g.line * lines.to_f64() + sub_h + g.step * 5.0 + 14.0 + g.stop + g.below
+}
+
+/// The stages above the present state: parts, schematic, placement, tracks with
+/// their five steps, and the ground. While the tracks are drawn, the headline
+/// takes the place of the tracks.
+pub fn draw_stages(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, working: bool) {
+    let .Some(m) = s.good else {
+        return
+    }
+    let g = t.g
+    let done = done_of(s)
+    let strong = side_look(mut v, k, 14.0, ui.FACE_SEMIBOLD, k.text, g.stage)
+    let pale = side_look(mut v, k, 14.0, ui.FACE_REGULAR, k.off_text, g.stage)
+    let parts = m.info.len()
+    let size: str = if m.board.width > 0.0 && done[1] { "${std.f64.round(m.board.width).to_i64()} x ${std.f64.round(m.board.height).to_i64()} mm" } else { "" }
+    let open = if m.routed { open_wires(m) } else { 0u64 }
+    let tracks: str = if !m.routed { "" } else if open > 0 { "$open open" } else if !m.errors.is_empty() { counted(m.errors.len(), "problem") } else { "no problems" }
+    let rows = [("Parts", parts > 0, counted(parts, "part"), 0u64), ("Schematic", done[0], counted(m.nets.len(), "connection"), 0u64), ("Placement", done[1], size, 1u64), ("Tracks", done[2], tracks, 2u64)]
+    vein_piece(mut v, "top", t, 0.0, g.name, g.free)
+    let y = g.free
+    let few = font_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
+    for i in 0..if working { 3u64 } else { 4u64 } {
+        let (name, ready, said, step) = rows[i].clone()
+        v.row("r$i", ui.Box { h: side_w(g.stage), w: side_w(g.width) }) { mut v =>
+            vein_piece(mut v, "stage", t, y, g.name, g.stage)
+            let room = wide_of(mut v, said, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 2.0
+            v.button_box("name", name, side_w(g.width - g.name - room - g.edge), side_w(g.stage), if ready { strong } else { pale }, Msg.Panel { what: "step:$step" })
+            right_words(mut v, "said", said, few, 13.0, ui.FACE_REGULAR, room, g.stage)
+        }
+        y += g.stage
+    }
+    if working {
+        return
+    }
+    vein_piece(mut v, "gap", t, y, g.pad + 14.0, 2.0)
+    y += 2.0
+    let circles = window_circles(s)
+    for i in 0..5u64 {
+        step_row(mut v, s, k, t, y, i, circles[i].clone())
+        y += g.step
+    }
+    vein_piece(mut v, "air", t, y, g.pad + 14.0, 12.0)
+    y += 12.0
+    let ground: str = if s.fill == "off" { "Ground: as tracks" } else { "Ground: copper area" }
+    let quiet = side_look(mut v, k, 13.0, ui.FACE_REGULAR, k.muted, g.step)
+    let under = v.style(ui.Style.plain().with_pad_xy(0.0, 0.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    v.row("ground", ui.Box { h: side_w(g.step), w: side_w(g.width) }) { mut v =>
+        // In a narrow column the words start further left.
+        let indent = if g.width < 320.0 { g.name } else { g.pad + 14.0 }
+        vein_piece(mut v, "ground", t, y, indent, g.step)
+        v.button_styled("g", ground, quiet, Msg.Tick)
+        v.spacer("air", side_w(14.0), ui.Sizing.fixed(1.0))
+        let link: str = if s.track_opts { "Close options" } else { "Track options" }
+        let long = wide_of(mut v, link, ui.Font.sized(13.0, ui.FACE_REGULAR))
+        let rule = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.off_text, 1.0)))
+        v.col("o", ui.Box { w: ui.Sizing.hug(), gap: 1.0, pad: ui.Insets { top: (g.step / 2.0 - 8.5).to_f32() } }) { mut v =>
+            v.button_box("opts", link, ui.Sizing.Hug, ui.Sizing.fixed(17.0), under, Msg.TrackOptions)
+            v.rect("u", ui.Box { style: rule, w: side_w(long), h: ui.Sizing.fixed(1.0) })
+        }
+    }
+    vein_piece(mut v, "before", t, y + g.step, g.name, g.before + 14.0)
+}
+
+/// The headline beside its sign; a second line has almost the same length.
+pub fn head_lines(mut v: ui.View<Msg>, head: str, g: Geo) -> Vec<str> {
+    let room = g.width - g.name - g.edge + 8.0
+    let lines = lines_of(mut v, head, g.head, ui.FACE_SEMIBOLD, room)
+    if lines.len() != 2 {
+        return lines
+    }
+    while room > 120.0 {
+        let next = lines_of(mut v, head, g.head, ui.FACE_SEMIBOLD, room - 8.0)
+        if next.len() != 2 {
+            break
+        }
+        lines = next
+        room -= 8.0
+    }
+    lines
+}
+
+pub fn draw_title(mut v: ui.View<Msg>, k: Colors, t: Tree, y0: f64, lines: Vec<str>) {
+    let g = t.g
+    let h = g.line * lines.len().to_f64()
+    v.row("title", ui.Box { w: side_w(g.width), h: side_w(h) }) { mut v =>
+        vein_piece(mut v, "title", t, y0, g.name, h)
+        v.col("head", ui.Box { gap: 0.0 }) { mut v =>
+            let look = font_look(mut v, g.head, ui.FACE_SEMIBOLD, k.text)
+            for i in 0..lines.len() {
+                v.col("h$i", ui.Box { h: side_w(g.line), pad: ui.Insets { top: ((g.line - g.head.to_f64() * 1.3) / 2.0).to_f32() } }) { mut v =>
+                    v.text("l", lines[i].clone(), look)
+                }
+            }
+        }
+    }
+}
+
+/// One of the five steps of the tracks.
+priv fn step_row(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, y0: f64, i: u64, cir: Circle) {
+    let g = t.g
+    let pad = t.pads[i]
+    let living = pad == PAD_LIVE || pad == PAD_PROGRAM
+    let named = g.pad + 14.0
+    let few = font_look(mut v, 12.5, ui.FACE_REGULAR, k.muted)
+    // The lengths end 42 before the times.
+    let took_w = if g.width < 320.0 { 30.0 } else { 42.0 }
+    let long_w = if g.width < 320.0 { 58.0 } else { 70.0 }
+    if !living {
+        let look = side_look(mut v, k, 13.0, ui.FACE_REGULAR, if pad == PAD_DONE { k.muted } else { k.off_text }, g.step)
+        v.row("s$i", ui.Box { h: side_w(g.step), w: side_w(g.width) }) { mut v =>
+            vein_piece(mut v, "twig", t, y0, named, g.step)
+            let (long, took) = if pad == PAD_DONE { long_and_took(cir.under) } else { ("", "") }
+            v.button_box("name", STEPS[i].clone(), side_w(g.width - named - long_w - took_w - g.edge), side_w(g.step), look, Msg.Tick)
+            right_words(mut v, "long", long, few, 12.5, ui.FACE_REGULAR, long_w, g.step)
+            right_words(mut v, "took", took, few, 12.5, ui.FACE_REGULAR, took_w, g.step)
+        }
+        return
+    }
+    // Connections made in step 1, and how long the run works.
+    let made: str = if i == 0 && s.live.all > 0 { "${s.live.done} of ${s.live.all}" } else { "" }
+    let secs: i64 = if s.live.seconds > 0 { s.live.seconds } else { 1 }
+    let took: str = if s.live.on { "$secs s" } else { cir.under.clone() }
+    let tones = tones_of(s.light)
+    let strong = font_look(mut v, 12.5, ui.FACE_SEMIBOLD, if pad == PAD_LIVE { k.agent } else { tones.words })
+    let chosen = v.style(ui.Style.plain().with_pad_xy(0.0, ((g.step - 17.0) / 2.0).to_f32()).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)))
+    let card = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.card, 1.0)))
+    let end = g.width - 16.0
+    v.row("s$i", ui.Box { h: side_w(g.step), w: side_w(g.width) }) { mut v =>
+        let light = s.light
+        let left = g.name - 8.0
+        v.canvas_static("live-$y0-${t.at[i]}-$light-$pad-${g.step}-$named-$left", ui.Size { w: named.to_f32(), h: g.step.to_f32() }, { ctx =>
+            // The box of the live row starts left of the name.
+            let c = colors(light).card
+            let mid = g.step / 2.0
+            ctx.line(point(left + 7.0, 7.0), point(named + 8.0, 7.0), stroke_of(14.0, c))
+            ctx.line(point(left + 7.0, g.step - 7.0), point(named + 8.0, g.step - 7.0), stroke_of(14.0, c))
+            ctx.line(point(left + (g.step - 14.0) / 2.0 + 0.5, mid), point(named + 8.0, mid), stroke_of(g.step - 14.0, c))
+            slice(mut ctx, t, y0, g.step)
+        })
+        // The name gets what the count leaves, so that it is never cut.
+        let room = if made.is_empty() { 0.0 } else { wide_of(mut v, made, ui.Font.sized(12.5, ui.FACE_SEMIBOLD)) + 8.0 }
+        v.row("living", ui.Box { style: card, w: side_w(end - named), h: side_w(g.step), gap: 0.0 }) { mut v =>
+            v.button_box("name", STEPS[i].clone(), side_w(end - named - room - took_w - g.edge + 16.0), side_w(g.step), chosen, Msg.Tick)
+            right_words(mut v, "long", made, strong, 12.5, ui.FACE_SEMIBOLD, room, g.step)
+            right_words(mut v, "took", took, strong, 12.5, ui.FACE_SEMIBOLD, took_w, g.step)
+        }
+    }
+}
+
+/// Below the headline while the tracks are drawn: the five steps, Stop and
+/// the factory files.
+pub fn draw_working(mut v: ui.View<Msg>, s: Viewer, k: Colors, t: Tree, y0: f64, sub_h: f64, move msg: Msg) {
+    let g = t.g
+    let muted = font_look(mut v, 14.0, ui.FACE_REGULAR, k.muted)
+    v.row("calm", ui.Box { w: side_w(g.width), h: side_w(sub_h) }) { mut v =>
+        vein_piece(mut v, "calm", t, y0, g.name, sub_h)
+        v.col("t", ui.Box { pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", "You do not need to do anything.", muted) }
+    }
+    let circles = window_circles(s)
+    let y = y0 + sub_h
+    for i in 0..5u64 {
+        step_row(mut v, s, k, t, y, i, circles[i].clone())
+        y += g.step
+    }
+    let stop = v.style(ui.Style.plain().with_font(ui.Font.aligned(14.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, ((g.stop - 18.0) / 2.0).to_f32()).with_radius(11.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let h = 14.0 + g.stop + g.below
+    v.row("stop", ui.Box { w: side_w(g.width), h: side_w(h) }) { mut v =>
+        vein_piece(mut v, "stop", t, y, g.name, h)
+        v.col("b", ui.Box { pad: ui.Insets { top: 14.0 } }) { mut v =>
+            v.button_box("stop", "Stop", side_w(g.width - g.name - g.edge), side_w(g.stop), stop, move msg)
+        }
+    }
+    y += h
+    let few = font_look(mut v, 14.0, ui.FACE_REGULAR, k.off_text)
+    v.row("factory", ui.Box { w: side_w(g.width), h: side_w(g.stage) }) { mut v =>
+        vein_piece(mut v, "factory", t, y, g.name, g.stage)
+        v.col("t", ui.Box { pad: ui.Insets { top: (g.stage / 2.0 - 9.0).to_f32() } }) { mut v => v.text("t", "Factory files", few) }
+    }
+}
+
+/// A note of `veins check`, below the yellow button; `brief`: one line.
+pub fn draw_note(mut v: ui.View<Msg>, k: Colors, g: Geo, notes: Vec<str>, brief: bool) {
+    let note: str = notes[0].clone()
+    let n = notes.len()
+    let part: str = std.text.split(std.text.split(note, " ")[0].clone(), ":")[0].clone()
+    let strong = font_look(mut v, 13.0, ui.FACE_SEMIBOLD, k.text)
+    let calm = font_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
+    let link = v.style(ui.Style.plain().with_pad_xy(0.0, 0.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+    let rule = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.off_text, 1.0)))
+    let wide = g.width - g.name - g.edge
+    v.row("note-head", ui.Box { w: side_w(g.width), h: ui.Sizing.fixed(24.0), gap: 0.0 }) { mut v =>
+        v.spacer("in", side_w(g.name - 1.0), ui.Sizing.fixed(1.0))
+        let paper = k.text
+        let ink = k.column
+        v.canvas_static("note-$paper-$ink", ui.Size { w: 23.0, h: 24.0 }, { ctx =>
+            ctx.line(point(5.0, 12.0), point(10.0, 12.0), stroke_of(10.0, paper))
+            disc(mut ctx, 7.5, 12.0, 7.5, paper)
+            ctx.line(point(7.5, 11.0), point(7.5, 15.0), stroke_of(1.8, ink))
+            ctx.line(point(7.5, 8.4), point(7.5, 8.5), stroke_of(2.0, ink))
+        })
+        let many = counted(n, "note")
+        let long = wide_of(mut v, many, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) + 2.0
+        v.col("t", ui.Box { w: side_w(long), pad: ui.Insets { top: 3.0 } }) { mut v => v.text("t", many, strong) }
+        if brief {
+            v.spacer("air", side_w(16.0), ui.Sizing.fixed(1.0))
+            linked(mut v, "read", "Read it", link, rule, Msg.Panel { what: "part:$part" })
+        }
+    }
+    if brief {
+        return
+    }
+    let lines = lines_of(mut v, note, 13.0, ui.FACE_REGULAR, wide)
+    // The name of the part, up to its colon, stands out.
+    let name: str = std.text.split(note, ":")[0].clone()
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        v.row("note$i", ui.Box { w: side_w(g.width), h: ui.Sizing.fixed(19.0), gap: 0.0 }) { mut v =>
+            v.spacer("in", side_w(g.name), ui.Sizing.fixed(1.0))
+            if i == 0 && line.len() > name.len() && line.starts_with(name) {
+                v.text("name", "${name}:", strong)
+                v.text("rest", line[name.len() + 1..].clone(), calm)
+            } else {
+                v.text("t", line, calm)
+            }
+        }
+    }
+    v.row("note-links", ui.Box { w: side_w(g.width), h: ui.Sizing.fixed(30.0), gap: 0.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        v.spacer("in", side_w(g.name), ui.Sizing.fixed(1.0))
+        linked(mut v, "show", "Show it", link, rule, Msg.Panel { what: "part:$part" })
+        v.spacer("air", side_w(16.0), ui.Sizing.fixed(1.0))
+        linked(mut v, "change", "Ask the agent to change it", link, rule, Msg.AskMove { part: part.clone() })
+    }
+}
+
+priv fn linked(mut v: ui.View<Msg>, key: str, words: str, look: ui.StyleId, rule: ui.StyleId, move msg: Msg) {
+    let long = wide_of(mut v, words, ui.Font.sized(13.0, ui.FACE_REGULAR))
+    v.col(key, ui.Box { w: ui.Sizing.hug(), gap: 1.0, pad: ui.Insets { top: 3.0 } }) { mut v =>
+        v.button_box("b", words, ui.Sizing.Hug, ui.Sizing.fixed(17.0), look, move msg)
+        v.rect("u", ui.Box { style: rule, w: side_w(long), h: ui.Sizing.fixed(1.0) })
+    }
+}
+
+/// What comes after the factory files; each leads to its place in the manual.
+pub fn draw_later(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Geo) {
+    let look = side_look(mut v, k, 14.0, ui.FACE_REGULAR, k.off_text, g.stage)
+    let names = ["Order the board", "Buy the parts", "Solder"]
+    let made = s.manual == MANUAL_NEW
+    v.col("later", ui.Box { w: side_w(g.width), gap: 0.0 }) { mut v =>
+        for i in 0..3u64 {
+            // The order is at the top of the manual in the browser; parts and
+            // soldering are in the tab Manual. Without a manual, make it.
+            let msg: Msg = if made && i > 0 { Msg.ManualTab } else { Msg.Manual }
+            v.row("l$i", ui.Box { h: side_w(g.stage), w: side_w(g.width) }) { mut v =>
+                let tx = g.tx
+                let h = g.stage
+                let line = k.line
+                let ring = k.off_text
+                v.canvas_static("later-$i-$line-$h-$tx", ui.Size { w: g.name.to_f32(), h: h.to_f32() }, { ctx =>
+                    let mid = h / 2.0
+                    ctx.line(point(tx, 0.0), point(tx, mid - 12.0), stroke_of(2.5, line))
+                    if i < 2 {
+                        ctx.line(point(tx, mid + 12.0), point(tx, h), stroke_of(2.5, line))
+                    }
+                    stroke_circle(mut ctx, tx, mid, 7.0, 1.7, ring)
+                })
+                v.button_box("name", names[i].clone(), side_w(g.width - g.name - g.edge), side_w(g.stage), look, msg)
+            }
+        }
+    }
+}
+
+/// What a step made (its length or the vias) and how long it worked.
+pub fn long_and_took(under: str) -> (str, str) {
+    let parts = std.text.split(under, " · ")
+    let first: str = parts[0].clone()
+    let (long, took) = if parts.len() > 1 { (first, parts[1].clone()) } else if first.ends_with(" s") { ("", first) } else { (first, "") }
+    if !long.starts_with("vias ") {
+        return (long, took)
+    }
+    let count: str = long["vias ".len()..].clone()
+    (if count == "0" || count == "0 → 0" { "no vias" } else { "$count vias" }, took)
+}
+
+/// The height of the quiet line at the bottom.
+pub const CHANGED_H: f64 = 40.0
+
+/// "What changed" and when the last change was: one line, a click opens the list.
+pub fn draw_changed_line(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64) {
+    let g = geo(width, 0)
+    let line = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.line, 1.0)))
+    let look = side_look(mut v, k, 13.0, ui.FACE_REGULAR, k.muted, CHANGED_H - 1.0)
+    let few = font_look(mut v, 13.0, ui.FACE_REGULAR, k.muted)
+    let when: str = if s.changes.is_empty() { "" } else { s.changes[0].when.clone() }
+    let room = wide_of(mut v, when, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 2.0
+    v.col("changed", ui.Box { w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(CHANGED_H.to_f32()), gap: 0.0 }) { mut v =>
+        v.rect("rule", ui.Box { style: line, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(1.0) })
+        v.row("r", ui.Box { w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed((CHANGED_H - 1.0).to_f32()), pad: ui.Insets { left: g.name.to_f32() } }) { mut v =>
+            v.button_box("open", if s.changes_open { "Close what changed" } else { "What changed" }, ui.Sizing.fixed((width - g.name - g.edge - room).to_f32()), ui.Sizing.fixed((CHANGED_H - 1.0).to_f32()), look, Msg.ChangesOpen)
+            v.col("when", ui.Box { w: ui.Sizing.fixed(room.to_f32()), pad: ui.Insets { top: 11.0 } }) { mut v => v.text("t", when, few) }
+        }
+    }
+}

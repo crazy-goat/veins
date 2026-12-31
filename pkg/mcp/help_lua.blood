@@ -1,0 +1,169 @@
+namespace mcp
+
+// The help about Lua scripts for `veins build`, in the same chapters as the
+// board JSON. Fields and circuits are told in the json chapters only. Each
+// example runs from its "board{" line to "-- end" and passes the check.
+
+const LUA_CHAPTERS: [str; 5] = ["start", "functions", "repeat", "traps", "errors"]
+
+const LUA_INDEX: str = r#"Boards from a Lua script, in chapters (veins help lua <chapter>):
+  lua start      read first: a lamp from nothing to factory files
+  lua functions  all calls and their options
+  lua repeat     circle, chain, loops, own functions
+  lua look       better places for parts after routing (veins try)
+  lua traps      Lua for people who know Python
+  lua errors     line numbers, limits, what a rebuild keeps"#
+
+const LUA_START: str = r#"start: read first: a lamp from nothing to factory files
+
+First list all parts that you need, then ask ONCE:
+  veins parts find "screw terminal" "resistor 330" "red led"
+The answer has the part names and pins. Then write the script.
+
+board{name="lamp", width=40, height=30}
+part("J1", "Terminal-3.5-1x2", {value="5V"})
+part("R1", "R-7.62", {value="330"})
+part("D1", "LED-5mm", {value="red"})
+net("+5V", {"J1.1", "R1.1"}, {track="power"})
+net("LED_A", {"R1.2", "D1.A"})
+net("GND", {"D1.K", "J1.2"}, {track="ground"})
+-- end
+
+Save it as lamp.lua. Then, in a shell:
+  veins build lamp.lua          # repeat: repair the named lines, build
+  veins review lamp.board.json  # the circuit in words: answer its questions
+  veins place lamp.board.json   # gives each part a place
+  veins route lamp.board.json   # connects the pins and waits; look at the picture
+  veins try lamp.board.json     # then look and try better places (lua look)
+  veins finish lamp.board.json    # content? fewer vias, shorter, round (optional)
+  veins check lamp.board.json
+  veins export lamp.board.json --out gerber     # the factory files
+  veins show lamp.board.json    # a picture; veins open: the window
+
+The script makes the board file: change the script, not the file.
+Parts and library names: veins help json parts. Pin names and nets:
+help json nets. Where parts go: help json place. Circuits to copy:
+help json circuits."#
+
+const LUA_FUNCTIONS: str = r#"functions: all calls; [..] may be left out; mm, y goes down
+
+board{name="t", width=30, height=30}
+part("J1", "Terminal-3.5-1x2", {value="5V", edge="bottom"})
+part("R1", "R-7.62", {value="1k"})
+part("BZ1", "lib:Buzzer")                        -- a library part
+circle("M", 2, "lib:WS2812B-2020", {cx=15, cy=18, radius=6})
+chain("M", 1, 2, "DOUT", "DIN")
+nc{"M1.DIN", "M2.DOUT"}
+net("+5V", {"J1.1", "R1.1", "BZ1.1", "M1.VDD", "M2.VDD"})
+net("GND", {"J1.2", "R1.2", "BZ1.2", "M1.VSS", "M2.VSS"})
+text{text="5 V", x=15, y=5}
+-- end
+
+Call                                   Makes
+board{name=, width=, height=}          the board; first call
+                                       (any shape: outline=, cutouts=; help json shape)
+part(ref, type [, {options}])          one part; type: built-in or library
+circle(prefix, count, type, {options}) parts prefix1..N on a ring
+net(name, {pins} [, {track=, width=}]) these pins are joined
+chain(prefix, first, last, out, in [, {net=}])  out of k to in of k+1
+nc{pins}                               pins that stay free
+text{text=, x=, y= [, size=, side=, r=]}        printed words; x, y: centre of the text
+panel(label, {refs})                             lights and buttons side by
+                                                 side, group after group
+buy(ref, what)                                  what plugs into a plug
+zone{name=, points={{x,y},..} [, of="U1"]}        no copper; of: from that part, moves with it
+text{..., of=}, part(ref, "M3", {of=, x=, y=})     a text or hole that moves with a part
+pin_labels(ref, {words})                        printed beside the pins, in order
+
+Options of board: parts_side, front, front_names, about, track_width,
+  color, silk_color, ground_plane, silk = {gnd = false} (no ground symbols)
+Options of part: find (a need, not a part yet: build shows choices), value, side, edge, corner, inset, near={pin=, max=},
+  x, y, cx, cy, rotation, fixed, from, footprint, note, why, take_care
+Options of circle: radius, cx, cy (needed), start (degrees, 90 = top),
+  clockwise, turn, and value, side, fixed, from, note
+What an option means: veins help json place."#
+
+const LUA_REPEAT: str = r#"repeat: circle, chain, loops, own functions
+
+board{name="ring", width=60, height=60}
+part("J1", "Terminal-3.5-1x3", {value="5V DATA", edge="bottom"})
+circle("M", 8, "WS2812B-2020", {cx=30, cy=28, radius=18, side="front"})
+chain("M", 1, 8, "DOUT", "DIN", {net="DATA"})
+net("IN", {"J1.3", "M1.DIN"})
+nc{"M8.DOUT"}
+local vdd, vss = {"J1.1"}, {"J1.2"}
+local function cap(ref, led)    -- a capacitor at the supply pin of a LED
+  part(ref, "C-5.0", {value="100n", near={pin=led..".VDD", max=12}})
+  vdd[#vdd + 1] = ref..".1"
+  vss[#vss + 1] = ref..".2"
+end
+cap("C1", "M1")
+cap("C2", "M5")
+for i = 1, 8 do
+  vss[#vss + 1] = "M"..i..".VSS"
+end
+vdd[#vdd + 1] = "M1-M8.VDD"     -- VDD of M1 to M8
+net("+5V", vdd, {track="power"})
+net("GND", vss, {track="ground"})
+-- end
+
+A ring: circle. A wire from part to part: chain. A row or a grid: a
+"for" loop that gives x, y to part. Calculate places with math.cos,
+math.sin, math.pi."#
+
+const LUA_TRAPS: str = r#"traps: Lua for people who know Python
+
+board{name="traps", width=30, height=20}
+local pins = {}                  -- a list and a dict are both {}
+for i = 1, 3 do                  -- 1, 2 and 3
+  part("R"..i, "R-7.62")         -- ".." joins text, not "+"
+  pins[#pins + 1] = "R"..i..".1" -- # is the length; lists start at 1
+end
+if #pins ~= 0 then               -- not equal is "~="
+  net("A", pins)
+end
+net("B", {"R1.2", "R2.2", "R3.2"})
+-- end
+
+1. pins[1] is the first item. pins[0] is nil.
+2. {a=1}, not {"a": 1}. {"x", "y"}, not ["x", "y"].
+3. Blocks: if .. then .. end, for .. do .. end. Indents mean nothing.
+4. Write local x = 1. A misspelled variable is nil, not an error.
+5. No +=, no f-strings. 0 and "" are true; only nil and false are false.
+6. f{...} calls f with one table: board{}, nc{}, text{}."#
+
+const LUA_ERRORS: str = r#"errors: line numbers, limits, what a rebuild keeps
+
+board{name="err", width=30, height=20}
+part("R1", "R-7.62", {value="1k"})
+part("R2", "R-7.62", {value="1k"})
+net("A", {"R1.1", "R2.1"})
+net("B", {"R1.2", "R2.2"})
+-- end
+
+Messages have the form  file.lua:LINE: what is wrong
+  refused calls (type, pin, option): all of them in one run
+  a Lua error (nil value, syntax): the script stops at that line;
+  repair it and build again to see the rest
+Nothing is written while there is an error.
+After "made x.board.json" come the findings of veins check.
+
+Limits: no files, network, os, io or require. 10 million steps,
+64 MB, 2000 board calls. print shows nothing.
+
+A new build keeps the places of the parts that did not change. A changed
+part loses its place: veins place again. A changed net makes the tracks
+outdated: veins route again."#
+
+/// The chapter of the topic "lua ..." ; "lua" alone gives the index.
+fn lua_chapter(t: str) -> Option<str> {
+    let text = if t == "lua" { LUA_INDEX }
+    else if t == "lua look" { JSON_LOOK }
+    else if t == "lua start" { LUA_START }
+    else if t == "lua functions" { LUA_FUNCTIONS }
+    else if t == "lua repeat" { LUA_REPEAT }
+    else if t == "lua traps" { LUA_TRAPS }
+    else if t == "lua errors" { LUA_ERRORS }
+    else { return .None }
+    .Some(text.clone())
+}

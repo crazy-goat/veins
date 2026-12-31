@@ -1,0 +1,345 @@
+namespace router
+
+fn append_chains(b: board.Board, chains: Vec<board.Route>) -> board.Board {
+    append_link(b, Link { routes: chains.clone(), vias: Vec.new<board.Via>() })
+}
+
+fn board_of(j: str) -> board.Board fails { std.json.Bad } {
+    board.parse(j)?
+}
+
+test "routes a two-pin net straight" {
+    let j = r#"{
+        "name":"mini","width":20.0,"height":10.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+    let b = board_of(j)?
+    let r = route_net(b, "A")
+    assert r is .Some(_)
+    let b2 = route_board(b, "")
+    assert b2.routes.len() == 1
+    assert board.piece_count(b2) >= 1
+    assert board.validate(b2).is_empty()
+    let v = board.drc(b2)
+    assert v.len() == 0
+}
+
+test "routes around a blocking pad" {
+    let j = r#"{
+        "name":"block","width":24.0,"height":12.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"P1","x":2.0,"y":6.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":22.0,"y":6.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"B1","x":12.0,"y":6.0,"w":4.0,"h":8.0,"shape":"rect","side":"through","net":"B","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+    let b = board_of(j)?
+    let b2 = route_board(b, "A")
+    assert b2.routes.len() == 1
+    assert board.validate(b2).is_empty()
+    let v = board.drc(b2)
+    assert v.len() == 0
+}
+test "three-pin net becomes a tree of continuous chains" {
+    let j = r#"{
+        "name":"tree3","width":20.0,"height":10.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P3","x":10.0,"y":2.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+    let b = board_of(j)?
+    let chains = route_net_chains(b, "A")
+    let cs = chains ?? { assert false; return }
+    assert cs.len() == 2
+    let b2 = route_board(b, "")
+    assert b2.routes.len() == 2
+    assert board.validate(b2).is_empty()
+    assert board.drc(b2).len() == 0
+    let pads = terminals(b2, "A")
+    assert pads.len() == 3
+    let reach = Vec.filled<bool>(3, false)
+    for r in b2.routes {
+        for p in r.pieces {
+            let s = board.piece_start(p)
+            let e = board.piece_end(p)
+            for i in 0..3 {
+                let q = terminals(b2, "A")[i]
+                if geom.dist(s, q) < 1e-6 || geom.dist(e, q) < 1e-6 {
+                    reach[i] = true
+                }
+            }
+        }
+    }
+    for i in 0..3 {
+        assert reach[i]
+    }
+}
+
+test "bounded rip-up rescues a failed net" {
+    let j = r#"{
+        "name":"ripre","width":30.0,"height":18.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A","B","W"],
+        "pads":[
+            {"id":"A1","x":1.5,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"A2","x":28.5,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"B1","x":15.0,"y":10.0,"w":1.6,"h":1.6,"shape":"round","side":"top","net":"B"},
+            {"id":"B2","x":25.0,"y":10.0,"w":1.6,"h":1.6,"shape":"round","side":"top","net":"B"},
+            {"id":"W1","x":10.0,"y":9.8,"w":1.6,"h":8.0,"shape":"rect","side":"through","net":"W","hole":1.0},
+            {"id":"W2","x":20.0,"y":9.8,"w":1.6,"h":8.0,"shape":"rect","side":"through","net":"W","hole":1.0},
+            {"id":"W3","x":15.0,"y":14.0,"w":10.0,"h":1.6,"shape":"rect","side":"through","net":"W","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+    let b = board_of(j)?
+    // Without rip-up the first net blocks the second one.
+    let partial = clone_board(b)
+    let ra = route_net_chains(partial, "A")
+    let ra_chains = ra ?? { assert false; return }
+    let partial2 = append_chains(partial, ra_chains)
+    let rb = route_net_chains(partial2, "B")
+    assert rb is .None
+    // With bounded rip-up both nets route.
+    let order: Vec<str> = ["A", "B"]
+    let out = route_with_order(b, order)
+    assert already_routed(out, "A")
+    assert already_routed(out, "B")
+    assert board.validate(out).is_empty()
+    assert board.drc(out).len() == 0
+    let all = route_board(b, "")
+    assert already_routed(all, "A")
+    assert already_routed(all, "B")
+    assert board.validate(all).is_empty()
+    assert board.drc(all).len() == 0
+}
+
+fn boards_equal(a: board.Board, b: board.Board) -> bool {
+    if a.routes.len() != b.routes.len() { return false }
+    for i in 0..a.routes.len() {
+        let ra = a.routes[i]
+        let rb = b.routes[i]
+        if ra.net != rb.net || ra.pieces.len() != rb.pieces.len() { return false }
+        for j in 0..ra.pieces.len() {
+            let pa = ra.pieces[j]
+            let pb = rb.pieces[j]
+            if pa.kind != pb.kind { return false }
+            if std.f64.abs(pa.x0 - pb.x0) > 1e-12 || std.f64.abs(pa.y0 - pb.y0) > 1e-12 { return false }
+            if std.f64.abs(pa.x1 - pb.x1) > 1e-12 || std.f64.abs(pa.y1 - pb.y1) > 1e-12 { return false }
+            if std.f64.abs(pa.cx - pb.cx) > 1e-12 || std.f64.abs(pa.cy - pb.cy) > 1e-12 { return false }
+            if std.f64.abs(pa.r - pb.r) > 1e-12 || std.f64.abs(pa.sweep - pb.sweep) > 1e-12 { return false }
+        }
+    }
+    true
+}
+
+test "route_board is deterministic" {
+    let j = r#"{
+        "name":"det","width":30.0,"height":18.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A","B","W"],
+        "pads":[
+            {"id":"A1","x":1.5,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"A2","x":28.5,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"B1","x":15.0,"y":10.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"B","hole":1.0},
+            {"id":"B2","x":25.0,"y":10.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"B","hole":1.0},
+            {"id":"W1","x":10.0,"y":10.0,"w":1.6,"h":8.0,"shape":"rect","side":"through","net":"W","hole":1.0},
+            {"id":"W2","x":20.0,"y":10.0,"w":1.6,"h":8.0,"shape":"rect","side":"through","net":"W","hole":1.0},
+            {"id":"W3","x":15.0,"y":14.0,"w":10.0,"h":1.6,"shape":"rect","side":"through","net":"W","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+    let b = board_of(j)?
+    let b1 = route_board(b, "")
+    let b2 = route_board(b, "")
+    assert boards_equal(b1, b2)
+}
+
+fn three_pads() -> board.Board fails { std.json.Bad } {
+    board_of(r#"{
+        "name":"missing","width":30.0,"height":10.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":13.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P3","x":23.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[]
+    }"#)?
+}
+
+test "missing connections are terminal groups minus one" {
+    let b = three_pads()?
+    assert net_missing(b, "A") == 2
+    assert missing_count(b, "") == 2
+    assert !net_complete(b, "A")
+    let part = append_chains(b, [board.Route { net: "A", width: 0.3, pieces: [board.Piece { kind: "line", x0: 3.0, y0: 5.0, x1: 13.0, y1: 5.0 }] }])
+    assert net_missing(part, "A") == 1
+    assert !net_complete(part, "A")
+    let full = route_board(b, "")
+    assert missing_count(full, "") == 0
+    assert net_complete(full, "A")
+}
+
+test "score ranks DRC, then missing, then incomplete nets, then copper" {
+    let base = Score { drc: 0, missing: 5, incomplete: 3, vias: 0, len: 100.0 }
+    assert score_less(Score { drc: 0, missing: 9, incomplete: 9, vias: 0, len: 900.0 }, Score { drc: 1, missing: 0, incomplete: 0, vias: 0, len: 1.0 })
+    assert score_less(Score { drc: 0, missing: 4, incomplete: 4, vias: 0, len: 900.0 }, base)
+    assert score_less(Score { drc: 0, missing: 5, incomplete: 2, vias: 0, len: 900.0 }, base)
+    assert score_less(Score { drc: 0, missing: 5, incomplete: 3, vias: 0, len: 99.0 }, base)
+    assert !score_less(base, base)
+}
+
+test "parallel route gives the same board as one thread" {
+    let b = three_pads()?
+    let p = provide { std.tasks.PoolTasks, route.Timer.Null } { route_parallel(b, "") }
+    assert boards_equal(p, route_board(b, ""))
+}
+
+test "top and bottom SMD pads join through vias" {
+    let b = board_of(r#"{
+        "name":"sides","width":20.0,"height":10.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"bottom","net":"A"}
+        ],
+        "routes":[]
+    }"#)?
+    let out = route_board(b, "")
+    assert missing_count(out, "") == 0
+    assert out.vias.len() == 1
+    assert out.routes.len() == 2
+    assert board.drc(out).is_empty()
+}
+
+test "a net crosses a wall on the other side without vias when pads are through-hole" {
+    let b = board_of(r#"{
+        "name":"cross","width":20.0,"height":10.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A","B"],
+        "pads":[
+            {"id":"A1","x":10.0,"y":1.0,"w":1.0,"h":1.0,"shape":"round","side":"through","net":"A","hole":0.5},
+            {"id":"A2","x":10.0,"y":9.0,"w":1.0,"h":1.0,"shape":"round","side":"through","net":"A","hole":0.5},
+            {"id":"B1","x":2.0,"y":5.0,"w":1.0,"h":1.0,"shape":"round","side":"through","net":"B","hole":0.5},
+            {"id":"B2","x":18.0,"y":5.0,"w":1.0,"h":1.0,"shape":"round","side":"through","net":"B","hole":0.5}
+        ],
+        "routes":[]
+    }"#)?
+    let out = route_board(b, "")
+    assert missing_count(out, "") == 0
+    assert out.vias.is_empty()
+    assert board.drc(out).is_empty()
+}
+
+test "copper on the other side does not connect a pad" {
+    let b = board_of(r#"{
+        "name":"layers","width":20.0,"height":10.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"}
+        ],
+        "routes":[{"net":"A","width":0.3,"layer":"bottom","pieces":[{"kind":"line","x0":3.0,"y0":5.0,"x1":17.0,"y1":5.0}]}]
+    }"#)?
+    assert net_missing(b, "A") == 1
+}
+
+test "an oval pad joins a track only inside its outline" {
+    let b = board_of(r#"{
+        "name":"oval","width":20.0,"height":20.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"S1","x":10.0,"y":10.0,"w":1.9,"h":3.2,"shape":"oval","side":"through","net":"A","hole":1.3},
+            {"id":"P2","x":18.0,"y":16.0,"w":1.6,"h":1.6,"shape":"round","side":"top","net":"A"}
+        ],
+        "routes":[{"net":"A","width":0.3,"layer":"top","pieces":[{"kind":"line","x0":18.0,"y0":16.0,"x1":10.95,"y1":11.6}]}]
+    }"#)?
+    assert net_missing(b, "A") == 1
+}
+
+test "holes and pads without a net survive routing" {
+    let j = r#"{
+        "name":"keep","width":20.0,"height":10.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A"],
+        "pads":[
+            {"id":"P1","x":3.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"P2","x":17.0,"y":5.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0}
+        ],
+        "routes":[],
+        "holes":[{"x":10.0,"y":1.5,"drill":3.2,"keepout":3.5,"ref":"H1"}],
+        "nonet_pads":[{"id":"J1.1","x":10.0,"y":8.0,"w":1.7,"h":1.7,"shape":"round","side":"through","net":"","hole":1.0}]
+    }"#
+    let b = board_of(j)?
+    let b2 = route_board(b, "A")
+    assert b2.routes.len() == 1
+    assert b2.holes.len() == 1
+    assert b2.nonet_pads.len() == 1
+    assert router.missing_count(b2, "") == 0
+    let back = board_of(std.json.encode_pretty(b2))?
+    assert back.holes.len() == 1
+    assert back.holes[0].ref == "H1"
+    assert back.nonet_pads.len() == 1
+}
+
+/// A clock that does not move. Its value must not change the board: the router
+/// stops on work, and the wall-clock stop is far away.
+layer FixedTimer(ms: u64): route.Timer {
+    fn now_ms() -> u64 { ms }
+    fn watching() -> bool { false }
+    fn solution(routes_vias_json: str, open: u64, phase: str) { let _ = routes_vias_json.len() + open + phase.len() }
+    fn change(record_json: str) { let _ = record_json.len() }
+    fn progress(done: u64, total: u64) { let _ = done + total }
+    fn warn(msg: str) { let _ = msg }
+}
+
+test "the board does not depend on the timer" {
+    let b = three_pads()?
+    let fast = provide { std.tasks.PoolTasks, FixedTimer(0) } { route_parallel(b, "") }
+    let slow = provide { std.tasks.PoolTasks, FixedTimer(1000000) } { route_parallel(b, "") }
+    assert boards_equal(fast, slow)
+    assert boards_equal(fast, route_board(b, ""))
+}
+
+fn link_order(b: board.Board, order: u64) -> str {
+    let names = order_nets(b, "", 0)
+    let s = ""
+    for a in airwires(b, names.view_of(), order) {
+        s.push(a.ida)
+        s.push(" ")
+    }
+    s
+}
+
+test "start orders sort the links" {
+    let j = r#"{
+        "name":"orders","width":40.0,"height":20.0,
+        "nets":["A","B","G"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":2.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"A2","x":14.0,"y":2.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"A"},
+            {"id":"B1","x":18.0,"y":10.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"B"},
+            {"id":"B2","x":24.0,"y":10.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"B"},
+            {"id":"G1","x":30.0,"y":18.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"G"},
+            {"id":"G2","x":32.0,"y":18.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"G"},
+            {"id":"G3","x":35.0,"y":18.0,"w":1.0,"h":1.0,"shape":"rect","side":"top","net":"G"}
+        ],
+        "routes":[]
+    }"#
+    let b = board_of(j)?
+    assert link_order(b, ORDER_NONE) == "G1 G2 B1 A1 "
+    assert link_order(b, ORDER_INSIDE) == "B1 G1 G2 A1 "
+}
+
+test "the default has no start order" {
+    assert parse_order("") is .None
+    assert parse_order("shortest") is .None
+    assert parse_order("rough") is .Some(_)
+}

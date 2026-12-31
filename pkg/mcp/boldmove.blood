@@ -1,0 +1,249 @@
+namespace mcp
+
+// The bold search of board_optimize: many new places of all movable parts at
+// once (package place, quick price), and the real router judges some of them,
+// each in its own worker process. The board changes only for a candidate that
+// is cheaper with its real tracks.
+
+/// Candidates of one round at most.
+const TRIALS: u64 = 8
+/// The bold search needs this many parts to move.
+const BOLD_LEAST: u64 = 12
+/// No round starts with less time left, ms.
+const ROUND_LEAST_MS: u64 = 20000
+/// A candidate this much dearer than the best after the first stage stops.
+const BEHIND: f64 = 1.15
+
+/// Parts that the quick price places: movable, with a net that it sees.
+fn bold_parts(f: BoardFile) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..f.parts.len() {
+        if may_move(f, i) && seen_by_price(f, f.parts[i].ref) { out.push(i) }
+    }
+    out
+}
+
+/// True for a part that the quick price sees: one of its nets has 8 pins or
+/// less, and it is not a crystal or a part on a net of a crystal.
+fn seen_by_price(f: BoardFile, name: str) -> bool {
+    if name.starts_with("Y") { return false }
+    let prefix = "${name}."
+    let crystal = false
+    let small = false
+    for n in f.nets {
+        let mine = false
+        let has_crystal = false
+        for p in n.pins {
+            if p.starts_with(prefix) { mine = true }
+            if p.starts_with("Y") { has_crystal = true }
+        }
+        if mine && has_crystal { crystal = true }
+        if mine && n.pins.len() <= 8 { small = true }
+    }
+    small && !crystal
+}
+
+/// Candidate files of one round: half from runs that stay near, half from
+/// runs that may throw the parts anywhere. No two the same.
+fn candidates(f: BoardFile, free: Vec<u64>, round: u64, count: u64) -> Vec<BoardFile> needs { std.tasks.Tasks } {
+    let built = problem_of(f, false, free.view_of())
+    let near = place.search(built.problem.clone(), 1u64, round, true)
+    let far = place.search(built.problem.clone(), 2u64, round, false)
+    let out = Vec.new<BoardFile>()
+    let seen = [format(f)].to_vec()
+    let errors = check(f).len()
+    for k in 0..near.len() {
+        for list in [near.view_of(), far.view_of()] {
+            if out.len() >= count || k >= list.len() { continue }
+            let file = spread(f, built, list[k].spots.view_of()).0
+            let text = format(file)
+            if seen.contains(text) || check(file).len() > errors { continue }
+            seen.push(text)
+            out.push(file)
+        }
+    }
+    out
+}
+
+fn remove_trial(base: str) needs { std.sys.Fs } {
+    for end in [".board.json", ".routed.json", ".straight.routed.json", ".route-status.json", ".route.log", ".progress", ".route", ".live.json", ".live.try.json"] {
+        let _ = remove_file("${base}${end}")
+    }
+}
+
+/// End a worker of a candidate and its process group.
+fn stop_trial(pid: u64) needs { std.sys.Process } {
+    if pid == 0 { return }
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, "$pid")
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// Route the candidates side by side, `width` at a time. For each: its routed
+/// board, or .None when its run did not end well.
+fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> Vec<Option<board.Board>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let out = Vec.new<Option<board.Board>>()
+    let program = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    let base = run_base(path)
+    let began = now_ms()
+    let started: u64 = 0
+    let done = Vec.filled<bool>(files.len(), false)
+    for _ in 0..files.len() {
+        out.push(Option<board.Board>.None)
+    }
+    let running: u64 = 0
+    let finished: u64 = 0
+    let pids = Vec.filled<u64>(files.len(), 0u64)
+    let worst = Vec.filled<bool>(files.len(), false)
+    // The least price after the first stage of any candidate.
+    let least: f64 = 1.0e30
+    // The window shows the places that are tried now, one after the other.
+    let shown: u64 = 0
+    let next_show: u64 = 0
+    while finished < files.len() && now_ms() < until_ms && !gone(path) {
+        while started < files.len() && running < width {
+            let trial = "${base}-try${started}"
+            remove_trial(trial)
+            let ok = try {
+                save("${trial}.board.json", files[started])?
+                true
+            } catch {
+                FileError { .. } => false,
+            }
+            let pid = if ok { spawn_worker(program, "${trial}.board.json", "trial") } else { 0u64 }
+            if pid != 0 {
+                pids[started] = pid
+                running += 1
+            } else {
+                done[started] = true
+                finished += 1
+            }
+            started += 1
+        }
+        if now_ms() >= next_show && !done.is_empty() {
+            next_show = now_ms() + 500
+            for _ in 0..files.len() {
+                shown = (shown + 1) % files.len()
+                if shown < started && !done[shown] {
+                    let _ = write_whole("${base}.live.board.json", format(files[shown]))
+                    break
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+        for k in 0..started {
+            if done[k] { continue }
+            let trial = "${base}-try${k}"
+            let .Some(s) = read_status(trial) else { continue }
+            if s.state == "running" {
+                // A candidate far behind after its first stage is stopped.
+                if !s.results.is_empty() && !worst[k] {
+                    let first = s.results[0].clone()
+                    let cost = first.copper_mm + 20.0 * first.vias.to_f64() + 1000.0 * open_total(first.missing).to_f64()
+                    least = std.f64.min(least, cost)
+                    if cost > least * BEHIND {
+                        worst[k] = true
+                        stop_trial(pids[k])
+                        done[k] = true
+                        running -= 1
+                        finished += 1
+                    }
+                }
+                continue
+            }
+            if s.state == "done" {
+                if read_routed("${trial}.straight.routed.json") is .Some(r) {
+                    out[k] = .Some(with_copper(files[k], r.0))
+                }
+            }
+            done[k] = true
+            running -= 1
+            finished += 1
+        }
+    }
+    let _ = remove_file("${base}.live.board.json")
+    // Out of time: no worker goes on.
+    for k in 0..started {
+        if !done[k] { stop_trial(pids[k]) }
+    }
+    for k in 0..started {
+        remove_trial("${base}-try$k")
+    }
+    out
+}
+
+/// Rounds of the bold search until `until_ms`. A round starts only when the
+/// last one would fit in the rest of the time; candidates that are not done at
+/// until_ms are dropped. A slow machine tries fewer.
+fn bold_stage(path: str, f: BoardFile, b: board.Board, until_ms: u64, goal: str) -> Moved needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let base = run_base(path)
+    let out = Moved { file: f.clone(), board: b.clone(), kept: 0, tries: 0, refs: Vec.new<str>() }
+    let best = optimize.price(with_copper(f, b))
+    let start = best
+    let width = std.num.min(worker_threads(), TRIALS)
+    let count = width
+    // Measured: with 18 or more parts to move it gains 4 to 15 %, with 9 parts
+    // of 164 nothing.
+    if width == 0 || bold_parts(f).len() < BOLD_LEAST { return out }
+    let round: u64 = 0
+    let took: u64 = 0
+    let shown: u64 = 0
+    let price = std.f64.floor(start.mm + 20.0 * start.vias.to_f64()).to_u64()
+    provide { RunTimer("${base}.progress", 0) } {
+        shown = router.show_try(out.board, [], [], Option<board.Board>.None, "Try 0: best so far $price -> $price", 0u64)
+    }
+    while now_ms() + std.num.max(took, ROUND_LEAST_MS) <= until_ms && !gone(path) {
+        let free = bold_parts(out.file)
+        if free.is_empty() { break }
+        let files = candidates(out.file, free, round, count)
+        if files.is_empty() { break }
+        let began = now_ms()
+        let boards = route_trials(path, files, width, until_ms)
+        took = now_ms() - began
+        round += 1
+        // None done in time: half as many the next round.
+        let ready: u64 = 0
+        for one in boards {
+            if one is .Some(_) { ready += 1 }
+        }
+        if ready == 0 { count = std.num.max(count / 2, 1u64) }
+        let pick: Option<u64> = .None
+        for k in 0..boards.len() {
+            let .Some(one) = boards[k].clone() else { continue }
+            out.tries += 1
+            let cost = optimize.price(one)
+            if optimize.cheaper(cost, best) && allowed(goal, start, best, cost) {
+                best = cost
+                pick = .Some(k)
+            }
+        }
+        std.sys.Stdio.eprintln("veins-mcp: bold round $round: ${files.len()} candidates in ${took} ms, ${if pick is .Some(_) { "one is better" } else { "none better" }}")
+        if pick is .Some(k) {
+            if save_moved(path, out.file, files[k]) && boards[k].clone() is .Some(one) {
+                out.file = files[k].clone()
+                out.board = one
+                out.kept += 1
+                for i in free {
+                    let name = out.file.parts[i].ref.clone()
+                    if !out.refs.contains(name) { out.refs.push(name) }
+                }
+                let text = routed_text(out.board, input_hash(out.file))
+                let _ = write_whole("${base}.straight.routed.json", text)
+                let _ = write_whole("${base}.routed.json", text)
+            }
+        }
+        provide { RunTimer("${base}.progress", 0) } {
+            shown = router.show_try(out.board, [], [], Option<board.Board>.Some(out.board.clone()), "Try ${out.tries}: best so far ${std.f64.floor(start.mm + 20.0 * start.vias.to_f64()).to_u64()} -> ${std.f64.floor(best.mm + 20.0 * best.vias.to_f64()).to_u64()}", 0u64)
+        }
+        tell_parts("${base}.progress", out.tries, out.kept, out.refs, Vec.new<str>())
+    }
+    out
+}

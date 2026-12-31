@@ -1,0 +1,2239 @@
+namespace router
+
+fn json_str_list(xs: [str]) -> str {
+    let s = "["
+    let i: u64 = 0
+    for x in xs {
+        if i > 0 { s.push(",") }
+        s.push(route.json_str(x))
+        i = i + 1
+    }
+    s.push("]")
+    s
+}
+
+fn emit_attempt_fail(net: str, reason: str) needs { route.Sink } {
+    route.Sink.emit("{\"event\":\"attempt_fail\",\"net\":${route.json_str(net)},\"reason\":${route.json_str(reason)}}")
+}
+
+const INF: f64 = 1e30
+const EPS: f64 = 1e-9
+/// Work limits in search nodes (route.Work units, one per expanded node). They
+/// replace the old time budgets. Measured on a large test board (0 missing, no limit hit):
+/// the largest connection used 432 k nodes, the largest job 17.9 M, the largest
+/// rip-up round 9.4 M. a medium test board: 842 k, 10.5 M, 2.8 M. The limits are 2 to 4 times these.
+/// Work limit of one connection in stage 1 (largest measured: 345 k).
+const STAGE1_WORK: u64 = 1000000
+/// Work limit of one connection in stage 2 and in rip-up (largest measured: 432 k).
+const STAGE2_WORK: u64 = 2000000
+/// Work limit of the whole rip-up round (largest measured: 9.4 M).
+const RIPUP_WORK: u64 = 20000000
+/// Work limit of one job on a board with more than BIG_PADS pads (largest measured: 17.9 M).
+const BOARD_WORK: u64 = 40000000
+/// The time limit of one routing call, in ms: the best board so far is the
+/// result. The result is not reproducible when it fires.
+const WALL_MS: u64 = 300000
+const BIG_PADS: u64 = 60
+/// Label of a route that is not part of the net.
+const NONE: u64 = 0xFFFFFFFF
+/// Nearby nets that a continuation tries to displace for one incomplete net, on
+/// boards of at most BIG_PADS pads. On bigger boards it only fills: on a large test board
+/// the displacement gave 19 missing connections instead of 23, but took 103 s
+/// instead of 15 s.
+const BLOCKERS_TRIED: u64 = 4
+/// Connections up to this length go first and stay locked.
+const SHORT_MM: f64 = 5.0
+/// Extra path length that one via costs.
+const VIA_COST: f64 = 10.0
+/// Layer policies: no preference; long on top and short on the bottom; top
+/// horizontal and bottom vertical.
+pub const POLICY_FREE: u64 = 0
+pub const POLICY_LENGTH: u64 = 1
+pub const POLICY_DIRECTION: u64 = 2
+const POLICY: u64 = 2
+/// Start orders of the links (`route --order`).
+pub const ORDER_NONE: u64 = 0
+pub const ORDER_INSIDE: u64 = 1
+pub const ORDER_ROUGH: u64 = 2
+/// Via cost of the first links of ORDER_ROUGH.
+const ROUGH_VIA_COST: f64 = 2.0
+const DIR_PENALTY: f64 = 0.5
+/// A track on the back cuts the ground plane (see pkg/plane).
+const PLANE_BACK_COST: f64 = 1.0
+const START_KINDS: u64 = 5
+const NEXT_KINDS: u64 = 8
+const MAX_ROUNDS: u64 = 3
+
+/// Work limit that is `units` search nodes from now, but not later than the end of
+/// the job (clk.end, 0: no end).
+fn work_limit(clk: route.Work, units: u64) -> u64 {
+    let d = clk.used + units
+    if clk.end != 0 && clk.end < d { clk.end } else { d }
+}
+
+/// True when the job reached its work end or the wall-clock safety stop.
+fn expired(clk: route.Work) -> bool needs { route.Timer } {
+    (clk.end != 0 && clk.used >= clk.end) || wall_passed(clk.wall)
+}
+
+fn wall_passed(wall: u64) -> bool needs { route.Timer } {
+    wall != 0 && route.Timer.now_ms() >= wall
+}
+
+/// The wall-clock safety stop of one routing call.
+fn wall_deadline() -> u64 needs { route.Timer } {
+    route.Timer.now_ms() + WALL_MS
+}
+
+/// The work counter of one job. A board with more than BIG_PADS pads gets BOARD_WORK.
+fn job_clock(b: board.Board, wall: u64) -> route.Work {
+    let end = if b.pads.len() > BIG_PADS { BOARD_WORK } else { 0u64 }
+    route.Work { used: 0, end: end, wall: wall }
+}
+
+/// Warning on stderr when the wall-clock safety stop was reached during routing.
+fn warn_if_wall(wall: u64) needs { route.Timer } {
+    if wall_passed(wall) {
+        route.Timer.warn("veins: warning: the time limit of the route stage fired; the result depends on the speed of this computer")
+    }
+}
+
+struct Blocker {
+    net: str
+    score: f64
+    idx: u64
+}
+
+fn clone_board(b: board.Board) -> board.Board {
+    let routes = Vec.new<board.Route>()
+    for r in b.routes {
+        routes.push(r.clone())
+    }
+    with_copper(b, move routes, b.vias.clone())
+}
+
+fn with_copper(b: board.Board, move routes: Vec<board.Route>, move vias: Vec<board.Via>) -> board.Board {
+    board.Board {
+        name: b.name.clone(),
+        width: b.width,
+        height: b.height,
+        track_width: b.track_width,
+        clearance: b.clearance,
+        edge_clearance: b.edge_clearance,
+        pads: b.pads.clone(),
+        nets: b.nets.clone(),
+        routes: routes,
+        keepouts: b.keepouts.clone(),
+        net_rules: b.net_rules.clone(),
+        shape: b.shape.clone(),
+        corner_radius: b.corner_radius,
+        edges: b.edges.clone(),
+        clean_side: b.clean_side.clone(),
+        vias: vias,
+        via_d: b.via_d,
+        via_drill: b.via_drill,
+        holes: b.holes.clone(),
+        nonet_pads: b.nonet_pads.clone(),
+        fills: b.fills.clone(),
+    }
+}
+
+/// One routed connection: a route for every run, and the vias between them.
+struct Link {
+    routes: Vec<board.Route>
+    vias: Vec<board.Via>
+}
+
+fn append_link(b: board.Board, link: Link) -> board.Board {
+    let out = clone_board(b)
+    for r in link.routes {
+        out.routes.push(r.clone())
+    }
+    for v in link.vias {
+        out.vias.push(v.clone())
+    }
+    out
+}
+
+fn contains(xs: [str], s: str) -> bool {
+    for x in xs {
+        if x == s {
+            return true
+        }
+    }
+    false
+}
+
+/// True when an own pad of the route's side holds the point.
+fn on_pad(b: board.Board, net: str, layer: str, p: geom.Pt) -> bool {
+    for t in net_terms(b, net) {
+        if board.pad_on(t.side, layer) && term_reaches(t, p) {
+            return true
+        }
+    }
+    false
+}
+
+/// A short pad-to-pad route. Later attempts and rip-up leave it in place.
+fn locked(b: board.Board, r: board.Route) -> bool {
+    if r.pieces.is_empty() { return false }
+    if r.kind == "neck" || r.kind == "lock" { return true }
+    let a = board.piece_start(r.pieces[0])
+    let c = board.piece_end(r.pieces[r.pieces.len() - 1])
+    let layer = board.route_layer(b, r)
+    geom.dist(a, c) <= SHORT_MM && on_pad(b, r.net, layer, a) && on_pad(b, r.net, layer, c)
+}
+
+/// Rip up the nets: their routes that are not locked, and all their vias.
+fn rip(b: board.Board, names: [str]) -> board.Board {
+    let routes = Vec.new<board.Route>()
+    for r in b.routes {
+        if !contains(names, r.net) || locked(b, r) {
+            routes.push(r.clone())
+        }
+    }
+    let vias = Vec.new<board.Via>()
+    for v in b.vias {
+        if !contains(names, v.net) || v.lock is .Some(_) {
+            vias.push(v.clone())
+        }
+    }
+    with_copper(b, move routes, move vias)
+}
+
+fn has_unlocked(b: board.Board, net: str) -> bool {
+    for r in b.routes {
+        if r.net == net && !locked(b, r) {
+            return true
+        }
+    }
+    false
+}
+
+fn net_index(b: board.Board, net: str) -> u64 {
+    let i: u64 = 0
+    for n in b.nets {
+        if n == net {
+            return i
+        }
+        i = i + 1
+    }
+    i
+}
+
+fn sample_piece(mut out: Vec<geom.Pt>, p: board.Piece, step: f64) {
+    let st = if step > 0.05 { step } else { 0.5 }
+    if p.kind == "line" {
+        let a = geom.Pt { x: p.x0, y: p.y0 }
+        let c = geom.Pt { x: p.x1, y: p.y1 }
+        let len = geom.dist(a, c)
+        let nf = std.f64.ceil(len / st)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            let t = i.to_f64() / n.to_f64()
+            out.push(geom.Pt { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t })
+        }
+    } else if p.kind == "arc" {
+        let len = p.r * std.f64.abs(geom.rad(p.sweep))
+        let nf = std.f64.ceil(len / st)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            let ang = p.a0 + p.sweep * i.to_f64() / n.to_f64()
+            out.push(geom.arc_pt(p.cx, p.cy, p.r, ang))
+        }
+    } else if p.kind == "bezier" {
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        let len = geom.bez_len(p0, p1, p2, p3, 48)
+        let nf = std.f64.ceil(len / st)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        for i in 0..=n {
+            let t = i.to_f64() / n.to_f64()
+            out.push(geom.bez_pt(p0, p1, p2, p3, t))
+        }
+    }
+}
+
+fn side_layer(side: str) -> str {
+    if side == "through" { "both" } else { side.clone() }
+}
+
+fn tree_sources(b: board.Board, joined: [Term], chains: [board.Route], vias: [board.Via]) -> Vec<route.Terminal> {
+    let out = Vec.new<route.Terminal>()
+    for t in joined {
+        out.push(route.Terminal { x: t.pt.x, y: t.pt.y, layer: side_layer(t.side) })
+    }
+    for v in vias {
+        out.push(route.Terminal { x: v.x, y: v.y, layer: "both" })
+    }
+    for r in chains {
+        let layer = board.route_layer(b, r)
+        for p in r.pieces {
+            let pts = Vec.new<geom.Pt>()
+            sample_piece(mut pts, p, 1.0)
+            for q in pts {
+                out.push(route.Terminal { x: q.x, y: q.y, layer: layer.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Terminals of a net: all of its pads, on both sides.
+pub fn terminals(b: board.Board, net: str) -> Vec<geom.Pt> {
+    let pts = Vec.new<geom.Pt>()
+    for p in b.pads {
+        if p.net == net {
+            pts.push(geom.Pt { x: p.x, y: p.y })
+        }
+    }
+    pts
+}
+
+pub fn already_routed(b: board.Board, net: str) -> bool {
+    for r in b.routes {
+        if r.net == net {
+            return true
+        }
+    }
+    false
+}
+
+fn pieces_continuous(pieces: Vec<board.Piece>) -> bool {
+    if pieces.is_empty() {
+        return false
+    }
+    let i: u64 = 1
+    while i < pieces.len() {
+        let prev = pieces[i - 1]
+        let cur = pieces[i]
+        if geom.dist(board.piece_end(prev), board.piece_start(cur)) > 0.02 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+@derive(Copy)
+struct Box {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+fn grow(a: Box, x: f64, y: f64, r: f64) -> Box {
+    Box { x0: std.f64.min(a.x0, x - r), y0: std.f64.min(a.y0, y - r), x1: std.f64.max(a.x1, x + r), y1: std.f64.max(a.y1, y + r) }
+}
+
+fn empty_box() -> Box {
+    Box { x0: INF, y0: INF, x1: -INF, y1: -INF }
+}
+
+fn overlap(a: Box, c: Box) -> bool {
+    a.x0 <= c.x1 && c.x0 <= a.x1 && a.y0 <= c.y1 && c.y0 <= a.y1
+}
+
+fn pieces_box(pieces: Vec<board.Piece>) -> Box {
+    let box = empty_box()
+    for p in pieces {
+        if p.kind == "arc" {
+            box = grow(box, p.cx, p.cy, p.r)
+        } else {
+            box = grow(box, p.x0, p.y0, 0.0)
+            box = grow(box, p.x1, p.y1, 0.0)
+            if p.kind == "bezier" {
+                box = grow(box, p.p1x, p.p1y, 0.0)
+                box = grow(box, p.p2x, p.p2y, 0.0)
+            }
+        }
+    }
+    box
+}
+
+/// Only the pads and routes within `margin` of the box. Clearance rules are
+/// local, so checks near the box give the same result as on the full board.
+fn local_board(b: board.Board, box: Box, margin: f64) -> board.Board {
+    let area = Box { x0: box.x0 - margin, y0: box.y0 - margin, x1: box.x1 + margin, y1: box.y1 + margin }
+    let pads = Vec.new<board.Pad>()
+    for p in b.pads {
+        if overlap(area, grow(empty_box(), p.x, p.y, std.f64.max(p.w, p.h) / 2.0)) {
+            pads.push(p.clone())
+        }
+    }
+    let routes = Vec.new<board.Route>()
+    for r in b.routes {
+        if overlap(area, pieces_box(r.pieces)) {
+            routes.push(r.clone())
+        }
+    }
+    let vias = Vec.new<board.Via>()
+    for v in b.vias {
+        if overlap(area, grow(empty_box(), v.x, v.y, v.d / 2.0)) {
+            vias.push(v.clone())
+        }
+    }
+    board.Board {
+        name: b.name.clone(),
+        width: b.width,
+        height: b.height,
+        track_width: b.track_width,
+        clearance: b.clearance,
+        edge_clearance: b.edge_clearance,
+        pads: pads,
+        nets: b.nets.clone(),
+        routes: routes,
+        keepouts: b.keepouts.clone(),
+        net_rules: b.net_rules.clone(),
+        shape: b.shape.clone(),
+        corner_radius: b.corner_radius,
+        edges: b.edges.clone(),
+        clean_side: b.clean_side.clone(),
+        vias: vias,
+        via_d: b.via_d,
+        via_drill: b.via_drill,
+        holes: b.holes.clone(),
+        nonet_pads: b.nonet_pads.clone(),
+        fills: b.fills.clone(),
+    }
+}
+
+fn pieces_valid(b: board.Board, net: str, width: f64, pieces: Vec<board.Piece>) -> bool {
+    pieces_continuous(pieces) && board.route_ok(b, net, width, pieces)
+}
+
+fn simplify_polyline(pts: Vec<geom.Pt>) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for p in pts {
+        if out.len() >= 2 {
+            let a = out[out.len() - 2]
+            let b = out[out.len() - 1]
+            let cross = (b.x - a.x) * (p.y - b.y) - (b.y - a.y) * (p.x - b.x)
+            let dot = (b.x - a.x) * (p.x - b.x) + (b.y - a.y) * (p.y - b.y)
+            if std.f64.abs(cross) <= 1e-9 && dot > 0.0 {
+                out[out.len() - 1] = p
+                continue
+            }
+        }
+        out.push(p)
+    }
+    out
+}
+
+fn polyline_pieces(pts: Vec<geom.Pt>) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    if pts.len() < 2 {
+        return out
+    }
+    let i: u64 = 1
+    while i < pts.len() {
+        let a = pts[i - 1]
+        let c = pts[i]
+        if geom.dist(a, c) > 1e-9 {
+            out.push(board.Piece { kind: "line", x0: a.x, y0: a.y, x1: c.x, y1: c.y })
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn compact_chain(b: board.Board, net: str, width: f64, path: [geom.Pt], fallback: Vec<board.Piece>) -> Vec<board.Piece> {
+    if fallback.len() <= 32 {
+        return merge_lines(fallback)
+    }
+    let simple = simplify_polyline(path.to_vec())
+    let fil = merge_lines(smooth.fillet(simple.view_of(), 0.4, 0.1))
+    if pieces_valid(b, net, width, fil) {
+        return fil
+    }
+    let raw = merge_lines(polyline_pieces(simple))
+    if pieces_valid(b, net, width, raw) {
+        return raw
+    }
+    merge_lines(fallback)
+}
+
+fn merge_lines(pieces: Vec<board.Piece>) -> Vec<board.Piece> {
+    let out = Vec.new<board.Piece>()
+    for p in pieces {
+        if p.kind == "line" && !out.is_empty() {
+            let i = out.len() - 1
+            let last = out[i]
+            if last.kind == "line" && geom.dist(board.piece_end(last), board.piece_start(p)) < 0.02 {
+                let ax = last.x1 - last.x0
+                let ay = last.y1 - last.y0
+                let bx = p.x1 - p.x0
+                let by = p.y1 - p.y0
+                let cross = ax * by - ay * bx
+                let dot = ax * bx + ay * by
+                if std.f64.abs(cross) <= 1e-7 && dot > 0.0 {
+                    out[i] = board.Piece {
+                        kind: "line",
+                        x0: last.x0, y0: last.y0,
+                        x1: p.x1, y1: p.y1,
+                    }
+                    continue
+                }
+            }
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Turn an A* polyline into a smooth chain. Try elastic relaxation first,
+/// then an organic spline, then the corner fillet as the last resort.
+fn smooth_chain(b: board.Board, net: str, path: [geom.Pt], width: f64) -> Vec<board.Piece> {
+    let box = empty_box()
+    for p in path {
+        box = grow(box, p.x, p.y, 0.0)
+    }
+    let relaxed = elastic.relax(local_board(b, box, 6.0), net, path, width)
+    if pieces_valid(b, net, width, relaxed) {
+        return compact_chain(b, net, width, path, relaxed)
+    }
+    let organic = smooth.organic(path, 0.5, 0.85)
+    if pieces_valid(b, net, width, organic) {
+        return compact_chain(b, net, width, path, organic)
+    }
+    compact_chain(b, net, width, path, smooth.fillet(path, 0.4, 0.1))
+}
+
+fn fallback_configs(b: board.Board) -> Vec<route.Config> {
+    let out = Vec.new<route.Config>()
+    if route.cell_for_board(b) > 0.5 {
+        // Large boards: keep the coarse grid and add shifted/medium fallbacks.
+        out.push(route.Config { cell: 0.75, max_expansions: 500000, ox: 0.375, oy: 0.375 })
+        out.push(route.Config { cell: 0.75, max_expansions: 500000, ox: 0.375, oy: 0.0 })
+        out.push(route.Config { cell: 0.75, max_expansions: 500000, ox: 0.0, oy: 0.375 })
+        out.push(route.Config { cell: 0.6, max_expansions: 500000, ox: 0.3, oy: 0.3 })
+        out.push(route.Config { cell: 0.5, max_expansions: 500000, ox: 0.25, oy: 0.25 })
+        out.push(route.Config { cell: 0.5, max_expansions: 500000 })
+    } else {
+        out.push(route.Config { cell: 0.5, max_expansions: 500000, ox: 0.25, oy: 0.25 })
+        out.push(route.Config { cell: 0.5, max_expansions: 500000, ox: 0.25, oy: 0.0 })
+        out.push(route.Config { cell: 0.5, max_expansions: 500000, ox: 0.0, oy: 0.25 })
+        out.push(route.Config { cell: 0.25, max_expansions: 500000 })
+        out.push(route.Config { cell: 0.125, max_expansions: 200000 })
+    }
+    out
+}
+
+/// Boards with more pads than this get one extra fine-grid fallback.
+const FINE_MIN_PADS: u64 = 60
+
+/// How one connection may be made.
+@derive(Copy)
+struct Mode {
+    /// Retry with vias after the search on one side fails.
+    vias: bool
+    /// POLICY_*: which side a connection prefers.
+    policy: u64
+    /// ORDER_ROUGH: cheap vias at once, first grid only.
+    rough: bool = false
+    /// With vias at once: no search on one side first.
+    around: bool = false
+}
+
+fn layered_config(config: route.Config, vias: bool, policy: u64, rough: bool) -> route.LayerConfig {
+    route.LayerConfig { cell: config.cell, max_expansions: config.max_expansions, ox: config.ox, oy: config.oy, allow_vias: vias, via_cost: if rough { ROUGH_VIA_COST } else { VIA_COST }, dir_penalty: if policy == POLICY_DIRECTION { DIR_PENALTY } else { 0.0 } }
+}
+
+/// True when the straight segment keeps all rules on the layer.
+fn segment_ok(b: board.Board, net: str, width: f64, a: geom.Pt, c: geom.Pt, layer: str) -> bool {
+    board.route_ok_on(b, net, width, [board.Piece { kind: "line", x0: a.x, y0: a.y, x1: c.x, y1: c.y }], layer)
+}
+
+/// Pull the grid path tight: from each point, go straight to a far later point
+/// that is free. This removes the stair steps of the grid.
+fn straighten(b: board.Board, net: str, width: f64, pts: [geom.Pt], layer: str) -> Vec<geom.Pt> {
+    let n = pts.len()
+    let out = Vec.new<geom.Pt>()
+    if n == 0 { return out }
+    out.push(pts[0])
+    if n == 1 { return out }
+    let box = empty_box()
+    for p in pts {
+        box = grow(box, p.x, p.y, 0.0)
+    }
+    let near = local_board(b, box, width + board.net_clearance(b, net) + 2.0)
+    let i: u64 = 0
+    while i < n - 1 {
+        // Gallop to the first blocked point, then bisect.
+        let good = i + 1
+        let step: u64 = 2
+        let bad = n
+        while i + step < n {
+            if !segment_ok(near, net, width, pts[i], pts[i + step], layer) {
+                bad = i + step
+                break
+            }
+            good = i + step
+            step = step * 2
+        }
+        while good + 1 < bad {
+            let mid = (good + bad) / 2
+            if segment_ok(near, net, width, pts[i], pts[mid], layer) {
+                good = mid
+            } else {
+                bad = mid
+            }
+        }
+        out.push(pts[good])
+        i = good
+    }
+    out
+}
+
+/// Turn a layered path into smooth routes and vias. None when a part of it
+/// breaks a rule on the board.
+fn build_link(b: board.Board, net: str, path: route.LayeredPath, width: f64) -> Option<Link> {
+    let link = Link { routes: Vec.new<board.Route>(), vias: Vec.new<board.Via>() }
+    for p in path.vias {
+        let v = board.Via { net: net.clone(), x: p.x, y: p.y, d: b.via_d, drill: b.via_drill }
+        if !board.via_ok(b, v) { return Option.None }
+        for o in link.vias {
+            if geom.dist(p, geom.Pt { x: o.x, y: o.y }) < b.via_d { return Option.None }
+        }
+        link.vias.push(v.clone())
+    }
+    for run in path.runs {
+        let pts = simplify_polyline(run.pts.clone())
+        if pts.len() < 2 || (pts.len() == 2 && geom.dist(pts[0], pts[1]) <= 1e-9) { continue }
+        let view = board.layer_view(b, run.layer)
+        pts = straighten(b, net, width, pts.view_of(), run.layer)
+        let pieces = smooth_chain(view, net, pts.view_of(), width)
+        if !(pieces_continuous(pieces) && board.route_ok_on(b, net, width, pieces, run.layer)) {
+            // The smoothers can break clearance; the raw grid path is the fallback.
+            pieces = merge_lines(polyline_pieces(pts))
+            if !(pieces_continuous(pieces) && board.route_ok_on(b, net, width, pieces, run.layer)) {
+                return Option.None
+            }
+        }
+        link.routes.push(board.Route { net: net.clone(), width: width, pieces: pieces, layer: run.layer.clone() })
+    }
+    if link.routes.is_empty() && link.vias.is_empty() { return Option.None }
+    Option.Some(link)
+}
+
+/// Try the grids one at a time: most connections need only the first.
+priv fn search_link(b: board.Board, net: str, sources: [route.Terminal], target: route.Terminal, vias: bool, policy: u64, rough: bool, mut clk: route.Work, lim: u64, emit: bool) -> Option<Link> needs { route.Sink, route.Timer } {
+    let width = board.net_width(b, net)
+    let cfgs = Vec.new<route.Config>()
+    cfgs.push(route.Config { cell: route.cell_for_board(b), max_expansions: 500000 })
+    for cfg in fallback_configs(b) {
+        cfgs.push(cfg)
+    }
+    // Last resort for dense boards: a fine grid, built only when all others fail.
+    if b.pads.len() > FINE_MIN_PADS {
+        cfgs.push(route.Config { cell: 0.12, max_expansions: 500000 })
+    }
+    let grids = if rough { 1u64 } else { cfgs.len() }
+    for i in 0..grids {
+        if clk.used >= lim || expired(clk) { return Option.None }
+        let w = if i == 0 && !rough { width + 0.4 } else { width }
+        let lc = layered_config(cfgs[i], vias, policy, rough)
+        // A pad "~name" is on a ground plane (see pkg/plane).
+        for p in b.pads {
+            if p.net.starts_with("~") {
+                lc.back_cost = PLANE_BACK_COST
+                break
+            }
+        }
+        let found = if emit {
+            route.find_path_layered_live(b, net, sources, target, w, lc, mut clk, lim)
+        } else {
+            route.find_path_layered_limit(b, net, sources, target, w, lc, mut clk, lim)
+        }
+        if found is .Some(path) {
+            if build_link(b, net, path, width) is .Some(link) {
+                return Option.Some(link)
+            }
+            if emit { emit_attempt_fail(net, "smooth") }
+        }
+    }
+    Option.None
+}
+
+/// The terminals that have copper on `layer`, limited to that layer.
+fn one_side(ts: [route.Terminal], layer: str) -> Vec<route.Terminal> {
+    let out = Vec.new<route.Terminal>()
+    for t in ts {
+        if t.layer == "both" || t.layer == layer {
+            out.push(route.Terminal { x: t.x, y: t.y, layer: layer.clone() })
+        }
+    }
+    out
+}
+
+/// Route one connection from any source to the target, first without vias. The
+/// result is valid against the board, or None.
+fn route_connection(b: board.Board, net: str, sources: [route.Terminal], target: route.Terminal, mode: Mode, mut clk: route.Work, units: u64, emit: bool) -> Option<Link> needs { route.Sink, route.Timer } {
+    if expired(clk) { return Option.None }
+    // One limit for both the one-side and the via search of this connection.
+    let lim = work_limit(clk, units)
+    if !b.clean_side.is_empty() {
+        // Without vias only the other side; with vias the cost decides.
+        if mode.vias {
+            return search_link(b, net, sources, target, true, mode.policy, mode.rough, mut clk, lim, emit)
+        }
+        let layer = if board.clean_layer(b) == "top" { "bottom" } else { "top" }
+        if !(target.layer == "both" || target.layer == layer) { return Option.None }
+        let src = one_side(sources, layer)
+        if src.is_empty() { return Option.None }
+        let to = route.Terminal { x: target.x, y: target.y, layer: layer }
+        return search_link(b, net, src.view_of(), to, false, mode.policy, mode.rough, mut clk, lim, emit)
+    }
+    if mode.around {
+        return search_link(b, net, sources, target, true, mode.policy, false, mut clk, lim, emit)
+    }
+    if mode.rough {
+        return search_link(b, net, sources, target, true, mode.policy, true, mut clk, lim, emit)
+    }
+    if mode.policy == POLICY_LENGTH {
+        // Long connections try the top side first, short ones the bottom side.
+        let near = INF
+        for s in sources {
+            near = std.f64.min(near, geom.dist(geom.Pt { x: s.x, y: s.y }, geom.Pt { x: target.x, y: target.y }))
+        }
+        let sides = if near > SHORT_MM { ["top", "bottom"] } else { ["bottom", "top"] }
+        for layer in sides {
+            if !(target.layer == "both" || target.layer == layer) { continue }
+            let src = one_side(sources, layer)
+            if src.is_empty() { continue }
+            let to = route.Terminal { x: target.x, y: target.y, layer: layer.clone() }
+            if search_link(b, net, src.view_of(), to, false, mode.policy, false, mut clk, lim, emit) is .Some(link) {
+                return Option.Some(link)
+            }
+        }
+    } else if search_link(b, net, sources, target, false, mode.policy, false, mut clk, lim, emit) is .Some(link) {
+        return Option.Some(link)
+    }
+    if !mode.vias { return Option.None }
+    search_link(b, net, sources, target, true, mode.policy, false, mut clk, lim, emit)
+}
+
+/// One connection of `net` from any source to the target, with vias, on the
+/// board as it is. None when the search fails. For pkg/plane.
+pub fn plane_link(b: board.Board, net: str, sources: [route.Terminal], target: route.Terminal) -> Option<board.Board> {
+    provide { route.Sink.Null, route.Timer.Null } {
+        let clk = route.unlimited()
+        if route_connection(b, net, sources, target, Mode { vias: true, policy: POLICY_FREE }, mut clk, STAGE2_WORK, false) is .Some(link) {
+            return .Some(append_link(b, link))
+        }
+        .None
+    }
+}
+
+/// plane_link that may change the side at once: the search on one side only
+/// can find a long way round where two vias give a short one.
+pub fn plane_link_around(b: board.Board, net: str, sources: [route.Terminal], target: route.Terminal) -> Option<board.Board> {
+    provide { route.Sink.Null, route.Timer.Null } {
+        let clk = route.unlimited()
+        if route_connection(b, net, sources, target, Mode { vias: true, policy: POLICY_FREE, around: true }, mut clk, STAGE2_WORK, false) is .Some(link) {
+            return .Some(append_link(b, link))
+        }
+        .None
+    }
+}
+
+fn emit_net_start(net: str) needs { route.Sink } {
+    route.Sink.emit("{\"event\":\"net_start\",\"net\":${route.json_str(net)}}")
+}
+
+fn vias_json(vias: [board.Via]) -> str {
+    let s = "["
+    let i: u64 = 0
+    for v in vias {
+        if i > 0 { s.push(",") }
+        s.push("{\"x\":${v.x},\"y\":${v.y},\"d\":${v.d},\"drill\":${v.drill}}")
+        i = i + 1
+    }
+    s.push("]")
+    s
+}
+
+fn emit_vein(r: board.Route, vias: [board.Via], tail: str) needs { route.Sink } {
+    let pieces_json = std.json.encode(r.pieces)
+    route.Sink.emit("{\"event\":\"vein\",\"net\":${route.json_str(r.net)},\"width\":${r.width},\"layer\":${route.json_str(r.layer)},\"vias\":${vias_json(vias)},\"pieces\":${pieces_json},${tail}}")
+}
+
+fn emit_link(link: Link) needs { route.Sink } {
+    for i in 0..link.routes.len() {
+        let vias = if i == 0 { link.vias.clone() } else { Vec.new<board.Via>() }
+        emit_vein(link.routes[i], vias.view_of(), "\"final\":false")
+    }
+}
+
+/// Route one net on its own: its new routes, or None when it stays incomplete.
+/// The result has no vias; see route_with_order for those.
+pub fn route_net_chains(b: board.Board, net: str) -> Option<Vec<board.Route>> {
+    provide { route.Sink.Null, route.Timer.Null } {
+        if terminals(b, net).len() < 2 {
+            return Option.None
+        }
+        let work = clone_board(b)
+        let clk = route.unlimited()
+        fill_net(mut work, net, Mode { vias: false, policy: POLICY_FREE }, mut clk, false)
+        if !net_complete(work, net) {
+            return Option.None
+        }
+        let chains = Vec.new<board.Route>()
+        for i in b.routes.len()..work.routes.len() {
+            chains.push(work.routes[i].clone())
+        }
+        Option.Some(chains)
+    }
+}
+
+/// Join the groups of one net again with the exact search, on a copy of the
+/// board. Used by the relay step: `vias` selects the mode of the search.
+pub fn refill_net(b: board.Board, net: str, vias: bool) -> board.Board {
+    provide { route.Sink.Null, route.Timer.Null } {
+        let work = clone_board(b)
+        let clk = route.unlimited()
+        fill_net(mut work, net, Mode { vias: vias, policy: POLICY_DIRECTION }, mut clk, false)
+        work
+    }
+}
+
+/// refill_net that may change the side at once, for a track that goes a long
+/// way round on one side.
+pub fn refill_net_around(b: board.Board, net: str) -> board.Board {
+    provide { route.Sink.Null, route.Timer.Null } {
+        let work = clone_board(b)
+        let clk = route.unlimited()
+        fill_net(mut work, net, Mode { vias: true, policy: POLICY_DIRECTION, around: true }, mut clk, false)
+        work
+    }
+}
+
+/// Route one net. Multi-pin nets return the first continuous chain; use
+/// route_net_chains or route_board to get the full tree of chains.
+pub fn route_net(b: board.Board, net: str) -> Option<board.Route> {
+    let maybe = route_net_chains(b, net)
+    let chains = maybe ?? { return Option.None }
+    if chains.is_empty() {
+        return Option.None
+    }
+    Option.Some(chains[0].clone())
+}
+
+fn mst_len(pts: [geom.Pt]) -> f64 {
+    let n = pts.len()
+    if n < 2 {
+        return 0.0
+    }
+    let used = Vec.filled<bool>(n, false)
+    let best = Vec.filled<f64>(n, INF)
+    best[0] = 0.0
+    let total = 0.0
+    for _ in 0..n {
+        let bi: i64 = -1
+        let bd = INF
+        for i in 0..n {
+            if used[i] { continue }
+            if best[i] < bd {
+                bd = best[i]
+                bi = i.to_i64()
+            }
+        }
+        if bi < 0 { break }
+        let u = bi.to_u64()
+        used[u] = true
+        total = total + bd
+        for v in 0..n {
+            if !used[v] {
+                let d = geom.dist(pts[u], pts[v])
+                if d < best[v] { best[v] = d }
+            }
+        }
+    }
+    total
+}
+
+fn net_mst(b: board.Board, net: str) -> f64 {
+    let pts = terminals(b, net)
+    mst_len(pts.view_of())
+}
+
+fn net_better(kind: u64, b: board.Board, na: str, nb: str) -> bool {
+    let pa = terminals(b, na).len()
+    let pb = terminals(b, nb).len()
+    let ma = net_mst(b, na)
+    let mb = net_mst(b, nb)
+    if kind == 1 {
+        if pa != pb { return pa < pb }
+        if std.f64.abs(ma - mb) > EPS { return ma < mb }
+        return net_index(b, na) < net_index(b, nb)
+    } else if kind == 2 {
+        if std.f64.abs(ma - mb) > EPS { return ma > mb }
+        if pa != pb { return pa < pb }
+        return net_index(b, na) < net_index(b, nb)
+    } else if kind == 3 {
+        if pa != pb { return pa > pb }
+        if std.f64.abs(ma - mb) > EPS { return ma < mb }
+        return net_index(b, na) < net_index(b, nb)
+    }
+    if std.f64.abs(ma - mb) > EPS { return ma < mb }
+    if pa != pb { return pa < pb }
+    net_index(b, na) < net_index(b, nb)
+}
+
+/// Ordered list of nets to route: incomplete nets with at least two terminals.
+/// kind 0: shortest MST first, 1: fewest pins first, 2: longest MST first,
+/// 3: most pins first then shortest MST first.
+pub fn order_nets(b: board.Board, only_net: str, kind: u64) -> Vec<str> {
+    let pending = Vec.new<str>()
+    for net in b.nets {
+        if (only_net.is_empty() || net == only_net) && terminals(b, net).len() >= 2 {
+            if !net_complete(b, net) {
+                pending.push(net.clone())
+            }
+        }
+    }
+    let used = Vec.filled<bool>(pending.len(), false)
+    let order = Vec.new<str>()
+    for _ in 0..pending.len() {
+        let bi: i64 = -1
+        for i in 0..pending.len() {
+            if used[i] { continue }
+            if bi < 0 || net_better(kind, b, pending[i], pending[bi.to_u64()]) {
+                bi = i.to_i64()
+            }
+        }
+        if bi < 0 { break }
+        let u = bi.to_u64()
+        used[u] = true
+        order.push(pending[u].clone())
+    }
+    order
+}
+
+fn corridor_dist(ax: f64, ay: f64, bx: f64, by: f64, terms: [geom.Pt]) -> f64 {
+    let a = geom.Pt { x: ax, y: ay }
+    let b = geom.Pt { x: bx, y: by }
+    let best = INF
+    for i in 0..terms.len() {
+        let pi = terms[i]
+        for j in (i + 1)..terms.len() {
+            let pj = terms[j]
+            let d0 = geom.seg_seg_dist(a, b, pi, pj)
+            if d0 < best { best = d0 }
+            let d1 = geom.pt_seg_dist(a, pi, pj)
+            if d1 < best { best = d1 }
+            let d2 = geom.pt_seg_dist(b, pi, pj)
+            if d2 < best { best = d2 }
+        }
+    }
+    best
+}
+
+fn net_corridor_score(b: board.Board, net: str, terms: [geom.Pt]) -> f64 {
+    let best = INF
+    for r in b.routes {
+        if r.net != net { continue }
+        for p in r.pieces {
+            let pts = Vec.new<geom.Pt>()
+            sample_piece(mut pts, p, 1.0)
+            for i in 0..pts.len() {
+                for j in (i + 1)..pts.len() {
+                    let d = corridor_dist(pts[i].x, pts[i].y, pts[j].x, pts[j].y, terms)
+                    if d < best { best = d }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn find_blockers(work: board.Board, failed_net: str, order: [str], tabu: [str]) -> Vec<Blocker> {
+    let terms = terminals(work, failed_net)
+    if terms.len() < 2 {
+        return Vec.new<Blocker>()
+    }
+    let found = Vec.new<Blocker>()
+    let oi: u64 = 0
+    for name in order {
+        if name != failed_net && !contains(tabu, name) && has_unlocked(work, name) {
+            let score = net_corridor_score(work, name, terms.view_of())
+            if score <= 8.0 {
+                found.push(Blocker { net: name.clone(), score: score, idx: oi })
+            }
+        }
+        oi = oi + 1
+    }
+    // Deterministic selection sort by score then original order index.
+    let used = Vec.filled<bool>(found.len(), false)
+    let sorted = Vec.new<Blocker>()
+    for _ in 0..found.len() {
+        let bi: i64 = -1
+        for i in 0..found.len() {
+            if used[i] { continue }
+            if bi < 0 {
+                bi = i.to_i64()
+            } else {
+                let bcur = found[bi.to_u64()]
+                let a = found[i]
+                if a.score < bcur.score - EPS || (std.f64.abs(a.score - bcur.score) <= EPS && a.idx < bcur.idx) {
+                    bi = i.to_i64()
+                }
+            }
+        }
+        if bi < 0 { break }
+        let u = bi.to_u64()
+        used[u] = true
+        sorted.push(found[u].clone())
+    }
+    sorted
+}
+
+fn try_ripup_core(work: board.Board, failed_net: str, order: [str], mode: Mode, mut clk: route.Work, emit: bool) -> Option<board.Board> needs { route.Sink, route.Timer } {
+    let tabu = Vec.new<str>()
+    let max_rounds = 4u64
+    for round in 0..max_rounds {
+        if expired(clk) {
+            return Option.None
+        }
+        let blockers = find_blockers(work, failed_net, order, tabu.view_of())
+        if blockers.is_empty() {
+            return Option.None
+        }
+        let take = if round == 0 { 1u64 } else { 2u64 }
+        let chosen = Vec.new<str>()
+        for bl in blockers {
+            if chosen.len() >= take { break }
+            chosen.push(bl.net.clone())
+        }
+        if emit {
+            route.Sink.emit("{\"event\":\"ripup\",\"net\":${route.json_str(failed_net)},\"drop\":${json_str_list(chosen.view_of())},\"round\":${round}}")
+        }
+        let state = rip(work, chosen.view_of())
+        fill_net(mut state, failed_net, mode, mut clk, emit)
+        if net_complete(state, failed_net) {
+            let ok = true
+            for bn in order {
+                if contains(chosen.view_of(), bn) {
+                    fill_net(mut state, bn, mode, mut clk, emit)
+                    if net_missing(state, bn) > net_missing(work, bn) {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if ok {
+                return Option.Some(state)
+            }
+        }
+        if emit {
+            route.Sink.emit("{\"event\":\"rollback\"}")
+        }
+        for cn in chosen {
+            tabu.push(cn.clone())
+        }
+    }
+    Option.None
+}
+
+/// Route the given nets in the given order with bounded rip-up, then add vias
+/// for the connections that still fail.
+pub fn route_with_order(b: board.Board, order: Vec<str>) -> board.Board {
+    provide { route.Sink.Null, route.Timer.Null } {
+        let clk = route.unlimited()
+        let flat = route_with_order_core(b, order.clone(), POLICY, mut clk, false)
+        finish_core(flat, order, POLICY, mut clk, false)
+    }
+}
+
+/// Route without vias: every net in order, with rip-up for a failed net.
+fn route_with_order_core(b: board.Board, order: Vec<str>, policy: u64, mut clk: route.Work, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let mode = Mode { vias: false, policy: policy }
+    let work = clone_board(b)
+    for net in order {
+        if expired(clk) {
+            break
+        }
+        fill_net(mut work, net, mode, mut clk, emit)
+        if net_complete(work, net) {
+            continue
+        }
+        if try_ripup_core(work, net, order.view_of(), mode, mut clk, emit) is .Some(r) {
+            if score_less(score(r, ""), score(work, "")) { work = r }
+        }
+    }
+    work
+}
+
+/// The last step before vias, then the vias, for route_with_order.
+fn finish_core(b: board.Board, order: Vec<str>, policy: u64, mut clk: route.Work, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let work = unlock_core(b, order.clone(), "", policy, mut clk, emit)
+    improve_core(work, order, "", Mode { vias: true, policy: policy }, mut clk, emit)
+}
+
+/// Take out one short locked route that is in the way of an incomplete net.
+/// Keep the change only when fewer connections are missing.
+fn unlock_core(b: board.Board, order: Vec<str>, only_net: str, policy: u64, mut clk: route.Work, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let mode = Mode { vias: false, policy: policy }
+    let work = clone_board(b)
+    for net in order {
+        if expired(clk) { break }
+        if net_complete(work, net) { continue }
+        let terms = terminals(work, net)
+        let tried = Vec.new<u64>()
+        for _ in 0..BLOCKERS_TRIED {
+            let best: i64 = -1
+            let best_d = 4.0
+            for i in 0..work.routes.len() {
+                let r = work.routes[i]
+                if r.net == net || !locked(work, r) || contains_u64(tried.view_of(), i) { continue }
+                let pts = Vec.new<geom.Pt>()
+                for p in r.pieces {
+                    sample_piece(mut pts, p, 1.0)
+                }
+                for k in 1..pts.len() {
+                    let d = corridor_dist(pts[k - 1].x, pts[k - 1].y, pts[k].x, pts[k].y, terms.view_of())
+                    if d < best_d - EPS {
+                        best_d = d
+                        best = i.to_i64()
+                    }
+                }
+            }
+            if best < 0 { break }
+            let drop = best.to_u64()
+            tried.push(drop)
+            let routes = Vec.new<board.Route>()
+            for i in 0..work.routes.len() {
+                if i != drop { routes.push(work.routes[i].clone()) }
+            }
+            let owner = work.routes[drop].net.clone()
+            let cand = with_copper(work, move routes, work.vias.clone())
+            fill_net(mut cand, net, mode, mut clk, emit)
+            fill_net(mut cand, owner, mode, mut clk, emit)
+            if missing_count(cand, only_net) < missing_count(work, only_net) {
+                work = cand
+                let _ = show(work, missing_count(work, only_net), 0)
+                break
+            }
+        }
+    }
+    work
+}
+
+fn contains_u64(xs: [u64], v: u64) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+struct Term {
+    id: str
+    pt: geom.Pt
+    hw: f64
+    hh: f64
+    side: str
+    oval: bool
+}
+
+fn net_terms(b: board.Board, net: str) -> Vec<Term> {
+    let out = Vec.new<Term>()
+    for p in b.pads {
+        if p.net == net {
+            out.push(Term { side: p.side.clone(), id: p.id.clone(), pt: geom.Pt { x: p.x, y: p.y }, hw: p.w / 2.0, hh: p.h / 2.0, oval: p.shape == "oval" || p.shape == "round" })
+        }
+    }
+    out
+}
+
+/// True when a track end touches a terminal pad. A round pad is a circle and an
+/// oval pad is a capsule, so a corner of the box does not count: verify sees no
+/// copper there.
+fn term_reaches(t: Term, e: geom.Pt) -> bool {
+    if !t.oval {
+        return std.f64.abs(e.x - t.pt.x) <= t.hw + 0.01 && std.f64.abs(e.y - t.pt.y) <= t.hh + 0.01
+    }
+    let rad = std.f64.min(t.hw, t.hh)
+    let ex = t.hw - rad
+    let ey = t.hh - rad
+    let a = geom.Pt { x: t.pt.x - ex, y: t.pt.y - ey }
+    let b = geom.Pt { x: t.pt.x + ex, y: t.pt.y + ey }
+    geom.pt_seg_dist(e, a, b) <= rad + 0.01
+}
+
+fn relabel(mut comp: Vec<u64>, from: u64, to: u64) {
+    for i in 0..comp.len() {
+        if comp[i] == from { comp[i] = to }
+    }
+}
+
+/// Box of a line: x0, x1, y0, y1.
+fn line_box(line: Vec<geom.Pt>) -> [f64; 4] {
+    let box = [1e30f64, -1e30, 1e30, -1e30]
+    for q in line {
+        box = [std.f64.min(box[0], q.x), std.f64.max(box[1], q.x), std.f64.min(box[2], q.y), std.f64.max(box[3], q.y)]
+    }
+    box
+}
+
+fn in_box(box: [f64; 4], p: geom.Pt, reach: f64) -> bool {
+    p.x >= box[0] - reach && p.x <= box[1] + reach && p.y >= box[2] - reach && p.y <= box[3] + reach
+}
+
+fn touches(p: geom.Pt, line: Vec<geom.Pt>, reach: f64) -> bool {
+    for i in 1..line.len() {
+        if geom.pt_seg_dist(p, line[i - 1], line[i]) <= reach { return true }
+    }
+    false
+}
+
+struct Labels {
+    terms: Vec<u64>
+    routes: Vec<u64>
+    vias: Vec<u64>
+}
+
+/// Connectivity of one net: a group label for every terminal, board route and
+/// via (items of other nets keep the label NONE). Copper joins pads and tracks
+/// on its own side; only vias and through-hole pads change the side.
+fn net_labels(b: board.Board, net: str) -> Labels {
+    let terms = net_terms(b, net)
+    let lines = Vec.new<Vec<geom.Pt>>()
+    let layers = Vec.new<str>()
+    let route_of = Vec.new<u64>()
+    for ri in 0..b.routes.len() {
+        if b.routes[ri].net != net { continue }
+        let layer = board.route_layer(b, b.routes[ri])
+        for p in b.routes[ri].pieces {
+            let pts = Vec.new<geom.Pt>()
+            sample_piece(mut pts, p, 0.25)
+            lines.push(pts)
+            layers.push(layer.clone())
+            route_of.push(ri)
+        }
+    }
+    let via_of = Vec.new<u64>()
+    for vi in 0..b.vias.len() {
+        if b.vias[vi].net == net { via_of.push(vi) }
+    }
+    let boxes = Vec.new<[f64; 4]>()
+    for l in lines {
+        boxes.push(line_box(l.clone()))
+    }
+    let half = board.net_width(b, net) / 2.0
+    let nt = terms.len()
+    let comp = Vec.new<u64>()
+    for i in 0..(nt + lines.len() + via_of.len()) {
+        comp.push(i)
+    }
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        let ends = [lines[i][0], lines[i][lines[i].len() - 1]]
+        for e in ends {
+            for t in 0..nt {
+                if board.pad_on(terms[t].side, layers[i]) && term_reaches(terms[t], e) {
+                    relabel(mut comp, comp[nt + i], comp[t])
+                }
+            }
+            for j in 0..lines.len() {
+                if i != j && layers[i] == layers[j] && in_box(boxes[j], e, half) && touches(e, lines[j].clone(), half) {
+                    relabel(mut comp, comp[nt + i], comp[nt + j])
+                }
+            }
+        }
+    }
+    for k in 0..via_of.len() {
+        let v = b.vias[via_of[k]]
+        let c = geom.Pt { x: v.x, y: v.y }
+        let node = nt + lines.len() + k
+        for j in 0..lines.len() {
+            if in_box(boxes[j], c, v.d / 2.0) && touches(c, lines[j].clone(), v.d / 2.0) {
+                relabel(mut comp, comp[node], comp[nt + j])
+            }
+        }
+    }
+    let tl = Vec.new<u64>()
+    for t in 0..nt {
+        tl.push(comp[t])
+    }
+    let rl = Vec.filled<u64>(b.routes.len(), NONE)
+    for i in 0..lines.len() {
+        rl[route_of[i]] = comp[nt + i]
+    }
+    let vl = Vec.filled<u64>(b.vias.len(), NONE)
+    for k in 0..via_of.len() {
+        vl[via_of[k]] = comp[nt + lines.len() + k]
+    }
+    Labels { terms: tl, routes: rl, vias: vl }
+}
+
+fn group_count(labels: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for i in 0..labels.len() {
+        let seen = false
+        for j in 0..i {
+            if labels[j] == labels[i] { seen = true }
+        }
+        if !seen { n = n + 1 }
+    }
+    n
+}
+
+/// Connections that the net still lacks: connected terminal groups minus one.
+pub fn net_missing(b: board.Board, net: str) -> u64 {
+    let labels = net_labels(b, net)
+    if labels.terms.len() < 2 { return 0 }
+    group_count(labels.terms) - 1
+}
+
+/// True when the copper of the net joins all of its terminals.
+pub fn net_complete(b: board.Board, net: str) -> bool {
+    terminals(b, net).len() >= 2 && net_missing(b, net) == 0
+}
+
+/// Sum of the missing connections over all nets, or over `only_net`.
+pub fn missing_count(b: board.Board, only_net: str) -> u64 {
+    let n: u64 = 0
+    for net in b.nets {
+        if only_net.is_empty() || net == only_net {
+            n = n + net_missing(b, net)
+        }
+    }
+    n
+}
+
+/// Rank of a board. Lower is better, field by field.
+@derive(Copy)
+pub struct Score {
+    pub drc: u64
+    pub missing: u64
+    pub incomplete: u64
+    pub vias: u64
+    pub len: f64
+}
+
+pub fn score(b: board.Board, only_net: str) -> Score {
+    let s = score_without_drc(b, only_net)
+    Score { drc: board.drc(b).len(), missing: s.missing, incomplete: s.incomplete, vias: s.vias, len: s.len }
+}
+
+/// The score with drc = 0: a lower bound of the real score, without the DRC.
+pub fn score_without_drc(b: board.Board, only_net: str) -> Score {
+    let missing: u64 = 0
+    let incomplete: u64 = 0
+    for net in b.nets {
+        if only_net.is_empty() || net == only_net {
+            let m = net_missing(b, net)
+            missing = missing + m
+            if m > 0 { incomplete = incomplete + 1 }
+        }
+    }
+    Score { drc: 0, missing: missing, incomplete: incomplete, vias: b.vias.len(), len: board.priced_len(b) }
+}
+
+/// Strict order. Callers replace the best board only on a strict win, so an
+/// exact tie keeps the candidate with the lower index.
+pub fn score_less(a: Score, b: Score) -> bool {
+    score_less_at(a, b, Weights {})
+}
+
+/// True when `a` is better than `b` with these weights.
+pub fn better_score(a: Score, b: Score, w: Weights) -> bool {
+    score_less_at(a, b, w)
+}
+
+fn score_less_at(a: Score, b: Score, w: Weights) -> bool {
+    if a.drc != b.drc { return a.drc < b.drc }
+    if a.missing != b.missing { return a.missing < b.missing }
+    if a.incomplete != b.incomplete { return a.incomplete < b.incomplete }
+    board_cost(a, w) < board_cost(b, w) - EPS
+}
+
+/// What the copper of a complete board costs. The default weights count one via
+/// as more than any length of track, so vias fall first, then mm.
+@derive(Copy)
+pub struct Weights {
+    via: f64 = 1000000.0
+    mm: f64 = 1.0
+}
+
+/// The one cost that a clean-up step must lower. Rules and open connections are
+/// not weighed: they are compared before the cost.
+pub fn board_cost(s: Score, w: Weights) -> f64 {
+    w.via * s.vias.to_f64() + w.mm * s.len
+}
+
+/// The score of the board only when it is better than `cur`. The DRC of the
+/// whole board is slow, so it runs only when the other fields can win.
+pub fn score_if_less(b: board.Board, cur: Score) -> Option<Score> {
+    score_if_cheaper(b, cur, Weights {})
+}
+
+/// score_if_less with its own price of a via.
+pub fn score_if_cheaper(b: board.Board, cur: Score, w: Weights) -> Option<Score> {
+    let s = score_without_drc(b, "")
+    if !score_less_at(s, cur, w) {
+        return Option.None
+    }
+    s = Score { drc: board.drc(b).len(), missing: s.missing, incomplete: s.incomplete, vias: s.vias, len: s.len }
+    if score_less_at(s, cur, w) {
+        return Option.Some(s)
+    }
+    Option.None
+}
+
+/// Join the groups of one net, closest pair of terminals first. Every new chain
+/// joins two groups, so a partly routed net has no dangling copper.
+fn fill_net(mut work: board.Board, net: str, mode: Mode, mut clk: route.Work, emit: bool) needs { route.Sink, route.Timer } {
+    let terms = net_terms(work, net)
+    if terms.len() < 2 { return }
+    let failed_a = Vec.new<u64>()
+    let failed_c = Vec.new<u64>()
+    loop {
+        if expired(clk) { return }
+        let labels = net_labels(work, net)
+        let bi: u64 = 0
+        let bj: u64 = 0
+        let bd = INF
+        for i in 0..terms.len() {
+            for j in 0..terms.len() {
+                let li = labels.terms[i]
+                let lj = labels.terms[j]
+                if li == lj { continue }
+                let d = geom.dist(terms[i].pt, terms[j].pt)
+                if d >= bd - EPS { continue }
+                let skip = false
+                for k in 0..failed_a.len() {
+                    let x = labels.terms[failed_a[k]]
+                    let y = labels.terms[failed_c[k]]
+                    if (x == li && y == lj) || (x == lj && y == li) { skip = true }
+                }
+                if skip { continue }
+                bd = d
+                bi = i
+                bj = j
+            }
+        }
+        if bd >= INF { return }
+        let la = labels.terms[bi]
+        let joined = Vec.new<Term>()
+        for i in 0..terms.len() {
+            if labels.terms[i] == la { joined.push(Term { id: terms[i].id.clone(), pt: terms[i].pt, hw: terms[i].hw, hh: terms[i].hh, side: terms[i].side.clone(), oval: terms[i].oval }) }
+        }
+        let chains = Vec.new<board.Route>()
+        for r in 0..work.routes.len() {
+            if labels.routes[r] == la { chains.push(work.routes[r].clone()) }
+        }
+        let vias = Vec.new<board.Via>()
+        for v in 0..work.vias.len() {
+            if labels.vias[v] == la { vias.push(work.vias[v].clone()) }
+        }
+        let sources = tree_sources(work, joined.view_of(), chains.view_of(), vias.view_of())
+        let target = route.Terminal { x: terms[bj].pt.x, y: terms[bj].pt.y, layer: side_layer(terms[bj].side) }
+        if emit { emit_net_start(net) }
+        let res = route_connection(work, net, sources.view_of(), target, mode, mut clk, STAGE2_WORK, emit)
+        let ok = false
+        if res is .Some(link) {
+            // Keep the link only when the two groups are one group with it.
+            let grown = append_link(work, link)
+            let after = net_labels(grown, net)
+            ok = after.terms[bi] == after.terms[bj]
+            if ok {
+                if emit { emit_link(link) }
+                work = grown
+            }
+        }
+        if !ok {
+            failed_a.push(bi)
+            failed_c.push(bj)
+        }
+    }
+}
+
+/// Fill the missing connections of the incomplete nets in the given order. A net
+/// that stays incomplete may displace nearby nets when the score gets better.
+fn improve_core(b: board.Board, order: Vec<str>, only_net: str, mode: Mode, mut clk: route.Work, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let work = clone_board(b)
+    for net in order {
+        if expired(clk) { break }
+        if net_complete(work, net) { continue }
+        fill_net(mut work, net, mode, mut clk, emit)
+        if net_complete(work, net) { continue }
+        if b.pads.len() > BIG_PADS { continue }
+        let blockers = find_blockers(work, net, order.view_of(), [])
+        let tried: u64 = 0
+        for bl in blockers {
+            if tried >= BLOCKERS_TRIED || expired(clk) { break }
+            tried = tried + 1
+            let cand = rip(work, [bl.net.clone()])
+            fill_net(mut cand, net, mode, mut clk, emit)
+            if net_missing(cand, net) >= net_missing(work, net) { continue }
+            fill_net(mut cand, bl.net, mode, mut clk, emit)
+            if score_less(score(cand, only_net), score(work, only_net)) {
+                if emit {
+                    route.Sink.emit("{\"event\":\"ripup\",\"net\":${route.json_str(net)},\"drop\":${json_str_list([bl.net.clone()])},\"round\":0}")
+                }
+                work = cand
+                if net_complete(work, net) { break }
+            }
+        }
+    }
+    work
+}
+/// One pad-to-pad connection: terminals `a` and `c` of pending net `net`.
+struct Air {
+    net: u64
+    name: str
+    a: u64
+    c: u64
+    ida: str
+    idc: str
+    len: f64
+    /// Sort key of the start order; 0 without one.
+    key: f64
+}
+
+fn air_less(x: Air, y: Air) -> bool {
+    if std.f64.abs(x.key - y.key) > EPS { return x.key < y.key }
+    if std.f64.abs(x.len - y.len) > EPS { return x.len < y.len }
+    if x.name != y.name { return x.name < y.name }
+    if x.ida != y.ida { return x.ida < y.ida }
+    x.idc < y.idc
+}
+
+/// The sort key of one link in the start order `order`; smaller goes first.
+fn order_key(b: board.Board, order: u64, a: geom.Pt, c: geom.Pt) -> f64 {
+    if order == ORDER_INSIDE {
+        // Distance from the middle of the link to the centroid of all pads.
+        let x = 0.0
+        let y = 0.0
+        for p in b.pads {
+            x = x + p.x
+            y = y + p.y
+        }
+        let n = b.pads.len().to_f64()
+        geom.dist(geom.Pt { x: (a.x + c.x) / 2.0, y: (a.y + c.y) / 2.0 }, geom.Pt { x: x / n, y: y / n })
+    } else {
+        0.0
+    }
+}
+
+/// Split every pending net into its spanning tree edges, sorted for the start
+/// order `order`; ORDER_NONE: shortest first.
+fn airwires(b: board.Board, names: [str], order: u64) -> Vec<Air> {
+    let all = Vec.new<Air>()
+    let ni: u64 = 0
+    for name in names {
+        let terms = net_terms(b, name)
+        let used = Vec.filled<bool>(terms.len(), false)
+        used[0] = true
+        for _ in 1..terms.len() {
+            let bi: u64 = 0
+            let bj: u64 = 0
+            let bd = INF
+            for i in 0..terms.len() {
+                if !used[i] { continue }
+                for j in 0..terms.len() {
+                    if used[j] { continue }
+                    let d = geom.dist(terms[i].pt, terms[j].pt)
+                    if d < bd {
+                        bd = d
+                        bi = i
+                        bj = j
+                    }
+                }
+            }
+            used[bj] = true
+            all.push(Air { net: ni, name: name.clone(), a: bi, c: bj, ida: terms[bi].id.clone(), idc: terms[bj].id.clone(), len: bd, key: order_key(b, order, terms[bi].pt, terms[bj].pt) })
+        }
+        ni = ni + 1
+    }
+    let done = Vec.filled<bool>(all.len(), false)
+    let out = Vec.new<Air>()
+    for _ in 0..all.len() {
+        let best: i64 = -1
+        for i in 0..all.len() {
+            if done[i] { continue }
+            if best < 0 || air_less(all[i], all[best.to_u64()]) { best = i.to_i64() }
+        }
+        if best < 0 { break }
+        let u = best.to_u64()
+        done[u] = true
+        out.push(Air { net: all[u].net, name: all[u].name.clone(), a: all[u].a, c: all[u].c, ida: all[u].ida.clone(), idc: all[u].idc.clone(), len: all[u].len, key: all[u].key })
+    }
+    out
+}
+
+/// Route one airwire: from the whole tree of terminal `a` to terminal `c`.
+/// On success, add the link and join the two trees. owner and via_owner hold one
+/// terminal index for every route and via of the board.
+fn route_air(mut work: board.Board, mut comps: Vec<Vec<u64>>, mut owner: Vec<u64>, mut via_owner: Vec<u64>, air: Air, mode: Mode, mut clk: route.Work, units: u64, emit: bool) -> bool needs { route.Sink, route.Timer } {
+    let ca = comps[air.net][air.a]
+    let cc = comps[air.net][air.c]
+    if ca == cc { return true }
+    let terms = net_terms(work, air.name)
+    let joined = Vec.new<Term>()
+    for i in 0..terms.len() {
+        if comps[air.net][i] == ca { joined.push(Term { id: terms[i].id.clone(), pt: terms[i].pt, hw: terms[i].hw, hh: terms[i].hh, side: terms[i].side.clone(), oval: terms[i].oval }) }
+    }
+    let chains = Vec.new<board.Route>()
+    for i in 0..work.routes.len() {
+        if work.routes[i].net == air.name && comps[air.net][owner[i]] == ca {
+            chains.push(work.routes[i].clone())
+        }
+    }
+    let vias = Vec.new<board.Via>()
+    for i in 0..work.vias.len() {
+        if work.vias[i].net == air.name && comps[air.net][via_owner[i]] == ca {
+            vias.push(work.vias[i].clone())
+        }
+    }
+    let sources = tree_sources(work, joined.view_of(), chains.view_of(), vias.view_of())
+    let target = route.Terminal { x: terms[air.c].pt.x, y: terms[air.c].pt.y, layer: side_layer(terms[air.c].side) }
+    if emit { emit_net_start(air.name) }
+    let res = route_connection(work, air.name, sources.view_of(), target, mode, mut clk, units, emit)
+    let link = res ?? { return false }
+    if emit { emit_link(link) }
+    for r in link.routes {
+        work.routes.push(r.clone())
+        owner.push(air.a)
+    }
+    for v in link.vias {
+        work.vias.push(v.clone())
+        via_owner.push(air.a)
+    }
+    for i in 0..comps[air.net].len() {
+        if comps[air.net][i] == cc { comps[air.net][i] = ca }
+    }
+    true
+}
+
+/// The longest a connect phase may work, in ms.
+const CONNECT_MS: u64 = 60000
+
+/// Phase "connects all pins": every connection once with cheap vias on the
+/// first grid, then the open ones again, with a net in the way routed anew.
+/// The aim is a complete board fast; its quality does not matter.
+pub fn connect(b: board.Board, only_net: str) -> board.Board needs { route.Timer } {
+    provide { route.Sink.Null } {
+        let start = route.Timer.now_ms()
+        let wall = start + CONNECT_MS
+        let clk = route.Work { used: 0, end: 0, wall: wall }
+        let order = order_nets(b, only_net, 0)
+        let total = airwires(b, order.view_of(), ORDER_NONE).len()
+        let work = airwire_pass(b, order.view_of(), INF, POLICY_FREE, ORDER_ROUGH, mut clk, false)
+        route.Timer.warn("connect: first pass ${route.Timer.now_ms() - start} ms, open ${missing_count(work, only_net)}")
+        report_progress(work, only_net, total, "connects all pins")
+        let mode = Mode { vias: true, policy: POLICY_FREE, rough: true }
+        let fine = Mode { vias: true, policy: POLICY_FREE }
+        let shown: u64 = 0
+        // The board with the fewest open connections is the result.
+        let best = clone_board(work)
+        let best_open = missing_count(best, only_net)
+        let stale: u64 = 0
+        for turn in 0..CONNECT_TURNS {
+            if best_open == 0 || expired(clk) { break }
+            let m = if turn < 2 { mode } else { fine }
+            // The price of a crossing rises with each turn.
+            let price = CROSS_COST * (turn + 1).to_f64()
+            let queue = Vec.new<str>()
+            for net in order {
+                if !net_complete(work, net) { queue.push(net.clone()) }
+            }
+            let most = queue.len() * 3
+            let head: u64 = 0
+            while head < queue.len() && !expired(clk) {
+                let net = queue[head].clone()
+                head += 1
+                if net_complete(work, net) { continue }
+                shown = show(work, missing_count(work, only_net), shown)
+                fill_net(mut work, net, m, mut clk, false)
+                if net_complete(work, net) { continue }
+                if push_through(work, net, price, m, mut clk) is .Some(p) {
+                    work = p.board
+                    // A net that lost a link and is still open goes back in the queue.
+                    for n in p.lost {
+                        if queue.len() < most && !net_complete(work, n) { queue.push(n.clone()) }
+                    }
+                }
+            }
+            let now = missing_count(work, only_net)
+            route.Timer.warn("connect: turn ${turn} ${route.Timer.now_ms() - start} ms, open $now, vias ${work.vias.len()}")
+            report_progress(work, only_net, total, "connects all pins")
+            if now < best_open {
+                best = clone_board(work)
+                best_open = now
+                stale = 0
+            } else {
+                stale += 1
+                // The first turns use the cheap grid; later, one turn without gain ends it.
+                if turn >= 3 || stale >= 3 { break }
+            }
+        }
+        work = best
+        neck_pass(work, only_net, mut clk, false)
+    }
+}
+
+/// A board with more SMD pads than this is connected first, with cheap vias:
+/// the usual order spends all its work before the first via.
+const MANY_SMD: u64 = 150
+
+pub fn many_smd(b: board.Board) -> bool {
+    let n: u64 = 0
+    for p in b.pads {
+        if p.side != "through" { n += 1 }
+    }
+    n > MANY_SMD
+}
+
+/// Staged router, without vias then with them. See route_parallel. One thread.
+pub fn route_staged(b: board.Board, only_net: str) -> board.Board {
+    provide { route.Sink.Null, route.Timer.Null } {
+        route_serial_core(b, only_net, POLICY, false)
+    }
+}
+
+/// Pad-to-pad connections up to `max_len`, shortest first and without vias.
+/// Stage 2 retries the postponed ones with a larger budget.
+fn airwire_pass(b: board.Board, names: [str], max_len: f64, policy: u64, order: u64, mut clk: route.Work, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let rough = order == ORDER_ROUGH
+    let mode = Mode { vias: rough, policy: policy, rough: rough }
+    let airs = airwires(b, names, order)
+    let work = clone_board(b)
+    // Start from the groups that the input copper already joins.
+    let comps = Vec.new<Vec<u64>>()
+    let owner = Vec.filled<u64>(work.routes.len(), 0)
+    let via_owner = Vec.filled<u64>(work.vias.len(), 0)
+    for name in names {
+        let labels = net_labels(work, name)
+        for t in 0..labels.terms.len() {
+            for i in 0..work.routes.len() {
+                if labels.routes[i] == labels.terms[t] { owner[i] = t }
+            }
+            for i in 0..work.vias.len() {
+                if labels.vias[i] == labels.terms[t] { via_owner[i] = t }
+            }
+        }
+        comps.push(labels.terms.clone())
+    }
+    let postponed = Vec.new<u64>()
+    let joined: u64 = 0
+    // A watcher sees the tracks from the first one on.
+    let shown: u64 = 0
+    for i in 0..airs.len() {
+        if expired(clk) { break }
+        if airs[i].len > max_len { continue }
+        if route_air(mut work, mut comps, mut owner, mut via_owner, airs[i], mode, mut clk, STAGE1_WORK, emit) {
+            joined = joined + 1
+            route.Timer.progress(joined, airs.len())
+            shown = show(work, airs.len() - joined, shown)
+        } else {
+            postponed.push(i)
+        }
+    }
+    for i in postponed {
+        if expired(clk) { break }
+        if route_air(mut work, mut comps, mut owner, mut via_owner, airs[i], mode, mut clk, STAGE2_WORK, emit) {
+            joined = joined + 1
+            route.Timer.progress(joined, airs.len())
+            shown = show(work, airs.len() - joined, shown)
+        }
+    }
+    work
+}
+
+/// Give the watcher of a later stage the present tracks and how far the stage
+/// is (`done` of `total` tracks or tries), not more than each 500 ms: the
+/// writing costs time. Returns the time of the last one. It only reads the board.
+pub fn show_step(b: board.Board, done: u64, total: u64, active: Vec<u64>, phase: str, last: u64) -> u64 needs { route.Timer } {
+    if !route.Timer.watching() { return last }
+    let now = route.Timer.now_ms()
+    if now < last + 500 { return last }
+    route.Timer.solution("{\"done\":${done},\"total\":${total},\"active\":${std.json.encode(active)},\"routes\":${std.json.encode(b.routes)},\"vias\":${std.json.encode(b.vias)}}", 0, phase)
+    now
+}
+
+/// What one try lifts from the board `cur`, for the watcher; with `kept`, what
+/// the kept try changed. The caller says when the last record went out; not
+/// more than each 250 ms for each of the two kinds. Returns the new time.
+pub fn show_try(cur: board.Board, routes: Vec<u64>, vias: Vec<u64>, kept: Option<board.Board>, text: str, last: u64) -> u64 needs { route.Timer } {
+    if !route.Timer.watching() { return last }
+    let now = route.Timer.now_ms()
+    if now < last + 250 { return last }
+    let gone = Vec.new<board.Route>()
+    let gone_vias = Vec.new<board.Via>()
+    let made = Vec.new<board.Route>()
+    let made_vias = Vec.new<board.Via>()
+    if kept is .Some(b) {
+        let old = Vec.new<str>()
+        for r in cur.routes {
+            old.push(std.json.encode(r))
+        }
+        let new = Vec.new<str>()
+        for r in b.routes {
+            new.push(std.json.encode(r))
+        }
+        for i in 0..old.len() {
+            if !new.contains(old[i]) { gone.push(cur.routes[i].clone()) }
+        }
+        for i in 0..new.len() {
+            if !old.contains(new[i]) { made.push(b.routes[i].clone()) }
+        }
+        let old_vias = Vec.new<str>()
+        for v in cur.vias {
+            old_vias.push(std.json.encode(v))
+        }
+        let new_vias = Vec.new<str>()
+        for v in b.vias {
+            new_vias.push(std.json.encode(v))
+        }
+        for i in 0..old_vias.len() {
+            if !new_vias.contains(old_vias[i]) { gone_vias.push(cur.vias[i].clone()) }
+        }
+        for i in 0..new_vias.len() {
+            if !old_vias.contains(new_vias[i]) { made_vias.push(b.vias[i].clone()) }
+        }
+    } else {
+        for i in routes {
+            gone.push(cur.routes[i].clone())
+        }
+        for i in vias {
+            gone_vias.push(cur.vias[i].clone())
+        }
+    }
+    let done: str = if kept is .Some(_) { "true" } else { "false" }
+    route.Timer.change("{\"text\":${std.json.encode(text)},\"kept\":${done},\"removed\":${std.json.encode(gone)},\"removed_vias\":${std.json.encode(gone_vias)},\"routes\":${std.json.encode(made)},\"vias\":${std.json.encode(made_vias)}}")
+    now
+}
+
+/// Give the watcher the present tracks, in the order they were laid, not more
+/// than each 250 ms. `open` counts the links that are not laid yet. Returns the
+/// time of the last one.
+fn show(b: board.Board, open: u64, last: u64) -> u64 needs { route.Timer } {
+    if !route.Timer.watching() || last != 0 && route.Timer.now_ms() < last + 250 { return last }
+    route.Timer.solution("{\"routes\":${std.json.encode(b.routes)},\"vias\":${std.json.encode(b.vias)}}", open, "connects all pins")
+    route.Timer.now_ms()
+}
+
+/// All connections shortest first, then one bounded rip-up round.
+fn staged_pass(b: board.Board, only_net: str, policy: u64, order: u64, mut clk: route.Work, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let names = order_nets(b, only_net, 0)
+    if emit {
+        route.Sink.emit("{\"event\":\"trial\",\"idx\":0,\"kind\":\"staged\",\"order\":${json_str_list(names.view_of())}}")
+    }
+    let work = airwire_pass(b, names.view_of(), INF, policy, order, mut clk, emit)
+    // The rip-up round has its own end. Set it for the round and restore the job end.
+    let job_end = clk.end
+    clk.end = work_limit(clk, RIPUP_WORK)
+    for name in names {
+        if order == ORDER_ROUGH || expired(clk) { break }
+        if net_complete(work, name) { continue }
+        if try_ripup_core(work, name, names.view_of(), Mode { vias: false, policy: policy }, mut clk, emit) is .Some(r) {
+            if score_less(score(r, only_net), score(work, only_net)) { work = r }
+        }
+    }
+    clk.end = job_end
+    work
+}
+
+/// Candidate `kind` of the first phase: 0 is the staged router, 1..=4 are the
+/// net orderings on top of the short connections. Each candidate has its own work counter.
+fn start_candidate(b: board.Board, short: board.Board, only_net: str, kind: u64, policy: u64, order: u64, wall: u64, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let clk = job_clock(b, wall)
+    if kind == 0 {
+        staged_pass(b, only_net, policy, order, mut clk, emit)
+    } else {
+        route_with_order_core(short, order_nets(b, only_net, kind - 1), policy, mut clk, emit)
+    }
+}
+
+/// One continuation job: fill the board in one net order with its own work counter.
+fn improve_job(b: board.Board, order: Vec<str>, only_net: str, mode: Mode, wall: u64, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let clk = job_clock(b, wall)
+    improve_core(b, order, only_net, mode, mut clk, emit)
+}
+
+/// Candidate `kind` of a continuation: fill the best board in one net order.
+fn next_order(b: board.Board, only_net: str, kind: u64) -> Vec<str> {
+    let base = order_nets(b, only_net, kind % 4)
+    if kind < 4 { return base }
+    let out = Vec.new<str>()
+    let i = base.len()
+    while i > 0 {
+        i = i - 1
+        out.push(base[i].clone())
+    }
+    out
+}
+
+struct Job {
+    board: board.Board
+    order: Vec<str>
+    kind: u64
+}
+
+fn pick(results: Vec<board.Board>, only_net: str, best: board.Board) -> board.Board {
+    let out = clone_board(best)
+    let top = score(out, only_net)
+    for r in results {
+        let s = score(r, only_net)
+        if score_less(s, top) {
+            out = clone_board(r)
+            top = s
+        }
+    }
+    out
+}
+
+/// The full pipeline: independent candidates, then continuations of the best
+/// board, all without vias. Only the connections that still fail get vias. The
+/// candidates run on the pool threads. The choice depends on the candidate
+/// index only, not on thread scheduling.
+pub fn route_parallel(b: board.Board, only_net: str) -> board.Board needs { std.tasks.Tasks, route.Timer } {
+    if only_net.is_empty() && many_smd(b) { return connect(b, only_net) }
+    route_parallel_policy(b, only_net, POLICY)
+}
+
+/// route_parallel with a chosen layer policy (POLICY_*).
+pub fn route_parallel_policy(b: board.Board, only_net: str, policy: u64) -> board.Board needs { std.tasks.Tasks, route.Timer } {
+    route_parallel_start(b, only_net, policy, ORDER_NONE)
+}
+
+/// The start order of `route --order NAME`.
+pub fn parse_order(name: str) -> Option<u64> {
+    if name == "inside" { return Option.Some(ORDER_INSIDE) }
+    if name == "rough" { return Option.Some(ORDER_ROUGH) }
+    Option.None
+}
+
+/// route_parallel with one start candidate: all links in the start order `order`.
+pub fn route_parallel_ordered(b: board.Board, only_net: str, order: u64) -> board.Board needs { std.tasks.Tasks, route.Timer } {
+    route_parallel_start(b, only_net, POLICY, order)
+}
+
+fn route_parallel_start(b: board.Board, only_net: str, policy: u64, order: u64) -> board.Board needs { std.tasks.Tasks, route.Timer } {
+    let wall = wall_deadline()
+    // The main thread counts its own work: the short pass, the vias and the finish.
+    let mc = job_clock(b, wall)
+    // A start order has no short pass and only the staged candidate.
+    let short = if order == ORDER_NONE {
+        provide { route.Sink.Null } {
+            airwire_pass(b, order_nets(b, only_net, 0).view_of(), SHORT_MM, policy, ORDER_NONE, mut mc, false)
+        }
+    } else {
+        clone_board(b)
+    }
+    let kinds = if order == ORDER_NONE { START_KINDS } else { 1u64 }
+    let jobs = Vec.new<Job>()
+    for kind in 0..kinds {
+        jobs.push(Job { board: clone_board(short), order: Vec.new<str>(), kind: kind })
+    }
+    let results = std.tasks.par_map(jobs.view_of(), {
+        (j: Job) -> board.Board => provide { route.Sink.Null } {
+            start_candidate(b, j.board, only_net, j.kind, policy, order, wall, false)
+        }
+    })
+    let best = pick(results, only_net, results[0])
+    let total = airwires(b, order_nets(b, only_net, 0).view_of(), ORDER_NONE).len()
+    report_progress(best, only_net, total, "start")
+    for vias in [false, true] {
+        if vias {
+            best = provide { route.Sink.Null } {
+                unlock_core(best, order_nets(b, only_net, 0), only_net, policy, mut mc, false)
+            }
+        }
+        let mode = Mode { vias: vias, policy: policy }
+        for _ in 0..MAX_ROUNDS {
+            if expired(mc) || missing_count(best, only_net) == 0 { break }
+            let more = Vec.new<Job>()
+            for kind in 0..NEXT_KINDS {
+                more.push(Job { board: clone_board(best), order: next_order(b, only_net, kind), kind: kind })
+            }
+            let next = std.tasks.par_map(more.view_of(), {
+                (j: Job) -> board.Board => provide { route.Sink.Null } {
+                    improve_job(j.board, j.order, only_net, mode, wall, false)
+                }
+            })
+            let cand = pick(next, only_net, best)
+            if !score_less(score(cand, only_net), score(best, only_net)) { break }
+            best = cand
+            report_progress(best, only_net, total, if vias { "vias" } else { "rounds" })
+        }
+    }
+    let out = provide { route.Sink.Null } {
+        neck_pass(finish_board(best, b, only_net, policy, mut mc, false), only_net, mut mc, false)
+    }
+    report_progress(out, only_net, total, "finish")
+    warn_if_wall(wall)
+    out
+}
+
+fn report_progress(b: board.Board, only_net: str, total: u64, phase: str) needs { route.Timer } {
+    let open = missing_count(b, only_net)
+    route.Timer.progress(if open < total { total - open } else { 0 }, total)
+    if route.Timer.watching() {
+        route.Timer.solution("{\"routes\":${std.json.encode(b.routes)},\"vias\":${std.json.encode(b.vias)}}", open, phase)
+    }
+}
+
+/// route_parallel on one thread, for callers that have no Tasks (live mode and
+/// library use). Same candidates, same order, same choice.
+fn route_serial_core(b: board.Board, only_net: str, policy: u64, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let wall = wall_deadline()
+    let mc = job_clock(b, wall)
+    let short = airwire_pass(b, order_nets(b, only_net, 0).view_of(), SHORT_MM, policy, ORDER_NONE, mut mc, false)
+    let results = Vec.new<board.Board>()
+    for kind in 0..START_KINDS {
+        results.push(start_candidate(b, short, only_net, kind, policy, ORDER_NONE, wall, emit))
+    }
+    let best = pick(results, only_net, results[0])
+    for vias in [false, true] {
+        if vias {
+            best = unlock_core(best, order_nets(b, only_net, 0), only_net, policy, mut mc, emit)
+        }
+        let mode = Mode { vias: vias, policy: policy }
+        for _ in 0..MAX_ROUNDS {
+            if expired(mc) || missing_count(best, only_net) == 0 { break }
+            let next = Vec.new<board.Board>()
+            for kind in 0..NEXT_KINDS {
+                next.push(improve_job(best, next_order(b, only_net, kind), only_net, mode, wall, emit))
+            }
+            let cand = pick(next, only_net, best)
+            if !score_less(score(cand, only_net), score(best, only_net)) { break }
+            best = cand
+        }
+    }
+    best = finish_board(best, b, only_net, policy, mut mc, emit)
+    best = neck_pass(best, only_net, mut mc, emit)
+    warn_if_wall(wall)
+    if emit {
+        for net in order_nets(b, only_net, 0) {
+            if !net_complete(best, net) { emit_attempt_fail(net, "unrouted") }
+        }
+        let drc = board.drc(best).len()
+        route.Sink.emit("{\"event\":\"trial_end\",\"idx\":0,\"routed\":${routed_count(best, only_net)},\"drc\":${drc},\"len\":${board.total_len(best)},\"best\":true}")
+        route.Sink.emit("{\"event\":\"final\",\"trial\":0}")
+        emit_final_veins(best, 0)
+    }
+    best
+}
+
+/// A preference must not cost a connection: fill the rest without it.
+fn finish_board(best: board.Board, b: board.Board, only_net: str, policy: u64, mut clk: route.Work, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let work = clone_board(best)
+    let order = order_nets(b, only_net, 0)
+    let mode = Mode { vias: true, policy: POLICY_FREE }
+    if policy != POLICY_FREE && missing_count(work, only_net) > 0 {
+        work = improve_core(work, order.clone(), only_net, mode, mut clk, emit)
+    }
+    if expired(clk) { return work }
+    rip_missing(work, only_net)
+}
+
+/// The longest neck, from the centre of its pad.
+const NECK_MM: f64 = 3.0
+/// A pad narrower than the least neck width still gets a neck of its own
+/// width, when it has this share of it: at most SHORT_NECK_MM outside the pad.
+/// So short a piece cools into the pad and into the wide track.
+pub const SHORT_NECK_SHARE: f64 = 0.6
+const SHORT_NECK_MM: f64 = 1.0
+
+fn neck_of(b: board.Board, net: str) -> Option<f64> {
+    for n in b.net_rules {
+        if n.net == net { return n.neck }
+    }
+    .None
+}
+
+/// A second try for the connections that stay open: a short narrow stub leads
+/// out of a narrow pad, and the track of full width runs from the other pads of
+/// the net to its end. A board without open connections is not touched.
+fn neck_pass(best: board.Board, only_net: str, mut clk: route.Work, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let work = clone_board(best)
+    if missing_count(work, only_net) == 0 { return work }
+    let order = order_nets(work, only_net, 0)
+    for _ in 0..3 {
+        let before = missing_count(work, only_net)
+        for net in order {
+            if net_missing(work, net) == 0 { continue }
+            let .Some(least) = neck_of(work, net) else { continue }
+            let terms = net_terms(work, net)
+            for i in 0..terms.len() {
+                if net_missing(work, net) == 0 { break }
+                if neck_pad(work, order.view_of(), net, i, least, only_net, mut clk, emit) is .Some(next) {
+                    work = next
+                    let _ = show(work, missing_count(work, only_net), 0)
+                }
+            }
+        }
+        if missing_count(work, only_net) >= before { break }
+    }
+    work
+}
+
+/// Connect pad `i` of the net through a neck. A net in the way may be routed
+/// again. Some only when fewer connections are open.
+fn neck_pad(work: board.Board, order: [str], net: str, i: u64, least: f64, only_net: str, mut clk: route.Work, emit: bool) -> Option<board.Board> needs { route.Sink, route.Timer } {
+    let terms = net_terms(work, net)
+    let labels = net_labels(work, net)
+    // The pad must not be in the largest group of the net.
+    let sizes: u64 = 0
+    let widest = 0.0
+    let main = labels.terms[0]
+    for a in 0..terms.len() {
+        let size: u64 = 0
+        for c in 0..terms.len() {
+            if labels.terms[c] == labels.terms[a] { size += 1 }
+        }
+        // Of equal groups, the one with the wider pad: it needs no neck.
+        let wide = std.f64.min(terms[a].hw, terms[a].hh)
+        if size > sizes || (size == sizes && wide > widest) {
+            sizes = size
+            widest = wide
+            main = labels.terms[a]
+        }
+    }
+    if labels.terms[i] == main { return .None }
+    let width = board.net_width(work, net)
+    let w = std.f64.min(width, 2.0 * std.f64.min(terms[i].hw, terms[i].hh))
+    if w < SHORT_NECK_SHARE * least - EPS || w >= width - EPS { return .None }
+    let short = w < least - EPS
+    let others = [""].to_vec()
+    others.clear()
+    for bl in find_blockers(work, net, order, []) {
+        if others.len() < BLOCKERS_TRIED { others.push(bl.net.clone()) }
+    }
+    // First on the board as it is, then with one net in the way taken out,
+    // then with two.
+    let sets = [[""].to_vec()].to_vec()
+    sets[0].clear()
+    // The nets with copper near the pad, all together as the last try.
+    let close = [""].to_vec()
+    close.clear()
+    for r in work.routes {
+        if r.net == net || contains(close.view_of(), r.net) { continue }
+        for p in r.pieces {
+            let pts = Vec.new<geom.Pt>()
+            sample_piece(mut pts, p, 0.5)
+            let near_pad = false
+            for q in pts {
+                if geom.dist(q, terms[i].pt) <= NECK_MM { near_pad = true }
+            }
+            if near_pad {
+                close.push(r.net.clone())
+                break
+            }
+        }
+    }
+    for a in 0..others.len() {
+        sets.push([others[a].clone()].to_vec())
+    }
+    for a in 0..others.len() {
+        for c in a + 1..others.len() {
+            sets.push([others[a].clone(), others[c].clone()].to_vec())
+        }
+    }
+    if !close.is_empty() { sets.push(close) }
+    for out in sets {
+        let base = if out.is_empty() { clone_board(work) } else { rip(work, out.view_of()) }
+        if neck_stub(base, net, i, main, w, short, mut clk, emit) is .Some(cand) {
+            for name in out {
+                fill_net(mut cand, name, Mode { vias: true, policy: POLICY_FREE }, mut clk, emit)
+            }
+            if missing_count(cand, only_net) < missing_count(work, only_net) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+/// The first stub out of pad `i`, along an axis or a diagonal, from whose end
+/// the group `main` of the net can be reached.
+fn neck_stub(base: board.Board, net: str, i: u64, main: u64, w: f64, short: bool, mut clk: route.Work, emit: bool) -> Option<board.Board> needs { route.Sink, route.Timer } {
+    let terms = net_terms(base, net)
+    let labels = net_labels(base, net)
+    let joined = Vec.new<Term>()
+    for t in 0..terms.len() {
+        if labels.terms[t] == main { joined.push(Term { id: terms[t].id.clone(), pt: terms[t].pt, hw: terms[t].hw, hh: terms[t].hh, side: terms[t].side.clone(), oval: terms[t].oval }) }
+    }
+    if joined.is_empty() { return .None }
+    let chains = Vec.new<board.Route>()
+    for r in 0..base.routes.len() {
+        if labels.routes[r] == main { chains.push(base.routes[r].clone()) }
+    }
+    let vias = Vec.new<board.Via>()
+    for v in 0..base.vias.len() {
+        if labels.vias[v] == main { vias.push(base.vias[v].clone()) }
+    }
+    let sources = tree_sources(base, joined.view_of(), chains.view_of(), vias.view_of())
+    let layer = side_layer(terms[i].side)
+    let from = terms[i].pt
+    let clean = board.drc(base).len()
+    let tried: u64 = 0
+    for step: u64 in 0..3 {
+        for dir in [(1.0f64, 0.0f64), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7071, 0.7071), (-0.7071, 0.7071), (0.7071, -0.7071), (-0.7071, -0.7071)] {
+            if tried >= 12 || expired(clk) { return .None }
+            // A short neck is counted from the edge of the pad.
+            let edge = std.f64.min(terms[i].hw / std.f64.max(0.001, std.f64.abs(dir.0)), terms[i].hh / std.f64.max(0.001, std.f64.abs(dir.1)))
+            let len = if short { edge + SHORT_NECK_MM * (1.0 - 0.3 * step.to_f64()) } else { 1.5 + 0.75 * step.to_f64() }
+            let end = geom.Pt { x: from.x + dir.0 * len, y: from.y + dir.1 * len }
+            let stub = board.Route { net: net.clone(), width: w, pieces: [board.Piece { kind: "line", x0: from.x, y0: from.y, x1: end.x, y1: end.y }].to_vec(), layer: if layer == "both" { "top" } else { layer.clone() }, kind: "neck" }
+            let with = clone_board(base)
+            with.routes.push(stub)
+            if board.drc(with).len() > clean { continue }
+            tried += 1
+            let target = route.Terminal { x: end.x, y: end.y, layer: if layer == "both" { "top" } else { layer.clone() } }
+            if route_connection(with, net, sources.view_of(), target, Mode { vias: true, policy: POLICY_FREE }, mut clk, STAGE2_WORK, emit) is .Some(link) {
+                let grown = append_link(with, link)
+                if net_missing(grown, net) < net_missing(base, net) {
+                    if emit { emit_link(link) }
+                    return .Some(grown)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn routed_count(b: board.Board, only_net: str) -> u64 {
+    let n: u64 = 0
+    for net in b.nets {
+        if (only_net.is_empty() || net == only_net) && terminals(b, net).len() >= 2 {
+            if net_complete(b, net) {
+                n = n + 1
+            }
+        }
+    }
+    n
+}
+
+/// Route every unrouted net of the board, or only `only_net` when it is not empty.
+/// Two-sided router: multi-pin nets become trees (multi-source A*). See route_staged.
+pub fn route_board(b: board.Board, only_net: str) -> board.Board {
+    route_staged(b, only_net)
+}
+
+/// Live routing: the staged router with event emission to the Sink.
+pub fn route_board_live(b: board.Board, only_net: str) -> board.Board needs { route.Sink, route.Timer } {
+    route_serial_core(b, only_net, POLICY, true)
+}
+
+fn emit_final_veins(best: board.Board, trial: u64) needs { route.Sink } {
+    for net in best.nets {
+        let vias = Vec.new<board.Via>()
+        for v in best.vias {
+            if v.net == net { vias.push(v.clone()) }
+        }
+        for r in best.routes {
+            if r.net == net {
+                let named = board.Route { net: r.net.clone(), width: r.width, pieces: r.pieces.clone(), layer: board.route_layer(best, r) }
+                emit_vein(named, vias.view_of(), "\"final\":true,\"trial\":${trial}")
+                vias = Vec.new<board.Via>()
+            }
+        }
+    }
+}

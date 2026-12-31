@@ -1,0 +1,293 @@
+namespace optimize
+
+// Partial rerouting: the board changed after its routing. Each track that still
+// connects its pads and keeps the clearance stays as it is; only the others are
+// removed and laid again.
+
+/// Track near a pad of a net that will not close, mm: its net may be laid again
+/// together with that one.
+const NEIGHBOUR_MM: f64 = 3.0
+
+/// An older track moves only when that saves this much (mm, a via counts 20).
+const LOST_MM: f64 = 40.0
+
+pub struct Partial {
+    pub board: board.Board
+    /// Nets of which copper was removed or laid.
+    pub touched: Vec<str>
+    /// Nets that had to give way to another one.
+    pub neighbours: Vec<str>
+}
+
+fn same_pad(a: board.Pad, b: board.Pad) -> bool {
+    a.net == b.net && a.side == b.side && a.shape == b.shape && std.f64.abs(a.x - b.x) < 0.005 && std.f64.abs(a.y - b.y) < 0.005 &&
+        std.f64.abs(a.w - b.w) < 0.005 && std.f64.abs(a.h - b.h) < 0.005 && std.f64.abs(a.hole - b.hole) < 0.005
+}
+
+/// The pads of `a` that `b` does not have in the same form.
+fn changed_pads(a: board.Board, b: board.Board) -> Vec<board.Pad> {
+    let out = Vec.new<board.Pad>()
+    for list in [a.pads.view_of(), a.nonet_pads.view_of()] {
+        for p in list {
+            let found = false
+            for q in b.pads {
+                if q.id == p.id && same_pad(p, q) { found = true }
+            }
+            for q in b.nonet_pads {
+                if q.id == p.id && same_pad(p, q) { found = true }
+            }
+            if !found { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// The net rules as the routed file has them: without the necks.
+fn rules_text(b: board.Board) -> str {
+    let out = b.net_rules.clone()
+    for i in 0..out.len() {
+        out[i].neck = .None
+    }
+    std.json.encode(out)
+}
+
+/// True when the two boards have the same outline and the same track rules; else
+/// no old track can be trusted.
+pub fn same_rules(a: board.Board, b: board.Board) -> bool {
+    a.width == b.width && a.height == b.height && a.track_width == b.track_width && a.clearance == b.clearance &&
+        a.edge_clearance == b.edge_clearance && a.via_d == b.via_d && a.via_drill == b.via_drill && a.shape == b.shape &&
+        a.corner_radius == b.corner_radius && a.edges.len() == b.edges.len() && board.svg_path(a.width, a.height, (0.0, 0.0), a.edges.view_of()) == board.svg_path(b.width, b.height, (0.0, 0.0), b.edges.view_of()) && a.clean_side == b.clean_side && rules_text(a) == rules_text(b)
+}
+
+/// Lay what is missing of `net`; copper that it has stays.
+fn close(b: board.Board, net: str, had_via: bool) -> board.Board {
+    let out = b.clone()
+    if !had_via { out = router.refill_net(out, net, false) }
+    if !router.net_complete(out, net) && router.net_missing(out, net) > 0 { out = router.refill_net(out, net, true) }
+    out
+}
+
+fn without(b: board.Board, nets: Vec<str>) -> board.Board {
+    let out = b.clone()
+    out.routes = []
+    out.vias = []
+    for r in b.routes {
+        if !nets.contains(r.net) { out.routes.push(r.clone()) }
+    }
+    for v in b.vias {
+        if !nets.contains(v.net) { out.vias.push(v.clone()) }
+    }
+    out
+}
+
+fn had_via(b: board.Board, net: str) -> bool {
+    for v in b.vias {
+        if v.net == net { return true }
+    }
+    false
+}
+
+fn box_near(b: board.Board, net: str, other: str) -> bool {
+    let x0: f64 = 1.0e30
+    let y0: f64 = 1.0e30
+    let x1: f64 = -1.0e30
+    let y1: f64 = -1.0e30
+    for p in b.pads {
+        if p.net != net { continue }
+        x0 = std.f64.min(x0, p.x - NEIGHBOUR_MM)
+        y0 = std.f64.min(y0, p.y - NEIGHBOUR_MM)
+        x1 = std.f64.max(x1, p.x + NEIGHBOUR_MM)
+        y1 = std.f64.max(y1, p.y + NEIGHBOUR_MM)
+    }
+    for r in b.routes {
+        if r.net != other || r.kind == "drop" { continue }
+        for q in r.pieces {
+            let a = board.piece_start(q)
+            let z = board.piece_end(q)
+            if std.f64.min(a.x, z.x) <= x1 && std.f64.max(a.x, z.x) >= x0 && std.f64.min(a.y, z.y) <= y1 && std.f64.max(a.y, z.y) >= y0 { return true }
+        }
+    }
+    false
+}
+
+/// The routes of `b` that are in `from` too, unchanged.
+pub fn same_tracks(b: board.Board, from: board.Board) -> u64 {
+    let have = Vec.new<str>()
+    for r in from.routes {
+        have.push(std.json.encode(r))
+    }
+    let n: u64 = 0
+    for r in b.routes {
+        if r.kind != "drop" && have.contains(std.json.encode(r)) { n += 1 }
+    }
+    n
+}
+
+/// Take out and lay again each connection that was just laid, while that makes
+/// the board cheaper. No older track may move for it.
+fn shorten(b: board.Board, kept: board.Board, touched: Vec<str>) -> board.Board {
+    let old = Vec.new<str>()
+    for r in kept.routes {
+        old.push(std.json.encode(r))
+    }
+    let cur = b.clone()
+    let score = router.score(cur, "")
+    for net in touched {
+        let tried = Vec.new<str>()
+        for _ in 0..24 {
+            let next: Option<relay.Unit> = .None
+            for u in relay.units_of(cur, net) {
+                let new = false
+                for i in u.routes {
+                    if !old.contains(std.json.encode(cur.routes[i])) { new = true }
+                }
+                if new && !tried.contains(u.sig) {
+                    next = .Some(u.clone())
+                    break
+                }
+            }
+            let .Some(u) = next else {
+                break
+            }
+            tried.push(u.sig.clone())
+            // Only the connection first; then with its blockers laid first.
+            for first in [false, true] {
+                if devia.step(cur, score, u, first) is .Some(cand) {
+                    let lost = same_tracks(cur, kept) - std.num.min(same_tracks(cand, kept), same_tracks(cur, kept))
+                    let s = router.score(cand, "")
+                    if router.score_less(s, score) && s.len + VIA_MM * s.vias.to_f64() + LOST_MM * lost.to_f64() < score.len + VIA_MM * score.vias.to_f64() {
+                        cur = cand
+                        score = s
+                        break
+                    }
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// The routing `old` of the board before the change, carried over to `new` (the
+/// board now, without copper). `planar`: GND is a plane. Err: why not, then only a full routing helps: the rules
+/// changed, or a net does not close; then only a full routing helps.
+pub fn partial(old: board.Board, new: board.Board, planar: bool) -> Result<Partial, str> {
+    if !same_rules(old, new) { return .Err("the board size or the track rules changed") }
+    if !planar && !old.fills.is_empty() { return .Err("the GND plane was switched off") }
+    let gone = changed_pads(old, new)
+    let come = changed_pads(new, old)
+    let touched = Vec.new<str>()
+    let kept = new.clone()
+    kept.fills = []
+    kept.routes = []
+    kept.vias = []
+    // Locked copper is what the board says now.
+    for r in new.routes {
+        kept.routes.push(r.clone())
+    }
+    for v in new.vias {
+        kept.vias.push(v.clone())
+    }
+    for r in old.routes {
+        if !new.nets.contains(r.net) || r.kind == "lock" { continue }
+        let cut = false
+        for p in gone {
+            if ends_on(r, p) { cut = true }
+        }
+        if cut {
+            if !touched.contains(r.net) && !(planar && r.net == GND) { touched.push(r.net.clone()) }
+        } else {
+            kept.routes.push(r.clone())
+        }
+    }
+    for v in old.vias {
+        if new.nets.contains(v.net) && v.lock is .None { kept.vias.push(v.clone()) }
+    }
+    // Tracks that a new pad or keepout now stands on.
+    let all = std.json.encode(old.keepouts) != std.json.encode(new.keepouts)
+    let c = verify.checker(kept)
+    let routes = Vec.new<board.Route>()
+    for r in kept.routes {
+        if r.kind != "drop" && (all || comes_near(r, come)) && !verify.fits(kept, c, r) {
+            if !touched.contains(r.net) && !(planar && r.net == GND) { touched.push(r.net.clone()) }
+        } else {
+            routes.push(r.clone())
+        }
+    }
+    kept.routes = routes
+    let vias = Vec.new<board.Via>()
+    for v in kept.vias {
+        let free = true
+        for p in come {
+            if p.net != v.net && std.f64.hypot(std.f64.max(std.f64.abs(v.x - p.x) - p.w / 2.0, 0.0), std.f64.max(std.f64.abs(v.y - p.y) - p.h / 2.0, 0.0)) < v.d / 2.0 + new.clearance {
+                free = false
+            }
+        }
+        if free {
+            vias.push(v.clone())
+        } else if !touched.contains(v.net) && !(planar && v.net == GND) {
+            touched.push(v.net.clone())
+        }
+    }
+    kept.vias = vias
+    // Nets with a pad that came or changed, also without copper yet.
+    for p in come {
+        if new.nets.contains(p.net) && !touched.contains(p.net) && !(planar && p.net == GND) { touched.push(p.net.clone()) }
+    }
+    let refs = Vec.new<str>()
+    for p in come {
+        let name = pad_part(p.id)
+        if !refs.contains(name) { refs.push(name) }
+    }
+    let work = if planar { plane.hide(plane.stitch_parts(kept, refs.view_of())) } else { kept.clone() }
+    // Ends that lead nowhere now, only of the nets that changed.
+    let lines = work.clone()
+    lines.routes = []
+    for r in work.routes {
+        if r.kind != "drop" { lines.routes.push(r.clone()) }
+    }
+    let pruned = router.remove_dangling(lines)
+    let drawn = without(work, touched)
+    for r in pruned.routes {
+        if touched.contains(r.net) { drawn.routes.push(r.clone()) }
+    }
+    for v in pruned.vias {
+        if touched.contains(v.net) { drawn.vias.push(v.clone()) }
+    }
+    work = drawn
+    let neighbours = Vec.new<str>()
+    let open = Vec.new<str>()
+    for n in work.nets {
+        if planar && n == GND { continue }
+        if router.net_missing(work, n) > 0 { open.push(n.clone()) }
+    }
+    for n in open {
+        if !touched.contains(n) { touched.push(n.clone()) }
+        work = close(work, n, had_via(old, n))
+        if router.net_missing(work, n) == 0 { continue }
+        // Its own copper is in the way: lay the whole net again.
+        let just = [n.clone()].to_vec()
+        work = close(without(work, just), n, had_via(old, n))
+        if router.net_missing(work, n) == 0 { continue }
+        // Then the nets beside it give way and follow it.
+        let near = Vec.new<str>()
+        for other in work.nets {
+            if other != n && !(planar && other == GND) && box_near(work, n, other) { near.push(other.clone()) }
+        }
+        let cleared = near.clone()
+        cleared.push(n.clone())
+        work = close(without(work, cleared), n, had_via(old, n))
+        for other in near {
+            work = close(work, other, had_via(old, other))
+            if router.net_missing(work, other) > 0 { return .Err("net ${other} does not close") }
+            if !neighbours.contains(other) { neighbours.push(other.clone()) }
+            if !touched.contains(other) { touched.push(other.clone()) }
+        }
+        if router.net_missing(work, n) > 0 { return .Err("net ${n} does not close") }
+    }
+    work = shorten(work, kept, touched)
+    let out = if planar { plane.finish(plane.show(work, kept)) } else { work }
+    let wrong = verify.verify_board(out).violations
+    if !wrong.is_empty() { return .Err("rule errors stay: ${std.json.encode(wrong[0])}") }
+    if planar && plane.missing(out) > 0 { return .Err("GND stays open") }
+    .Ok(Partial { board: out, touched: touched, neighbours: neighbours })
+}

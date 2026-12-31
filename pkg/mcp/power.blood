@@ -1,0 +1,306 @@
+namespace mcp
+
+// Power first: a pin that carries the current of a supply pulls more in the
+// placement than a signal, the parts of a switching converter stay together.
+
+/// Weight of each net in the placement: a signal is 1.
+fn net_weights(f: BoardFile) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for n in f.nets {
+        let switching = false
+        for p in parts_on(f, n.name) {
+            switching = switching || is_coil(p)
+        }
+        let current = match type_used(f, n) {
+            .Some(t) => t.current,
+            .None => 0.0,
+        }
+        let wide = net_width_of(f, n) > std.f64.max(f.track_width, 0.3)
+        let w: f64 = if is_ground(n.name) { 1.0 } else if switching { 6.0 } else if current >= 2.0 { 4.0 } else if current > 0.0 || wide || is_supply(n.name) || n.name.starts_with("VB") || n.name.starts_with("BAT") { 3.0 } else { 1.0 }
+        out.push(w)
+    }
+    out
+}
+
+fn is_power_net(f: BoardFile, net: str) -> bool {
+    if net.is_empty() || is_ground(net) {
+        return false
+    }
+    for i in 0..f.nets.len() {
+        if f.nets[i].name == net {
+            return net_weights(f)[i] >= 2.0
+        }
+    }
+    false
+}
+
+/// A part through which the current of a supply flows: coil, diode, switch,
+/// bulk capacitor, battery, a two pin connector (source or load), and a part
+/// between two supply nets (regulator, charger). Not a module, a pull-up, a
+/// sensor or a small capacitor.
+fn power_part(f: BoardFile, p: Part) -> bool {
+    if is_module(p) {
+        return false
+    }
+    if is_coil(p) || p.kind.starts_with("D-") || p.value.starts_with("1N") || p.value.starts_with("SS") {
+        return true
+    }
+    if p.kind.starts_with("CP") || p.value.contains("u") && (p.kind.starts_with("C-") || p.kind.starts_with("C_")) {
+        return true
+    }
+    let pins = pins_of(p)
+    let supplies = Vec.new<str>()
+    for info in pins {
+        let net = net_of(f, "${p.ref}.${info.number}")
+        if is_power_net(f, net) && !has_ref(supplies, net) {
+            supplies.push(net.clone())
+        }
+    }
+    if supplies.len() >= 2 {
+        return true
+    }
+    if supplies.is_empty() {
+        return false
+    }
+    is_connector(p.kind) && pins.len() == 2 || p.kind.starts_with("BatteryHolder") || p.kind.starts_with("TO") || p.value.starts_with("IRL") || p.value.starts_with("AO")
+}
+
+/// Keep `part` near pin `number` of `to`, when the file says nothing else.
+fn tie(mut f: BoardFile, part: str, pin: str, max: f64) {
+    for i in 0..f.parts.len() {
+        if f.parts[i].ref == part && f.parts[i].near.is_empty() {
+            f.parts[i].near = pin.clone()
+            f.parts[i].near_max = max
+        }
+    }
+}
+
+/// The file with the parts of each switching converter tied together, only for
+/// the placement: diode and controller at the coil, a capacitor at the coil
+/// input and one at the diode output.
+fn converter_ties(source: BoardFile) -> BoardFile {
+    let f = source.clone()
+    for coil in source.parts {
+        if !is_coil(coil) {
+            continue
+        }
+        for side in ["1", "2"] {
+            let net = net_of(source, "${coil.ref}.${side}")
+            let diode = ""
+            for p in parts_on(source, net) {
+                if p.kind.starts_with("D_") || p.kind.starts_with("D-") || p.kind == "SS34" {
+                    diode = p.ref.clone()
+                }
+            }
+            if diode.is_empty() {
+                continue
+            }
+            // This is the switch node.
+            let at = "${coil.ref}.${side}"
+            tie(mut f, diode, at, 8.0)
+            for p in parts_on(source, net) {
+                if p.ref != coil.ref && p.ref != diode && !is_connector(p.kind) {
+                    tie(mut f, p.ref, at, 9.0)
+                }
+            }
+            let in_side = if side == "1" { "2" } else { "1" }
+            let input = net_of(source, "${coil.ref}.${in_side}")
+            let output = if net_of(source, "${diode}.1") == net { net_of(source, "${diode}.2") } else { net_of(source, "${diode}.1") }
+            for wanted in [(input, "${coil.ref}.${in_side}"), (output, "${diode}.1")] {
+                for p in parts_on(source, wanted.0) {
+                    if (p.kind.starts_with("C_") || p.kind.starts_with("C-") || p.kind.starts_with("CP")) && source.parts.len() > 0 {
+                        tie(mut f, p.ref, wanted.1, 10.0)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    f
+}
+
+
+fn turn_sign(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn lines_cross(a: geom.Pt, b: geom.Pt, c: geom.Pt, d: geom.Pt) -> bool {
+    turn_sign(a, b, c) * turn_sign(a, b, d) < -1e-9 && turn_sign(c, d, a) * turn_sign(c, d, b) < -1e-9
+}
+
+/// One straight line of the shortest tree of a supply net.
+struct Line {
+    net: u64
+    a: geom.Pt
+    b: geom.Pt
+}
+
+/// A cheap picture of the supply tracks: the straight lines of the shortest
+/// tree of each supply net, length x width, with a penalty for a line that
+/// crosses another such line or a large pad of another net.
+fn line_score(f: BoardFile) -> f64 {
+    let pads = placed_pads(f)
+    let weights = net_weights(f)
+    let lines = Vec.new<Line>()
+    let score: f64 = 0.0
+    for n in 0..f.nets.len() {
+        if weights[n] < 2.0 {
+            continue
+        }
+        let done = Vec.new<geom.Pt>()
+        let open = Vec.new<geom.Pt>()
+        for q in pads {
+            if has_ref(f.nets[n].pins, q.pin) {
+                if done.is_empty() { done.push(q.at) } else { open.push(q.at) }
+            }
+        }
+        let width = std.f64.max(net_width_of(f, f.nets[n]), 0.5)
+        while !open.is_empty() {
+            let best: f64 = 1e30
+            let from: u64 = 0
+            let to: u64 = 0
+            for i in 0..done.len() {
+                for k in 0..open.len() {
+                    let d = geom.dist(done[i], open[k])
+                    if d < best {
+                        best = d
+                        from = i
+                        to = k
+                    }
+                }
+            }
+            lines.push(Line { net: n, a: done[from], b: open[to] })
+            score += best * width
+            done.push(open[to])
+            let rest = Vec.new<geom.Pt>()
+            for k in 0..open.len() {
+                if k != to { rest.push(open[k]) }
+            }
+            open = rest
+        }
+    }
+    for i in 0..lines.len() {
+        let l = Line { net: lines[i].net, a: lines[i].a, b: lines[i].b }
+        for k in i + 1..lines.len() {
+            if lines[k].net != l.net && lines_cross(l.a, l.b, lines[k].a, lines[k].b) {
+                score += 30.0
+            }
+        }
+        for q in pads {
+            if q.w * q.h < 6.0 || has_ref(f.nets[l.net].pins, q.pin) {
+                continue
+            }
+            let x0 = q.at.x - q.w / 2.0
+            let x1 = q.at.x + q.w / 2.0
+            let y0 = q.at.y - q.h / 2.0
+            let y1 = q.at.y + q.h / 2.0
+            if lines_cross(l.a, l.b, geom.Pt { x: x0, y: y0 }, geom.Pt { x: x1, y: y1 }) || lines_cross(l.a, l.b, geom.Pt { x: x0, y: y1 }, geom.Pt { x: x1, y: y0 }) {
+                score += 40.0
+            }
+        }
+    }
+    score
+}
+
+/// A new place of the program for a part: in the part itself when x, y are
+/// written there (they win), else in "overrides".
+fn put_place(mut f: BoardFile, ref: str, x: f64, y: f64, rotation: f64) {
+    for i in 0..f.parts.len() {
+        if f.parts[i].ref == ref && f.parts[i].placed {
+            f.parts[i].x = x
+            f.parts[i].y = y
+            f.parts[i].rotation = rotation
+            f.overrides = without_override(f, ref)
+            return
+        }
+    }
+    f.overrides = without_override(f, ref)
+    f.overrides.push(Placement { ref: ref.clone(), x: x, y: y, rotation: rotation })
+}
+
+/// The override of a part turned by `by` degrees about the middle of its pads.
+fn turned_part(f: BoardFile, part: str, by: f64) -> BoardFile {
+    let out = f.clone()
+    let now = resolved(f)
+    for p in now.parts {
+        if p.ref != part {
+            continue
+        }
+        let before = pads_of([p.clone()].to_vec())
+        let turned_one = p.clone()
+        turned_one.rotation = p.rotation + by
+        if turned_one.rotation >= 360.0 {
+            turned_one.rotation -= 360.0
+        }
+        let after = pads_of([turned_one.clone()].to_vec())
+        if before.is_empty() {
+            break
+        }
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        for k in 0..before.len() {
+            dx += before[k].at.x - after[k].at.x
+            dy += before[k].at.y - after[k].at.y
+        }
+        let n = before.len().to_f64()
+        put_place(mut out, part, p.x + std.f64.round(dx / n * 2.0) / 2.0, p.y + std.f64.round(dy / n * 2.0) / 2.0, turned_one.rotation)
+    }
+    out
+}
+
+/// Turn the parts of a converter, its supply capacitors and the large part,
+/// and swap two of them, while the straight line score gets better and no new
+/// error comes.
+fn improve_converter(source: BoardFile, placed: BoardFile) -> BoardFile {
+    let names = Vec.new<str>()
+    for p in placed.parts {
+        if power_part(placed, p) && !p.fixed && !by_hand(placed, p.ref) {
+            names.push(p.ref.clone())
+        }
+    }
+    let best = placed.clone()
+    let score = line_score(best)
+    let errors = errors_of(best).len()
+    for _ in 0..2 {
+        for part in names {
+            for by in [180.0f64, 90.0, 270.0] {
+                let trial = turned_part(best, part, by)
+                let value = line_score(trial)
+                if value < score - 1e-6 && errors_of(trial).len() <= errors {
+                    best = trial
+                    score = value
+                }
+            }
+        }
+        for i in 0..names.len() {
+            for k in i + 1..names.len() {
+                let trial = swapped(best, names[i], names[k])
+                let value = line_score(trial)
+                if value < score - 1e-6 && errors_of(trial).len() <= errors {
+                    best = trial
+                    score = value
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Two parts with their places exchanged.
+fn swapped(f: BoardFile, a: str, b: str) -> BoardFile {
+    let out = f.clone()
+    let now = resolved(f)
+    for one in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+        for p in now.parts {
+            if p.ref != one.1 {
+                continue
+            }
+            for q in now.parts {
+                if q.ref == one.0 {
+                    put_place(mut out, one.0, p.x, p.y, q.rotation)
+                }
+            }
+        }
+    }
+    out
+}

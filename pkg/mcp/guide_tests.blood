@@ -1,0 +1,154 @@
+namespace mcp
+
+fn robot_call(path: str, name: str, args: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}")
+}
+
+/// The last text of an answer: the block.
+fn block_of(reply: str) -> str {
+    let root = std.json.Value.parse(reply) catch { _ => std.json.object().finish() }
+    if root.get_view("result") is .Some(result) {
+        if result.get_view("content") is .Some(content) {
+            if content.at_view(content.len() - 1) is .Some(part) {
+                return text_or(part, "text", "")
+            }
+        }
+    }
+    ""
+}
+
+/// Do what `next` says until ALL DONE. Returns the number of calls, or 0.
+fn follow(path: str, first: str) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let block = first.clone()
+    for step in 0..25 {
+        if block.contains("ALL DONE") {
+            return step + 1
+        }
+        let parts = block.split("next: call ")
+        if parts.len() != 2 {
+            std.sys.Stdio.eprintln(block)
+            return 0
+        }
+        let at = parts[1].split(" ")[0].clone()
+        let args = parts[1][at.len() + 1..parts[1].len()].clone()
+        if at == "board_route" || at == "board_bend" {
+            // The test binary cannot start the worker process: run it here.
+            let _ = run_worker(path, if at == "board_route" { "fast" } else { "bend" })
+            block = block_of(robot_call(path, "route_status", args))
+        } else {
+            block = block_of(robot_call(path, at, args))
+        }
+    }
+    std.sys.Stdio.eprintln(block)
+    0
+}
+
+/// Make a small design, then only follow next; then move a part and change a value.
+fn robot_run(faults: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let dir = "${home}/tmp/veins-tests/guide-${std.sys.Process.pid()}-${faults}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let path = "${dir}/${if faults { "b" } else { "a" }}.board.json"
+    let file = "\"file\":${std.json.encode(path)}"
+    let _ = robot_call(path, "board_new", "{${file},\"name\":\"a\",\"width\":40,\"height\":30}")
+    let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R1\",\"type\":\"R-7.62\"}")
+    let second = if faults { ",\"x\":10,\"y\":10" } else { "" }
+    let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R2\",\"type\":\"R-7.62\"${second}}")
+    let _ = robot_call(path, "net_add", "{${file},\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]}")
+    if faults {
+        // Two parts at one place, a board too small, a part without a place.
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R3\",\"type\":\"R-7.62\",\"x\":10,\"y\":10}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\",\"R3.1\",\"R3.2\"]}")
+        let _ = robot_call(path, "board_set", "{${file},\"width\":14,\"height\":12}")
+    } else {
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}")
+    }
+    let first = block_of(robot_call(path, "board_check", "{${file}}"))
+    assert first.contains("not finished")
+    assert follow(path, first) > 0
+    // A move sends the design back: the tracks and the files are old.
+    let moved = block_of(robot_call(path, "part_move", "{${file},\"ref\":\"R1\",\"x\":8,\"y\":6}"))
+    assert moved.contains("made old: tracks, factory files") && moved.contains("went back to")
+    // A value only: no new tracks.
+    assert follow(path, moved) > 0
+    let value = block_of(robot_call(path, "part_set", "{${file},\"ref\":\"R1\",\"value\":\"470\"}"))
+    assert value.contains("made old: factory files.") && value.contains("board_factory")
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+test "a robot that only follows next reaches ALL DONE" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        robot_run(false)
+    }
+    }
+}
+test "the robot also repairs three planted faults" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        robot_run(true)
+    }
+    }
+}
+
+test "a change sends the design back: the rows of the table" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/back-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let file = "\"file\":${std.json.encode(path)}"
+        let _ = robot_call(path, "board_new", "{${file},\"name\":\"a\",\"width\":40,\"height\":30}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R1\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R2\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]}")
+        assert follow(path, block_of(robot_call(path, "board_check", "{${file}}"))) > 0
+        // Board size: the tracks and the files are old; follow leads to the end.
+        let size = block_of(robot_call(path, "board_set", "{${file},\"width\":50}"))
+        assert size.contains("made old:") && size.contains("factory files")
+        assert follow(path, size) > 0
+        // Track width: route again.
+        let width = block_of(robot_call(path, "net_set", "{${file},\"name\":\"A\",\"width\":1.0}"))
+        assert width.contains("made old: tracks, factory files") && width.contains("board_route")
+        assert follow(path, width) > 0
+        // GND fill only: check again, no new tracks.
+        try std.sys.Fs.write("${dir}/a.fill", bytes_of("small"))
+        let fill = block_of(robot_call(path, "board_check", "{${file}}"))
+        assert fill.contains("board_factory") && fill.contains("OLD")
+        assert follow(path, fill) > 0
+        // A new part: back to the schematic, then only it gets a place.
+        let part = block_of(robot_call(path, "part_add", "{${file},\"ref\":\"R3\",\"type\":\"R-7.62\"}"))
+        assert part.contains("went back to 2 of 5, schematic")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
+
+test "each tool: an answer about a board ends with the block, also a refusal" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/all-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let file = "{\"file\":${std.json.encode(path)}}"
+        let made = block_of(robot_call(path, "board_new", "{\"file\":${std.json.encode(path)},\"name\":\"a\",\"width\":40,\"height\":30}"))
+        assert made.contains("next: add the parts of YOUR circuit")
+        let list = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        let names = list.split("{\"name\":\"")
+        assert names.len() > 30
+        for i in 1..names.len() {
+            let name = names[i].split("\"")[0].clone()
+            let reply = robot_call(path, name, file)
+            if !block_of(reply).contains("next: ") {
+                std.sys.Stdio.eprintln("${name}: ${reply}")
+                assert false
+            }
+            assert !reply.contains("\\\"ok\\\": true")
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

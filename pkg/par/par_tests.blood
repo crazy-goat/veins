@@ -1,0 +1,136 @@
+namespace par
+
+fn board_of(j: str) -> board.Board fails { std.json.Bad } {
+    board.parse(j)?
+}
+
+fn tiny() -> str {
+    r#"{
+        "name":"tiny3","width":24.0,"height":12.0,"track_width":0.3,"clearance":0.2,
+        "nets":["A","B","C"],
+        "pads":[
+            {"id":"A1","x":2.0,"y":3.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"A2","x":22.0,"y":3.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"A","hole":1.0},
+            {"id":"B1","x":2.0,"y":6.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"B","hole":1.0},
+            {"id":"B2","x":22.0,"y":6.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"B","hole":1.0},
+            {"id":"C1","x":2.0,"y":9.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"C","hole":1.0},
+            {"id":"C2","x":22.0,"y":9.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"C","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+}
+
+fn sig_of(b: board.Board) -> str {
+    std.json.encode(b)
+}
+
+test "par_map runs with PoolTasks and keeps input order" {
+    let out = provide { std.tasks.PoolTasks } {
+        par_scale([1, 2, 3, 4, 5, 6, 7, 8], 3)
+    }
+    assert out.len() == 8
+    assert out[0] == 3
+    assert out[7] == 24
+}
+
+test "route_variants is deterministic across repeated runs" {
+    let b = board_of(tiny())?
+    let r1 = provide { std.tasks.PoolTasks } { route_variants(b, "", 4) }
+    let r2 = provide { std.tasks.PoolTasks } { route_variants(b, "", 4) }
+    let r3 = provide { std.tasks.Tasks.Deterministic } { route_variants(b, "", 4) }
+    assert sig_of(r1) == sig_of(r2)
+    assert sig_of(r1) == sig_of(r3)
+    assert board.validate(r1).is_empty()
+    assert board.drc(r1).len() == 0
+}
+
+test "variant_nets produces four distinct deterministic orders" {
+    let b = board_of(tiny())?
+    let n0 = variant_nets(b, 0)
+    let n1 = variant_nets(b, 1)
+    let n2 = variant_nets(b, 2)
+    let n3 = variant_nets(b, 3)
+    assert n0.len() == 3
+    assert n0[0] == "A"
+    assert n1[0] == "C"
+    assert n2.len() == 3
+    assert n3.len() == 3
+    assert variant_nets(b, 4).len() == 3
+}
+
+test "variant_nets supports more than four deterministic attempts" {
+    let b = board_of(tiny())?
+    let a = variant_nets(b, 7)
+    let c = variant_nets(b, 7)
+    let d = variant_nets(b, 8)
+    assert a.len() == 3
+    assert d.len() == 3
+    assert a[0] == c[0]
+    assert a[1] == c[1]
+    assert a[2] == c[2]
+    assert a[0] != d[0] || a[1] != d[1] || a[2] != d[2]
+}
+
+test "best variant selection picks fewest unrouted then shortest length" {
+    let j = r#"{
+        "name":"pick","width":26.0,"height":14.0,"track_width":0.3,"clearance":0.2,
+        "nets":["LONG","SHORT","MID"],
+        "pads":[
+            {"id":"L1","x":2.0,"y":2.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"LONG","hole":1.0},
+            {"id":"L2","x":24.0,"y":12.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"LONG","hole":1.0},
+            {"id":"S1","x":8.0,"y":7.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"SHORT","hole":1.0},
+            {"id":"S2","x":16.0,"y":7.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"SHORT","hole":1.0},
+            {"id":"M1","x":4.0,"y":11.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"MID","hole":1.0},
+            {"id":"M2","x":18.0,"y":2.0,"w":1.6,"h":1.6,"shape":"round","side":"through","net":"MID","hole":1.0}
+        ],
+        "routes":[]
+    }"#
+    let b = board_of(j)?
+    let per = provide { std.tasks.PoolTasks } {
+        std.tasks.par_map([0u64, 1, 2, 3], { (v: u64) -> board.Board => route_variant(b, "", v) })
+    }
+    let best = provide { std.tasks.PoolTasks } { route_variants(b, "", 4) }
+    let bu = unrouted_count(best, "")
+    let bl = board.total_len(best)
+    for r in per {
+        let u = unrouted_count(r, "")
+        let l = board.total_len(r)
+        assert bu < u || (bu == u && bl <= l)
+    }
+    assert bu == 0
+    assert board.drc(best).len() == 0
+}
+
+test "clone_board keeps routes and pads" {
+    let b = board_of(tiny())?
+    let c = clone_board(b)
+    assert c.name == b.name
+    assert c.pads.len() == b.pads.len()
+    assert c.nets.len() == b.nets.len()
+}
+
+test "clone_board keeps keepouts" {
+    let b = board_of(tiny())?
+    b.keepouts.push([geom.Pt { x: 1.0, y: 1.0 }, geom.Pt { x: 2.0, y: 1.0 }, geom.Pt { x: 2.0, y: 2.0 }])
+    let c = clone_board(b)
+    assert c.keepouts.len() == 1
+    assert c.keepouts[0].len() == 3
+}
+
+test "clone_board keeps holes and pads without a net" {
+    let b = board_of(tiny())?
+    b.holes.push(board.Hole { x: 12.0, y: 1.5, drill: 3.2, keepout: 3.5, ref: "H1" })
+    b.nonet_pads.push(board.Pad { id: "J1.1", x: 12.0, y: 10.5, w: 1.7, h: 1.7, shape: "round", side: "through", net: "", hole: 1.0 })
+    let c = clone_board(b)
+    assert c.holes.len() == 1
+    assert c.nonet_pads.len() == 1
+}
+
+test "route_variants keeps holes and pads without a net" {
+    let b = board_of(tiny())?
+    b.holes.push(board.Hole { x: 12.0, y: 1.5, drill: 3.2, keepout: 3.5, ref: "H1" })
+    b.nonet_pads.push(board.Pad { id: "J1.1", x: 12.0, y: 10.5, w: 1.7, h: 1.7, shape: "round", side: "through", net: "", hole: 1.0 })
+    let r = provide { std.tasks.PoolTasks } { route_variants(b, "", 4) }
+    assert r.holes.len() == 1
+    assert r.nonet_pads.len() == 1
+}

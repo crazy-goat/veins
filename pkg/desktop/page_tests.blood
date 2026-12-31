@@ -1,0 +1,238 @@
+namespace desktop
+
+test "a project name is safe, and Polish letters become plain ones" {
+    assert mcp.safe_name("Mój budzik / Łódź..") == "moj-budzik-lodz"
+    assert mcp.safe_name("  ../ ") == ""
+}
+
+test "the repair command keeps PATH and HOME for the shell" {
+    assert repair_command("/h/a/.local/bin", "/h/a", "/bin/zsh") == "echo 'export PATH=\"$$HOME/.local/bin:$$PATH\"' >> ~/.zshrc"
+}
+
+test "a second start finds the window that was there first" {
+    let list = "11 /x/veins-desktop /p\n12 /x/veins-desktop /p\n13 /x/other"
+    let rows = [(11u64, "tabs 200"), (12u64, "tabs 100"), (13u64, "tabs 50")].to_vec()
+    // A caller with no file of its own takes the oldest live window.
+    assert owner(list, rows, 99) is .Some(a) && a == 12
+    // The later of two windows gives way; the first stays.
+    assert owner(list, rows, 11) is .Some(b) && b == 12
+    assert owner(list, rows, 12) is .None
+    // A crashed window blocks nothing, and a window of an old build is not asked.
+    assert owner("13 /x/other", rows, 99) is .None
+    assert owner(list, [(11u64, "/p/a.board.json")].to_vec(), 99) is .None
+}
+
+test "a board by veins open gets one tab; a new project gets a quiet one" {
+    provide { std.sys.Host } {
+        let a = app_of(viewer(""), false)
+        open_board(mut a, "examples/bypass.board.json")
+        assert a.views.len() == 1 && a.active == 0
+        open_board(mut a, "examples/spark.board.json")
+        open_board(mut a, "examples/bypass.board.json")
+        assert a.views.len() == 2 && a.active == 0
+    }
+}
+
+/// The JSON examples of a help text: a line "{" to a line "}".
+priv fn help_boards(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let block = ""
+    let inside = false
+    for line in std.text.split(text, "\n") {
+        if line == "{" {
+            inside = true
+            block = ""
+        }
+        if inside {
+            block = "${block}${line}\n"
+        }
+        if inside && line == "}" {
+            inside = false
+            out.push(block.clone())
+        }
+    }
+    out
+}
+
+test "the window reads each JSON example of the help as the commands do" {
+    let count: u64 = 0
+    let bad = Vec.new<str>()
+    let topics: Vec<str> = ["start", "parts", "nets", "repeat", "place", "rules", "schematic", "check", "finish", "circuits"].to_vec()
+    for t in topics {
+        for text in help_boards(mcp.howto("json ${t}") ?? "") {
+            try {
+                let window = mcp.read_text_board(text, Vec.new<(str, str)>())?
+                count += 1
+                for p in mcp.check(window) {
+                    // A part of a library has no pins without the fetched library.
+                    if p.reason.contains("does not exist") && !p.reason.contains("has no pins") {
+                        bad.push("${t}: ${p.reason}")
+                    }
+                }
+            } catch {
+                _ => bad.push("${t}: not read"),
+            }
+        }
+    }
+    provide { std.sys.Host } {
+        for x in bad {
+            std.sys.Stdio.eprintln(x)
+        }
+    }
+    assert count > 0 && bad.is_empty()
+}
+
+test "pins by name are read in the window as by the commands" {
+    let text = "{\"name\":\"n\",\"width\":40,\"height\":30,\"parts\":[{\"ref\":\"D1\",\"type\":\"LED-5mm\"},{\"ref\":\"Q1\",\"type\":\"TO-92\",\"value\":\"BC547\"},{\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\"}],\"nets\":[{\"name\":\"a\",\"pins\":[\"D1.A\",\"J1.1\"]},{\"name\":\"k\",\"pins\":[\"D1.K\",\"J1.2\"]}]}"
+    try {
+        let f = mcp.read_text_board(text, Vec.new<(str, str)>())?
+        assert f.nets[0].pins[0] == "D1.2" && f.nets[1].pins[0] == "D1.1"
+    } catch {
+        _ => assert false,
+    }
+}
+
+test "closing a tab closes the view; the last one gives the start page" {
+    provide { std.sys.Host } {
+        let a = app_of(viewer(""), false)
+        new_tab(mut a)
+        new_tab(mut a)
+        assert a.views.len() == 3 && a.active == 2
+        close_tab(mut a, 0)
+        assert a.views.len() == 2 && a.active == 1
+        close_tab(mut a, 1)
+        close_tab(mut a, 0)
+        assert a.views.len() == 1 && a.active == 0 && on_start(a.views[0])
+    }
+}
+
+test "a choice keeps the text of each choice" {
+    provide { std.sys.Host } {
+        let p = Page {}
+        new_page(mut p)
+        replace_all_text(mut p, "my own wish")
+        take_idea(mut p, 3)
+        assert p.idea.text == IDEAS[3].2
+        take_idea(mut p, 0)
+        assert mcp.name_from("A bell for my garden gate.") == "garden-gate-bell"
+        assert mcp.name_from("") == "my-board"
+        assert p.idea.text == "my own wish"
+        assert agent_text("x", "", "").contains("made when you create")
+    }
+}
+
+test "path data: arcs end at their end point, small letters move from here" {
+    let p = path_pieces("M10 10 h10 v5 a5 5 0 0 1 -5 5 z")
+    assert p.len() == 4
+    assert std.f64.abs(p[2].x3 - 15.0) < 0.001 && std.f64.abs(p[2].y3 - 20.0) < 0.001
+    assert p[3].x3 == 10.0 && p[3].y3 == 10.0
+    for d in DRAWINGS {
+            assert !d.is_empty()
+        }
+}
+
+// A canvas takes 256 strokes and drops the rest without a word.
+test "no canvas of the start page drops a mark" {
+    let c = tones_of(false)
+    let k = colors(false)
+    for at in 0..9u64 {
+        let ctx = ui.canvas.Ctx.new(ui.Rect.zero(), 0)
+        drawing(mut ctx, at, 0.0, 0.0, 0.87, c, k)
+        assert ctx.len() > 0 && ctx.dropped() == 0
+    }
+    let place = ui.canvas.Ctx.new(ui.Rect.zero(), 0)
+    place_marks(mut place, 100.0, 300.0, 560.0, 400.0, false, 1.0, c, k)
+    assert place.dropped() == 0
+    for later in [false, true] {
+        for works in [false, true] {
+            let veins = ui.canvas.Ctx.new(ui.Rect.zero(), 0)
+            vein_marks(mut veins, later, works, 132.0, 101.0, 105.0, 400.0, 560.0, 195.0, 287.0, 78.0, 88.0, 650.0, 440.0, 794.0, 500.0, 1.0, c, k)
+            assert veins.len() > 0 && veins.dropped() == 0
+        }
+    }
+    let dashes = ui.canvas.Ctx.new(ui.Rect.zero(), 0)
+    draw_thumb(mut dashes, Vec.new<ThumbLine>(), 118.0, 82.0, 0.0, 0.0, 0, 0, 0, 0)
+    assert dashes.len() > 0 && dashes.dropped() == 0
+}
+
+// One click is one change: nothing of the page moves in a later tick.
+test "after a click on a picture the page stays as it is" {
+    provide { std.sys.Host } {
+        let s = viewer("")
+        new_page(mut s.page)
+        for act in ["idea1", "idea2", "idea3", "idea4", "idea5", "idea0"] {
+            on_page(mut s, act)
+            let first = "${s.page.name.value}|${s.page.free}|${s.page.idea.text}|${s.page.idea.caret}|${s.page.pick}|${s.page.undo}|${s.page.notice}"
+            for _ in 0..19u64 {
+                page_tick(mut s)
+            }
+            let last = "${s.page.name.value}|${s.page.free}|${s.page.idea.text}|${s.page.idea.caret}|${s.page.pick}|${s.page.undo}|${s.page.notice}"
+            assert first == last
+        }
+    }
+}
+
+test "a long dictated text is complete in the text for the agent" {
+    let words = ""
+    for i in 0..30u64 {
+        words = "${words}Zażółć gęślą jaźń numer $i, lampka świeci w łazience.\n"
+    }
+    assert words.len() > 1500
+    let text = agent_text("x", "p-1", words)
+    assert text.contains(words.trim()) && text.contains("numer 29")
+    provide { std.sys.Host } {
+        let p = Page {}
+        new_page(mut p)
+        replace_all_text(mut p, words)
+        assert p.idea.text == words && p.box_px == 0.0
+    }
+}
+
+test "the wheel moves one line at least and stays inside the text" {
+    assert scrolled(0, 0.1, 9) == 1 && scrolled(8, 3.0, 9) == 9 && scrolled(1, -5.0, 9) == 0 && scrolled(4, 0.0, 9) == 4
+}
+
+test "a test never sees the person's projects" {
+    provide { std.sys.Host } {
+        assert mcp.state_dir().contains("veins-test-run") && mcp.projects_home().contains("veins-test-run")
+    }
+}
+
+priv fn wheel_on(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .PageScroll { letter, px } {
+        if letter { s.page.letter_px = px } else { s.page.box_px = px }
+    }
+    cmds
+}
+
+test "the wheel scrolls a long text in the box" {
+    provide { std.sys.Host } {
+        let s = viewer("")
+        new_page(mut s.page)
+        let words = ""
+        for i in 0..40u64 {
+            words = "${words}line $i\n"
+        }
+        replace_all_text(mut s.page, words)
+        let g = page_grid(1440.0, 900.0)
+        let host = ui.OutlineText {}
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(4096u64, 1440.0, 900.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, host, test_draw)
+        let _ = w.step_with(s, mut sh, host, test_draw)
+        w.input_with(mut s, .Wheel { x: (g.left + 100.0).to_f32(), y: (at_y(g, 328.0, 238.0) + 100.0).to_f32(), dy: 60.0, precise: true }, test_draw, wheel_on)
+        assert s.page.box_px > 0.0
+    }
+}
+
+test "names from words: plain letters, no small words, whole words" {
+    assert mcp.name_from("Zażółć gęślą jaźń 0: lampka.") == "zazolc-gesla-jazn"
+    assert mcp.name_from("Chcę lampkę do łazienki.") == "lampke-lazienki"
+    assert mcp.name_from("I want a Glühbirne") == "gluhbirne"
+    assert mcp.name_from("Zrób mi dzwonek") == "dzwonek"
+    assert mcp.name_from("Хочу лампу с USB.") == "project-1"
+    assert mcp.folder_name("Лампа") == "project-1" && mcp.folder_name("  ../ ") == ""
+    assert mcp.next_name("project-1", 2) == "project-2" && mcp.next_name("lamp", 2) == "lamp-2"
+    assert mcp.safe_name("Überraschung für Zoë, très ČESKÁ") == "uberraschung-fur-zoe-tres-ceska"
+}

@@ -1,0 +1,35 @@
+namespace mcp
+
+/// The board file for the electrical rules: a library part gets the family word
+/// of the built-in type before its name, so the rules see an SMD resistor,
+/// capacitor, diode or connector as they see a through-hole one.
+fn with_families(f: BoardFile) -> BoardFile {
+    let out = f.clone()
+    for i in 0..out.parts.len() {
+        if is_builtin(out.parts[i].origin) {
+            continue
+        }
+        let kind = out.parts[i].kind.clone()
+        let pins = pins_of(out.parts[i])
+        // A library diode: two pins, K is pin 1.
+        if pins.len() == 2 && !kind.starts_with("LED") && !kind.starts_with("D-") && !kind.starts_with("D_") && has_names(out.parts[i], ["k", "a"].to_vec()) {
+            for info in pins {
+                if info.number == "1" && plain_name(info.name) == "k" {
+                    out.parts[i].kind = "D-${kind}"
+                }
+            }
+            continue
+        }
+        // A module such as R-78E5.0 is no resistor, although its name starts so.
+        if pins.len() != 2 && (kind.starts_with("R-") || kind.starts_with("C-") || kind.starts_with("CP-") || kind.starts_with("D-")) {
+            out.parts[i].kind = "lib ${kind}"
+            continue
+        }
+        for (name, family) in [("R_", "R-"), ("C_", "C-"), ("CP_", "CP-"), ("D_", "D-"), ("Conn_", "Terminal-"), ("USB_", "Terminal-"), ("Screw_Terminal", "Terminal-"), ("Barrel_Jack", "Terminal-")] {
+            if kind.starts_with(name) {
+                out.parts[i].kind = "${family}${kind}"
+            }
+        }
+    }
+    out
+}

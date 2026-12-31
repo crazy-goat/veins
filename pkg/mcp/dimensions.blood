@@ -1,0 +1,156 @@
+namespace mcp
+
+// Sizes that do not agree and things that lie on each other, for what the
+// other checks do not see. board_check and `veins check` show them.
+
+/// A pad farther than this outside the body of its part is suspect, in mm.
+const PAD_OUTSIDE_BODY: f64 = 4.0
+
+/// Errors. `f` is resolved.
+fn dimension_errors(f: BoardFile) -> Vec<Problem> {
+    let out = Vec.new<Problem>()
+    let electronic_parts: u64 = 0
+    let waiting: u64 = 0
+    for p in f.parts {
+        if type_of(p) is .Some(t) && !t.pads.is_empty() {
+            electronic_parts += 1
+            if !p.placed {
+                waiting += 1
+            }
+        }
+    }
+    if electronic_parts > 0 && waiting == 0 && !f.nets.is_empty() && (f.width == 0.0 || f.height == 0.0) {
+        out.push(Problem { location: "board", reason: "there is no board size: width is ${num(f.width)} mm and height is ${num(f.height)} mm, and the parts are placed", hint: "Give width and height with board_set, or call board_place to propose them." })
+    }
+    for p in f.parts {
+        if is_builtin(p.origin) {
+            continue
+        }
+        if type_of(p) is .Some(t) {
+            for q in t.pads {
+                if q.drill > 0.0 && q.drill >= std.f64.min(q.w, q.h) {
+                    out.push(Problem { location: "part ${p.ref}", reason: "footprint: the hole of pad ${q.pin} (${num(q.drill)} mm) is not smaller than its pad (${num(std.f64.min(q.w, q.h))} mm)", hint: "Make the pad larger or the hole smaller in the component." })
+                    break
+                }
+            }
+        }
+    }
+    let pads = placed_pads(f)
+    for i in 0..pads.len() {
+        for j in i + 1..pads.len() {
+            if pads[i].part != pads[j].part || pads[i].pin == pads[j].pin {
+                continue
+            }
+            let a = net_of(f, pads[i].pin)
+            let b = net_of(f, pads[j].pin)
+            if !a.is_empty() && !b.is_empty() && a != b && gap(rbox(pads[i]), rbox(pads[j])) <= 1e-9 {
+                out.push(Problem { location: "pins ${pads[i].id} and ${pads[j].id}", reason: "footprint: the pads of the nets ${a} and ${b} overlap", hint: "Correct the footprint of the component." })
+            }
+        }
+    }
+    for h in to_board(f).holes {
+        if !(h.keepout > 0.0) {
+            continue
+        }
+        for p in f.parts {
+            if p.ref == h.ref || !p.placed {
+                continue
+            }
+            if body_box(p) is .Some(box) {
+                let dx = std.f64.max(0.0, std.f64.max(box.0.x - h.x, h.x - box.1.x))
+                let dy = std.f64.max(0.0, std.f64.max(box.0.y - h.y, h.y - box.1.y))
+                if std.f64.sqrt(dx * dx + dy * dy) < h.drill / 2.0 - 1e-6 {
+                    out.push(Problem { location: "part ${p.ref}", reason: "the body of the part lies on the mounting hole ${h.ref}", hint: "Move part ${p.ref} or hole ${h.ref}." })
+                }
+            }
+        }
+    }
+    check_free(f, mut out)
+    out
+}
+
+/// The copper-free area of a placed module (the antenna keepout of its
+/// footprint), as the low and the high corner.
+fn keep_box(p: Part) -> Option<(geom.Pt, geom.Pt)> {
+    let .Some(t) = type_of(p) else {
+        return .None
+    }
+    if !p.placed || t.free.len() != 4 {
+        return .None
+    }
+    let a = place(p, t.free[0], t.free[1])
+    let b = place(p, t.free[2], t.free[3])
+    .Some((geom.Pt { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y) }, geom.Pt { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y) }))
+}
+
+/// Pads and holes of other parts in a copper-free area are errors. A pad or a
+/// hole is on the board, so the part of an area over the edge does not count.
+fn check_free(f: BoardFile, mut out: Vec<Problem>) {
+    let pads = placed_pads(f)
+    let holes = to_board(f).holes
+    for m in f.parts {
+        let .Some(box) = keep_box(m) else {
+            continue
+        }
+        for q in pads {
+            let ox = std.f64.min(q.at.x + q.w / 2.0, box.1.x) - std.f64.max(q.at.x - q.w / 2.0, box.0.x)
+            let oy = std.f64.min(q.at.y + q.h / 2.0, box.1.y) - std.f64.max(q.at.y - q.h / 2.0, box.0.y)
+            if q.part != m.ref && ox > 1e-6 && oy > 1e-6 {
+                out.push(Problem { location: "pin ${q.id}", reason: "the pad is in the keepout of module ${m.ref}", hint: "Move part ${q.part} or part ${m.ref}." })
+            }
+        }
+        for h in holes {
+            let dx = std.f64.max(0.0, std.f64.max(box.0.x - h.x, h.x - box.1.x))
+            let dy = std.f64.max(0.0, std.f64.max(box.0.y - h.y, h.y - box.1.y))
+            if h.ref != m.ref && std.f64.sqrt(dx * dx + dy * dy) < h.drill / 2.0 - 1e-6 {
+                out.push(Problem { location: "part ${h.ref}", reason: "its hole is in the keepout of module ${m.ref}", hint: "Move part ${h.ref} or part ${m.ref}." })
+            }
+        }
+    }
+}
+
+/// Warnings as (location, reason). `f` is resolved.
+pub fn dimension_warnings(f: BoardFile) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for m in f.parts {
+        let .Some(area) = keep_box(m) else {
+            continue
+        }
+        for p in f.parts {
+            if p.ref == m.ref || !p.placed {
+                continue
+            }
+            if body_box(p) is .Some(box) {
+                let ox = std.f64.min(box.1.x, area.1.x) - std.f64.max(box.0.x, area.0.x)
+                let oy = std.f64.min(box.1.y, area.1.y) - std.f64.max(box.0.y, area.0.y)
+                if ox > 1e-6 && oy > 1e-6 {
+                    out.push(("part ${p.ref}", "its body is over the keepout of module ${m.ref}"))
+                }
+            }
+        }
+    }
+    for p in f.parts {
+        if type_of(p) is .Some(t) && t.x1 > t.x0 && t.y1 > t.y0 {
+            for q in t.pads {
+                if q.x < t.x0 - PAD_OUTSIDE_BODY || q.x > t.x1 + PAD_OUTSIDE_BODY || q.y < t.y0 - PAD_OUTSIDE_BODY || q.y > t.y1 + PAD_OUTSIDE_BODY {
+                    out.push(("part ${p.ref}", "footprint: the body is smaller than the pad field (pad ${q.pin} is more than ${num(PAD_OUTSIDE_BODY)} mm outside it)"))
+                    break
+                }
+            }
+        }
+    }
+    for z in f.zones {
+        if !z.group.is_empty() || z.points.len() < 3 {
+            continue
+        }
+        for p in f.parts {
+            if p.placed && body_box(p) is .Some(box) {
+                let centre = geom.Pt { x: (box.0.x + box.1.x) / 2.0, y: (box.0.y + box.1.y) / 2.0 }
+                if inside(z.points, centre) {
+                    out.push(("part ${p.ref}", "the body of the part is in the zone ${z.name}"))
+                }
+            }
+        }
+    }
+    out
+}

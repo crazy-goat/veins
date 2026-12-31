@@ -1,0 +1,102 @@
+namespace mcp
+
+// A signal that goes into an output, and a clock input that never moves.
+
+fn is_output(p: Part, info: PinInfo) -> bool {
+    info.kind == "output" || oscillator_pin(p, info.number) && p.kind.contains("4060")
+}
+
+fn is_resistor(p: Part) -> bool {
+    p.kind.starts_with("R-") || p.kind.starts_with("R_") && !p.kind.starts_with("R_Network")
+}
+
+/// A transistor pin that only pulls or feeds: it reads nothing.
+fn only_pulls(p: Part, info: PinInfo) -> bool {
+    let name = plain_name(info.name)
+    has_names(p, ["b", "c", "e"].to_vec()) && name == "c" || has_names(p, ["g", "d", "s"].to_vec()) && name == "d"
+}
+
+/// The output that reads nothing: the net holds, besides `from`, only that
+/// output, resistors, capacitors and collectors. "" when something may read it.
+fn dead_end(f: BoardFile, net: str, from: str) -> str {
+    let hit = ""
+    for one in on_net(f, net) {
+        let p = one.0.clone()
+        if p.ref == from {
+            return ""
+        }
+        if is_output(p, one.2) {
+            hit = "${p.ref} pin ${one.2.number}${if one.2.name.is_empty() { "" } else { " ${one.2.name}" }}"
+        } else if !(is_resistor(p) || is_capacitor(p) || only_pulls(p, one.2)) {
+            return ""
+        }
+    }
+    hit
+}
+
+fn check_into_output(f: BoardFile, mut out: Vec<Finding>) {
+    for r in f.parts {
+        if !is_resistor(r) || pins_of(r).len() != 2 {
+            continue
+        }
+        let (a, b) = two_nets(f, r.ref)
+        for (from, to) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+            if from.is_empty() || to.is_empty() || from == to || is_ground(to) || is_supply(to) || is_ground(from) || is_supply(from) {
+                continue
+            }
+            for one in on_net(f, from) {
+                if one.2.kind != "output" || one.1.len() < 4 {
+                    continue
+                }
+                let target = dead_end(f, to, one.0.ref)
+                if !target.is_empty() {
+                    found(mut out, "output-into-output", "warning", "net ${to}", "${one.0.ref} pin ${one.2.number} feeds ${target}, an output: the signal reaches no input", "the chip that should get the signal never sees it", "Join the signal to the input pin that should read it.")
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// True for the clock input of a counter, flip-flop or shift register.
+fn is_clock(p: Part, pins: Vec<PinInfo>, info: PinInfo) -> bool {
+    if p.kind.contains("4060") {
+        return info.number == "11"
+    }
+    if info.kind != "input" {
+        return false
+    }
+    let name = plain_name(info.name)
+    while !name.is_empty() && name.byte(0) >= 48 && name.byte(0) <= 57 {
+        name = name[1..name.len()].clone()
+    }
+    if ["clk", "cp", "clock", "ck", "srclk", "rclk", "shcp", "stcp"].to_vec().contains(name) {
+        return true
+    }
+    // "1C" of a 74HC74 is a clock; a lone "C" may be a timing capacitor.
+    let data = false
+    for other in pins {
+        data = data || plain_name(other.name).ends_with("d") && other.kind == "input"
+    }
+    name == "c" && data
+}
+
+fn check_clock(f: BoardFile, mut out: Vec<Finding>) {
+    for p in f.parts {
+        let pins = pins_of(p)
+        // A chip whose outputs are all open is not in use.
+        let used = false
+        for info in pins {
+            used = used || info.kind == "output" && !net_of(f, "${p.ref}.${info.number}").is_empty()
+        }
+        if !used {
+            continue
+        }
+        for info in pins {
+            let net = net_of(f, "${p.ref}.${info.number}")
+            if !net.is_empty() && is_supply(net) && is_clock(p, pins, info) {
+                found(mut out, "clock-fixed", "warning", "part ${p.ref}", "its clock input (pin ${info.number} ${info.name}) is tied to ${net}: it never counts", "a fixed level gives no pulses", "Feed the pin with the signal to count, or with the parts of its oscillator.")
+            }
+        }
+    }
+}

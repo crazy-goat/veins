@@ -1,0 +1,1183 @@
+/// The drawing of a schematic as plain data: lines, circles and texts.
+/// Only the parts and the connections are used, no board positions.
+namespace schematic
+
+/// Pin pitch of a box, in drawing units.
+const PITCH: f64 = 30.0
+/// Length of a pin stub outside a box.
+const STUB: f64 = 14.0
+/// Length of a two-pin symbol.
+const BODY: f64 = 36.0
+const SIZE: f64 = 8.0
+/// Font size of the title of a block.
+const TITLE: f64 = 24.0
+/// Width of a character, as a part of the font size.
+const CHAR_W: f64 = 0.6
+
+/// One part: its ref, type, value and pin names in order.
+pub struct Item {
+    pub ref: str
+    pub kind: str
+    pub value: str = ""
+    pub pins: Vec<str>
+    /// Pin names and electrical kinds, in the order of pins; may be empty.
+    pub names: Vec<str> = []
+    pub roles: Vec<str> = []
+    /// npn, pnp, nmos or pmos; "?" for a transistor whose pin order or kind
+    /// is not known; empty for all else.
+    pub device: str = ""
+    /// The text of the component of the part; may be empty.
+    pub about: str = ""
+    /// Numbers of the warnings of this part, for example "1,3".
+    pub mark: str = ""
+}
+
+/// One net. A pin is REF.NAME.
+pub struct Wiring {
+    pub name: str
+    pub pins: Vec<str>
+}
+
+pub struct Line {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub ink: str
+    /// The net of a wire; empty for symbols and frames.
+    pub net: str = ""
+}
+
+/// A circle outline, or a disc when filled.
+pub struct Circle {
+    pub x: f64
+    pub y: f64
+    pub r: f64
+    pub filled: bool
+    pub ink: str
+}
+
+/// A text. y is the base line. anchor: 0 starts at x, 1 is centred, 2 ends at x.
+pub struct Text {
+    pub x: f64
+    pub y: f64
+    pub size: f64
+    pub text: str
+    pub anchor: u8
+    pub ink: str
+}
+
+/// The area of the symbol of a part, so that a click on it can find it.
+pub struct Spot {
+    pub ref: str
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+/// A place where a net is named: a label, a supply symbol or a name on a wire.
+/// `text` is the label that a wire can replace (-1: it stays).
+pub struct Tag {
+    pub net: str
+    pub x: f64
+    pub y: f64
+    pub dir: f64
+    pub text: i64
+    /// The label ends a line of its own, which goes away with it.
+    pub tail: bool = false
+}
+
+/// The free end of a pin of the board, for the check of the drawing.
+pub struct End {
+    pub pin: str
+    pub x: f64
+    pub y: f64
+}
+
+pub struct Drawing {
+    /// Nets that stay names: their wire would go around a frame.
+    named: Vec<str> = Vec.new<str>()
+    /// The most lines that one wire may cross; 0: no limit.
+    cap: u64 = 0
+    pub tags: Vec<Tag> = []
+    pub ends: Vec<End> = []
+    /// The frames of the blocks on the page: x0, y0, x1, y1.
+    pub frames: Vec<(f64, f64, f64, f64)> = []
+    /// Numbers about the drawing, for the SVG file.
+    pub stats: str = ""
+    pub spots: Vec<Spot> = []
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub lines: Vec<Line> = []
+    pub circles: Vec<Circle> = []
+    pub texts: Vec<Text> = []
+}
+
+fn line(mut d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64, ink: str) {
+    d.lines.push(Line { x0: x0, y0: y0, x1: x1, y1: y1, ink: ink.clone() })
+}
+
+fn circle(mut d: Drawing, x: f64, y: f64, r: f64, filled: bool, ink: str) {
+    d.circles.push(Circle { x: x, y: y, r: r, filled: filled, ink: ink.clone() })
+}
+
+fn spot(mut d: Drawing, ref: str, x0: f64, y0: f64, x1: f64, y1: f64) {
+    d.spots.push(Spot { ref: ref.clone(), x0: std.f64.min(x0, x1), y0: std.f64.min(y0, y1), x1: std.f64.max(x0, x1), y1: std.f64.max(y0, y1) })
+}
+
+fn text(mut d: Drawing, x: f64, y: f64, t: str, anchor: u8, ink: str) {
+    d.texts.push(Text { x: x, y: y, size: SIZE, text: t.clone(), anchor: anchor, ink: ink.clone() })
+}
+
+fn tag(mut d: Drawing, net: str, x: f64, y: f64, dir: f64) {
+    d.tags.push(Tag { net: net.clone(), x: x, y: y, dir: dir, text: -1 })
+}
+
+/// A net name as a label that a wire can replace.
+fn label(mut d: Drawing, net: str, x: f64, y: f64, dir: f64, tx: f64, ty: f64, anchor: u8) {
+    d.tags.push(Tag { net: net.clone(), x: x, y: y, dir: dir, text: d.texts.len().to_i64() })
+    text(mut d, tx, ty, net, anchor, NAME)
+}
+
+fn end_of(mut d: Drawing, pin: str, x: f64, y: f64) {
+    d.ends.push(End { pin: pin.clone(), x: x, y: y })
+}
+
+fn frame(mut d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64) {
+    frame_in(mut d, x0, y0, x1, y1, INK)
+}
+
+fn frame_in(mut d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64, ink: str) {
+    line(mut d, x0, y0, x1, y0, ink)
+    line(mut d, x1, y0, x1, y1, ink)
+    line(mut d, x1, y1, x0, y1, ink)
+    line(mut d, x0, y1, x0, y0, ink)
+}
+
+/// A filled rectangle, made of lines, so that it needs no new kind of shape.
+fn fill_rect(mut d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64, ink: str) {
+    let y = y0 + 0.5
+    while y < y1 {
+        line(mut d, x0 + 0.5, y, x1 - 0.5, y, ink)
+        y += 0.8
+    }
+}
+
+/// A filled triangle: the base from (bx, y - h) to (bx, y + h), the tip at (tx, y).
+fn fill_triangle(mut d: Drawing, bx: f64, tx: f64, y: f64, h: f64, ink: str) {
+    let k = 0.0 - h + 0.5
+    while k < h {
+        let part = 1.0 - std.f64.abs(k) / h
+        line(mut d, bx, y + k, bx + (tx - bx) * part, y + k, ink)
+        k += 0.8
+    }
+}
+
+fn label_of(it: Item) -> str {
+    if it.value.is_empty() { it.ref.clone() } else { "${it.ref} ${it.value}" }
+}
+
+fn has(list: Vec<str>, v: str) -> bool {
+    for s in list {
+        if s == v {
+            return true
+        }
+    }
+    false
+}
+
+/// Index of the net of a pin.
+fn net_at(nets: Vec<Wiring>, pin: str) -> Option<u64> {
+    for i in 0..nets.len() {
+        if has(nets[i].pins, pin) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// True for a name such as 5V, 3V3, 12V or VCC.
+fn voltage(name: str) -> bool {
+    if name == "VCC" || name == "VDD" || name == "VBUS" || name == "VIN" {
+        return true
+    }
+    let v = false
+    let digit = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= '0' && c <= '9' {
+            digit = true
+        } else if c == 'V' {
+            v = true
+        } else if c != '+' && c != '.' {
+            return false
+        }
+    }
+    v && digit
+}
+
+/// True for a net that is drawn as a name at each pin, without long wires.
+pub fn is_power(n: Wiring) -> bool {
+    n.name == "GND" || voltage(n.name) || n.pins.len() > 5
+}
+
+/// The end of a pin at (x, y). dir is 1 to the right and -1 to the left.
+fn pin_end(mut d: Drawing, nets: Vec<Wiring>, nc: Vec<str>, pin: str, x: f64, y: f64, dir: f64) {
+    let anchor: u8 = if dir > 0.0 { 0 } else { 2 }
+    match net_at(nets, pin) {
+        .Some(i) => {
+            let name = nets[i].name.clone()
+            if name == "GND" || is_power(nets[i]) {
+                tag(mut d, name, x, y, dir)
+            }
+            if name == "GND" {
+                let gx = x + dir * 5.0
+                line(mut d, x, y, gx, y, INK)
+                line(mut d, gx, y, gx, y + 4.0, INK)
+                line(mut d, gx - 6.0, y + 4.0, gx + 6.0, y + 4.0, INK)
+                line(mut d, gx - 4.0, y + 7.0, gx + 4.0, y + 7.0, INK)
+                line(mut d, gx - 2.0, y + 10.0, gx + 2.0, y + 10.0, INK)
+            } else if is_power(nets[i]) {
+                line(mut d, x, y - 5.0, x, y + 5.0, POWER)
+                text(mut d, x + dir * 4.0, y + 3.0, name, anchor, POWER)
+            } else {
+                label(mut d, name, x, y, dir, x + dir * 4.0, y + 3.0, anchor)
+            }
+        }
+        .None => {
+            if has(nc, pin) {
+                line(mut d, x - 3.0, y - 3.0, x + 3.0, y + 3.0, CROSS)
+                line(mut d, x - 3.0, y + 3.0, x + 3.0, y - 3.0, CROSS)
+            } else {
+                circle(mut d, x + dir * 3.0, y, 3.0, false, RED)
+            }
+        }
+    }
+}
+
+fn two_pin(it: Item) -> bool {
+    it.pins.len() == 2 && !connector(it.kind)
+}
+
+fn connector(kind: str) -> bool {
+    kind.starts_with("PinHeader") || kind.starts_with("PinSocket") || kind.starts_with("Terminal")
+}
+
+/// The x of the point u along a symbol.
+fn along(start: f64, s: f64, u: f64) -> f64 {
+    start + s * u
+}
+
+/// The first pin with the name, if there is one.
+fn pin_called(it: Item, name: str) -> Option<u64> {
+    for i in 0..it.names.len() {
+        if it.names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The pin at the start of the symbol: the cathode or plus, else pin 1.
+fn first_pin(it: Item) -> u64 {
+    match pin_called(it, "K") {
+        .Some(i) => i,
+        .None => pin_called(it, "+") ?? 0,
+    }
+}
+
+/// The letters at the start of a ref, for example BT of BT1.
+fn ref_letters(r: str) -> str {
+    let n = 0u64
+    while n < r.len() && !(r.byte(n) >= '0' && r.byte(n) <= '9') {
+        n += 1
+    }
+    r[..n].clone()
+}
+
+/// True for a value such as 10u, 4.7uH or 22u 10V: a number, then a unit.
+fn amount(value: str, units: str) -> bool {
+    let i = 0u64
+    while i < value.len() && (value.byte(i) >= '0' && value.byte(i) <= '9' || value.byte(i) == '.') {
+        i += 1
+    }
+    if i == 0 {
+        return false
+    }
+    if i == value.len() {
+        return false
+    }
+    let c = value.byte(i)
+    for k in 0..units.len() {
+        if units.byte(k) == c {
+            return true
+        }
+    }
+    false
+}
+
+fn starts_any(text: str, words: Vec<str>) -> bool {
+    for w in words {
+        if text.starts_with(w) {
+            return true
+        }
+    }
+    false
+}
+
+/// The kind of the symbol of a two-pin part: res, cap, capp, ind, bat, ldr,
+/// xtal, fuse, diode, led, button or switch. Empty: not known. The pin names
+/// come first, then the type and the text of the part, then ref and value.
+pub fn symbol_kind(it: Item) -> str {
+    let k = it.kind.clone()
+    let text = "$k ${it.about}"
+    let r = ref_letters(it.ref)
+    let plus = pin_called(it, "+").is_some()
+    if k.starts_with("LED") || r == "LED" {
+        return "led"
+    }
+    if it.names.len() == 2 && has(it.names, "K") && has(it.names, "A") {
+        return if text.contains("LED") { "led" } else { "diode" }
+    }
+    if text.contains("LDR") || text.contains("hotoresistor") {
+        return "ldr"
+    }
+    if starts_any(k, ["CP-", "CP_", "C_Elec", "C_Tantal"].to_vec()) {
+        return "capp"
+    }
+    if starts_any(k, ["C-", "C_"].to_vec()) {
+        return if plus || k.contains("Polarized") || k.contains("CP_") { "capp" } else { "cap" }
+    }
+    if starts_any(k, ["R-", "R_", "Resistor"].to_vec()) {
+        return "res"
+    }
+    if starts_any(k, ["L_", "L-", "Inductor"].to_vec()) || text.contains("Inductor") {
+        return "ind"
+    }
+    if k.starts_with("Buzzer") || r == "BZ" {
+        return "buzzer"
+    }
+    if text.contains("Battery") {
+        return "bat"
+    }
+    if text.contains("Crystal") {
+        return "xtal"
+    }
+    if starts_any(k, ["Fuse", "Polyfuse"].to_vec()) {
+        return "fuse"
+    }
+    if starts_any(k, ["D-", "D_", "Diode"].to_vec()) {
+        return "diode"
+    }
+    if k.starts_with("Button") {
+        return "button"
+    }
+    if starts_any(k, ["SW_", "Switch"].to_vec()) {
+        return "switch"
+    }
+    if r == "R" && (amount(it.value, "kKMRm ") || amount("${it.value} ", " ")) {
+        return "res"
+    }
+    if r == "C" && amount(it.value, "pnuF") {
+        return if plus { "capp" } else { "cap" }
+    }
+    if r == "L" && amount(it.value, "pnumH") {
+        return "ind"
+    }
+    if r == "BT" { return "bat" }
+    if r == "F" { return "fuse" }
+    if r == "Y" { return "xtal" }
+    if r == "SW" { return "switch" }
+    if r == "D" { return "diode" }
+    ""
+}
+
+/// A two-pin symbol from x to x + dir * BODY. near is the index of the pin at x.
+fn symbol(mut d: Drawing, it: Item, near: u64, x: f64, y: f64, dir: f64) {
+    // u runs from the first pin to the other.
+    let kind = symbol_kind(it)
+    spot(mut d, it.ref, x, y - 9.0, x + dir * BODY, y + 9.0)
+    let first = near == first_pin(it)
+    end_of(mut d, "${it.ref}.${it.pins[near]}", x, y)
+    end_of(mut d, "${it.ref}.${it.pins[1 - near]}", x + dir * BODY, y)
+    let start = if first { x } else { x + dir * BODY }
+    let s = if first { dir } else { 0.0 - dir }
+    // The leads reach from the ends to the body.
+    let lead = if kind == "cap" || kind == "capp" { (16.0f64, 20.0f64) } else if kind == "bat" { (14.0f64, 22.0f64) } else if kind == "diode" || kind == "led" { (18.0f64, 18.0f64) } else if kind == "button" || kind == "switch" { (9.0f64, 27.0f64) } else if kind == "ind" { (6.0f64, 30.0f64) } else if kind == "xtal" { (11.0f64, 25.0f64) } else { (8.0f64, 28.0f64) }
+    line(mut d, along(start, s, 0.0), y, along(start, s, lead.0), y, INK)
+    line(mut d, along(start, s, lead.1), y, along(start, s, BODY), y, INK)
+    if kind == "res" || kind == "ldr" || kind == "fuse" {
+        let h = if kind == "fuse" { 4.0 } else { 5.0 }
+        frame(mut d, along(start, s, 8.0), y - h, along(start, s, 28.0), y + h)
+        if kind == "fuse" {
+            line(mut d, along(start, s, 8.0), y, along(start, s, 28.0), y, INK)
+        }
+        if kind == "ldr" {
+            // Light that comes in.
+            for u in [13.0f64, 20.0] {
+                let tx = along(start, s, u)
+                line(mut d, along(start, s, u - 6.0), y + 13.0, tx, y + 7.0, INK)
+                line(mut d, tx, y + 7.0, along(start, s, u - 3.0), y + 8.0, INK)
+                line(mut d, tx, y + 7.0, tx, y + 10.0, INK)
+            }
+        }
+    } else if kind == "capp" {
+        // Plus: the hollow plate and the + are on its side.
+        line(mut d, along(start, s, 14.0), y, along(start, s, 16.0), y, INK)
+        frame(mut d, along(start, s, 14.0), y - 8.0, along(start, s, 17.0), y + 8.0)
+        let f0 = std.f64.min(along(start, s, 20.0), along(start, s, 23.0))
+        fill_rect(mut d, f0, y - 8.0, f0 + 3.0, y + 8.0, INK)
+        frame(mut d, f0, y - 8.0, f0 + 3.0, y + 8.0)
+        text(mut d, along(start, s, 8.0), y - 3.0, "+", 1, INK)
+    } else if kind == "cap" {
+        for u in [16.0f64, 16.5, 20.0, 20.5] {
+            line(mut d, along(start, s, u), y - 8.0, along(start, s, u), y + 8.0, INK)
+        }
+    } else if kind == "bat" {
+        // Two cells: the long plate is plus, the short thick one is minus.
+        for u in [14.0f64, 20.0] {
+            line(mut d, along(start, s, u), y - 9.0, along(start, s, u), y + 9.0, INK)
+            let m = along(start, s, u + 2.0)
+            for off in [-0.8f64, 0.0, 0.8] {
+                line(mut d, m + off, y - 4.0, m + off, y + 4.0, INK)
+            }
+        }
+        line(mut d, along(start, s, 16.0), y, along(start, s, 20.0), y, INK)
+        text(mut d, along(start, s, 8.0), y - 3.0, "+", 1, INK)
+    } else if kind == "ind" {
+        // Four half circles.
+        let px: [f64; 7] = [0.0, 0.4, 1.5, 3.0, 4.5, 5.6, 6.0]
+        let py: [f64; 7] = [0.0, 1.9, 3.3, 3.8, 3.3, 1.9, 0.0]
+        for c in 0..4u64 {
+            let u0 = 6.0 + 6.0 * c.to_f64()
+            for j in 0..6u64 {
+                line(mut d, along(start, s, u0 + px[j]), y - 1.5 * py[j], along(start, s, u0 + px[j + 1]), y - 1.5 * py[j + 1], INK)
+            }
+        }
+    } else if kind == "xtal" {
+        for u in [11.0f64, 25.0] {
+            line(mut d, along(start, s, u), y - 7.0, along(start, s, u), y + 7.0, INK)
+        }
+        frame(mut d, along(start, s, 14.0), y - 9.0, along(start, s, 22.0), y + 9.0)
+    } else if kind == "diode" || kind == "led" {
+        // The bar is on the side of the cathode.
+        line(mut d, along(start, s, 13.0), y - 6.0, along(start, s, 13.0), y + 6.0, INK)
+        line(mut d, along(start, s, 23.0), y - 6.0, along(start, s, 23.0), y + 6.0, INK)
+        line(mut d, along(start, s, 23.0), y - 6.0, along(start, s, 13.0), y, INK)
+        line(mut d, along(start, s, 23.0), y + 6.0, along(start, s, 13.0), y, INK)
+        if it.device == "schottky" {
+            line(mut d, along(start, s, 13.0), y - 6.0, along(start, s, 16.0), y - 6.0, INK)
+            line(mut d, along(start, s, 13.0), y + 6.0, along(start, s, 10.0), y + 6.0, INK)
+        }
+        if kind == "led" {
+            for u in [15.0f64, 21.0] {
+                let tx = along(start, s, u - 6.0)
+                let back = along(start, s, u - 3.0)
+                line(mut d, along(start, s, u), y + 7.0, tx, y + 13.0, INK)
+                line(mut d, tx, y + 13.0, back, y + 12.0, INK)
+                line(mut d, tx, y + 13.0, tx, y + 10.0, INK)
+            }
+        }
+    } else if kind == "buzzer" {
+        // A dome on a flat base, between the two leads.
+        let left = along(start, s, 10.0)
+        let right = along(start, s, 26.0)
+        line(mut d, along(start, s, 0.0), y, left, y, INK)
+        line(mut d, right, y, along(start, s, BODY), y, INK)
+        line(mut d, left, y - 8.0, left, y + 8.0, INK)
+        line(mut d, right, y - 8.0, right, y + 8.0, INK)
+        line(mut d, left, y - 8.0, right, y - 8.0, INK)
+        line(mut d, left, y + 8.0, right, y + 8.0, INK)
+        circle(mut d, along(start, s, 18.0), y, 4.0, false, INK)
+        let u = if first_pin(it) == near { 5.0 } else { 31.0 }
+        text(mut d, along(start, s, u), y + 11.0, "+", 1, INK)
+    } else if kind == "button" || kind == "switch" {
+        circle(mut d, along(start, s, 11.0), y, 2.0, false, INK)
+        circle(mut d, along(start, s, 25.0), y, 2.0, false, INK)
+        if kind == "button" {
+            line(mut d, along(start, s, 9.0), y - 5.0, along(start, s, 27.0), y - 5.0, INK)
+            line(mut d, along(start, s, 18.0), y - 5.0, along(start, s, 18.0), y - 8.0, INK)
+        } else {
+            line(mut d, along(start, s, 12.5), y - 1.0, along(start, s, 24.0), y - 8.0, INK)
+        }
+    } else {
+        // Not known: a neutral box with the pin names.
+        frame(mut d, along(start, s, 8.0), y - 8.0, along(start, s, 28.0), y + 8.0)
+        text(mut d, along(start, s, 18.0), y + 3.0, "?", 1, INK)
+        for k in 0..2u64 {
+            let u = if k == first_pin(it) { 4.0 } else { 32.0 }
+            text(mut d, along(start, s, u), y + 10.0, pin_text(it, k), 1, TEXT)
+        }
+    }
+    text(mut d, x + dir * BODY / 2.0, y - 11.0, label_of(it), 1, TEXT)
+}
+
+/// The name of a pin, or its number when it has no name.
+fn pin_text(it: Item, k: u64) -> str {
+    if k < it.names.len() && !it.names[k].is_empty() { it.names[k].clone() } else { it.pins[k].clone() }
+}
+
+/// Index of a part that is not drawn yet and continues the net of a pin.
+fn next_in_chain(items: Vec<Item>, nets: Vec<Wiring>, done: Vec<bool>, pin: str) -> Option<(u64, u64)> {
+    let n = net_at(nets, pin)?
+    if is_power(nets[n]) || nets[n].pins.len() != 2 {
+        return .None
+    }
+    for i in 0..items.len() {
+        if done[i] || !two_pin(items[i]) {
+            continue
+        }
+        for k in 0..2u64 {
+            let other = "${items[i].ref}.${items[i].pins[k]}"
+            if other != pin && has(nets[n].pins, other) {
+                return .Some((i, k))
+            }
+        }
+    }
+    .None
+}
+
+/// Length of a wire that carries the name of a net.
+fn wire_len(name: str) -> f64 {
+    std.f64.max(30.0, name.len().to_f64() * SIZE * CHAR_W + 12.0)
+}
+
+/// Draw part i from (x, y) in direction dir, then the parts in series with it.
+fn run(mut d: Drawing, items: Vec<Item>, nets: Vec<Wiring>, nc: Vec<str>, mut done: Vec<bool>, i: u64, near: u64, x: f64, y: f64, dir: f64) {
+    let cur = i
+    let pin = near
+    let at = x
+    while true {
+        done[cur] = true
+        symbol(mut d, items[cur], pin, at, y, dir)
+        let far = "${items[cur].ref}.${items[cur].pins[1 - pin]}"
+        let end = at + dir * BODY
+        match next_in_chain(items, nets, done, far) {
+            .Some(next) => {
+                let name = match net_at(nets, far) {
+                    .Some(n) => nets[n].name.clone(),
+                    .None => "",
+                }
+                let len = wire_len(name)
+                line(mut d, end, y, end + dir * len, y, INK)
+                text(mut d, end + dir * len / 2.0, y - 3.0, name, 1, NAME)
+                tag(mut d, name, end, y, dir)
+                cur = next.0
+                pin = next.1
+                at = end + dir * len
+            }
+            .None => {
+                line(mut d, end, y, end + dir * 8.0, y, INK)
+                pin_end(mut d, nets, nc, far, end + dir * 8.0, y, dir)
+                break
+            }
+        }
+    }
+}
+
+/// The side (1 right, -1 left) and the row of pin i of a box.
+fn pin_place(kind: str, i: u64, n: u64) -> (f64, u64) {
+    if kind.starts_with("Terminal") {
+        return (-1.0, i)
+    }
+    if kind.starts_with("Relay") && n == 5 {
+        // Coil (pins 5 and 2) on the left; NC (4), NO (3), COM (1) on the right.
+        if i == 1 { return (-1.0, 2) }
+        if i == 4 { return (-1.0, 0) }
+        return (1.0, if i == 0 { 2 } else if i == 2 { 1 } else { 0 })
+    }
+    if connector(kind) || n <= 3 {
+        return (1.0, i)
+    }
+    let half = (n + 1) / 2
+    if i < half { (-1.0, i) } else { (1.0, n - 1 - i) }
+}
+
+/// True for a box that shows pin names: an IC, a module or a regulator.
+fn named(it: Item) -> bool {
+    if connector(it.kind) || it.kind.starts_with("Relay") || it.pins.len() < 3 || it.device == "?" || quad125(it) {
+        return false
+    }
+    for i in 0..it.names.len() {
+        if !it.names[i].is_empty() && it.names[i] != it.pins[i] {
+            return true
+        }
+    }
+    false
+}
+
+fn ground_name(name: str) -> bool {
+    name.starts_with("GND") || name == "VSS"
+}
+
+/// The name without its number at the end, and the number.
+fn family(name: str) -> (str, u64) {
+    let n = name.len()
+    let number = 0u64
+    let ten = 1u64
+    while n > 0 && name.byte(n - 1) >= '0' && name.byte(n - 1) <= '9' && ten < 100000 {
+        number += (name.byte(n - 1) - '0').to_u64() * ten
+        ten *= 10
+        n -= 1
+    }
+    if n == name.len() {
+        return ("", 0)
+    }
+    (name[..n].clone(), number)
+}
+
+/// The side (1 right, -1 left) and the row of each pin. A named box has
+/// supplies on top, ground at the bottom, inputs left and outputs right.
+fn places(it: Item, nets: Vec<Wiring>, face: Vec<str>) -> Vec<(f64, u64)> {
+    let n = it.pins.len()
+    let out = Vec.new<(f64, u64)>()
+    for i in 0..n {
+        out.push(pin_place(it.kind, i, n))
+    }
+    if !named(it) {
+        return out
+    }
+    let used: [u64; 2] = [0, 0]
+    // A family such as HOUR_1 to HOUR_12 leaves on the right side, in order.
+    let kin = Vec.new<(u64, u64)>()
+    let taken = Vec.new<bool>()
+    for i in 0..n {
+        taken.push(false)
+        if net_at(nets, "${it.ref}.${it.pins[i]}") is .Some(m) {
+            let (head, number) = family(nets[m].name)
+            // Only a chip that has many of them; a chain has one on each side.
+            let size = 0u64
+            for p in it.pins {
+                if net_at(nets, "${it.ref}.${p}") is .Some(o) {
+                    if !head.is_empty() && family(nets[o].name).0 == head {
+                        size += 1
+                    }
+                }
+            }
+            if size >= 4 && !is_power(nets[m]) {
+                taken[i] = true
+                let k = kin.len()
+                kin.push((number, i))
+                while k > 0 && kin[k - 1].0 > number {
+                    kin[k] = kin[k - 1]
+                    k -= 1
+                }
+                kin[k] = (number, i)
+            }
+        }
+    }
+    for k in kin {
+        out[k.1] = (1.0, used[1])
+        used[1] += 1
+    }
+    // Signals of the box beside this one stand on the left, in its order,
+    // so that the wires between the two do not cross.
+    for want in face {
+        for i in 0..n {
+            if !taken[i] && net_at(nets, "${it.ref}.${it.pins[i]}") is .Some(m) {
+                if nets[m].name == want && !is_power(nets[m]) {
+                    taken[i] = true
+                    out[i] = (-1.0, used[0])
+                    used[0] += 1
+                }
+            }
+        }
+    }
+    // 0 supply in, 1 input, 2 output, 3 other, 4 ground
+    for rank in 0..5u64 {
+        for i in 0..n {
+            if taken[i] {
+                continue
+            }
+            let ground = ground_name(it.names[i])
+            let role = it.roles[i].clone()
+            let mine = if ground { 4u64 } else if role == "power_in" || it.names[i] == "VDD" || it.names[i] == "VCC" || it.names[i] == "VIN" { 0u64 } else if role == "input" { 1u64 } else if role == "output" || role == "power_out" { 2u64 } else { 3u64 }
+            if mine != rank {
+                continue
+            }
+            let wired = net_at(nets, "${it.ref}.${it.pins[i]}") is .Some(_)
+            let side: u64 = if !kin.is_empty() && !ground && wired && mine != 0 { 0 } else if mine == 2 { 1 } else if mine < 2 { 0 } else if used[1] < used[0] { 1 } else { 0 }
+            out[i] = (if side == 0 { -1.0 } else { 1.0 }, used[side])
+            used[side] += 1
+        }
+    }
+    // A link of a chain: data in and data out on one line.
+    if pin_called(it, "DIN") is .Some(a) {
+        if pin_called(it, "DOUT") is .Some(b) {
+            let want = (0.0 - out[a].0, out[a].1)
+            for i in 0..n {
+                if i != b && out[i].0 == want.0 && out[i].1 == want.1 && out[b].0 == want.0 {
+                    out[i] = out[b]
+                    out[b] = want
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Width of the longest name on one side of a named box.
+fn name_width(it: Item, at: Vec<(f64, u64)>, dir: f64) -> f64 {
+    let most = 0u64
+    for i in 0..it.pins.len() {
+        if at[i].0 == dir {
+            most = std.num.max(most, it.names[i].len())
+        }
+    }
+    most.to_f64() * SIZE * CHAR_W
+}
+
+/// Parts in series from a pin of a box to a supply: they are drawn at the pin.
+struct Hang {
+    pin: str
+    /// (part, its pin on the side of the box), from the box outward.
+    parts: Vec<(u64, u64)>
+    /// 0: in series. 1: a part from the pin to a supply, below its row.
+    /// 2: a crystal to the pin `other` below, with its capacitors.
+    mode: u64 = 0
+    other: str = ""
+}
+
+/// The wire with its net name, the parts and the supply, from the end of a pin.
+fn hung(mut d: Drawing, items: Vec<Item>, nets: Vec<Wiring>, nc: Vec<str>, h: Hang, x: f64, y: f64, dir: f64) {
+    let at = x
+    let from = h.pin.clone()
+    let far = ""
+    for p in h.parts {
+        let name = match net_at(nets, from) {
+            .Some(n) => nets[n].name.clone(),
+            .None => "",
+        }
+        let len = wire_len(name)
+        line(mut d, at, y, at + dir * len, y, INK)
+        text(mut d, at + dir * len / 2.0, y - 3.0, name, 1, NAME)
+        tag(mut d, name, at, y, dir)
+        at += dir * len
+        symbol(mut d, items[p.0], p.1, at, y, dir)
+        at += dir * BODY
+        far = "${items[p.0].ref}.${items[p.0].pins[1 - p.1]}"
+        from = far.clone()
+    }
+    line(mut d, at, y, at + dir * 8.0, y, INK)
+    pin_end(mut d, nets, nc, far, at + dir * 8.0, y, dir)
+}
+
+/// The height of a pin row: the rows spread below a pin with a part to a
+/// supply and between the pins of a crystal.
+fn height_of(it: Item, at: Vec<(f64, u64)>, hang: Vec<Hang>, i: u64) -> f64 {
+    let y = PITCH * at[i].1.to_f64()
+    for h in hang {
+        for k in 0..it.pins.len() {
+            if h.mode > 0 && h.pin == "${it.ref}.${it.pins[k]}" && at[k].0 == at[i].0 && at[k].1 < at[i].1 {
+                y += if h.mode == 1 { 28.0 } else { 14.0 }
+            }
+        }
+    }
+    y
+}
+
+/// A part from a pin to a supply: the wire goes on to the name of the net,
+/// the part branches off below it.
+fn tapped(mut d: Drawing, items: Vec<Item>, nets: Vec<Wiring>, nc: Vec<str>, h: Hang, x: f64, y: f64, dir: f64) {
+    let px = x + dir * 14.0
+    line(mut d, x, y, px, y, INK)
+    circle(mut d, px, y, 2.5, true, INK)
+    line(mut d, px, y, px + dir * 18.0, y, INK)
+    pin_end(mut d, nets, nc, h.pin, px + dir * 18.0, y, dir)
+    let p = h.parts[0]
+    line(mut d, px, y, px, y + 28.0, INK)
+    symbol(mut d, items[p.0], p.1, px, y + 28.0, dir)
+    let end = px + dir * (BODY + 6.0)
+    line(mut d, px + dir * BODY, y + 28.0, end, y + 28.0, INK)
+    pin_end(mut d, nets, nc, "${items[p.0].ref}.${items[p.0].pins[1 - p.1]}", end, y + 28.0, dir)
+}
+
+/// A crystal upright between the rows y and low, a capacitor to the supply
+/// at each of them.
+fn crystal(mut d: Drawing, items: Vec<Item>, nets: Vec<Wiring>, nc: Vec<str>, h: Hang, x: f64, y: f64, low: f64, dir: f64) {
+    let px = x + dir * (if dir < 0.0 { 66.0 } else { 16.0 })
+    let cx = px + dir * (if dir < 0.0 { 20.0 } else { 66.0 })
+    let top = std.f64.min(y, low)
+    let bottom = std.f64.max(y, low)
+    let first = if y < low { h.parts[0].1 } else { 1 - h.parts[0].1 }
+    let start = top + (bottom - top - BODY) / 2.0
+    line(mut d, px, top, px, start, INK)
+    let end = upright(mut d, items[h.parts[0].0], first, px, start, true)
+    line(mut d, px, end, px, bottom, INK)
+    for (row, k) in [(y, 1u64), (low, 2u64)] {
+        line(mut d, x, row, px, row, INK)
+        circle(mut d, px, row, 2.5, true, INK)
+        let p = h.parts[k]
+        line(mut d, px, row, cx, row, INK)
+        symbol(mut d, items[p.0], p.1, cx, row, dir)
+        let far = cx + dir * (BODY + 6.0)
+        line(mut d, cx + dir * BODY, row, far, row, INK)
+        pin_end(mut d, nets, nc, "${items[p.0].ref}.${items[p.0].pins[1 - p.1]}", far, row, dir)
+    }
+}
+
+/// A box with numbered pins, with the small parts that hang on its pins.
+fn box_block(items: Vec<Item>, nets: Vec<Wiring>, nc: Vec<str>, mirror: bool, skip: Vec<str>, hang: Vec<Hang>, b: u64, face: Vec<str>) -> Drawing {
+    let d = Drawing {}
+    let it = items[b].clone()
+    let n = it.pins.len()
+    let left = false
+    let right = false
+    let rows: u64 = 1
+    let at = places(it, nets, face)
+    for i in 0..n {
+        let p = at[i]
+        if (p.0 < 0.0) != mirror { left = true } else { right = true }
+        rows = std.num.max(rows, p.1 + 1)
+    }
+    let relay = it.kind.starts_with("Relay") && n == 5
+    let plug = connector(it.kind)
+    let names = named(it)
+    let wide = std.f64.max(80.0, name_width(it, at, -1.0) + name_width(it, at, 1.0) + 24.0)
+    let w = if relay { 100.0 } else if plug { 14.0 } else if names { wide } else { 80.0 }
+    let bottom = PITCH * (rows - 1).to_f64() + 15.0
+    for i in 0..n {
+        let more = if hang.is_empty() { 0.0 } else { height_of(it, at, hang, i) + 15.0 }
+        bottom = std.f64.max(bottom, more)
+    }
+    spot(mut d, it.ref, 0.0, -15.0, w, bottom)
+    fill_rect(mut d, 0.0, -15.0, w, bottom, FILL)
+    frame(mut d, 0.0, -15.0, w, bottom)
+    if plug {
+        text(mut d, w / 2.0, -20.0, it.ref, 1, TEXT)
+        text(mut d, w / 2.0, bottom + 10.0, it.value, 1, TEXT)
+    } else {
+        let unknown = if it.device == "?" { " ?" } else { "" }
+        // The name of a large part is readable on the whole sheet.
+        let size = if names && n >= 8 { 16.0 } else { SIZE }
+        d.texts.push(Text { x: w / 2.0, y: -20.0, size: size, text: "${label_of(it)}$unknown", anchor: 1, ink: TEXT })
+    }
+    if relay {
+        // The coil with its slash.
+        frame(mut d, 14.0, 21.0, 44.0, 39.0)
+        line(mut d, 14.0, 39.0, 44.0, 21.0, INK)
+        line(mut d, 0.0, 0.0, 29.0, 0.0, INK)
+        line(mut d, 29.0, 0.0, 29.0, 21.0, INK)
+        line(mut d, 29.0, 39.0, 29.0, 60.0, INK)
+        line(mut d, 29.0, 60.0, 0.0, 60.0, INK)
+        // The dashed line to the contact.
+        for k: u64 in 0..5 {
+            let x = 46.0 + 5.0 * k.to_f64()
+            line(mut d, x, 30.0, x + 3.0, 30.0, INK)
+        }
+        // COM, the arm at rest on NC, and NO.
+        line(mut d, w, 60.0, 76.0, 60.0, INK)
+        line(mut d, 76.0, 60.0, 76.0, 46.0, INK)
+        line(mut d, 76.0, 46.0, 66.0, 14.0, INK)
+        line(mut d, 76.5, 46.0, 66.5, 14.0, INK)
+        line(mut d, w, 0.0, 60.0, 0.0, INK)
+        line(mut d, 60.0, 0.0, 60.0, 17.0, INK)
+        fill_triangle(mut d, 60.0, 67.0, 17.0, 4.0, INK)
+        line(mut d, w, 30.0, 88.0, 30.0, INK)
+        line(mut d, 88.0, 30.0, 88.0, 20.0, INK)
+        line(mut d, 88.0, 20.0, 81.0, 16.0, INK)
+        line(mut d, 81.0, 16.0, 88.0, 12.0, INK)
+        line(mut d, 88.0, 12.0, 88.0, 20.0, INK)
+    }
+    for i in 0..n {
+        let p = at[i]
+        let dir = if mirror { 0.0 - p.0 } else { p.0 }
+        let y = height_of(it, at, hang, i)
+        let edge = if dir < 0.0 { 0.0 } else { w }
+        let end = edge + dir * STUB
+        let pin = "${it.ref}.${it.pins[i]}"
+        line(mut d, edge, y, end, y, INK)
+        end_of(mut d, pin, end, y)
+        if plug {
+            // The number above the stub, and the short mark in the body.
+            text(mut d, edge + dir * 5.0, y - 2.0, it.pins[i], 1, TEXT)
+            let m0 = if dir < 0.0 { 0.0 } else { w - 7.0 }
+            fill_rect(mut d, m0, y - 1.5, m0 + 7.0, y + 1.5, INK)
+        } else if names {
+            text(mut d, edge + dir * 6.0, y - 2.0, it.pins[i], 1, TEXT)
+            text(mut d, edge - dir * 4.0, y + 3.0, it.names[i], if dir < 0.0 { 0u8 } else { 2u8 }, TEXT)
+        } else {
+            text(mut d, edge - dir * 4.0, y + 3.0, it.pins[i], if dir < 0.0 { 0u8 } else { 2u8 }, TEXT)
+        }
+        let short = true
+        for h in hang {
+            if h.pin == pin {
+                if h.mode == 1 {
+                    tapped(mut d, items, nets, nc, h, end, y, dir)
+                } else if h.mode == 2 {
+                    for k in 0..n {
+                        if h.other == "${it.ref}.${it.pins[k]}" {
+                            crystal(mut d, items, nets, nc, h, end, y, height_of(it, at, hang, k), dir)
+                        }
+                    }
+                } else {
+                    hung(mut d, items, nets, nc, h, end, y, dir)
+                }
+                short = false
+            }
+            if h.other == pin {
+                short = false
+            }
+        }
+        if short && !has(skip, pin) {
+            pin_end(mut d, nets, nc, pin, end, y, dir)
+        }
+    }
+    d
+}
+
+/// The index of the pin with one of two names.
+fn pin_named(it: Item, a: str, b: str) -> u64 {
+    for i in 0..it.names.len() {
+        if it.names[i] == a || it.names[i] == b {
+            return i
+        }
+    }
+    0
+}
+
+/// (base, upper, lower) pin indices of a transistor. The upper pin is the
+/// collector or drain of NPN and N-channel, the emitter or source of the others.
+fn terminals(it: Item) -> (u64, u64, u64) {
+    let base = pin_named(it, "B", "G")
+    let c = pin_named(it, "C", "D")
+    let e = pin_named(it, "E", "S")
+    if it.device == "pnp" || it.device == "pmos" { (base, e, c) } else { (base, c, e) }
+}
+
+fn is_transistor(it: Item) -> bool {
+    !it.device.is_empty() && it.device != "?" && it.pins.len() == 3
+}
+
+/// A transistor with its base end at (x, y), the upper pin at (x+34, y-16) and
+/// the lower at (x+34, y+16). The pin ends are not drawn.
+fn transistor(mut d: Drawing, it: Item, x: f64, y: f64) {
+    let (base, up, low) = terminals(it)
+    end_of(mut d, "${it.ref}.${it.pins[base]}", x, y)
+    end_of(mut d, "${it.ref}.${it.pins[up]}", x + 34.0, y - 16.0)
+    end_of(mut d, "${it.ref}.${it.pins[low]}", x + 34.0, y + 16.0)
+    spot(mut d, it.ref, x + 7.0, y - 17.0, x + 41.0, y + 17.0)
+    circle(mut d, x + 24.0, y, 17.0, false, INK)
+    if it.device == "nmos" || it.device == "pmos" {
+        line(mut d, x, y, x + 13.0, y, INK)
+        line(mut d, x + 13.0, y - 10.0, x + 13.0, y + 10.0, INK)
+        for k in [-9.0f64, 0.0, 9.0] {
+            fill_rect(mut d, x + 17.0, y + k - 3.5, x + 19.5, y + k + 3.5, INK)
+        }
+        for k in [-9.0f64, 9.0] {
+            line(mut d, x + 18.0, y + k, x + 34.0, y + k, INK)
+        }
+        line(mut d, x + 34.0, y - 9.0, x + 34.0, y - 16.0, INK)
+        line(mut d, x + 34.0, y + 9.0, x + 34.0, y + 16.0, INK)
+        line(mut d, x + 18.0, y, x + 28.0, y, INK)
+        // The body joins the source; the arrow points to the gate for N.
+        let source = if it.device == "nmos" { 9.0 } else { -9.0 }
+        line(mut d, x + 28.0, y, x + 28.0, y + source, INK)
+        if it.device == "nmos" {
+            fill_triangle(mut d, x + 25.0, x + 19.5, y, 3.5, INK)
+        } else {
+            fill_triangle(mut d, x + 21.0, x + 27.0, y, 3.5, INK)
+        }
+    } else {
+        line(mut d, x, y, x + 18.0, y, INK)
+        fill_rect(mut d, x + 17.0, y - 11.0, x + 20.0, y + 11.0, INK)
+        line(mut d, x + 18.0, y - 4.0, x + 34.0, y - 16.0, INK)
+        line(mut d, x + 18.0, y + 4.0, x + 34.0, y + 16.0, INK)
+        for k in [0.0f64, 1.0, 2.0] {
+            if it.device == "npn" {
+                line(mut d, x + 31.0, y + 13.8, x + 24.0 + k, y + 13.0 - 2.0 * k, INK)
+            } else {
+                // PNP: the arrow of the emitter, above, points to the base.
+                line(mut d, x + 21.0, y - 6.0, x + 29.0 - k, y - 7.5 - 2.0 * k, INK)
+            }
+        }
+    }
+    text(mut d, x + 30.0, y - 19.0, it.pins[up], 2, TEXT)
+    text(mut d, x + 30.0, y + 27.0, it.pins[low], 2, TEXT)
+    text(mut d, x + 5.0, y - 3.0, it.pins[base], 1, TEXT)
+    text(mut d, x + 44.0, y + 3.0, label_of(it), 0, TEXT)
+}
+
+/// A transistor alone, with the net names at its three pins.
+fn lone_transistor(it: Item, nets: Vec<Wiring>, nc: Vec<str>) -> Drawing {
+    let d = Drawing {}
+    let (base, up, low) = terminals(it)
+    transistor(mut d, it, 0.0, 0.0)
+    pin_end(mut d, nets, nc, "${it.ref}.${it.pins[base]}", -6.0, 0.0, -1.0)
+    line(mut d, 34.0, -16.0, 46.0, -16.0, INK)
+    line(mut d, 34.0, 16.0, 46.0, 16.0, INK)
+    line(mut d, -6.0, 0.0, 0.0, 0.0, INK)
+    pin_end(mut d, nets, nc, "${it.ref}.${it.pins[up]}", 46.0, -16.0, 1.0)
+    pin_end(mut d, nets, nc, "${it.ref}.${it.pins[low]}", 46.0, 16.0, 1.0)
+    d
+}
+
+/// A quad buffer 74x125: four gates and one power unit.
+fn quad125(it: Item) -> bool {
+    it.value.contains("74") && it.value.ends_with("125") && it.pins.len() == 14
+}
+
+/// Gate g (0 to 3) of a 74x125: enable, input, output. The enable is below.
+fn gate_block(it: Item, nets: Vec<Wiring>, nc: Vec<str>, g: u64, wired: str) -> Drawing {
+    let d = Drawing {}
+    let pins: [[u64; 3]; 4] = [[0, 1, 2], [3, 4, 5], [9, 8, 7], [12, 11, 10]]
+    let names: [str; 4] = ["A", "B", "C", "D"]
+    let en = pins[g][0]
+    let a = pins[g][1]
+    let y = pins[g][2]
+    end_of(mut d, "${it.ref}.${it.pins[a]}", 0.0, 0.0)
+    end_of(mut d, "${it.ref}.${it.pins[y]}", 64.0, 0.0)
+    end_of(mut d, "${it.ref}.${it.pins[en]}", 30.0, 28.0)
+    spot(mut d, it.ref, 14.0, -18.0, 50.0, 18.0)
+    fill_triangle(mut d, 14.0, 50.0, 0.0, 18.0, FILL)
+    line(mut d, 14.0, -18.0, 50.0, 0.0, INK)
+    line(mut d, 50.0, 0.0, 14.0, 18.0, INK)
+    line(mut d, 14.0, 18.0, 14.0, -18.0, INK)
+    line(mut d, 0.0, 0.0, 14.0, 0.0, INK)
+    line(mut d, 50.0, 0.0, 64.0, 0.0, INK)
+    // The enable is active low: a small circle on the side of the triangle.
+    circle(mut d, 30.0, 13.0, 3.0, false, INK)
+    line(mut d, 30.0, 16.0, 30.0, 28.0, INK)
+    if "${it.ref}.${it.pins[a]}" != wired {
+        pin_end(mut d, nets, nc, "${it.ref}.${it.pins[a]}", 0.0, 0.0, -1.0)
+    }
+    if wired.is_empty() {
+        pin_end(mut d, nets, nc, "${it.ref}.${it.pins[y]}", 64.0, 0.0, 1.0)
+    }
+    pin_end(mut d, nets, nc, "${it.ref}.${it.pins[en]}", 30.0, 28.0, -1.0)
+    text(mut d, 7.0, -3.0, it.pins[a], 1, TEXT)
+    text(mut d, 57.0, -3.0, it.pins[y], 1, TEXT)
+    text(mut d, 34.0, 25.0, it.pins[en], 0, TEXT)
+    text(mut d, 34.0, -17.0, "${it.ref}${names[g]} ${it.value}", 0, TEXT)
+    d
+}
+
+/// The power unit of a 74x125, with its decoupling capacitors beside it.
+fn power_block(items: Vec<Item>, nets: Vec<Wiring>, nc: Vec<str>, mut done: Vec<bool>, u: u64) -> Drawing {
+    let d = Drawing {}
+    let it = items[u].clone()
+    let vcc = "${it.ref}.${it.pins[13]}"
+    let gnd = "${it.ref}.${it.pins[6]}"
+    spot(mut d, it.ref, 0.0, -15.0, 44.0, 45.0)
+    fill_rect(mut d, 0.0, -15.0, 44.0, 45.0, FILL)
+    frame(mut d, 0.0, -15.0, 44.0, 45.0)
+    text(mut d, 22.0, -20.0, "${it.ref} power", 1, TEXT)
+    for (pin, number, y) in [(vcc.clone(), it.pins[13].clone(), 0.0f64), (gnd.clone(), it.pins[6].clone(), 30.0f64)] {
+        line(mut d, 0.0, y, 0.0 - STUB, y, INK)
+        end_of(mut d, pin, 0.0 - STUB, y)
+        pin_end(mut d, nets, nc, pin, 0.0 - STUB, y, -1.0)
+        text(mut d, 4.0, y + 3.0, number, 0, TEXT)
+    }
+    let x = 100.0
+    for i in 0..items.len() {
+        if done[i] || !items[i].kind.starts_with("C-") || items[i].pins.len() != 2 {
+            continue
+        }
+        let one = "${items[i].ref}.${items[i].pins[0]}"
+        let two = "${items[i].ref}.${items[i].pins[1]}"
+        let p = match net_at(nets, vcc) {
+            .Some(n) => has(nets[n].pins, one),
+            .None => false,
+        }
+        let q = match net_at(nets, gnd) {
+            .Some(n) => has(nets[n].pins, two),
+            .None => false,
+        }
+        if p && q {
+            line(mut d, x - 8.0, 0.0, x, 0.0, INK)
+            pin_end(mut d, nets, nc, one, x - 8.0, 0.0, -1.0)
+            run(mut d, items, nets, nc, mut done, i, 0, x, 0.0, 1.0)
+            x += 110.0
+        }
+    }
+    d
+}
+
+/// The box around all of a block: (x0, y0, x1, y1).
+fn bounds(d: Drawing) -> (f64, f64, f64, f64) {
+    let pts = Vec.new<(f64, f64)>()
+    for l in d.lines {
+        pts.push((l.x0, l.y0))
+        pts.push((l.x1, l.y1))
+    }
+    for c in d.circles {
+        pts.push((c.x - c.r, c.y - c.r))
+        pts.push((c.x + c.r, c.y + c.r))
+    }
+    for t in d.texts {
+        let w = t.text.len().to_f64() * t.size * CHAR_W
+        let a = if t.anchor == 0 { t.x } else if t.anchor == 1 { t.x - w / 2.0 } else { t.x - w }
+        pts.push((a, t.y - t.size))
+        pts.push((a + w, t.y + 2.0))
+    }
+    let x0 = 1e30
+    let y0 = 1e30
+    let x1 = -1e30
+    let y1 = -1e30
+    for p in pts {
+        x0 = std.f64.min(x0, p.0)
+        y0 = std.f64.min(y0, p.1)
+        x1 = std.f64.max(x1, p.0)
+        y1 = std.f64.max(y1, p.1)
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Move a block by (dx, dy) into the drawing.
+fn put(mut d: Drawing, block: Drawing, dx: f64, dy: f64) {
+    for a in block.spots {
+        spot(mut d, a.ref, a.x0 + dx, a.y0 + dy, a.x1 + dx, a.y1 + dy)
+    }
+    for l in block.lines {
+        line(mut d, l.x0 + dx, l.y0 + dy, l.x1 + dx, l.y1 + dy, l.ink)
+    }
+    for c in block.circles {
+        circle(mut d, c.x + dx, c.y + dy, c.r, c.filled, c.ink)
+    }
+    let base = d.texts.len().to_i64()
+    for t in block.tags {
+        d.tags.push(Tag { net: t.net.clone(), x: t.x + dx, y: t.y + dy, dir: t.dir, text: if t.text < 0 { -1i64 } else { t.text + base }, tail: t.tail })
+    }
+    for e in block.ends {
+        end_of(mut d, e.pin, e.x + dx, e.y + dy)
+    }
+    for t in block.texts {
+        d.texts.push(Text { x: t.x + dx, y: t.y + dy, size: t.size, text: t.text.clone(), anchor: t.anchor, ink: t.ink.clone() })
+    }
+}
+
+fn esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// The drawing as an SVG image, light.
+pub fn svg(d: Drawing) -> str {
+    svg_themed(d, false)
+}
+
+/// The drawing as an SVG image in the light or the dark colours.
+pub fn svg_themed(source: Drawing, dark: bool) -> str {
+    let d = themed(source, dark)
+    let paper = background(dark)
+    let w = std.f64.floor(d.width + 1.0)
+    let h = std.f64.floor(d.height + 1.0)
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w * 1.5}\" height=\"${h * 1.5}\" viewBox=\"0 0 $w $h\" font-family=\"monospace\">"
+    if !source.stats.is_empty() {
+        s.push("<!-- ${source.stats} -->")
+    }
+    s.push("<rect width=\"$w\" height=\"$h\" fill=\"$paper\"/>")
+    for l in d.lines {
+        s.push("<line x1=\"${l.x0}\" y1=\"${l.y0}\" x2=\"${l.x1}\" y2=\"${l.y1}\" stroke=\"${l.ink}\" stroke-width=\"1\" stroke-linecap=\"round\"/>")
+    }
+    for c in d.circles {
+        let fill = if c.filled { c.ink.clone() } else { "none" }
+        s.push("<circle cx=\"${c.x}\" cy=\"${c.y}\" r=\"${c.r}\" stroke=\"${c.ink}\" fill=\"$fill\"/>")
+    }
+    for t in d.texts {
+        let anchor = if t.anchor == 0 { "start" } else if t.anchor == 1 { "middle" } else { "end" }
+        s.push("<text x=\"${t.x}\" y=\"${t.y}\" font-size=\"${t.size}\" text-anchor=\"$anchor\" fill=\"${t.ink}\">${esc(t.text)}</text>")
+    }
+    s.push("</svg>")
+    s
+}

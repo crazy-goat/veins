@@ -1,0 +1,77 @@
+namespace kicad_out
+
+priv fn sample() -> str {
+    r#"(kicad_pcb (version 20241229)
+	(net 0 "")
+	(net 1 "A (x)")
+	(footprint "R" (layer "F.Cu") (at 12 22)
+		(property "Reference" "R1")
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "A (x)"))
+	)
+	(gr_rect (start 10 20) (end 30 40) (layer "Edge.Cuts"))
+	(segment (start 1 1) (end 2 2) (width 0.3) (layer "B.Cu") (net 1))
+	(via (at 2 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+)
+"#
+}
+
+priv fn routed(net: str, pieces: str) -> board.Board fails { std.json.Bad } {
+    let j = r#"{"name":"t","width":20.0,"height":20.0,"pads":[],"nets":["NET"],"routes":[{"net":"NET","width":0.3,"pieces":[PIECES]}]}"#
+    board.parse(std.text.replace(std.text.replace(j, "NET", net), "PIECES", pieces))?
+}
+
+priv fn count_forms(root: kicad.Node, name: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..root.items.len() {
+        let it = root.items[i]
+        if it.is_list && !it.items.is_empty() && it.items[0].atom == name {
+            n += 1
+        }
+    }
+    n
+}
+
+test "line and arc pieces become segment and arc forms" {
+    let b = routed("A (x)", r#"{"kind":"line","x0":2.0,"y0":2.0,"x1":5.0,"y1":2.0},{"kind":"arc","cx":5.0,"cy":4.0,"r":2.0,"a0":-90.0,"sweep":90.0}"#)?
+    let out = export_board(sample(), b)?
+    assert out.segments == 1 && out.arcs == 1 && out.flattened == 0 && out.removed == 2
+    assert out.text.contains("(segment (start 12.0 22.0) (end 15.0 22.0) (width 0.3) (layer \"B.Cu\") (net 1))")
+    assert out.text.contains("(arc (start 15.0 22.0) (mid 16.414214 22.585786) (end 17.0 24.0) (width 0.3) (layer \"B.Cu\") (net 1))")
+    assert !out.text.contains("(via")
+    assert !out.text.contains("(layer \"F.Cu\") (net 1))")
+}
+
+test "round trip keeps footprints pads nets and tracks" {
+    let b = routed("A (x)", r#"{"kind":"line","x0":2.0,"y0":2.0,"x1":5.0,"y1":2.0},{"kind":"bezier","x0":5.0,"y0":2.0,"p1x":8.0,"p1y":2.0,"p2x":10.0,"p2y":4.0,"x1":10.0,"y1":8.0}"#)?
+    let out = export_board(sample(), b)?
+    assert out.flattened > 2 && out.segments == out.flattened + 1
+    let before = kicad.parse(sample())?
+    let after = kicad.parse(out.text)?
+    let (_, s0) = kicad.extract(before, "t", 0.3, 0.2)?
+    let (_, s1) = kicad.extract(after, "t", 0.3, 0.2)?
+    assert s0.footprints == s1.footprints && s0.pads_total == s1.pads_total && s0.nets == s1.nets
+    assert count_forms(after, "net") == count_forms(before, "net")
+    assert count_forms(after, "segment") == out.segments
+    assert count_forms(after, "via") == 0
+}
+
+test "unknown net fails" {
+    let b = routed("Z", r#"{"kind":"line","x0":2.0,"y0":2.0,"x1":5.0,"y1":2.0}"#)?
+    let ok = try {
+        export_board(sample(), b)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert !ok
+}
+
+test "a top route goes to F.Cu and a via is written" {
+    let b = routed("A (x)", r#"{"kind":"line","x0":2.0,"y0":2.0,"x1":5.0,"y1":2.0}"#)?
+    b.routes[0].layer = "top"
+    b.vias.push(board.Via { net: "A (x)", x: 5.0, y: 2.0 })
+    let out = export_board(sample(), b)?
+    assert out.vias == 1
+    assert out.text.contains("(width 0.3) (layer \"F.Cu\") (net 1))")
+    assert out.text.contains("(via (at 15.0 22.0) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net 1))")
+}

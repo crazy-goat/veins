@@ -1,0 +1,79 @@
+namespace desktop
+
+/// Scale and offset of the board on the canvas. A point at (x, y) mm is at
+/// (ox + x * scale, oy + y * scale) in canvas points.
+@derive(Copy) pub struct Fit {
+    scale: f64
+    ox: f64
+    oy: f64
+    /// The view from the back: mirrored, as a board turned over. `width` is
+    /// the board width in mm.
+    back: bool = false
+    width: f64 = 0.0
+}
+
+/// Fit a board of bw x bh mm into a canvas of cw x ch points, with a margin.
+/// The board is centred. A zero or negative size gives scale 1.
+pub fn fit(bw: f64, bh: f64, cw: f64, ch: f64, margin: f64) -> Fit {
+    let aw = cw - 2.0 * margin
+    let ah = ch - 2.0 * margin
+    let scale = 1.0
+    if bw > 0.0 && bh > 0.0 && aw > 0.0 && ah > 0.0 {
+        scale = std.f64.min(aw / bw, ah / bh)
+    }
+    Fit { scale: scale, ox: (cw - bw * scale) / 2.0, oy: (ch - bh * scale) / 2.0 }
+}
+
+/// Canvas x of a board x in mm.
+pub fn px_x(f: Fit, x: f64) -> f64 {
+    f.ox + (if f.back { f.width - x } else { x }) * f.scale
+}
+
+/// The board x in mm of a canvas x.
+pub fn mm_x(f: Fit, px: f64) -> f64 {
+    let x = (px - f.ox) / f.scale
+    if f.back { f.width - x } else { x }
+}
+
+/// The left and right canvas x of a board range.
+pub fn span_x(f: Fit, x0: f64, x1: f64) -> (f64, f64) {
+    let a = px_x(f, x0)
+    let b = px_x(f, x1)
+    (std.f64.min(a, b), std.f64.max(a, b))
+}
+
+/// Canvas y of a board y in mm.
+pub fn px_y(f: Fit, y: f64) -> f64 {
+    f.oy + y * f.scale
+}
+
+priv fn ink(rgb: u32) -> ui.Color {
+    let alpha: f32 = if rgb & SEE_THROUGH != 0 { 0.16 } else if rgb & VEIL != 0 { if rgb & 0x00ffffffu32 > 0x00808080u32 { 0.75 } else { 0.9 } } else { 1.0 }
+    ui.Color.from_rgb(rgb & 0x00ffffffu32, alpha)
+}
+
+priv fn pt(f: Fit, p: geom.Pt) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(px_x(f, p.x).to_f32(), px_y(f, p.y).to_f32())
+}
+
+/// Draw the items of one canvas page: from (inclusive) to (exclusive).
+pub fn paint_page(mut ctx: ui.canvas.Ctx, ps: Vec<Prim>, from: u64, to: u64, f: Fit, light: bool) {
+    for i in from..to {
+        let p = ps[i]
+        if p.tri {
+            ctx.tri_solid(pt(f, p.a), pt(f, p.b), pt(f, p.c), ink(themed_rgb(p.rgb, light)), p.edges)
+        } else {
+            let width = std.f64.max(p.width_mm * f.scale, p.min_px)
+            let period: f32 = if p.dash { 6.0 } else { 0.0 }
+            let caps: u32 = if p.dash { ui.CAP_DASH } else { 0u32 }
+            let st = ui.canvas.StrokeStyle { width: width.to_f32(), ink: ink(themed_rgb(p.rgb, light)), dash_period: period, dash_duty: 0.55, caps: caps }
+            ctx.line(pt(f, p.a), pt(f, p.b), st)
+        }
+    }
+}
+
+/// The colour of the role for the theme; the alpha bits stay.
+priv fn themed_rgb(rgb: u32, light: bool) -> u32 {
+    let bits = rgb & (SEE_THROUGH | VEIL)
+    paint_rgb(rgb - bits, light) | bits
+}

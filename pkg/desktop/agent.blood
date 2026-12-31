@@ -1,0 +1,37 @@
+namespace desktop
+
+// While an agent works on the boards of a directory through MCP, the window
+// only shows the file. Text that was not saved goes to a file beside the board.
+
+/// The agent that now works beside this board, "" when there is none.
+pub fn agent_of(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = dir_of(path)
+    // As the commands: a mark whose number another program has now holds nothing.
+    match mcp.holding_mark(dir) {
+        .Some(m) => if m.client.is_empty() { "unknown" } else { m.client.clone() },
+        .None => "",
+    }
+}
+
+/// Save the text of the owner to the first free <name>.unsaved.json file.
+/// Returns the path, or "" when it cannot be written.
+pub fn keep_text(path: str, text: str) -> str needs { std.sys.Fs } {
+    let base = run_base(path)
+    for n in 1..100u64 {
+        let to = if n == 1 { "${base}.unsaved.json" } else { "${base}.unsaved-${n}.json" }
+        if stamp_of(to) is .None {
+            let done = try std.sys.Fs.write_atomic(to, std.bytes.of_str(text).view_of())
+            return if done.is_ok() { to } else { "" }
+        }
+    }
+    ""
+}
+
+/// True for the keys that change no text: copy, select and move.
+pub fn reads_only(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if key is .Up || key is .Down {
+        return true
+    }
+    let k = ui.edit_key(key, mods)
+    k is .Copy || k is .Move || k is .SelectAll
+}

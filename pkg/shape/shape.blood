@@ -1,0 +1,454 @@
+namespace shape
+
+// Shape metrics of a routed board: how smooth the copper is.
+// Usage: blood run shape.main -- <board.routed.json>
+// Prints one JSON object: the board, every routed net, and the worst nets.
+
+/// A direction change above this angle (degrees) is a sharp joint.
+pub const SHARP_DEG: f64 = 10.0
+/// A piece shorter than this (mm) can be a stair step.
+pub const SHORT_MM: f64 = 1.0
+/// Samples per Bezier piece when the tightest bend is searched.
+pub const RADIUS_STEPS: u64 = 32
+/// Number of worst nets in the report.
+pub const WORST_N: u64 = 5
+/// A tight turn: more than this many degrees of direction change ...
+pub const TIGHT_DEG: f64 = 30.0
+/// ... with a mean bend radius below this (mm). The window that is searched is
+/// the arc length of TIGHT_DEG at this radius.
+pub const TIGHT_MM: f64 = 1.0
+/// Vertices farther apart than this (mm) do not belong to the same tight turn.
+const TIGHT_GAP: f64 = 0.2
+/// A bend that turns less than this (degrees) does not count as a change of side.
+pub const WAVE_DEG: f64 = 3.0
+const EPS: f64 = 1e-9
+/// Turns below this (degrees) are rounding noise and count as zero.
+const TURN_NOISE_DEG: f64 = 1e-6
+
+/// Measures for one scope: the whole board or one net.
+/// Lengths are in mm, angles in degrees.
+pub struct Stats {
+    name: str
+    joints: u64
+    sharp: u64
+    max_turn: f64
+    max_at: geom.Pt
+    stairs: u64
+    tight: u64
+    waves: u64
+    radii: Vec<f64>
+    copper: f64
+    curve: f64
+    span: f64
+}
+
+pub fn new_stats(move name: str) -> Stats {
+    Stats {
+        name: name,
+        joints: 0,
+        sharp: 0,
+        max_turn: 0.0,
+        max_at: geom.Pt { x: 0.0, y: 0.0 },
+        stairs: 0,
+        tight: 0,
+        waves: 0,
+        radii: Vec.new<f64>(),
+        copper: 0.0,
+        curve: 0.0,
+        span: 0.0,
+    }
+}
+
+fn norm(v: geom.Pt) -> f64 {
+    std.f64.hypot(v.x, v.y)
+}
+
+fn diff(a: geom.Pt, b: geom.Pt) -> geom.Pt {
+    geom.Pt { x: b.x - a.x, y: b.y - a.y }
+}
+
+/// First candidate direction that is not zero. The last one is the fallback.
+fn first_dir(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> geom.Pt {
+    if norm(a) > EPS {
+        return a
+    }
+    if norm(b) > EPS {
+        return b
+    }
+    c
+}
+
+/// Direction of travel at the start of a piece. Zero when undefined.
+pub fn dir_start(p: board.Piece) -> geom.Pt {
+    if p.kind == "arc" {
+        let s = if p.sweep < 0.0 { -1.0 } else { 1.0 }
+        let t = geom.rad(p.a0)
+        return geom.Pt { x: -s * std.f64.sin(t), y: s * std.f64.cos(t) }
+    }
+    let p0 = geom.Pt { x: p.x0, y: p.y0 }
+    let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+    let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+    let p3 = geom.Pt { x: p.x1, y: p.y1 }
+    if p.kind == "bezier" {
+        return first_dir(diff(p0, p1), diff(p0, p2), diff(p0, p3))
+    }
+    diff(p0, p3)
+}
+
+/// Direction of travel at the end of a piece. Zero when undefined.
+pub fn dir_end(p: board.Piece) -> geom.Pt {
+    if p.kind == "arc" {
+        let s = if p.sweep < 0.0 { -1.0 } else { 1.0 }
+        let t = geom.rad(p.a0 + p.sweep)
+        return geom.Pt { x: -s * std.f64.sin(t), y: s * std.f64.cos(t) }
+    }
+    let p0 = geom.Pt { x: p.x0, y: p.y0 }
+    let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+    let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+    let p3 = geom.Pt { x: p.x1, y: p.y1 }
+    if p.kind == "bezier" {
+        return first_dir(diff(p2, p3), diff(p1, p3), diff(p0, p3))
+    }
+    diff(p0, p3)
+}
+
+/// Signed turn from direction a to direction b, in degrees (-180, 180].
+/// Zero when one of the directions is zero.
+pub fn turn_deg(a: geom.Pt, b: geom.Pt) -> f64 {
+    if norm(a) < EPS || norm(b) < EPS {
+        return 0.0
+    }
+    let cross = a.x * b.y - a.y * b.x
+    let dot = a.x * b.x + a.y * b.y
+    std.f64.atan2(cross, dot) * 180.0 / std.f64.PI
+}
+
+fn bez_d1(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, p3: geom.Pt, t: f64) -> geom.Pt {
+    let u = 1.0 - t
+    let a = 3.0 * u * u
+    let b = 6.0 * u * t
+    let c = 3.0 * t * t
+    geom.Pt {
+        x: a * (p1.x - p0.x) + b * (p2.x - p1.x) + c * (p3.x - p2.x),
+        y: a * (p1.y - p0.y) + b * (p2.y - p1.y) + c * (p3.y - p2.y),
+    }
+}
+
+fn bez_d2(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, p3: geom.Pt, t: f64) -> geom.Pt {
+    let u = 1.0 - t
+    let a = 6.0 * u
+    let b = 6.0 * t
+    geom.Pt {
+        x: a * (p2.x - 2.0 * p1.x + p0.x) + b * (p3.x - 2.0 * p2.x + p1.x),
+        y: a * (p2.y - 2.0 * p1.y + p0.y) + b * (p3.y - 2.0 * p2.y + p1.y),
+    }
+}
+
+/// Tightest bend radius (mm) of a Bezier, found by sampling. -1.0 when straight.
+fn bez_radius(p: board.Piece) -> f64 {
+    let p0 = geom.Pt { x: p.x0, y: p.y0 }
+    let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+    let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+    let p3 = geom.Pt { x: p.x1, y: p.y1 }
+    let best = -1.0
+    for i in 0..=RADIUS_STEPS {
+        let t = i.to_f64() / RADIUS_STEPS.to_f64()
+        let d1 = bez_d1(p0, p1, p2, p3, t)
+        let d2 = bez_d2(p0, p1, p2, p3, t)
+        let sp = norm(d1)
+        let cr = std.f64.abs(d1.x * d2.y - d1.y * d2.x)
+        if sp > EPS && cr > 1e-9 * sp * sp * sp {
+            let r = sp * sp * sp / cr
+            if best < 0.0 || r < best {
+                best = r
+            }
+        }
+    }
+    best
+}
+
+/// Bend radius (mm) of one piece. -1.0 for a line.
+fn piece_radius(p: board.Piece) -> f64 {
+    if p.kind == "arc" {
+        return p.r
+    }
+    if p.kind == "bezier" {
+        return bez_radius(p)
+    }
+    -1.0
+}
+
+/// Points of a route as a fine polyline: arcs every 2 degrees, Beziers in 64 steps.
+fn fine_points(pieces: [board.Piece]) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for p in pieces {
+        push_apart(mut out, board.piece_start(p))
+        if p.kind == "arc" {
+            let n = std.f64.ceil(std.f64.abs(p.sweep) / 2.0).to_u64()
+            for i in 1..n {
+                push_apart(mut out, geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * i.to_f64() / n.to_f64()))
+            }
+        } else if p.kind == "bezier" {
+            let p0 = geom.Pt { x: p.x0, y: p.y0 }
+            let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+            let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+            let p3 = geom.Pt { x: p.x1, y: p.y1 }
+            for i in 1..64u64 {
+                push_apart(mut out, geom.bez_pt(p0, p1, p2, p3, i.to_f64() / 64.0))
+            }
+        }
+        push_apart(mut out, board.piece_end(p))
+    }
+    out
+}
+
+fn push_apart(mut out: Vec<geom.Pt>, p: geom.Pt) {
+    if out.len() == 0 || geom.dist(out[out.len() - 1], p) > 1e-6 {
+        out.push(p)
+    }
+}
+
+/// The places where a route turns more than TIGHT_DEG with a radius below TIGHT_MM,
+/// as the eye sees a corner. One bend counts once. Each place is its first vertex.
+pub fn tight_turns(pieces: [board.Piece]) -> Vec<geom.Pt> {
+    let pts = fine_points(pieces)
+    let at = Vec.new<f64>()
+    let turn = Vec.new<f64>()
+    let s = 0.0
+    for i in 1..pts.len() {
+        s = s + geom.dist(pts[i - 1], pts[i])
+        if i + 1 < pts.len() {
+            at.push(s)
+            turn.push(turn_deg(diff(pts[i - 1], pts[i]), diff(pts[i], pts[i + 1])))
+        }
+    }
+    let out = Vec.new<geom.Pt>()
+    let window = TIGHT_MM * TIGHT_DEG * std.f64.PI / 180.0
+    let n = at.len()
+    let i: u64 = 0
+    while i < n {
+        let sum = 0.0
+        let j = i
+        let found = false
+        while j < n && at[j] - at[i] <= window {
+            sum = sum + turn[j]
+            if std.f64.abs(sum) > TIGHT_DEG {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if found {
+            out.push(pts[i + 1])
+            while j + 1 < n && at[j + 1] - at[j] <= TIGHT_GAP && turn[j + 1] * sum > 0.0 {
+                j += 1
+            }
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// How often a route changes the side that it bends to. A bend counts when it
+/// turns at least WAVE_DEG, so sampling noise on straight copper does not count.
+pub fn wave_changes(pieces: [board.Piece]) -> u64 {
+    let pts = fine_points(pieces)
+    let side = 0.0
+    let run = 0.0
+    let n = 0u64
+    for i in 2..pts.len() {
+        let t = turn_deg(diff(pts[i - 2], pts[i - 1]), diff(pts[i - 1], pts[i]))
+        run = if t * run < 0.0 { t } else { run + t }
+        if std.f64.abs(run) >= WAVE_DEG && run * side <= 0.0 {
+            if side != 0.0 {
+                n += 1
+            }
+            side = if run > 0.0 { 1.0 } else { -1.0 }
+        }
+    }
+    n
+}
+
+/// Add one route to the measures of its scope.
+/// Joints are only the places between two pieces of the route.
+/// Route ends at pads and vias are not joints.
+pub fn add_route(move s: Stats, r: board.Route) -> Stats {
+    let n = r.pieces.len()
+    if n == 0 {
+        return s
+    }
+    let m = n - 1
+    let turns = Vec.new<f64>()
+    for i in 0..m {
+        let t = turn_deg(dir_end(r.pieces[i]), dir_start(r.pieces[i + 1]))
+        turns.push(t)
+        s.joints = s.joints + 1
+        let raw = std.f64.abs(t)
+        let mag = if raw < TURN_NOISE_DEG { 0.0 } else { raw }
+        if mag > SHARP_DEG {
+            s.sharp = s.sharp + 1
+        }
+        if s.joints == 1 || mag > s.max_turn {
+            s.max_turn = mag
+            s.max_at = board.piece_end(r.pieces[i])
+        }
+    }
+    // A stair step: a short piece between two sharp joints of opposite sign.
+    for k in 1..m {
+        let a = turns[k - 1]
+        let b = turns[k]
+        if board.piece_len(r.pieces[k]) < SHORT_MM && std.f64.abs(a) > SHARP_DEG && std.f64.abs(b) > SHARP_DEG && a * b < 0.0 {
+            s.stairs = s.stairs + 1
+        }
+    }
+    for i in 0..n {
+        let l = board.piece_len(r.pieces[i])
+        s.copper = s.copper + l
+        if r.pieces[i].kind == "arc" || r.pieces[i].kind == "bezier" {
+            s.curve = s.curve + l
+        }
+        let rad = piece_radius(r.pieces[i])
+        if rad > 0.0 {
+            s.radii.push(rad)
+        }
+    }
+    s.tight = s.tight + tight_turns(r.pieces.view_of()).len()
+    s.waves = s.waves + wave_changes(r.pieces.view_of())
+    s.span = s.span + geom.dist(board.piece_start(r.pieces[0]), board.piece_end(r.pieces[m]))
+    s
+}
+
+fn fmt(v: f64) -> str {
+    "${std.f64.round(v * 1000.0) / 1000.0}"
+}
+
+/// Insertion sort. The lists are short, so this is fast enough.
+fn sorted(xs: Vec<f64>) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for x in xs {
+        out.push(x)
+        let j = out.len() - 1
+        while j > 0 && out[j - 1] > out[j] {
+            let tmp = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = tmp
+            j = j - 1
+        }
+    }
+    out
+}
+
+fn join(move xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for x in xs {
+        if !first {
+            out.push(sep)
+        }
+        out.push(x)
+        first = false
+    }
+    out
+}
+
+/// One JSON object for a scope. Values that do not exist are `null`.
+pub fn stats_json(move s: Stats) -> str {
+    let v = sorted(s.radii)
+    let n = v.len()
+    let min_s = if n > 0 { fmt(v[0]) } else { "null" }
+    let med_s = if n == 0 {
+        "null"
+    } else if n % 2 == 1 {
+        fmt(v[n / 2])
+    } else {
+        fmt((v[n / 2 - 1] + v[n / 2]) / 2.0)
+    }
+    let curve_s = if s.copper > EPS { fmt(s.curve / s.copper * 100.0) } else { "null" }
+    let detour_s = if s.span > EPS { fmt(s.copper / s.span) } else { "null" }
+    let turn_s = if s.joints > 0 { fmt(s.max_turn) } else { "null" }
+    let at_s = if s.joints > 0 {
+        "{\"x\":${fmt(s.max_at.x)},\"y\":${fmt(s.max_at.y)}}"
+    } else {
+        "null"
+    }
+    "{\"name\":\"${s.name}\",\"joints\":${s.joints},\"sharp\":${s.sharp},\"max_turn_deg\":${turn_s},\"max_turn_at\":${at_s},\"stairs\":${s.stairs},\"tight\":${s.tight},\"waves\":${s.waves},\"min_radius_mm\":${min_s},\"median_radius_mm\":${med_s},\"curve_pct\":${curve_s},\"copper_mm\":${fmt(s.copper)},\"detour\":${detour_s}}"
+}
+
+fn has_name(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s {
+            return true
+        }
+    }
+    false
+}
+
+/// The whole report for one board.
+pub fn analyse(b: board.Board) -> str {
+    let total = new_stats("board")
+    let names = Vec.new<str>()
+    for r in b.routes {
+        if !has_name(names, r.net) {
+            names.push(r.net.clone())
+        }
+        total = add_route(move total, r)
+    }
+    let texts = Vec.new<str>()
+    let sharp_of = Vec.new<u64>()
+    let turn_of = Vec.new<f64>()
+    let curve_of = Vec.new<f64>()
+    for name in names {
+        let s = new_stats(name.clone())
+        for r in b.routes {
+            if r.net == name {
+                s = add_route(move s, r)
+            }
+        }
+        sharp_of.push(s.sharp)
+        turn_of.push(s.max_turn)
+        curve_of.push(if s.copper > EPS { s.curve / s.copper * 100.0 } else { 0.0 })
+        texts.push(stats_json(s))
+    }
+    // Worst nets: most sharp joints first, then the largest turn,
+    // then the lowest curve share (the stiffest copper).
+    let used = Vec.new<bool>()
+    for _ in 0..texts.len() {
+        used.push(false)
+    }
+    let worst = Vec.new<str>()
+    for _ in 0..WORST_N {
+        let best: u64 = 0
+        let found = false
+        for j in 0..texts.len() {
+            if !used[j] {
+                let better = sharp_of[j] > sharp_of[best] || (sharp_of[j] == sharp_of[best] && (turn_of[j] > turn_of[best] || (turn_of[j] == turn_of[best] && curve_of[j] < curve_of[best])))
+                if !found || better {
+                    best = j
+                    found = true
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        used[best] = true
+        worst.push(texts[best].clone())
+    }
+    let board_s = stats_json(total)
+    "{\"board\":${board_s},\"nets\":[${join(texts, ",")}],\"worst\":[${join(worst, ",")}]}"
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: shape <board.routed.json>")
+            fail std.Malformed { at: 0 }
+        }
+        let text = std.sys.Fs.read_text(args[0])?
+        let b = board.parse(text)?
+        std.sys.Stdio.write_out("${analyse(b)}\n")?
+    }
+}

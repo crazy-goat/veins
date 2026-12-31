@@ -1,0 +1,39 @@
+namespace mcp
+
+// "Your wires": what the person connects, from the connectors of the board and
+// the names of the nets. The program writes no other text.
+
+/// One screw or pin of a connector.
+pub struct Wire {
+    /// Ref of the connector, for example J1.
+    part: str
+    /// Value of the connector, for example "12V IN (+,-)". Empty: none.
+    value: str
+    /// Pin number on the connector.
+    screw: str
+    /// Name of the net. Empty: nothing is connected.
+    net: str
+    /// supply, ground, signal or none.
+    kind: str
+    /// Volts of a supply, from the net name; 0: not known.
+    volts: f64 = 0.0
+}
+
+/// The wires of all connectors that a person wires: screw terminals, jacks and
+/// pin headers. A socket holds a module, so it is not one.
+pub fn your_wires(raw: BoardFile) -> Vec<Wire> {
+    let f = with_families(resolved(raw))
+    let out = Vec.new<Wire>()
+    for p in f.parts {
+        if !is_connector(p.kind) || p.kind.starts_with("PinSocket") {
+            continue
+        }
+        for info in pins_of(p) {
+            let net = net_of(f, "${p.ref}.${info.number}")
+            let kind = if net.is_empty() { "none" } else if is_ground(net) { "ground" } else if is_supply(net) { "supply" } else { "signal" }
+            let volts = if kind == "supply" { volts_of(net) ?? 0.0 } else { 0.0 }
+            out.push(Wire { part: p.ref.clone(), value: p.value.clone(), screw: info.number.clone(), net: net, kind: kind, volts: volts })
+        }
+    }
+    out
+}

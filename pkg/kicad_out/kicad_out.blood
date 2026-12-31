@@ -1,0 +1,223 @@
+namespace kicad_out
+
+/// Largest allowed distance between a Bezier curve and its segments, in mm.
+/// geom.CURVE_TOL: the verifier uses the same chords, so KiCad and verify see
+/// the same copper. A 0.05 mm chord cut corners by up to 0.05 mm, enough to
+/// hide a clearance violation of 0.2 mm.
+const MAX_SAGITTA: f64 = geom.CURVE_TOL
+
+/// Exported KiCad text and the counts for the command line summary.
+pub struct Export {
+    text: str
+    segments: u64
+    arcs: u64
+    flattened: u64
+    removed: u64
+    vias: u64 = 0
+}
+
+priv struct Tracks {
+    out: str = ""
+    segments: u64 = 0
+    arcs: u64 = 0
+    flattened: u64 = 0
+    vias: u64 = 0
+}
+
+priv struct Stripped {
+    text: str
+    removed: u64
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+/// True when the form at pos is a track or via form.
+priv fn is_track_form(text: str, pos: u64) -> bool {
+    let start = pos + 1
+    let end = start
+    while end < text.len() && !is_space(text.byte(end)) && text.byte(end) != '(' && text.byte(end) != ')' {
+        end += 1
+    }
+    let head = text[start..end].clone()
+    head == "segment" || head == "via" || head == "arc"
+}
+
+/// Copy the text without the top-level track and via forms. All other bytes stay.
+priv fn strip_tracks(text: str) -> Stripped {
+    let out = ""
+    let copied: u64 = 0
+    let depth: u64 = 0
+    let in_string = false
+    let drop_from: u64 = 0
+    let dropping = false
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if in_string {
+            if c == '\\' {
+                i += 1
+            } else if c == '"' {
+                in_string = false
+            }
+        } else if c == '"' {
+            in_string = true
+        } else if c == '(' {
+            if depth == 1 && is_track_form(text, i) {
+                dropping = true
+                drop_from = i
+                while drop_from > copied && is_space(text.byte(drop_from - 1)) {
+                    drop_from -= 1
+                }
+            }
+            depth += 1
+        } else if c == ')' && depth > 0 {
+            depth -= 1
+            if depth == 1 && dropping {
+                out.push(text[copied..drop_from])
+                copied = i + 1
+                dropping = false
+                removed += 1
+            }
+        }
+        i += 1
+    }
+    out.push(text[copied..text.len()])
+    Stripped { text: out, removed: removed }
+}
+
+/// Format a coordinate with up to 6 decimals (KiCad keeps nanometres). The
+/// 4 decimals of kicad.fmt_num move copper by up to 0.00005 mm.
+priv fn fmt6(v: f64) -> str {
+    let n = (v * 1000000.0).round().to_i64()
+    let neg = n < 0
+    let a = if neg { -n } else { n }
+    let whole = a / 1000000
+    let frac = a % 1000000
+    let s = ""
+    if neg && a != 0 { s.push("-") }
+    std.text.push_i64(mut s, whole)
+    s.push(".")
+    let digits = ""
+    std.text.push_i64(mut digits, frac)
+    let pad = 6 - digits.len()
+    for _ in 0..pad {
+        s.push("0")
+    }
+    s.push(digits)
+    while s.len() > 0 && s.byte(s.len() - 1) == '0' && s.byte(s.len() - 2) != '.' {
+        s = s[..s.len() - 1].clone()
+    }
+    s
+}
+
+priv fn point(name: str, p: geom.Pt, ox: f64, oy: f64) -> str {
+    "(${name} ${fmt6(p.x + ox)} ${fmt6(p.y + oy)})"
+}
+
+priv fn tail(width: f64, layer: str, net: u64) -> str {
+    "(width ${kicad.fmt_num(width)}) (layer \"${layer}\") (net ${net}))\n"
+}
+
+priv fn add_segment(mut t: Tracks, a: geom.Pt, b: geom.Pt, width: f64, layer: str, net: u64, ox: f64, oy: f64) {
+    if kicad.r4(a.x) == kicad.r4(b.x) && kicad.r4(a.y) == kicad.r4(b.y) {
+        return
+    }
+    t.out.push("\t(segment ${point("start", a, ox, oy)} ${point("end", b, ox, oy)} ${tail(width, layer, net)}")
+    t.segments += 1
+}
+
+priv fn add_arc(mut t: Tracks, p: board.Piece, a0: f64, sweep: f64, width: f64, layer: str, net: u64, ox: f64, oy: f64) {
+    let a = geom.arc_pt(p.cx, p.cy, p.r, a0)
+    let m = geom.arc_pt(p.cx, p.cy, p.r, a0 + sweep / 2.0)
+    let b = geom.arc_pt(p.cx, p.cy, p.r, a0 + sweep)
+    t.out.push("\t(arc ${point("start", a, ox, oy)} ${point("mid", m, ox, oy)} ${point("end", b, ox, oy)} ${tail(width, layer, net)}")
+    t.arcs += 1
+}
+
+priv fn net_number(root: kicad.Node, name: str) -> u64 fails { std.Malformed } {
+    for i in 0..root.items.len() {
+        let n = root.items[i]
+        if n.is_list && n.items.len() >= 3 && n.items[0].atom == "net" && n.items[2].atom == name {
+            return (std.num.parse_u64(n.items[1].atom) ?? 0)
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// Replace all tracks and vias of the original board with the routed pieces.
+/// Fails when a route names a net that the net table does not have.
+pub fn export_board(original: str, routed: board.Board) -> Export fails { std.Malformed } {
+    let root = kicad.parse(original)?
+    let (_, stats) = kicad.extract(root, routed.name, routed.track_width, routed.clearance)?
+    let ox = stats.origin_x
+    let oy = stats.origin_y
+    let t = Tracks { }
+    for route in routed.routes {
+        let net = net_number(root, route.net)?
+        let w = route.width
+        let layer = if board.route_layer(routed, route) == "top" { "F.Cu" } else { "B.Cu" }
+        for p in route.pieces {
+            if p.kind == "line" {
+                add_segment(mut t, board.piece_start(p), board.piece_end(p), w, layer, net, ox, oy)
+            } else if p.kind == "arc" {
+                if std.f64.abs(p.sweep) > 359.0 {
+                    add_arc(mut t, p, p.a0, p.sweep / 2.0, w, layer, net, ox, oy)
+                    add_arc(mut t, p, p.a0 + p.sweep / 2.0, p.sweep / 2.0, w, layer, net, ox, oy)
+                } else {
+                    add_arc(mut t, p, p.a0, p.sweep, w, layer, net, ox, oy)
+                }
+            } else if p.kind == "bezier" {
+                let start = board.piece_start(p)
+                let pts = geom.bez_flat(start, geom.Pt { x: p.p1x, y: p.p1y }, geom.Pt { x: p.p2x, y: p.p2y }, board.piece_end(p), MAX_SAGITTA)
+                let before = t.segments
+                for i in 1..pts.len() {
+                    add_segment(mut t, pts[i - 1], pts[i], w, layer, net, ox, oy)
+                }
+                t.flattened += t.segments - before
+            } else {
+                fail std.Malformed { at: 0 }
+            }
+        }
+    }
+    for v in routed.vias {
+        let net = net_number(root, v.net)?
+        let at = point("at", geom.Pt { x: v.x, y: v.y }, ox, oy)
+        t.out.push("\t(via ${at} (size ${kicad.fmt_num(v.d)}) (drill ${kicad.fmt_num(v.drill)}) (layers \"F.Cu\" \"B.Cu\") (net ${net}))\n")
+        t.vias += 1
+    }
+    let stripped = strip_tracks(original)
+    let close: u64 = stripped.text.len()
+    while close > 0 && stripped.text.byte(close - 1) != ')' {
+        close -= 1
+    }
+    let text = stripped.text[0..close - 1].clone()
+    if !text.ends_with("\n") {
+        text.push("\n")
+    }
+    text.push(t.out)
+    text.push(stripped.text[close - 1..stripped.text.len()])
+    Export { text: text, segments: t.segments, arcs: t.arcs, flattened: t.flattened, removed: stripped.removed, vias: t.vias }
+}
+
+/// Command line entry. Write a routed board back to a .kicad_pcb file.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: kicad_out.main -- <original.kicad_pcb> <routed.json> <out.kicad_pcb>")
+            fail std.Malformed { at: 0 }
+        }
+        let original = std.sys.Fs.read_text(args[0])?
+        let routed = board.parse(std.sys.Fs.read_text(args[1])?)?
+        let out = export_board(original, routed)?
+        let parent = std.path.parent(args[2]) ?? ""
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.write_text(args[2], out.text)?
+        std.sys.Stdio.write_out("kicad_out: ${args[1]} -> ${args[2]}\n  removed tracks/vias: ${out.removed}\n  segments:            ${out.segments}\n  arcs:                ${out.arcs}\n  flattened segments:  ${out.flattened}\n  vias:                ${out.vias}\n")?
+    }
+}

@@ -1,0 +1,269 @@
+namespace desktop
+
+// The tab Schematic: the drawing of mcp.schematic_of on a sheet, with the
+// same zoom and pan as the board.
+
+/// Smallest text on the screen, in points (about 5 pixels). Smaller text is
+/// not drawn.
+const MIN_TEXT: f64 = 2.5
+/// A block title is never smaller than this on the screen.
+const MIN_TITLE: f64 = 11.0
+/// Size of a block title in the drawing.
+const TITLE_SIZE: f64 = 24.0
+
+/// One text of the drawing: the base line point, the size and the colour.
+pub struct Note {
+    x: f64
+    y: f64
+    size: f64
+    text: str
+    anchor: u8
+    rgb: u32
+}
+
+pub struct Sheet {
+    width: f64 = 0.0
+    height: f64 = 0.0
+    prims: Vec<Prim> = []
+    pages: Vec<u64> = []
+    notes: Vec<Note> = []
+    /// The frames of the blocks, in drawing units.
+    blocks: Vec<Area> = []
+    /// The symbols of the parts, and the first prim of the lines of the drawing.
+    spots: Vec<(str, Area)> = []
+    first: u64 = 0
+    /// The lines that carry a net, for the light of a whole net.
+    wires: Vec<(str, geom.Pt, geom.Pt)> = []
+}
+
+/// The frame of each block: the lines that start at the corner above its title.
+fn block_areas(d: schematic.Drawing) -> Vec<Area> {
+    let out = Vec.new<Area>()
+    for t in d.texts {
+        if t.size != TITLE_SIZE {
+            continue
+        }
+        let x = t.x - 10.0
+        let y = t.y - 28.0
+        let a = Area { x0: x, y0: y, x1: x, y1: y }
+        for l in d.lines {
+            let from = std.f64.abs(l.x0 - x) < 0.01 && std.f64.abs(l.y0 - y) < 0.01
+            let to = std.f64.abs(l.x1 - x) < 0.01 && std.f64.abs(l.y1 - y) < 0.01
+            if from || to {
+                a.x1 = std.f64.max(a.x1, std.f64.max(l.x0, l.x1))
+                a.y1 = std.f64.max(a.y1, std.f64.max(l.y0, l.y1))
+            }
+        }
+        if a.x1 > x && a.y1 > y {
+            out.push(a)
+        }
+    }
+    out
+}
+
+/// What a double click at (x, y) of the panel does: show the block there, or
+/// the whole sheet again when the view is not the whole sheet.
+pub fn zoom_block(s_blocks: Vec<Area>, base: Fit, now: Camera, x: f64, y: f64, cw: f64, ch: f64) -> Camera {
+    if now.zoom != 1.0 || now.px != 0.0 || now.py != 0.0 {
+        return Camera {}
+    }
+    let mx = (x - base.ox) / base.scale
+    let my = (y - base.oy) / base.scale
+    for a in s_blocks {
+        if mx >= a.x0 && mx <= a.x1 && my >= a.y0 && my <= a.y1 {
+            let scale = 0.95 * std.f64.min(cw / (a.x1 - a.x0), ch / (a.y1 - a.y0))
+            let zoom = std.f64.min(scale / base.scale, MAX_ZOOM)
+            return Camera { zoom: zoom, px: cw / 2.0 - zoom * (base.ox + (a.x0 + a.x1) / 2.0 * base.scale), py: ch / 2.0 - zoom * (base.oy + (a.y0 + a.y1) / 2.0 * base.scale) }
+        }
+    }
+    Camera {}
+}
+
+/// "#rrggbb" as a number; black for other text.
+pub fn rgb_of(ink: str) -> u32 {
+    let v: u32 = 0
+    for i in 1..ink.len() {
+        let c = ink.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 } else if c >= 'A' && c <= 'F' { c - 'A' + 10u8 } else { 0u8 }
+        v = v * 16u32 + d.to_u32()
+    }
+    v
+}
+
+pub fn sheet_of(source: schematic.Drawing, dark: bool) -> Sheet {
+    let d = schematic.themed(source, dark)
+    let prims = Vec.new<Prim>()
+    if d.width > 0.0 && d.height > 0.0 {
+        add_fill(mut prims, rect_pts(d.width / 2.0, d.height / 2.0, d.width, d.height), rgb_of(schematic.background(dark)))
+    }
+    let first = prims.len()
+    for l in d.lines {
+        add_line(mut prims, geom.Pt { x: l.x0, y: l.y0 }, geom.Pt { x: l.x1, y: l.y1 }, 1.2, 1.0, rgb_of(l.ink))
+    }
+    for c in d.circles {
+        let pts = circle_pts(c.x, c.y, c.r)
+        if c.filled {
+            add_fill(mut prims, pts, rgb_of(c.ink))
+        } else {
+            add_stroke(mut prims, pts, 1.2, 1.0, rgb_of(c.ink), true)
+        }
+    }
+    let notes = Vec.new<Note>()
+    for t in d.texts {
+        notes.push(Note { x: t.x, y: t.y, size: t.size, text: t.text.clone(), anchor: t.anchor, rgb: rgb_of(t.ink) })
+    }
+    let pages = page_starts(prims)
+    let blocks = block_areas(source)
+    let spots = Vec.new<(str, Area)>()
+    for a in source.spots {
+        spots.push((a.ref.clone(), Area { x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1 }))
+    }
+    let carry = Vec.new<(str, geom.Pt, geom.Pt)>()
+    for l in source.lines {
+        if !l.net.is_empty() {
+            carry.push((l.net.clone(), geom.Pt { x: l.x0, y: l.y0 }, geom.Pt { x: l.x1, y: l.y1 }))
+        }
+    }
+    Sheet { width: d.width, height: d.height, prims: prims, pages: pages, notes: notes, blocks: blocks, spots: spots, first: first, wires: carry }
+}
+
+/// The texts of the sheet, each at its place; texts outside the panel are left out.
+fn draw_notes(mut v: ui.View<Msg>, s: Sheet, f: Fit, cw: f64, ch: f64) {
+    for i in 0..s.notes.len() {
+        let n = s.notes[i]
+        let title = n.size == TITLE_SIZE
+        let size = if title { std.f64.max(n.size * f.scale, MIN_TITLE) } else { n.size * f.scale }
+        if size < MIN_TEXT {
+            continue
+        }
+        let font = ui.Font { face: ui.FACE_MONO, size_pt: size.to_f32() }
+        let w = v.measure_text(n.text, font).to_f64()
+        let x = px_x(f, n.x) - if n.anchor == 1u8 { w / 2.0 } else if n.anchor == 2u8 { w } else { 0.0 }
+        // A title that had to grow starts at the top of its frame.
+        let y = if title && size > n.size * f.scale { px_y(f, n.y - 28.0) + 1.0 } else { px_y(f, n.y) - size }
+        if x >= 0.0 && y >= 0.0 && x + w <= cw && y + size * 1.3 <= ch {
+            let st = v.style(ui.Style.plain().with_font(font).with_color(ui.Color.from_rgb(n.rgb, 1.0)))
+            let at = ui.Insets { left: x.to_f32(), top: y.to_f32() }
+            v.col("n${i}", ui.Box { h: ui.Sizing.fixed(ch.to_f32()), pad: at }) { mut v => v.text("t", n.text.clone(), st) }
+        }
+    }
+}
+
+/// How near a net name or a click is to its wire, in drawing units.
+const REACH: f64 = 6.5
+
+priv fn within(a: Area, x: f64, y: f64, more: f64) -> bool {
+    x >= a.x0 - more && x <= a.x1 + more && y >= a.y0 - more && y <= a.y1 + more
+}
+
+/// What a click at (x, y) of the sheet selects: (part, net), "" for none.
+pub fn sheet_hit(s: Sheet, nets: Vec<str>, x: f64, y: f64) -> (str, str) {
+    for a in s.spots {
+        if !a.0.starts_with("*") && within(a.1, x, y, 1.0) {
+            return (a.0.clone(), "")
+        }
+    }
+    for w in s.wires {
+        if off_segment(x, y, w.1, w.2) <= REACH && in_list(nets, w.0) {
+            return ("", w.0.clone())
+        }
+    }
+    // A name of a net: the text of one line starts near the point.
+    for n in s.notes {
+        let half = n.text.len().to_f64() * n.size * 0.3
+        let left = n.x - half * n.anchor.to_f64()
+        if in_list(nets, n.text) && x >= left && x <= left + 2.0 * half && y >= n.y - n.size && y <= n.y + 2.0 {
+            return ("", n.text.clone())
+        }
+    }
+    ("", "")
+}
+
+/// The colour mixed most of the way to the paper.
+priv fn pale(rgb: u32, paper: u32) -> u32 {
+    let r = ((rgb >> 16u32 & 0xffu32) * 4u32 + (paper >> 16u32 & 0xffu32) * 6u32) / 10u32
+    let g = ((rgb >> 8u32 & 0xffu32) * 4u32 + (paper >> 8u32 & 0xffu32) * 6u32) / 10u32
+    let b = ((rgb & 0xffu32) * 4u32 + (paper & 0xffu32) * 6u32) / 10u32
+    r << 16u32 | g << 8u32 | b
+}
+
+/// The sheet as the selection shows it: the picked part has a box, its wires
+/// and names keep their colours, all else is pale. Without a selection the
+/// sheet itself.
+pub fn lit_sheet(s: Sheet, b: board.Board, picked: str, panel: str) -> Sheet {
+    let part = selected_ref(picked, panel)
+    let nets = if !part.is_empty() {
+        signal_nets(b, part)
+    } else if panel.starts_with("net:") {
+        [panel[4..].clone()].to_vec()
+    } else {
+        return s.clone()
+    }
+    if s.prims.is_empty() {
+        return s.clone()
+    }
+    let paper = s.prims[0].rgb
+    let ink: u32 = if (paper >> 16u32) > 0x80u32 { 0x14201bu32 } else { 0xffffffu32 }
+    // Every line of the nets, in all places of the sheet.
+    let seen = Vec.new<bool>()
+    for p in s.prims {
+        let mine = false
+        if !p.tri {
+            for w in s.wires {
+                if in_list(nets, w.0) && off_segment(p.a.x, p.a.y, w.1, w.2) < 0.5 && off_segment(p.b.x, p.b.y, w.1, w.2) < 0.5 {
+                    mine = true
+                    break
+                }
+            }
+        }
+        seen.push(mine)
+    }
+    let boxes = Vec.new<Area>()
+    for a in s.spots {
+        if a.0 == part {
+            boxes.push(a.1)
+        }
+    }
+    let prims = s.prims.clone()
+    for i in s.first..prims.len() {
+        let p = prims[i]
+        let mine = seen[i]
+        for a in boxes {
+            mine = mine || within(a, p.a.x, p.a.y, 0.5) && within(a, p.b.x, p.b.y, 0.5)
+        }
+        if !mine {
+            prims[i].rgb = pale(p.rgb, paper)
+        } else if seen[i] {
+            prims[i].width_mm = 2.4
+            prims[i].min_px = 2.0
+        }
+    }
+    for a in boxes {
+        let c = [geom.Pt { x: a.x0 - 3.0, y: a.y0 - 3.0 }, geom.Pt { x: a.x1 + 3.0, y: a.y0 - 3.0 }, geom.Pt { x: a.x1 + 3.0, y: a.y1 + 3.0 }, geom.Pt { x: a.x0 - 3.0, y: a.y1 + 3.0 }]
+        for k in 0..4u64 {
+            add_line(mut prims, c[k], c[(k + 1) % 4], 2.0, 2.0, ink)
+        }
+    }
+    let notes = s.notes.clone()
+    for i in 0..notes.len() {
+        let n = notes[i].clone()
+        let mine = in_list(nets, n.text) || n.text == part || n.text.starts_with("$part ")
+        for a in boxes {
+            mine = mine || within(a, n.x, n.y, 2.0)
+        }
+        if !mine {
+            notes[i].rgb = pale(n.rgb, paper)
+        }
+    }
+    let pages = page_starts(prims)
+    Sheet { width: s.width, height: s.height, prims: prims, pages: pages, notes: notes, blocks: s.blocks.clone(), spots: s.spots.clone(), first: s.first }
+}
+
+/// Distance from (x, y) to the segment a-b.
+priv fn off_segment(x: f64, y: f64, a: geom.Pt, b: geom.Pt) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = dx * dx + dy * dy
+    let t = if len > 0.0 { std.f64.max(0.0, std.f64.min(1.0, ((x - a.x) * dx + (y - a.y) * dy) / len)) } else { 0.0 }
+    std.f64.hypot(x - a.x - t * dx, y - a.y - t * dy)
+}

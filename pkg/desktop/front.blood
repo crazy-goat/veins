@@ -1,0 +1,72 @@
+namespace desktop
+
+// `veins open` passes --front, unless --no-focus: a person asked for the
+// window. A test or a direct start does not take the focus. The calls are those of AppKit.
+
+pub const FRONT_ARG: str = "--front"
+
+extern service Objc {
+    fn class(name: std.ffi.CStr) -> u64 = "objc_getClass";
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    fn send(obj: u64, sel: u64, arg: u64) -> u64 = "objc_msgSend";
+    fn send_text(obj: u64, sel: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend";
+}
+
+/// Bring the window of this program to the front.
+pub fn come_to_front() needs { Objc } {
+    let app = Objc.send(Objc.class(c"NSApplication"), Objc.sel(c"sharedApplication"), 0)
+    if app != 0 {
+        let _ = Objc.send(app, Objc.sel(c"activateIgnoringOtherApps:"), 1)
+    }
+}
+
+/// True when another window is there: it shows the board in a tab and, with
+/// `focus`, comes to the front.
+pub fn hand_over(board: str, focus: bool) -> bool needs { Objc, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let cmd = std.sys.command("/bin/ps")
+    std.sys.arg(mut cmd, "-axo")
+    std.sys.arg(mut cmd, "pid=,command=")
+    let list = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o.stdout.clone(),
+        .Err(_) => return false,
+    }
+    let .Some(pid) = owner(list, registered(list), std.sys.Process.pid().to_u64()) else { return false }
+    ask_window(pid, mcp.full_path(board))
+    if focus {
+        let app = Objc.send(Objc.class(c"NSRunningApplication"), Objc.sel(c"runningApplicationWithProcessIdentifier:"), pid)
+        if app != 0 {
+            let _ = Objc.send(app, Objc.sel(c"activateWithOptions:"), 2)
+        }
+    }
+    true
+}
+
+priv fn ns_string(text: std.ffi.CStr) -> u64 needs { Objc } {
+    Objc.send_text(Objc.class(c"NSString"), Objc.sel(c"stringWithUTF8String:"), text)
+}
+
+priv fn says(value: u64, word: std.ffi.CStr) -> bool needs { Objc } {
+    value != 0 && (Objc.send(value, Objc.sel(c"isEqualToString:"), ns_string(word)) & 1) == 1
+}
+
+/// A click on the empty top bar: drag the window, or do on a double click what
+/// macOS does on a title bar (zoom, minimize or nothing).
+pub fn title_click(double: bool) needs { Objc } {
+    let app = Objc.send(Objc.class(c"NSApplication"), Objc.sel(c"sharedApplication"), 0)
+    let event = Objc.send(app, Objc.sel(c"currentEvent"), 0)
+    let window = if event == 0 { 0u64 } else { Objc.send(event, Objc.sel(c"window"), 0) }
+    if window == 0 {
+        return
+    }
+    if !double {
+        let _ = Objc.send(window, Objc.sel(c"performWindowDragWithEvent:"), event)
+        return
+    }
+    let defaults = Objc.send(Objc.class(c"NSUserDefaults"), Objc.sel(c"standardUserDefaults"), 0)
+    let action = Objc.send(defaults, Objc.sel(c"stringForKey:"), ns_string(c"AppleActionOnDoubleClick"))
+    if says(action, c"Minimize") {
+        let _ = Objc.send(window, Objc.sel(c"miniaturize:"), 0)
+    } else if !says(action, c"None") {
+        let _ = Objc.send(window, Objc.sel(c"zoom:"), 0)
+    }
+}

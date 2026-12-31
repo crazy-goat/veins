@@ -1,0 +1,465 @@
+namespace mcp
+
+// Where the element of a part comes from (field "from" of the board file):
+//   "builtin" or nothing          a type of library.blood
+//   "kicad:<Library>:<Name>"      a fetched library; part_add copies the element
+//                                 to parts/<Library>.<Name>.part.json
+//   "file:parts/<name>.part.json" an own component, relative to the board file
+//   "user:<name>"                 an own component of the user directory; it is
+//                                 copied to parts/user.<name>.part.json
+// load reads only files beside the board, so a project needs no library.
+
+/// True when the part is a built-in type.
+pub fn is_builtin(from: str) -> bool {
+    from.is_empty() || from == "builtin"
+}
+
+/// The type of a part, whatever its origin. None: unknown or not loaded.
+pub fn type_of(p: Part) -> Option<PartType> {
+    if is_builtin(p.origin) {
+        part_type(p.kind)
+    } else {
+        p.own.clone()
+    }
+}
+
+/// Library and name of "kicad:<Library>:<Name>".
+fn kicad_name(from: str) -> Option<(str, str)> {
+    if !from.starts_with("kicad:") {
+        return .None
+    }
+    let words = from[6..].clone().split(":")
+    if words.len() != 2 || !parts.safe_name(words[0]) || !parts.safe_name(words[1]) {
+        return .None
+    }
+    .Some((words[0].clone(), words[1].clone()))
+}
+
+/// The component file of an origin, relative to the board file.
+pub fn component_path(from: str) -> Option<str> {
+    if from.starts_with("file:") {
+        let path = from[5..]
+        if !path.ends_with(".part.json") || path.starts_with("/") || path.contains("..") || path.contains("\\") {
+            return .None
+        }
+        return .Some(path.clone())
+    }
+    if from.starts_with("lib:") {
+        let name = from[4..].clone()
+        return if parts.safe_name(name) { .Some("parts/lib.${name}.part.json") } else { .None }
+    }
+    if from.starts_with("user:") {
+        let name = from[5..].clone()
+        return if parts.safe_name(name) { .Some("parts/user.${name}.part.json") } else { .None }
+    }
+    let .Some(k) = kicad_name(from) else {
+        return .None
+    }
+    .Some("parts/${k.0}.${k.1}.part.json")
+}
+
+/// The facts of a component in the form of the built-in types.
+pub fn type_from(c: parts.Component) -> PartType {
+    let pads = Vec.new<TypePad>()
+    let front = false
+    for p in c.footprint.pads {
+        let name = ""
+        let kind = ""
+        for unit in c.symbol.units {
+            for s in unit.pins {
+                if s.number == p.number {
+                    name = s.name.clone()
+                    kind = s.electrical.clone()
+                }
+            }
+        }
+        pads.push(TypePad { name: name, kind: kind, pin: p.number.clone(), x: p.x, y: p.y, w: p.w, h: p.h, drill: p.drill, shape: p.shape.clone(), slot: p.slot })
+        front = true
+    }
+    let box = c.footprint.body.clone()
+    if !(box.x1 > box.x0 && box.y1 > box.y0) {
+        box = c.footprint.courtyard.clone()
+    }
+    let holes = Vec.new<TypeHole>()
+    for h in c.footprint.holes {
+        holes.push(TypeHole { x: h.x, y: h.y, drill: h.drill, w: h.w, h: h.h })
+    }
+    let k = c.footprint.keepout.clone()
+    let free = if k.x1 > k.x0 && k.y1 > k.y0 { [k.x0, k.y0, k.x1, k.y1].to_vec() } else { Vec.new<f64>() }
+    if free.is_empty() {
+        free = known_antenna(c.name, box.x0, box.y0, box.x1)
+    }
+    let notes = c.footprint.notes.clone()
+    let known = parts.package_height(c.name)
+    let height = if c.height_estimated || c.footprint.height <= 0.0 { known ?? c.footprint.height } else { c.footprint.height }
+    if height <= 0.0 && !c.footprint.pads.is_empty() {
+        height = 2.0
+        notes.push("its height is not known: only the 3D picture draws it flat (2 mm); the board and the factory files are right. Nothing to do (if you know it: \"height\": mm in the part)")
+    }
+    PartType { cable: c.footprint.cable.clone(), description: c.description.clone(), datasheet: c.datasheet.clone(), params: shop_params(c), element: c.origin.element.clone(), notes: notes, model: c.model.clone(), stl: c.stl.clone(), under: c.footprint.under, faults: parts.faults(c), stale: parts.stale(c), estimated: c.confidence == "estimated", free: free, name: c.name.clone(), side: if front { "front" } else { "both" }, pads: pads, holes: holes, height: height, x0: box.x0, y0: box.y0, x1: box.x1, y1: box.y1 }
+}
+
+/// The component files of the parts, as (relative path, text). Files that
+/// cannot be read are left out.
+pub fn component_files(f: BoardFile, board_path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let dir = dir_of(board_path)
+    let out = Vec.new<(str, str)>()
+    for p in f.parts {
+        if is_builtin(p.origin) {
+            continue
+        }
+        if component_path(p.origin) is .Some(rel) {
+            if read_maybe("${dir}/${rel}") is .Some(text) {
+                out.push((rel.clone(), text))
+            }
+        }
+    }
+    out
+}
+
+/// Give each part the type from its component text.
+pub fn attach_texts(mut f: BoardFile, files: Vec<(str, str)>) {
+    for i in 0..f.parts.len() {
+        if component_path(f.parts[i].origin) is .Some(rel) {
+            for file in files {
+                if file.0 == rel && parts.decode(file.1) is .Some(c) {
+                    f.parts[i].own = .Some(type_from(c))
+                }
+            }
+        }
+    }
+}
+
+/// Read the component files of the parts. Parts that have no file keep None.
+pub fn attach(mut f: BoardFile, board_path: str) needs { std.sys.Fs } {
+    let files = component_files(f, board_path)
+    attach_texts(mut f, files)
+}
+
+/// Why the element of a part is not there, and what to do.
+fn missing_element(p: Part) -> (str, str) {
+    if component_path(p.origin) is .Some(rel) {
+        let what = if !p.origin.starts_with("file:") {
+            "Remove the part with part_remove and add it again with part_add and from: that copies the element from the fetched library or the user directory. When the library is not fetched, ask the person with library_request. part_search shows what exists."
+        } else {
+            "Write the component file ${rel} beside the board file, or change from. part_search shows what exists."
+        }
+        ("the element '${p.origin}' is not found: ${rel} is missing or is not a component file", what)
+    } else {
+        ("from '${p.origin}' is not builtin, user:<name>, kicad:<Library>:<Name> or file:parts/<name>.part.json", "Correct from. part_search shows the elements and their from text.")
+    }
+}
+
+/// The text of a .kicad_sym library of the library directory.
+fn symbol_file(dir: str, library: str) -> Option<kicad.Node> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${dir}/${library}.kicad_sym") else {
+        return .None
+    }
+    parts.symbol_library(text)
+}
+
+fn footprint_file(dir: str, library: str, name: str) -> Option<parts.Component> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${dir}/${library}.pretty/${name}.kicad_mod") else {
+        return .None
+    }
+    parts.footprint_of(text, library)
+}
+
+/// "kicad:<Library>:<Name>": a footprint or a symbol of a fetched library,
+/// from the collection, else from the unpacked files.
+pub fn from_library(dir: str, from: str) -> Option<parts.Component> needs { std.sys.Fs } {
+    let .Some(k) = kicad_name(from) else {
+        return .None
+    }
+    if parts.footprint_named(dir, k.0, k.1) is .Some(c) {
+        return .Some(c)
+    }
+    if parts.symbol_named(dir, k.0, k.1) is .Some(c) {
+        return .Some(c)
+    }
+    if footprint_file(dir, k.0, k.1) is .Some(c) {
+        return .Some(c)
+    }
+    let .Some(lib) = symbol_file(dir, k.0) else {
+        return .None
+    }
+    let .Some(found) = parts.symbol_of(lib, k.1, k.0) else {
+        return .None
+    }
+    let c = found.component.clone()
+    let words = found.footprint.split(":")
+    if words.len() == 2 && parts.safe_name(words[0]) && parts.safe_name(words[1]) {
+        if footprint_file(dir, words[0], words[1]) is .Some(f) {
+            c.footprint = f.footprint.clone()
+        }
+    }
+    .Some(c)
+}
+
+/// An own component of the user directory.
+pub fn from_user(dir: str, from: str) -> Option<parts.Component> needs { std.sys.Fs } {
+    let name = from[5..].clone()
+    if !parts.safe_name(name) {
+        return .None
+    }
+    let .Some(text) = read_maybe("${dir}/${name}.part.json") else {
+        return .None
+    }
+    parts.decode(text)
+}
+
+/// The element of a user:, lib: or kicad: origin.
+pub fn element_of(from: str) -> Option<parts.Component> needs { std.sys.Fs, std.sys.Env } {
+    if from.starts_with("user:") {
+        return from_user(parts.user_dir(), from)
+    }
+    if from.starts_with("lib:") {
+        let name = from[4..].clone()
+        if !parts.safe_name(name) {
+            return .None
+        }
+        let .Some(c) = parts.component_named(parts.default_dir(), name) else {
+            return .None
+        }
+        return .Some(unit_names(usual(c)))
+    }
+    let .Some(c) = from_library(parts.default_dir(), from) else {
+        return .None
+    }
+    .Some(unit_names(c))
+}
+
+/// The footprint that a person who solders by hand usually has, where the one
+/// of the library symbol is another: DIP, wide TO-92, the small trim pot.
+fn usual(c: parts.Component) -> parts.Component needs { std.sys.Fs, std.sys.Env } {
+    let want = if c.origin.element == "TO-92_Inline" {
+        "kicad:Package_TO_SOT_THT:TO-92_Inline_Wide"
+    } else if c.name == "LM339" {
+        "kicad:Package_DIP:DIP-14_W7.62mm"
+    } else if c.name == "R_Potentiometer_Trim" {
+        "kicad:Potentiometer_THT:Potentiometer_Bourns_3296W_Vertical"
+    } else {
+        ""
+    }
+    let out = c.clone()
+    if want.is_empty() {
+        return out
+    }
+    if from_library(parts.default_dir(), want) is .Some(k) && same_pins(k, c) {
+        out.footprint = k.footprint.clone()
+        if !(out.footprint.height > 0.0) {
+            out.footprint.height = c.footprint.height
+        }
+        if want.contains("DIP-") {
+            out.footprint.height = 4.0
+        }
+        out.origin.library = k.origin.library.clone()
+        out.origin.element = k.origin.element.clone()
+        out.description = std.text.replace(out.description, "SOIC-14/TSSOP-14", "DIP-14")
+    }
+    out
+}
+
+/// The other footprint has a pad for each pin of the symbol, and no pad more
+/// that needs one: a mounting pad "MP" does not count.
+fn same_pins(k: parts.Component, c: parts.Component) -> bool {
+    let pins = Vec.new<str>()
+    for u in c.symbol.units {
+        for p in u.pins {
+            pins.push(p.number.clone())
+        }
+    }
+    let pads = Vec.new<str>()
+    let ok = !pins.is_empty()
+    for p in k.footprint.pads {
+        if !p.number.is_empty() && p.number != "MP" {
+            ok = ok && pins.contains(p.number)
+            pads.push(p.number.clone())
+        }
+    }
+    for n in pins {
+        ok = ok && (n == "MP" || pads.contains(n))
+    }
+    ok
+}
+
+/// In a chip of several equal units the pins get the number of the unit:
+/// 1IN+, 1IN-, 1OUT. The words come from the symbol of the library.
+fn unit_names(c: parts.Component) -> parts.Component {
+    let out = c.clone()
+    let seen = Vec.new<str>()
+    let repeated = false
+    for u in c.symbol.units {
+        let here = Vec.new<str>()
+        for p in u.pins {
+            if u.unit > 0 && !p.electrical.starts_with("power") {
+                // A pin without a name has its number or "~" there.
+                let name: str = if p.name == p.number { "~" } else { p.name.clone() }
+                repeated = repeated || seen.contains(name)
+                here.push(name)
+            }
+        }
+        for name in here {
+            seen.push(name.clone())
+        }
+    }
+    if !repeated {
+        return out
+    }
+    for i in 0..out.symbol.units.len() {
+        let unit = out.symbol.units[i].unit
+        if unit == 0 {
+            continue
+        }
+        let bases = Vec.new<str>()
+        for p in out.symbol.units[i].pins {
+            let none = p.name.is_empty() || p.name == "~" || p.name == p.number
+            let gives = p.electrical == "output" || p.electrical == "open_collector" || p.electrical == "tri_state"
+            let base: str = if p.electrical.starts_with("power") {
+                ""
+            } else if p.name == "+" || p.name == "-" {
+                "IN${p.name}"
+            } else if none && gives {
+                "OUT"
+            } else if none && p.electrical == "input" {
+                "IN"
+            } else if none {
+                ""
+            } else {
+                p.name.clone()
+            }
+            bases.push(base)
+        }
+        let count = Vec.new<str>()
+        for j in 0..bases.len() {
+            if bases[j].is_empty() {
+                continue
+            }
+            let same: u64 = 0
+            for b in bases {
+                if b == bases[j] {
+                    same += 1
+                }
+            }
+            count.push(bases[j].clone())
+            let at: u64 = 0
+            for b in count {
+                if b == bases[j] {
+                    at += 1
+                }
+            }
+            out.symbol.units[i].pins[j].name = if same > 1 { "${unit}${bases[j]}${at}" } else { "${unit}${bases[j]}" }
+        }
+    }
+    out
+}
+
+/// Copy a library element to parts/ beside the board, when it is not there.
+/// Returns "" or the reason why the board cannot use it.
+fn copy_element(board_path: str, from: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if from.starts_with("file:") {
+        return ""
+    }
+    let .Some(rel) = component_path(from) else {
+        return "from must be user:<name> or kicad:<Library>:<Name>, without directories"
+    }
+    let target = "${dir_of(board_path)}/${rel}"
+    // A part of an old conversion is written again from the library.
+    if read_maybe(target) is .Some(text) {
+        let old = match parts.decode(text) {
+            .Some(c) => parts.stale(c) && element_of(from) is .Some(n) && !parts.stale(n),
+            .None => false,
+        }
+        if !old {
+            return ""
+        }
+    }
+    let found = element_of(from)
+    let .Some(c) = found else {
+        if from.starts_with("user:") {
+            return "the element ${from} is not in the user directory (${parts.user_dir()}). See part_search."
+        }
+        return "the element ${from} is not in the fetched libraries (${parts.default_dir()}). Search with part_search, or ask the person to fetch the library (library_request)."
+    }
+    if c.footprint.pads.is_empty() && c.footprint.holes.is_empty() {
+        return "${from} is a symbol and its footprint library is not fetched. Give a footprint as from (kicad:<Library>:<Name>), or fetch the footprint library."
+    }
+    let made = try {
+        std.sys.Fs.make_dir_all("${dir_of(board_path)}/parts")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made || !write_whole(target, parts.encode(parts.with_model(parts.with_two_pins(c)))) {
+        return "cannot write ${target}"
+    }
+    ""
+}
+
+/// The parts without a complete component, as (ref, why).
+pub fn incomplete(f: BoardFile) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for p in f.parts {
+        match type_of(p) {
+            .Some(t) => if !t.faults.is_empty() {
+                out.push((p.ref.clone(), std.text.join(t.faults, "; ")))
+            },
+            .None => out.push((p.ref.clone(), if is_builtin(p.origin) { "no component for type '${p.kind}'" } else { "the element ${p.origin} is not found" })),
+        }
+    }
+    out
+}
+
+/// What the model does for an incomplete part.
+pub const COMPLETE_HINT: str = "Search with part_search. If a known library probably has it, call library_request. Else make it with component_create (refs: the parts that get it)."
+
+/// The warnings for parts with estimated dimensions.
+pub fn estimated(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in f.parts {
+        if type_of(p) is .Some(t) && t.estimated {
+            out.push("check the dimensions of ${p.ref} (${p.kind}) before you order")
+        }
+    }
+    out
+}
+
+/// Warnings about the footprint of a part: shapes that changed, and a part on
+/// the back side.
+pub fn footprint_warnings(f: BoardFile) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for p in f.parts {
+        if type_of(p) is .Some(t) {
+            if t.stale {
+                out.push((p.ref.clone(), "its file in parts/ is from an old conversion, so holes without copper may be too small: remove the part (part_remove) and add it again (part_add, then net_add)"))
+            }
+            for note in t.notes {
+                out.push((p.ref.clone(), note.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// A file written by hand may name library parts that are not copied beside
+/// it yet: copy them now.
+pub fn fetch_elements(board_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let f = try {
+        load(board_path)?
+    } catch {
+        FileError { .. } => return,
+    }
+    for p in f.parts {
+        if p.own.is_none() && !is_builtin(p.origin) && !p.origin.starts_with("file:") {
+            let _ = copy_element(board_path, p.origin)
+        }
+    }
+}
+
+fn shop_params(c: parts.Component) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for x in c.params {
+        out.push((x.name.clone(), x.value.clone()))
+    }
+    out
+}

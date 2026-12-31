@@ -1,0 +1,330 @@
+namespace mcp
+
+/// Pitch of pin headers and pin sockets, in mm.
+const PIN_PITCH: f64 = 2.54
+/// Most pins of a header or a socket.
+const MAX_PINS: u64 = 40
+
+/// One pad of a part type. Position from pin 1, before the rotation.
+pub struct TypePad {
+    /// Pin name inside the part, for example "1". Two pads can have one pin.
+    pin: str
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    drill: f64
+    shape: str
+    /// Length of a slot (0: round).
+    slot: f64 = 0.0
+    /// Pins with the same group, above 0, are joined through the part
+    /// (a resistor, a contact). Group 0 passes no signal (a connector).
+    group: u64 = 0
+    /// Name and kind from the symbol of a component; empty for built-in types.
+    name: str = ""
+    kind: str = ""
+}
+
+/// A hole without copper in a part, from the part anchor.
+pub struct TypeHole {
+    x: f64
+    y: f64
+    drill: f64
+    /// Size of an oval hole along x and y (0: round).
+    w: f64 = 0.0
+    h: f64 = 0.0
+}
+
+/// Facts of one part type. The board file names only the type and the position.
+pub struct PartType {
+    name: str
+    /// The text of a component, for example "PNP Transistor, TO-92".
+    description: str = ""
+    /// Diameter of a mounting hole in mm (0: no hole).
+    drill: f64 = 0.0
+    /// Radius of the copper-free zone around the hole, in mm (0: none).
+    keepout: f64 = 0.0
+    /// Side of the part in the board file: front, back or both.
+    side: str = "both"
+    pads: Vec<TypePad> = []
+    /// The side where the cable goes in, at rotation 0: down, right, up,
+    /// left, or empty (no cable side).
+    cable: str = ""
+    holes: Vec<TypeHole> = []
+    /// 3D shapes (empty: from the type name), the mesh and the free height
+    /// under the part.
+    model: Vec<parts.Solid> = []
+    stl: parts.Stl = parts.Stl { }
+    under: f64 = 0.0
+    /// What the conversion could not keep.
+    notes: Vec<str> = []
+    /// Why the component is not complete (empty: complete).
+    faults: Vec<str> = []
+    /// Converted by an old version and has holes without copper.
+    stale: bool = false
+    /// Link of the data sheet of the component.
+    datasheet: str = ""
+    /// Values of the component for a shop: (name, value).
+    params: Vec<(str, str)> = []
+    /// The name of the footprint in its library, "TO-220-3_Vertical".
+    element: str = ""
+    /// True: the dimensions are estimated.
+    estimated: bool = false
+    /// Copper-free area: x0, y0, x1, y1, or empty.
+    free: Vec<f64> = []
+    /// Height above the board in mm (0: from the type name).
+    height: f64 = 0.0
+    /// Body outline, from pin 1, before the rotation.
+    x0: f64 = 0.0
+    y0: f64 = 0.0
+    x1: f64 = 0.0
+    y1: f64 = 0.0
+}
+
+/// Names of all known part types, in the order that messages show them.
+pub fn known_type_names() -> Vec<str> {
+    ["M3", "R-7.62", "PinHeader-1xN", "PinSocket-1xN", "Terminal-3.5-1xN", "C-5.0", "CP-6.3", "D-7.62", "LED-5mm", "TO92-Wide", "DIP-N", "Relay-SRD", "Button-12mm", "R-0603", "R-0805", "R-1206", "C-0603", "C-0805", "C-1206", "LED-0603", "LED-0805", "LED-1206", "D-0603", "D-0805", "D-1206"].to_vec()
+}
+
+/// The known type names as one text, for messages.
+pub fn known_types_text() -> str {
+    "${std.text.join(known_type_names(), ", ")} (N is the number of pins, 1 to ${MAX_PINS}; for DIP-N an even number, 4 to ${MAX_PINS})"
+}
+
+/// A pad with a round drill. The pin name is the number n.
+fn pad(n: u64, x: f64, y: f64, w: f64, h: f64, drill: f64, shape: str, group: u64) -> TypePad {
+    TypePad { pin: "${n}", x: x, y: y, w: w, h: h, drill: drill, shape: shape.clone(), group: group }
+}
+
+/// Shape of pad i of a part with a square pin 1.
+fn first_square(i: u64) -> str {
+    if i == 0 { "rect" } else { "round" }
+}
+
+/// Pins in one row, pitch 2.54 mm. Pin 1 is square, and the row goes down.
+fn pin_row(name: str, n: u64) -> PartType {
+    let pads = Vec.new<TypePad>()
+    for i in 0..n {
+        pads.push(pad(i + 1, 0.0, PIN_PITCH * i.to_f64(), 1.7, 1.7, 1.0, first_square(i), 0))
+    }
+    let half = PIN_PITCH / 2.0
+    PartType { name: name.clone(), side: "front", pads: pads, x0: 0.0 - half, y0: 0.0 - half, x1: half, y1: PIN_PITCH * n.to_f64() - half }
+}
+
+/// Screw terminal, pitch 3.5 mm. The pins go to the right from pin 1.
+fn terminal(name: str, n: u64) -> PartType {
+    let pads = Vec.new<TypePad>()
+    for i in 0..n {
+        pads.push(pad(i + 1, 3.5 * i.to_f64(), 0.0, 2.4, 2.4, 1.2, first_square(i), 0))
+    }
+    PartType { name: name.clone(), side: "front", cable: "down", pads: pads, x0: -1.75, y0: -3.1, x1: 3.5 * n.to_f64() - 1.75, y1: 4.5 }
+}
+
+/// Dual in-line package, rows 7.62 mm apart. Pins go down the left row and up
+/// the right row.
+fn dip(name: str, n: u64) -> PartType {
+    let pads = Vec.new<TypePad>()
+    let half = n / 2
+    for i in 0..n {
+        let right = i >= half
+        let row = if right { n - 1 - i } else { i }
+        let x = if right { 7.62 } else { 0.0 }
+        pads.push(pad(i + 1, x, PIN_PITCH * row.to_f64(), 1.6, 1.6, 0.8, first_square(i), 0))
+    }
+    PartType { name: name.clone(), side: "front", pads: pads, x0: -1.27, y0: -1.33, x1: 8.89, y1: PIN_PITCH * (half - 1).to_f64() + 1.33 }
+}
+
+/// A part with two round leads at (0,0) and (pitch,0).
+fn two_lead(name: str, pitch: f64, d: f64, drill: f64, first: str, x0: f64, y0: f64, x1: f64, y1: f64) -> PartType {
+    let pads = Vec.new<TypePad>()
+    pads.push(pad(1, 0.0, 0.0, d, d, drill, first, 1))
+    pads.push(pad(2, pitch, 0.0, d, d, drill, "round", 1))
+    PartType { name: name.clone(), side: "front", pads: pads, x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+/// A two pad chip part (R, C, LED, D) in 0603, 0805 or 1206. The pads are
+/// the usual reflow ones. Pin 1 of an LED or diode is the cathode.
+fn chip_type(name: str) -> Option<PartType> {
+    let words = name.split("-")
+    if words.len() != 2 || !(words[0] == "R" || words[0] == "C" || words[0] == "LED" || words[0] == "D") {
+        return .None
+    }
+    let (pitch, pw, ph, length, width) = if words[1] == "0603" {
+        (1.65f64, 0.9f64, 0.95f64, 1.6f64, 0.8f64)
+    } else if words[1] == "0805" {
+        (1.85f64, 1.0f64, 1.4f64, 2.0f64, 1.25f64)
+    } else if words[1] == "1206" {
+        (2.95f64, 1.15f64, 1.75f64, 3.2f64, 1.6f64)
+    } else {
+        return .None
+    }
+    let pads = Vec.new<TypePad>()
+    pads.push(pad(1, 0.0, 0.0, pw, ph, 0.0, "rect", 1))
+    pads.push(pad(2, pitch, 0.0, pw, ph, 0.0, "rect", 1))
+    let x0 = (pitch - length) / 2.0
+    .Some(PartType { name: name.clone(), side: "front", pads: pads, x0: x0, y0: 0.0 - width / 2.0, x1: x0 + length, y1: width / 2.0 })
+}
+
+/// Transistor in a TO-92 case, leads in one row with 2.54 mm between them.
+fn to92_wide() -> PartType {
+    let pads = Vec.new<TypePad>()
+    for i: u64 in 0..3 {
+        pads.push(pad(i + 1, 2.54 * i.to_f64(), 0.0, 1.5, 1.5, 0.8, first_square(i), 1))
+    }
+    PartType { name: "TO92-Wide", side: "front", pads: pads, x0: 0.249, y0: -2.48, x1: 4.831, y1: 1.754 }
+}
+
+/// Sanyou SRD relay: coil on pins 2 and 5, contacts on pins 1, 3 and 4.
+fn relay_srd() -> PartType {
+    let pads = Vec.new<TypePad>()
+    pads.push(pad(1, 0.0, 0.0, 3.0, 3.0, 1.3, "round", 2))
+    pads.push(pad(2, 1.95, 6.05, 2.5, 2.5, 1.0, "round", 1))
+    pads.push(pad(3, 14.15, 6.05, 3.0, 3.0, 1.3, "round", 2))
+    pads.push(pad(4, 14.2, -6.0, 3.0, 3.0, 1.3, "round", 2))
+    pads.push(pad(5, 1.95, -5.95, 2.5, 2.5, 1.0, "round", 1))
+    PartType { name: "Relay-SRD", side: "front", pads: pads, x0: -1.3, y0: -7.7, x1: 18.3, y1: 7.7 }
+}
+
+/// Push button 12 x 12 mm. Each of the two pins has two pads.
+fn button_12() -> PartType {
+    let pads = Vec.new<TypePad>()
+    for row: u64 in 0..2 {
+        let y = 5.0 * row.to_f64()
+        pads.push(pad(row + 1, 0.0, y, 3.2, 1.9, 1.3, "oval", 1))
+        pads.push(pad(row + 1, 12.5, y, 3.2, 1.9, 1.3, "oval", 1))
+    }
+    PartType { name: "Button-12mm", side: "front", pads: pads, x0: 0.25, y0: -3.5, x1: 12.25, y1: 8.5 }
+}
+
+/// Number of pins of PinHeader-1x12 for the prefix PinHeader-1x, or None.
+fn pin_count(name: str, prefix: str) -> Option<u64> {
+    if !name.starts_with(prefix) {
+        return .None
+    }
+    let n = std.num.parse_u64(name[prefix.len()..]) ?? 0
+    if n >= 1 && n <= MAX_PINS { .Some(n) } else { .None }
+}
+
+/// Facts of a part type, or None when the type is unknown.
+pub fn part_type(name: str) -> Option<PartType> {
+    if chip_type(name) is .Some(t) {
+        return .Some(t)
+    }
+    if name == "M3" {
+        return .Some(PartType { name: "M3", drill: 3.2, keepout: 3.5, side: "both" })
+    }
+    if name == "R-7.62" {
+        // Axial resistor DIN0207, flat on the board. The body is 6.3 x 2.5 mm.
+        return .Some(two_lead(name, 7.62, 1.6, 0.8, "round", 0.66, -1.25, 6.96, 1.25))
+    }
+    if name == "C-5.0" {
+        return .Some(two_lead(name, 5.0, 1.6, 0.8, "round", 0.0, -1.25, 5.0, 1.25))
+    }
+    if name == "CP-6.3" {
+        return .Some(two_lead(name, 2.5, 1.6, 0.8, "rect", -1.9, -3.15, 4.4, 3.15))
+    }
+    if name == "D-7.62" {
+        return .Some(two_lead(name, 7.62, 1.6, 0.8, "rect", 1.81, -1.0, 5.81, 1.0))
+    }
+    if name == "LED-5mm" {
+        return .Some(two_lead(name, 2.54, 1.8, 0.9, "rect", -1.23, -2.5, 4.17, 2.5))
+    }
+    if name == "TO92-Wide" {
+        return .Some(to92_wide())
+    }
+    if name == "Relay-SRD" {
+        return .Some(relay_srd())
+    }
+    if name == "Button-12mm" {
+        return .Some(button_12())
+    }
+    if pin_count(name, "PinHeader-1x") is .Some(n) {
+        return .Some(pin_row(name, n))
+    }
+    if pin_count(name, "PinSocket-1x") is .Some(n) {
+        return .Some(pin_row(name, n))
+    }
+    if pin_count(name, "Terminal-3.5-1x") is .Some(n) {
+        return .Some(terminal(name, n))
+    }
+    if pin_count(name, "DIP-") is .Some(n) {
+        if n >= 4 && n % 2 == 0 {
+            return .Some(dip(name, n))
+        }
+    }
+    .None
+}
+
+/// Side of a part when the board file does not name one.
+pub fn default_side(name: str) -> str {
+    match part_type(name) {
+        .Some(t) => t.side,
+        .None => "both",
+    }
+}
+
+/// Map the side of a pad in the library to the side of a pad in pkg/board.
+/// front -> top, back -> bottom, both -> through. Returns "" for any other text.
+pub fn pad_side(side: str) -> str {
+    if side == "front" {
+        "top"
+    } else if side == "back" {
+        "bottom"
+    } else if side == "both" {
+        "through"
+    } else {
+        ""
+    }
+}
+
+/// Rough height of a part above the board, in mm.
+pub fn height_of(kind: str) -> f64 {
+    if parts.package_height(kind) is .Some(h) {
+        return h
+    }
+    for (start, height) in [("R-", 2.5f64), ("D-", 2.7), ("DIP-", 5.0), ("C-", 6.0), ("TO92", 6.0), ("Button", 7.0), ("PinHeader", 9.0), ("PinSocket", 9.0), ("LED", 9.0), ("Terminal", 10.0), ("CP-", 12.0), ("Relay", 16.0), ("M3", 3.0)] {
+        if kind.starts_with(start) {
+            return height
+        }
+    }
+    20.0
+}
+
+/// True when the part may lie under a module that leaves `max_height` mm.
+/// A part that a person must reach, a relay and an electrolytic capacitor
+/// never may.
+pub fn fits_under(kind: str, max_height: f64) -> bool {
+    for start in ["Button", "SW_", "USB_", "PinHeader", "PinSocket", "Terminal", "Relay", "CP-", "M3"] {
+        if kind.starts_with(start) {
+            return false
+        }
+    }
+    height_of(kind) <= max_height
+}
+
+/// Place a point of a part on the board: the one rule for pads, body, holes,
+/// silkscreen, keepout and 3D. The rotation is in degrees, counterclockwise on
+/// the screen seen from the front, the same direction as in KiCad. A part on the
+/// back is first mirrored left to right (its KiCad file has the angle plus 180).
+pub fn place(p: Part, fx: f64, y: f64) -> geom.Pt {
+    let x = if p.side == "back" { -fx } else { fx }
+    let a = geom.rad(p.rotation)
+    let c = std.f64.cos(a)
+    let s = std.f64.sin(a)
+    geom.Pt { x: p.x + x * c + y * s, y: p.y - x * s + y * c }
+}
+
+/// The board face (0 down, 1 right, 2 up, 3 left) that a face of the footprint
+/// looks to: on the back left and right change places.
+pub fn face_of(p: Part, face: u64) -> u64 {
+    let own = if p.side == "back" && face % 2 == 1 { 4 - face } else { face }
+    (own + (quarter(p.rotation) ?? 0)) % 4
+}
+
+/// fits_under for a part, with the height of its component when it has one.
+pub fn fits_under_part(p: Part, max_height: f64) -> bool {
+    if type_of(p) is .Some(t) && t.height > 0.0 {
+        return fits_under(p.kind, 1000.0) && t.height <= max_height
+    }
+    fits_under(p.kind, max_height)
+}

@@ -1,0 +1,87 @@
+namespace mcp
+
+// Parts under parts. A part, or the group of a module, may leave free height
+// under its body. Off unless the board says place_under auto or prefer; a
+// group with a max_height from a person is always valid.
+
+/// Room between a low part and the body above it, in mm.
+const MARGIN: f64 = 1.0
+
+/// True when the switch of the board allows parts under parts.
+pub fn under_on(f: BoardFile) -> bool {
+    f.place_under == "auto" || f.place_under == "prefer"
+}
+
+/// The highest part that may be under the group (0: none).
+pub fn group_limit(f: BoardFile, g: Group) -> f64 {
+    if g.max_height > 0.0 {
+        return g.max_height
+    }
+    let free = 0.0
+    if under_on(f) {
+        for p in f.parts {
+            if has_ref(g.parts, p.ref) && p.under > MARGIN {
+                free = std.f64.max(free, p.under - MARGIN)
+            }
+        }
+    }
+    free
+}
+
+/// The highest part that may be under this part alone (0: none). A member of a
+/// group counts with its group.
+pub fn part_limit(f: BoardFile, p: Part) -> f64 {
+    if !under_on(f) || !(p.under > MARGIN) {
+        return 0.0
+    }
+    for g in f.groups {
+        if has_ref(g.parts, p.ref) {
+            return 0.0
+        }
+    }
+    p.under - MARGIN
+}
+
+/// True when `low` may lie under the body of `high`.
+pub fn may_cover(f: BoardFile, high: Part, low: Part) -> bool {
+    let limit = part_limit(f, high)
+    limit > 0.0 && fits_under_part(low, limit)
+}
+
+/// One text for each module or part with parts under it, as JSON. `f` is resolved.
+pub fn under_list(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for g in f.groups {
+        let limit = group_limit(f, g)
+        if !(limit > 0.0) || g.at.len() != g.parts.len() {
+            continue
+        }
+        let .Some(o) = group_origin(f, g.name) else { continue }
+        let c = cover_of(f, g, o.1)
+        add_below(f, mut out, g.name, g.parts, limit, o.0.x + c.x0, o.0.y + c.y0, o.0.x + c.x1, o.0.y + c.y1)
+    }
+    for p in f.parts {
+        let limit = part_limit(f, p)
+        if limit > 0.0 && p.placed && body_box(p) is .Some(b) {
+            add_below(f, mut out, p.ref, [p.ref.clone()].to_vec(), limit, b.0.x, b.0.y, b.1.x, b.1.y)
+        }
+    }
+    out
+}
+
+fn add_below(f: BoardFile, mut out: Vec<str>, name: str, own: Vec<str>, limit: f64, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let refs = Vec.new<str>()
+    for p in f.parts {
+        if !p.placed || has_ref(own, p.ref) {
+            continue
+        }
+        if body_box(p) is .Some(b) {
+            if std.f64.min(x1, b.1.x) - std.f64.max(x0, b.0.x) > 1e-6 && std.f64.min(y1, b.1.y) - std.f64.max(y0, b.0.y) > 1e-6 {
+                refs.push(std.json.encode(p.ref))
+            }
+        }
+    }
+    if !refs.is_empty() {
+        out.push("{\"below\": ${std.json.encode(name)}, \"parts\": [${std.text.join(refs, ", ")}], \"max_height_mm\": ${num(limit)}}")
+    }
+}

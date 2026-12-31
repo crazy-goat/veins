@@ -1,0 +1,166 @@
+namespace mcp
+
+// A part moved by hand in the window. The place goes to overrides.placement
+// with by_hand, so board_place leaves the part where the person put it.
+
+/// Where a part stands now.
+pub struct HandPose { x: f64, y: f64, rotation: f64 }
+
+/// The pose of a part, or why the person cannot move it.
+pub fn movable_pose(f: BoardFile, ref: str) -> Result<HandPose, str> {
+    for p in f.parts {
+        if p.ref == ref && p.fixed {
+            return .Err("${ref} is fixed by the design; ask the agent to unlock it")
+        }
+    }
+    for p in resolved(f).parts {
+        if p.ref == ref && p.placed {
+            return .Ok(HandPose { x: p.x, y: p.y, rotation: p.rotation })
+        }
+    }
+    .Err("${ref} has no place yet")
+}
+
+/// Give the part a set place, or take it away, by hand. Returns why not, or "".
+pub fn set_fixed(path: str, ref: str, fixed: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(folder_of(path), std.sys.OpenHow.Read) {
+        .Ok(v) => v,
+        .Err(_) => return "cannot open the folder of the board file",
+    }
+    let held = match try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let why: str = if held { fixed_locked(path, ref, fixed) } else { "cannot lock the folder of the board file" }
+    let _ = try std.sys.Fs.close(fd)
+    why
+}
+
+fn fixed_locked(path: str, ref: str, fixed: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return message,
+    }
+    let r = resolved(f)
+    for i in 0..f.parts.len() {
+        if f.parts[i].ref == ref {
+            f.parts[i].fixed = fixed
+            // A set place is the place where the part stands now.
+            if fixed {
+                for p in r.parts {
+                    if p.ref == ref && p.placed {
+                        f.parts[i].x = p.x
+                        f.parts[i].y = p.y
+                        f.parts[i].rotation = p.rotation
+                        f.parts[i].placed = true
+                    }
+                }
+            }
+        }
+    }
+    let _ = history_record(path, "person", "")
+    try {
+        save(path, f)?
+    } catch {
+        FileError { message } => return message,
+    }
+    let _ = history_record(path, "person", if fixed { "Locked ${ref}" } else { "Unlocked ${ref}" })
+    ""
+}
+
+/// Put the part on the other side of the board by hand. Returns why not, or "".
+pub fn flip_part(path: str, ref: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(folder_of(path), std.sys.OpenHow.Read) {
+        .Ok(v) => v,
+        .Err(_) => return "cannot open the folder of the board file",
+    }
+    let held = match try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let why: str = if held { flip_locked(path, ref) } else { "cannot lock the folder of the board file" }
+    let _ = try std.sys.Fs.close(fd)
+    why
+}
+
+fn flip_locked(path: str, ref: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return message,
+    }
+    for p in f.parts {
+        if p.ref == ref && p.fixed {
+            return "${ref} has a set place. Unlock it first."
+        }
+    }
+    for p in resolved(f).parts {
+        if p.ref == ref && p.side == "both" {
+            return "${ref} goes through the board; it has no other side"
+        }
+    }
+    let (out, problems) = flipped_part(f, ref)
+    if !problems.is_empty() {
+        return "no room on the other side: ${problems[0]}"
+    }
+    let _ = history_record(path, "person", "")
+    try {
+        save(path, out)?
+    } catch {
+        FileError { message } => return message,
+    }
+    let _ = history_record(path, "person", "Moved ${ref} to the other side")
+    ""
+}
+
+/// Write the pose of a part. Returns why not, or "". The folder lock of the
+/// tools keeps a write of the agent and this one apart.
+pub fn move_part(path: str, ref: str, pose: HandPose) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(folder_of(path), std.sys.OpenHow.Read) {
+        .Ok(v) => v,
+        .Err(_) => return "cannot open the folder of the board file",
+    }
+    let held = match try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let why: str = if held { move_locked(path, ref, pose) } else { "cannot lock the folder of the board file" }
+    let _ = try std.sys.Fs.close(fd)
+    why
+}
+
+fn move_locked(path: str, ref: str, pose: HandPose) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return message,
+    }
+    if movable_pose(f, ref) is .Err(why) {
+        return why.clone()
+    }
+    let before = check(f)
+    let out = f.clone()
+    out.overrides = without_override(out, ref)
+    out.overrides.push(Placement { ref: ref.clone(), x: pose.x, y: pose.y, rotation: pose.rotation, by_hand: true })
+    // Only a fault that the move itself makes stops it.
+    for p in check(out) {
+        let old = false
+        for q in before {
+            if q.location == p.location && q.reason == p.reason {
+                old = true
+            }
+        }
+        if !old {
+            return p.reason.clone()
+        }
+    }
+    let _ = history_record(path, "person", "")
+    try {
+        save(path, out)?
+    } catch {
+        FileError { message } => return message,
+    }
+    let _ = history_record(path, "person", "Moved ${ref} by hand")
+    ""
+}

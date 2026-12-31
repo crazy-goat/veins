@@ -1,0 +1,597 @@
+namespace devia
+
+// Devia: remove the vias of one connection. The connection is laid again
+// without vias, and the few connections that block it are ripped and laid
+// again too. A try keeps its copper only when the board score is better.
+//
+// Usage: blood run --release devia.main -- <in.routed.json> <out.routed.json> [max_units] [max_passes]
+//        [mm_per_via] [both|last|first]
+// max_units 0 means all connections with vias. max_passes 0 means the default.
+//
+// By default two independent runs start from the input, one for each laying
+// order, and the better result is kept (see better).
+//
+// The search has no clock. Its limits are the expansion budgets of the
+// blocker search and the router, and the counts below.
+
+const JOIN_MM: f64 = 0.01
+const EPS: f64 = 1e-9
+/// Cost of one layer change on the blocker path. High, so the path avoids vias.
+const BLOCK_VIA_COST: f64 = 1000.0
+/// Connections that may be ripped for one choice.
+const MAX_RIP: u64 = 3
+/// Choices tried for one connection.
+const MAX_CHOICES: u64 = 4
+/// Full passes at most.
+const MAX_PASSES: u64 = 3
+/// Copper (mm) that one via is worth when two finished runs are compared. The
+/// owner wants few vias, but a via is not worth a very long loop.
+const VIA_WORTH_MM: f64 = 20.0
+
+/// Settings of one run.
+@derive(Copy)
+pub struct Config {
+    /// Connections tried in one pass at most. 0: all connections with vias.
+    max_units: u64 = 0
+    /// Full passes at most.
+    max_passes: u64 = MAX_PASSES
+    /// Stop at this time of the wall clock, and when no via went for idle_ms
+    /// (0: no such limit).
+    until_ms: u64 = 0
+    idle_ms: u64 = 0
+    /// Extra copper (mm) that one removed via may cost. 0: no limit.
+    mm_per_via: f64 = 0.0
+    /// Laying order. true: the ripped connections before the connection itself
+    /// (without vias). false: after it. None: run both and keep the better one.
+    blockers_first: Option<bool> = .None
+}
+
+/// Layer of a free end: 0 top, 1 bottom, 2 both (a through-hole pad).
+const LAYER_TOP: u64 = 0
+const LAYER_BOTTOM: u64 = 1
+const LAYER_BOTH: u64 = 2
+
+/// One free end of a connection: a pad, or a route end with no route of the connection.
+@derive(Copy)
+struct FreeEnd {
+    x: f64
+    y: f64
+    layer: u64
+}
+
+/// One try: one choice for one connection.
+pub struct Try {
+    /// The connection and its two free ends.
+    unit: str
+    /// Index of the choice, from 0.
+    choice: u64
+    /// Connections that were ripped for this choice, as "net <name> vias <n>".
+    rip: str
+    /// "accepted" or the reason why the choice was not kept.
+    result: str
+    /// Missing connections of the connection after the laying without vias.
+    plain: u64
+    /// Missing connections of the ripped connections after the laying without vias.
+    rip_plain: u64
+    /// Grid search without vias on the board after the rip: "found" (router width + 0.4,
+    /// as its first try), "narrow" (router width only), or "none". Diagnostic only.
+    grid: str
+    /// Score of the candidate board (the input score when no board was made).
+    /// The DRC runs only for a candidate that can be kept; else drc is 0.
+    vias: u64
+    drc: u64
+    missing: u64
+    copper_mm: f64
+}
+
+/// Result of one run.
+pub struct Outcome {
+    board: board.Board
+    passes: u64
+    /// Connections tried.
+    units: u64
+    /// Connections with more or fewer than two free ends. They are not tried.
+    skipped: u64
+    /// Connections that were replaced by a better copy.
+    accepted: u64
+    tries: Vec<Try>
+    before: router.Score
+    after: router.Score
+    /// The laying order of this result, see Config.blockers_first.
+    blockers_first: bool
+}
+
+fn contains_u64(xs: [u64], v: u64) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+fn contains_str(xs: [str], s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+fn drop_str(xs: [str], s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in xs {
+        if x != s { out.push(x.clone()) }
+    }
+    out
+}
+
+fn route_start(r: board.Route) -> geom.Pt {
+    board.piece_start(r.pieces[0])
+}
+
+fn route_stop(r: board.Route) -> geom.Pt {
+    board.piece_end(r.pieces[r.pieces.len() - 1])
+}
+
+/// Layer of a free end. A through-hole pad at the end is on both layers, so the
+/// search may join it on either side; otherwise the end keeps the route layer.
+fn end_layer(b: board.Board, p: geom.Pt, route_layer: str) -> u64 {
+    for pad in b.pads {
+        if pad.side == "through" && std.f64.abs(p.x - pad.x) <= pad.w / 2.0 + JOIN_MM && std.f64.abs(p.y - pad.y) <= pad.h / 2.0 + JOIN_MM {
+            return LAYER_BOTH
+        }
+    }
+    if route_layer == "bottom" { LAYER_BOTTOM } else { LAYER_TOP }
+}
+
+fn layer_name(l: u64) -> str {
+    if l == LAYER_BOTH {
+        "both"
+    } else if l == LAYER_BOTTOM {
+        "bottom"
+    } else {
+        "top"
+    }
+}
+
+/// The free ends of a connection: its ends that no other route of the connection
+/// touches. A pad is a free end; a via joint is not.
+fn free_ends(b: board.Board, u: relay.Unit) -> Vec<FreeEnd> {
+    let out = Vec.new<FreeEnd>()
+    for k in 0..u.routes.len() {
+        let r = b.routes[u.routes[k]]
+        let ends = [route_start(r), route_stop(r)]
+        for p in ends {
+            let free = true
+            for k2 in 0..u.routes.len() {
+                if k2 == k { continue }
+                let r2 = b.routes[u.routes[k2]]
+                if geom.dist(p, route_start(r2)) <= JOIN_MM || geom.dist(p, route_stop(r2)) <= JOIN_MM {
+                    free = false
+                }
+            }
+            if free {
+                out.push(FreeEnd { x: p.x, y: p.y, layer: end_layer(b, p, board.route_layer(b, r)) })
+            }
+        }
+    }
+    out
+}
+
+fn terminal(e: FreeEnd) -> route.Terminal {
+    route.Terminal { x: e.x, y: e.y, layer: layer_name(e.layer) }
+}
+
+fn unit_label(u: relay.Unit) -> str {
+    "net ${u.net} vias ${u.vias.len()}"
+}
+
+/// The connection of the board that holds the route, or None.
+fn unit_with_route(b: board.Board, route_idx: u64) -> Option<relay.Unit> {
+    let net = b.routes[route_idx].net.clone()
+    for u in relay.units_of(b, net) {
+        if contains_u64(u.routes.view_of(), route_idx) {
+            return Option.Some(u.clone())
+        }
+    }
+    Option.None
+}
+
+/// The connections that block the blocker path, each once, in order of first contact.
+fn blocker_units(work: board.Board, bp: route.BlockerPath) -> Vec<relay.Unit> {
+    let out = Vec.new<relay.Unit>()
+    let seen = Vec.new<u64>()
+    for bl in bp.blockers {
+        if unit_with_route(work, bl.route) is .Some(u) {
+            if !contains_u64(seen.view_of(), u.routes[0]) {
+                seen.push(u.routes[0])
+                out.push(u)
+            }
+        }
+    }
+    out
+}
+
+/// How many connections with vias are not tried yet.
+fn with_vias(b: board.Board, tried: [str]) -> u64 {
+    let n: u64 = 0
+    for net in b.nets {
+        for u in relay.units_of(b, net) {
+            if u.vias.len() > 0 && !contains_str(tried, u.sig) {
+                n = n + 1
+            }
+        }
+    }
+    n
+}
+
+/// Connections tried at one time. Fixed, not the core count: the result must
+/// not depend on the machine.
+const BATCH: u64 = 8
+
+/// The next connections to try: the most vias first, not tried in this pass.
+fn pick_next(b: board.Board, tried: [str], most: u64) -> Vec<relay.Unit> {
+    let all = Vec.new<(u64, relay.Unit)>()
+    for net in b.nets {
+        for u in relay.units_of(b, net) {
+            if u.vias.len() > 0 && !contains_str(tried, u.sig) { all.push((u.vias.len(), u.clone())) }
+        }
+    }
+    all.sort_by { a, c => if a.0 > c.0 { Ordering.Less } else if a.0 < c.0 { Ordering.Greater } else { Ordering.Equal } }
+    let out = Vec.new<relay.Unit>()
+    for i in 0..std.num.min(most, all.len()) {
+        out.push(all[i].1.clone())
+    }
+    out
+}
+
+/// One connection of a batch with the board that all of the batch start from.
+struct Attempt {
+    board: board.Board
+    unit: relay.Unit
+    src: FreeEnd
+    dst: FreeEnd
+}
+
+struct Answer {
+    kept: Option<board.Board>
+    tries: Vec<Try>
+}
+
+/// Sum of the missing connections of the nets.
+fn nets_missing(b: board.Board, nets: [str]) -> u64 {
+    let n: u64 = 0
+    for x in nets {
+        n = n + router.net_missing(b, x)
+    }
+    n
+}
+
+fn note(unit: str, choice: u64, rip: str, result: str, s: router.Score, plain: u64, rip_plain: u64, grid: str) -> Try {
+    Try { unit: unit.clone(), choice: choice, rip: rip.clone(), result: result.clone(), plain: plain, rip_plain: rip_plain, grid: grid.clone(), vias: s.vias, drc: s.drc, missing: s.missing, copper_mm: s.len }
+}
+
+/// Why a candidate is not kept, or "accepted". The rules: no more DRC findings,
+/// no more missing or incomplete nets, fewer vias, or the same vias and less copper.
+fn judge(cur: router.Score, s: router.Score, mm_per_via: f64) -> str {
+    if s.drc > cur.drc { return "new drc" }
+    if s.missing > cur.missing { return "more missing" }
+    if s.incomplete > cur.incomplete { return "more incomplete" }
+    if s.vias > cur.vias { return "more vias" }
+    if s.vias < cur.vias {
+        let extra = s.len - cur.len
+        if mm_per_via > 0.0 && extra > mm_per_via * (cur.vias - s.vias).to_f64() { return "copper per via" }
+        return "accepted"
+    }
+    if s.len < cur.len - EPS { return "accepted" }
+    "copper not less"
+}
+
+fn grid_found(b: board.Board, net: str, a: route.Terminal, c: route.Terminal, w: f64) -> bool {
+    let cfg = route.LayerConfig { cell: route.cell_for_board(b), max_expansions: 500000 }
+    if route.find_path_layered(b, net, [a.clone()], c, w, cfg) is .Some(p) { return true }
+    false
+}
+
+/// Grid search state of the connection on the board, see Try.grid.
+fn grid_state(b: board.Board, net: str, a: route.Terminal, c: route.Terminal, width: f64) -> str {
+    if grid_found(b, net, a, c, width + 0.4) { return "found" }
+    if grid_found(b, net, a, c, width) { return "narrow" }
+    "none"
+}
+
+/// Make the copper of one blocker connection go away: its routes and vias are added to the lists.
+fn add_rip(mut rip_r: Vec<u64>, mut rip_v: Vec<u64>, mut rip_nets: Vec<str>, x: relay.Unit) {
+    for r in x.routes {
+        rip_r.push(r)
+    }
+    for v in x.vias {
+        rip_v.push(v)
+    }
+    if !contains_str(rip_nets.view_of(), x.net) {
+        rip_nets.push(x.net.clone())
+    }
+}
+
+/// Ban the routes of a connection for the later choices of one connection.
+fn ban_unit(mut banned: Vec<u64>, x: relay.Unit) {
+    for r in x.routes {
+        banned.push(r)
+    }
+}
+
+/// Try to lay the connection u again without vias. The blockers of the cheapest
+/// path are ripped and laid again. Up to MAX_CHOICES choices: after a rejected
+/// choice, the connections of its first blocker are banned. Returns the better
+/// board, or None, and writes its score to cur_sc. Every choice is recorded in tries.
+fn try_unit(mut tries: Vec<Try>, cur: board.Board, mut cur_sc: router.Score, u: relay.Unit, src: FreeEnd, dst: FreeEnd, config: Config, blockers_first: bool) -> Option<board.Board> {
+    let work = relay.without(cur, u.routes.view_of(), u.vias.view_of())
+    let width = board.net_width(cur, u.net)
+    let search = route.BlockerConfig { via_cost: BLOCK_VIA_COST }
+    let banned = Vec.new<u64>()
+    let label = "${unit_label(u)} from (${src.x}, ${src.y}, ${layer_name(src.layer)}) to (${dst.x}, ${dst.y}, ${layer_name(dst.layer)})"
+    for k in 0..MAX_CHOICES {
+        let bp = route.find_blocker_path(work, u.net, [terminal(src)], terminal(dst), width, search, banned.view_of())
+        if !bp.found {
+            tries.push(note(label, k, "", "no path", cur_sc, 0, 0, ""))
+            break
+        }
+        let units_rip = blocker_units(work, bp)
+        let names = Vec.new<str>()
+        for x in units_rip {
+            names.push(unit_label(x))
+        }
+        let rip = std.text.join(names, "; ")
+        if units_rip.len() > MAX_RIP {
+            tries.push(note(label, k, rip, "too many blockers", cur_sc, 0, 0, ""))
+            for r in units_rip[0].routes {
+                banned.push(r)
+            }
+            continue
+        }
+        // Remove the connection and its blockers, then lay them again:
+        // the connection first, then the blockers; without vias first, then with vias.
+        let rip_r = Vec.new<u64>()
+        let rip_v = Vec.new<u64>()
+        let rip_nets = Vec.new<str>()
+        for x in units_rip {
+            add_rip(mut rip_r, mut rip_v, mut rip_nets, x)
+        }
+        let cand = relay.without(work, rip_r.view_of(), rip_v.view_of())
+        let grid = grid_state(cand, u.net, terminal(src), terminal(dst), width)
+        let plain: u64 = 0
+        if blockers_first {
+            for n in rip_nets {
+                cand = router.refill_net(cand, n, false)
+            }
+            cand = router.refill_net(cand, u.net, false)
+            plain = router.net_missing(cand, u.net)
+        } else {
+            cand = router.refill_net(cand, u.net, false)
+            plain = router.net_missing(cand, u.net)
+            for n in rip_nets {
+                cand = router.refill_net(cand, n, false)
+            }
+        }
+        let rip_plain = nets_missing(cand, rip_nets.view_of())
+        if !router.net_complete(cand, u.net) {
+            cand = router.refill_net(cand, u.net, true)
+        }
+        for n in rip_nets {
+            if !router.net_complete(cand, n) {
+                cand = router.refill_net(cand, n, true)
+            }
+        }
+        // Dangling copper (a stub with a free end) is removed before the score.
+        cand = router.remove_dangling(cand)
+        // The DRC of the whole board is slow. It only adds findings, so it runs
+        // only when the other fields can be accepted.
+        let s = router.score_without_drc(cand, "")
+        if judge(cur_sc, s, config.mm_per_via) == "accepted" {
+            s = router.score(cand, "")
+        }
+        let result = judge(cur_sc, s, config.mm_per_via)
+        tries.push(note(label, k, rip, result, s, plain, rip_plain, grid))
+        if result == "accepted" {
+            cur_sc = s
+            return Option.Some(cand)
+        }
+        // Nothing was ripped: a later choice would find the same path, so stop.
+        if units_rip.is_empty() { break }
+        ban_unit(mut banned, units_rip[0].clone())
+    }
+    Option.None
+}
+
+/// True when the result a is strictly better than b: fewer DRC findings, then
+/// fewer incomplete nets and missing connections, then less copper with each
+/// via counted as mm_per_via of copper (VIA_WORTH_MM when it is 0).
+fn better(a: router.Score, b: router.Score, mm_per_via: f64 = 0.0) -> bool {
+    let worth = if mm_per_via > 0.0 { mm_per_via } else { VIA_WORTH_MM }
+    if a.drc != b.drc { return a.drc < b.drc }
+    if a.incomplete != b.incomplete { return a.incomplete < b.incomplete }
+    if a.missing != b.missing { return a.missing < b.missing }
+    a.len + worth * a.vias.to_f64() < b.len + worth * b.vias.to_f64() - EPS
+}
+
+/// Run devia on one board with the laying order of the config. Without an
+/// order, both orders run in parallel from the same board. The better result is
+/// kept; a tie keeps "blockers last", so the finish order of the runs has no effect.
+pub fn devia_board(b: board.Board, config: Config) -> Outcome needs { std.tasks.Tasks } {
+    provide { route.Timer.Null } { devia_board_until(b, config) }
+}
+
+/// devia_board that keeps the time limits of the config.
+pub fn devia_board_until(b: board.Board, config: Config) -> Outcome needs { std.tasks.Tasks, route.Timer } {
+    if config.blockers_first is .Some(first) {
+        return devia_run(b, config, first)
+    }
+    let runs = std.tasks.par_map([false, true], { (first: bool) -> Outcome => devia_run(b, config, first) })
+    let best: u64 = if better(runs[1].after, runs[0].after, config.mm_per_via) { 1 } else { 0 }
+    runs[best].clone()
+}
+
+/// One run with one laying order: passes over the connections with vias, most vias
+/// first, until a pass gives no gain or max_passes is reached.
+fn devia_run(b: board.Board, config: Config, blockers_first: bool) -> Outcome needs { std.tasks.Tasks, route.Timer } {
+    let cur = b.clone()
+    let cur_sc = router.score(cur, "")
+    let before = cur_sc
+    let passes: u64 = 0
+    let units: u64 = 0
+    let skipped: u64 = 0
+    let accepted: u64 = 0
+    let tries = Vec.new<Try>()
+    let last_gain = route.Timer.now_ms()
+    let shown: u64 = last_gain
+    let lifted: u64 = 0
+    let landed: u64 = 0
+    for _ in 0..config.max_passes {
+        let gained = false
+        let tried = Vec.new<str>()
+        let n_units: u64 = 0
+        loop {
+            if config.max_units > 0 && n_units >= config.max_units { break }
+            if relay.stop(config.until_ms, config.idle_ms, last_gain) { break }
+            let most = if config.max_units > 0 { std.num.min(BATCH, config.max_units - n_units) } else { BATCH }
+            let batch = pick_next(cur, tried.view_of(), most)
+            if batch.is_empty() { break }
+            // One of the two orders shows its tracks, not both in turn.
+            if !blockers_first && route.Timer.watching() {
+                let left = with_vias(cur, tried.view_of())
+                shown = router.show_step(cur, n_units, n_units + left, [], "removes vias", shown)
+            }
+            let jobs = Vec.new<Attempt>()
+            for u in batch {
+                tried.push(u.sig.clone())
+                n_units = n_units + 1
+                units = units + 1
+                let ends = free_ends(cur, u)
+                if ends.len() != 2 {
+                    skipped = skipped + 1
+                    continue
+                }
+                jobs.push(Attempt { board: cur.clone(), unit: u.clone(), src: ends[0], dst: ends[1] })
+            }
+            if jobs.is_empty() { continue }
+            // One order shows its tries, as it shows its tracks.
+            if !blockers_first {
+                let u = jobs[0].unit.clone()
+                let less: str = if u.vias.len() == 1 { "1 via" } else { "${u.vias.len()} vias" }
+                lifted = router.show_try(cur, u.routes, u.vias, .None, "Try ${units}: moves ${u.net} to drop ${less} (${accepted} kept)", lifted)
+            }
+            let sc = cur_sc
+            let answers = std.tasks.par_map(jobs.view_of(), {
+                (j: Attempt) -> Answer => {
+                    let found = Vec.new<Try>()
+                    let score = sc
+                    let kept = try_unit(mut found, j.board, mut score, j.unit, j.src, j.dst, config, blockers_first)
+                    Answer { kept: kept, tries: found }
+                }
+            })
+            // As one after another: the first gain in the order of the batch is
+            // kept, and the ones behind it are tried again on the new board.
+            // So the result is the same for each count of threads.
+            let gain = false
+            let base = cur.clone()
+            for i in 0..jobs.len() {
+                if gain && answers[i].kept is .Some(cand) {
+                    let next = router.remove_dangling(relay.merged(cur, base, cand))
+                    let s = router.score(next, "")
+                    if judge(cur_sc, s, config.mm_per_via) == "accepted" {
+                        cur = next
+                        cur_sc = s
+                        accepted = accepted + 1
+                        continue
+                    }
+                }
+                if gain {
+                    tried = drop_str(tried.view_of(), jobs[i].unit.sig)
+                    n_units = n_units - 1
+                    units = units - 1
+                    continue
+                }
+                for t in answers[i].tries {
+                    tries.push(t.clone())
+                }
+                if answers[i].kept is .Some(next) {
+                    let s = router.score(next, "")
+                    if !blockers_first {
+                        landed = router.show_try(cur, [], [], .Some(next.clone()), "Try ${units}: ${jobs[i].unit.net} is better, kept (${accepted + 1} kept)", landed)
+                    }
+                    cur = next.clone()
+                    cur_sc = s
+                    accepted = accepted + 1
+                    gain = true
+                    gained = true
+                    last_gain = route.Timer.now_ms()
+                }
+            }
+        }
+        passes = passes + 1
+        if !gained || relay.stop(config.until_ms, config.idle_ms, last_gain) { break }
+    }
+    Outcome { board: cur, passes: passes, units: units, skipped: skipped, accepted: accepted, tries: tries, before: before, after: cur_sc, blockers_first: blockers_first }
+}
+
+fn score_json(s: router.Score) -> str {
+    "{\"drc\":${s.drc},\"missing\":${s.missing},\"incomplete\":${s.incomplete},\"vias\":${s.vias},\"copper_mm\":${std.f64.round(s.len * 1000.0) / 1000.0}}"
+}
+
+fn try_json(t: Try) -> str {
+    "{\"unit\":${route.json_str(t.unit)},\"choice\":${t.choice},\"rip\":${route.json_str(t.rip)},\"result\":${route.json_str(t.result)},\"grid\":${route.json_str(t.grid)},\"plain_missing\":${t.plain},\"rip_plain_missing\":${t.rip_plain},\"vias\":${t.vias},\"drc\":${t.drc},\"missing\":${t.missing},\"copper_mm\":${std.f64.round(t.copper_mm * 1000.0) / 1000.0}}"
+}
+
+/// One JSON line with the summary and every try.
+pub fn report_json(out: Outcome, config: Config) -> str {
+    let s = "{\"mm_per_via\":${config.mm_per_via},\"blockers_first\":${out.blockers_first},\"passes\":${out.passes},\"units\":${out.units},\"skipped\":${out.skipped},\"accepted\":${out.accepted},\"before\":${score_json(out.before)},\"after\":${score_json(out.after)},\"tries\":["
+    let i: u64 = 0
+    for t in out.tries {
+        if i > 0 { s.push(",") }
+        s.push(try_json(t))
+        i = i + 1
+    }
+    s.push("]}\n")
+    s
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() > 6 {
+            std.sys.Stdio.eprintln("usage: devia <in.routed.json> <out.routed.json> [max_units] [max_passes] [mm_per_via] [both|last|first]")
+            fail std.Malformed { at: 0 }
+        }
+        let text = std.sys.Fs.read_text(args[0])?
+        let b = board.parse(text)?
+        let units_arg: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+        let passes_arg: u64 = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
+        let mm_arg: u64 = if args.len() > 4 { std.num.parse_u64(args[4]) ?? 0 } else { 0 }
+        let order_arg = if args.len() > 5 { args[5].clone() } else { "both" }
+        let order: Option<bool> = if order_arg == "last" {
+            .Some(false)
+        } else if order_arg == "first" {
+            .Some(true)
+        } else if order_arg == "both" {
+            .None
+        } else {
+            std.sys.Stdio.eprintln("devia: the order must be both, last or first")
+            fail std.Malformed { at: 0 }
+        }
+        let config = Config { max_units: units_arg, max_passes: if passes_arg > 0 { passes_arg } else { MAX_PASSES }, mm_per_via: mm_arg.to_f64(), blockers_first: order }
+        let out = devia_board(b, config)
+        std.sys.write_text(args[1], "${std.json.encode_pretty(out.board)}\n")?
+        std.sys.Stdio.write_out(report_json(out, config))?
+    }
+}
+
+/// One try for one connection: the blockers of its cheapest path give way, then
+/// all are laid again. Some(board) only for a better score than `cur_sc`. The
+/// optimizer uses it on any connection, with or without vias.
+pub fn step(cur: board.Board, cur_sc: router.Score, u: relay.Unit, blockers_first: bool) -> Option<board.Board> {
+    let ends = free_ends(cur, u)
+    if ends.len() != 2 {
+        return Option.None
+    }
+    let tries = Vec.new<Try>()
+    let sc = cur_sc
+    try_unit(mut tries, cur, mut sc, u, ends[0], ends[1], Config {}, blockers_first)
+}

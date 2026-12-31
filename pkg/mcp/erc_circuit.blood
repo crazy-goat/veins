@@ -1,0 +1,165 @@
+namespace mcp
+
+// Rules about the circuit as a whole: relay contacts, supply shorts, 3.3 V
+// modules and grounds. A module is a header, a socket or a component whose
+// value names a microcontroller board.
+
+fn is_module(p: Part) -> bool {
+    for name in ["ESP32", "ESP8266", "Pico", "RP2040", "STM32"] {
+        if p.value.contains(name) || p.kind.contains(name) {
+            return true
+        }
+    }
+    false
+}
+
+/// The parts of the pins of a net.
+fn parts_on(f: BoardFile, net: str) -> Vec<Part> {
+    let out = Vec.new<Part>()
+    for n in f.nets {
+        if n.name != net {
+            continue
+        }
+        for pin in n.pins {
+            let part = pin.split(".")[0].clone()
+            for p in f.parts {
+                if p.ref == part {
+                    out.push(p.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn module_signal(f: BoardFile, net: str) -> bool {
+    if net.is_empty() || is_ground(net) || is_supply(net) {
+        return false
+    }
+    for p in parts_on(f, net) {
+        if is_module(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// A supply above 3.3 V by its name.
+fn is_high(net: str) -> bool {
+    net == "5V" || net == "+5V" || net == "12V" || net == "+12V" || net == "24V" || net == "+24V"
+}
+
+fn bridges_supply(a: str, b: str) -> bool {
+    is_supply(a) && is_ground(b) || is_ground(a) && is_supply(b)
+}
+
+fn is_zero_ohm(value: str) -> bool {
+    value == "0" || value == "0R" || value == "0r" || value == "0 ohm"
+}
+
+fn check_circuit(f: BoardFile, mut out: Vec<Finding>) {
+    for p in f.parts {
+        let n = two_nets(f, p.ref)
+        let a = n.0
+        let b = n.1
+        let at = "part ${p.ref}"
+        if bridges_supply(a, b) && (p.kind.starts_with("Button") || p.kind.starts_with("R-") && is_zero_ohm(p.value)) {
+            found(mut out, "supply-short", "error", at, "it joins ${a} and ${b} with no resistance", "the supply is short-circuited", "Put a resistor or a load between the supply and ground.")
+        }
+        if (p.kind.starts_with("R-") || p.kind.starts_with("C-") || p.kind.starts_with("LED")) && !a.is_empty() && a == b && !is_zero_ohm(p.value) {
+            found(mut out, "part-shorted", "warning", at, "both its pins are in net ${a}", "the part does nothing", "Move one pin to the other net.")
+        }
+        if (p.kind.starts_with("R-") || p.kind.starts_with("Button")) && (is_high(a) && module_signal(f, b) || is_high(b) && module_signal(f, a)) {
+            let signal = if is_high(a) { b.clone() } else { a.clone() }
+            found(mut out, "high-voltage-on-signal", "error", at, "it connects the 5 V or higher supply to net ${signal} of a 3.3 V module", "the voltage can destroy the module pin", "Connect it to the 3.3 V net, or use a level divider.")
+        }
+        if p.kind.starts_with("Relay") {
+            for k in ["1", "3", "4"] {
+                let net = net_of(f, "${p.ref}.${k}")
+                for other in parts_on(f, net) {
+                    if is_module(other) || other.kind.starts_with("DIP-") || other.kind.starts_with("TO92") {
+                        found(mut out, "relay-contact-on-logic", "error", at, "contact pin ${k} is in net ${net} with ${other.ref}", "a relay contact switches an outside load, often mains voltage", "Connect the contact to a connector only.")
+                        break
+                    }
+                }
+            }
+            for k in ["2", "5"] {
+                if module_signal(f, net_of(f, "${p.ref}.${k}")) {
+                    found(mut out, "relay-on-gpio", "error", at, "the coil is driven directly by a module pin", "a pin cannot give the coil current", "Drive the coil with a transistor and a base resistor.")
+                }
+            }
+        }
+        if p.kind.starts_with("TO92") && !not_transistor(p.value) {
+            for info in pins_of(p) {
+                let pin = "${p.ref}.${info.number}"
+                if has_ref(f.nc, pin) {
+                    found(mut out, "transistor-pin-open", "error", "pin ${pin}", "a pin of the transistor is marked as not connected", "a transistor needs all three pins", "Connect it with net_add.")
+                }
+                if p.value.starts_with("BC") && module_signal(f, net_of(f, pin)) {
+                    found(mut out, "base-no-resistor", "warning", at, "a pin of the transistor is directly on a module pin", "a base needs a series resistor", "Put a resistor between the module pin and the base.")
+                }
+            }
+        }
+        if p.kind.starts_with("DIP-8") && p.value.contains("555") {
+            for k in ["2", "6"] {
+                if has_ref(f.nc, "${p.ref}.${k}") {
+                    found(mut out, "input-not-connected", "error", "pin ${p.ref}.${k}", "a timer input is marked as not connected", "a floating input gives no defined signal", "Connect it with net_add.")
+                }
+            }
+        }
+    }
+    check_module(f, mut out)
+    check_grounds(f, mut out)
+}
+
+/// A module needs a ground and a supply pin in use. Before all its pins are
+/// decided, a missing one is only "to do".
+fn check_module(f: BoardFile, mut out: Vec<Finding>) {
+    let refs = Vec.new<str>()
+    let ground = false
+    let supply = false
+    for p in f.parts {
+        if !is_module(p) {
+            continue
+        }
+        refs.push(p.ref.clone())
+        for info in pins_of(p) {
+            let pin = "${p.ref}.${info.number}"
+            let net = net_of(f, pin)
+            if net.is_empty() && !has_ref(f.nc, pin) {
+                return
+            }
+            ground = ground || is_ground(net)
+            supply = supply || is_supply(net)
+        }
+    }
+    if !refs.is_empty() && (!ground || !supply) {
+        let what = if ground { "supply" } else { "ground" }
+        found(mut out, "module-supply", "error", "part ${refs[0]}", "the module (${std.text.join(refs, ", ")}) has no ${what} pin connected", "the module cannot work", "Connect its power pins with net_add.")
+    }
+}
+
+/// Ground nets that no part joins.
+fn check_grounds(f: BoardFile, mut out: Vec<Finding>) {
+    let grounds = Vec.new<str>()
+    for n in f.nets {
+        if is_ground(n.name) {
+            grounds.push(n.name.clone())
+        }
+    }
+    for k in 1..grounds.len() {
+        let joined = false
+        for p in f.parts {
+            let n = two_nets(f, p.ref)
+            joined = joined || (n.0 == grounds[k] && is_ground(n.1)) || (n.1 == grounds[k] && is_ground(n.0))
+        }
+        if !joined {
+            found(mut out, "ground-not-joined", "warning", "net ${grounds[k]}", "no part joins ${grounds[k]} with ${grounds[0]}", "two grounds without a connection are two circuits", "Join them in one net or with a 0R resistor.")
+        }
+    }
+}
+
+/// A TO92 part that is a sensor or a regulator, not a transistor.
+fn not_transistor(value: str) -> bool {
+    value.starts_with("DS18") || value.starts_with("LM") || value.starts_with("78L") || value.starts_with("MCP") || value.starts_with("TMP")
+}

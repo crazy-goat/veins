@@ -1,0 +1,286 @@
+namespace geom
+
+@derive(Copy, Show, std.Json) pub struct Pt { x: f64, y: f64 }
+
+pub fn rad(deg: f64) -> f64 {
+    deg * std.f64.PI / 180.0
+}
+
+pub fn dist(a: Pt, b: Pt) -> f64 {
+    len(b.x - a.x, b.y - a.y)
+}
+
+// Vector length. sqrt(x*x+y*y) replaces hypot, which dominated routing time.
+// Results can differ from hypot in the last bits. hypot stays as the fallback
+// when the square would overflow, underflow, or is not finite.
+priv fn len(x: f64, y: f64) -> f64 {
+    let s = x * x + y * y
+    if s > 1e-200 && s < 1e200 {
+        return std.f64.sqrt(s)
+    }
+    std.f64.hypot(x, y)
+}
+
+/// Point on a circle at angle deg (math convention, y grows down on screen).
+pub fn arc_pt(cx: f64, cy: f64, r: f64, deg: f64) -> Pt {
+    let sc = std.f64.sin_cos(rad(deg))
+    let s = sc.0
+    let c = sc.1
+    Pt { x: cx + r * c, y: cy + r * s }
+}
+
+/// Cubic Bezier at t in [0, 1].
+pub fn bez_pt(p0: Pt, p1: Pt, p2: Pt, p3: Pt, t: f64) -> Pt {
+    let u = 1.0 - t
+    let b0 = u * u * u
+    let b1 = 3.0 * u * u * t
+    let b2 = 3.0 * u * t * t
+    let b3 = t * t * t
+    Pt {
+        x: b0 * p0.x + b1 * p1.x + b2 * p2.x + b3 * p3.x,
+        y: b0 * p0.y + b1 * p1.y + b2 * p2.y + b3 * p3.y,
+    }
+}
+
+/// Approximate length of a cubic Bezier by steps chords.
+pub fn bez_len(p0: Pt, p1: Pt, p2: Pt, p3: Pt, steps: u64) -> f64 {
+    let total = 0.0
+    let prev = p0
+    for i in 1..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let q = bez_pt(p0, p1, p2, p3, t)
+        total = total + dist(prev, q)
+        prev = q
+    }
+    total
+}
+
+/// Largest distance between a Bezier and its chords (mm) in bez_flat. The
+/// KiCad export and the verifier both use it, so they see the same copper.
+pub const CURVE_TOL: f64 = 0.0005
+
+/// Chords of a cubic Bezier from p0 to p3, starting with p0. Each chord leaves
+/// the curve by at most tol: the control points stay within tol of the chord.
+pub fn bez_flat(p0: Pt, p1: Pt, p2: Pt, p3: Pt, tol: f64) -> Vec<Pt> {
+    let out = Vec.new<Pt>()
+    out.push(p0)
+    flat_rec(mut out, p0, p1, p2, p3, tol, 0)
+    out
+}
+
+priv fn mid(a: Pt, b: Pt) -> Pt {
+    Pt { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 }
+}
+
+priv fn flat_rec(mut out: Vec<Pt>, p0: Pt, p1: Pt, p2: Pt, p3: Pt, tol: f64, depth: u64) {
+    if depth >= 16 || (pt_seg_dist(p1, p0, p3) <= tol && pt_seg_dist(p2, p0, p3) <= tol) {
+        out.push(p3)
+        return
+    }
+    let a = mid(p0, p1)
+    let b = mid(p1, p2)
+    let c = mid(p2, p3)
+    let d = mid(a, b)
+    let e = mid(b, c)
+    let m = mid(d, e)
+    flat_rec(mut out, p0, a, d, m, tol, depth + 1)
+    flat_rec(mut out, m, e, c, p3, tol, depth + 1)
+}
+
+/// Distance from point p to the segment a-b (mm).
+pub fn pt_seg_dist(p: Pt, a: Pt, b: Pt) -> f64 {
+    let v = pt_seg_vec(p, a, b)
+    len(v.x, v.y)
+}
+
+// Vector from the closest point of segment a-b to p. Callers can compare
+// squared lengths and take only one square root.
+priv fn pt_seg_vec(p: Pt, a: Pt, b: Pt) -> Pt {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 <= 0.0 {
+        return Pt { x: p.x - a.x, y: p.y - a.y }
+    }
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2
+    let tc = std.f64.clamp(t, 0.0, 1.0)
+    Pt { x: p.x - (a.x + dx * tc), y: p.y - (a.y + dy * tc) }
+}
+
+priv fn shorter(u: Pt, v: Pt) -> Pt {
+    if v.x * v.x + v.y * v.y < u.x * u.x + u.y * u.y { v } else { u }
+}
+
+// True when the bounding boxes are too far apart for the segments to touch.
+// The margin is larger than the on_seg tolerance.
+priv fn bbox_apart(a0: Pt, a1: Pt, b0: Pt, b1: Pt) -> bool {
+    let eps = 2e-9
+    std.f64.max(a0.x, a1.x) + eps < std.f64.min(b0.x, b1.x) ||
+    std.f64.max(b0.x, b1.x) + eps < std.f64.min(a0.x, a1.x) ||
+    std.f64.max(a0.y, a1.y) + eps < std.f64.min(b0.y, b1.y) ||
+    std.f64.max(b0.y, b1.y) + eps < std.f64.min(a0.y, a1.y)
+}
+
+priv fn orient(a: Pt, b: Pt, c: Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn on_seg(a: Pt, b: Pt, p: Pt) -> bool {
+    let eps = 1e-9
+    let minx = std.f64.min(a.x, b.x) - eps
+    let maxx = std.f64.max(a.x, b.x) + eps
+    let miny = std.f64.min(a.y, b.y) - eps
+    let maxy = std.f64.max(a.y, b.y) + eps
+    p.x >= minx && p.x <= maxx && p.y >= miny && p.y <= maxy
+}
+
+/// True when the two segments touch or cross (endpoints count).
+pub fn seg_intersect(a0: Pt, a1: Pt, b0: Pt, b1: Pt) -> bool {
+    let eps = 1e-9
+    let o1 = orient(a0, a1, b0)
+    let o2 = orient(a0, a1, b1)
+    let o3 = orient(b0, b1, a0)
+    let o4 = orient(b0, b1, a1)
+    if ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+       ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps)) {
+        return true
+    }
+    if std.f64.abs(o1) <= eps && on_seg(a0, a1, b0) { return true }
+    if std.f64.abs(o2) <= eps && on_seg(a0, a1, b1) { return true }
+    if std.f64.abs(o3) <= eps && on_seg(b0, b1, a0) { return true }
+    if std.f64.abs(o4) <= eps && on_seg(b0, b1, a1) { return true }
+    false
+}
+
+/// Shortest distance between two segments (mm); 0 when they touch or cross.
+pub fn seg_seg_dist(a0: Pt, a1: Pt, b0: Pt, b1: Pt) -> f64 {
+    // Segments with separate bounding boxes cannot cross: skip the test.
+    if !bbox_apart(a0, a1, b0, b1) && seg_intersect(a0, a1, b0, b1) {
+        return 0.0
+    }
+    let v = shorter(pt_seg_vec(a0, b0, b1), pt_seg_vec(a1, b0, b1))
+    let v1 = shorter(v, pt_seg_vec(b0, a0, a1))
+    let v2 = shorter(v1, pt_seg_vec(b1, a0, a1))
+    len(v2.x, v2.y)
+}
+
+/// Circular arc. Angles are in degrees; sweep may be negative.
+@derive(Copy) pub struct Arc { cx: f64, cy: f64, r: f64, a0: f64, sweep: f64 }
+
+pub fn arc_start(a: Arc) -> Pt {
+    arc_pt(a.cx, a.cy, a.r, a.a0)
+}
+
+pub fn arc_end(a: Arc) -> Pt {
+    arc_pt(a.cx, a.cy, a.r, a.a0 + a.sweep)
+}
+
+/// True when the direction deg (from the centre) lies within the arc sweep.
+pub fn arc_has_angle(a: Arc, deg: f64) -> bool {
+    let eps = 1e-9
+    let d = if a.sweep >= 0.0 { deg - a.a0 } else { a.a0 - deg }
+    let m = d - 360.0 * std.f64.floor(d / 360.0)
+    m <= std.f64.abs(a.sweep) + eps || m >= 360.0 - eps
+}
+
+priv fn angle_of(a: Arc, p: Pt) -> f64 {
+    std.f64.atan2(p.y - a.cy, p.x - a.cx) * 180.0 / std.f64.PI
+}
+
+/// Shortest distance from point p to the arc (mm).
+pub fn pt_arc_dist(p: Pt, a: Arc) -> f64 {
+    let c = Pt { x: a.cx, y: a.cy }
+    if arc_has_angle(a, angle_of(a, p)) {
+        return std.f64.abs(dist(p, c) - a.r)
+    }
+    std.f64.min(dist(p, arc_start(a)), dist(p, arc_end(a)))
+}
+
+// True when the segment meets the arc.
+priv fn seg_hits_arc(p: Pt, q: Pt, a: Arc) -> bool {
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let fx = p.x - a.cx
+    let fy = p.y - a.cy
+    let qa = dx * dx + dy * dy
+    if qa <= 0.0 { return false }
+    let qb = 2.0 * (fx * dx + fy * dy)
+    let disc = qb * qb - 4.0 * qa * (fx * fx + fy * fy - a.r * a.r)
+    if disc < 0.0 { return false }
+    let root = std.f64.sqrt(disc)
+    for sign in [-1.0f64, 1.0] {
+        let t = (-qb + sign * root) / (2.0 * qa)
+        if t >= -1e-12 && t <= 1.0 + 1e-12 {
+            let hit = Pt { x: p.x + dx * t, y: p.y + dy * t }
+            if arc_has_angle(a, angle_of(a, hit)) { return true }
+        }
+    }
+    false
+}
+
+/// Shortest distance between segment p-q and the arc (mm); 0 when they meet.
+pub fn seg_arc_dist(p: Pt, q: Pt, a: Arc) -> f64 {
+    if seg_hits_arc(p, q, a) { return 0.0 }
+    let best = std.f64.min(pt_arc_dist(p, a), pt_arc_dist(q, a))
+    best = std.f64.min(best, pt_seg_dist(arc_start(a), p, q))
+    best = std.f64.min(best, pt_seg_dist(arc_end(a), p, q))
+    // Interior pair: the segment point nearest the centre, outside the circle.
+    let c = Pt { x: a.cx, y: a.cy }
+    let v = pt_seg_vec(c, p, q)
+    let foot = Pt { x: c.x - v.x, y: c.y - v.y }
+    let d = dist(c, foot)
+    if d > a.r && arc_has_angle(a, angle_of(a, foot)) {
+        best = std.f64.min(best, d - a.r)
+    }
+    best
+}
+
+/// Shortest distance between two arcs (mm); 0 when they meet.
+pub fn arc_arc_dist(a: Arc, b: Arc) -> f64 {
+    let best = std.f64.min(pt_arc_dist(arc_start(a), b), pt_arc_dist(arc_end(a), b))
+    best = std.f64.min(best, pt_arc_dist(arc_start(b), a))
+    best = std.f64.min(best, pt_arc_dist(arc_end(b), a))
+    let d = dist(Pt { x: a.cx, y: a.cy }, Pt { x: b.cx, y: b.cy })
+    if d <= 1e-12 { return best }
+    let ux = (b.cx - a.cx) / d
+    let uy = (b.cy - a.cy) / d
+    // Circle intersections.
+    let along = (d * d + a.r * a.r - b.r * b.r) / (2.0 * d)
+    let h2 = a.r * a.r - along * along
+    if h2 >= 0.0 {
+        let h = std.f64.sqrt(h2)
+        for sign in [-1.0f64, 1.0] {
+            let hit = Pt { x: a.cx + along * ux - sign * h * uy, y: a.cy + along * uy + sign * h * ux }
+            if arc_has_angle(a, angle_of(a, hit)) && arc_has_angle(b, angle_of(b, hit)) {
+                return 0.0
+            }
+        }
+    }
+    // Interior pairs lie on the line through both centres.
+    for sa in [-1.0f64, 1.0] {
+        let p = Pt { x: a.cx + sa * a.r * ux, y: a.cy + sa * a.r * uy }
+        if !arc_has_angle(a, angle_of(a, p)) { continue }
+        for sb in [-1.0f64, 1.0] {
+            let q = Pt { x: b.cx + sb * b.r * ux, y: b.cy + sb * b.r * uy }
+            if arc_has_angle(b, angle_of(b, q)) {
+                best = std.f64.min(best, dist(p, q))
+            }
+        }
+    }
+    best
+}
+
+/// Lowest and highest corner of the arc bounding box.
+pub fn arc_bounds(a: Arc) -> (Pt, Pt) {
+    let s = arc_start(a)
+    let e = arc_end(a)
+    let x0 = std.f64.min(s.x, e.x)
+    let y0 = std.f64.min(s.y, e.y)
+    let x1 = std.f64.max(s.x, e.x)
+    let y1 = std.f64.max(s.y, e.y)
+    if arc_has_angle(a, 0.0) { x1 = a.cx + a.r }
+    if arc_has_angle(a, 90.0) { y1 = a.cy + a.r }
+    if arc_has_angle(a, 180.0) { x0 = a.cx - a.r }
+    if arc_has_angle(a, 270.0) { y0 = a.cy - a.r }
+    (Pt { x: x0, y: y0 }, Pt { x: x1, y: y1 })
+}

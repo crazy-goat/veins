@@ -1,0 +1,176 @@
+namespace desktop
+
+// A click on a part marks it on the board and in the text. The switches Front,
+// Back and Labels hide the copper of a side or the part names.
+
+/// The margin round the pads of a part, in mm.
+const AROUND: f64 = 0.8
+
+/// The pads, also those with no net.
+pub fn all_pads(b: board.Board) -> Vec<board.Pad> {
+    let out = b.pads.clone()
+    for p in b.nonet_pads {
+        out.push(p.clone())
+    }
+    out
+}
+
+/// The box of the pads of each part, by ref.
+fn part_boxes(b: board.Board) -> Vec<(str, Area)> {
+    let out = Vec.new<(str, Area)>()
+    for p in all_pads(b) {
+        let ref = std.text.split(p.id, ".")[0].clone()
+        let a = Area { x0: p.x - p.w / 2.0 - AROUND, y0: p.y - p.h / 2.0 - AROUND, x1: p.x + p.w / 2.0 + AROUND, y1: p.y + p.h / 2.0 + AROUND }
+        let n: u64 = out.len()
+        for i in 0..out.len() {
+            if out[i].0 == ref {
+                n = i
+                break
+            }
+        }
+        if n < out.len() {
+            let old = out[n].1
+            out[n] = (ref, Area { x0: std.f64.min(old.x0, a.x0), y0: std.f64.min(old.y0, a.y0), x1: std.f64.max(old.x1, a.x1), y1: std.f64.max(old.y1, a.y1) })
+        } else {
+            out.push((ref, a))
+        }
+    }
+    out
+}
+
+/// The part at (x, y) in mm; the smallest one when boxes overlap.
+pub fn part_at(b: board.Board, x: f64, y: f64) -> Option<(str, Area)> {
+    let found: Option<(str, Area)> = .None
+    let size = 0.0
+    for p in part_boxes(b) {
+        let a = p.1
+        if x >= a.x0 && x <= a.x1 && y >= a.y0 && y <= a.y1 {
+            let s = (a.x1 - a.x0) * (a.y1 - a.y0)
+            if found is .None || s < size {
+                found = .Some((p.0.clone(), a))
+                size = s
+            }
+        }
+    }
+    found
+}
+
+/// The frame of the part `ref`, to draw over the board: the selection of the
+/// part and a box round it.
+pub fn part_frame(b: board.Board, ref: str) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    for p in part_boxes(b) {
+        if p.0 != ref {
+            continue
+        }
+        out = selection_part(b, ref)
+        // Wider than the box of the pads, so that the name stays readable.
+        let a = Area { x0: p.1.x0 - 0.8, y0: p.1.y0 - 0.8, x1: p.1.x1 + 0.8, y1: p.1.y1 + 0.8 }
+        let corners = [geom.Pt { x: a.x0, y: a.y0 }, geom.Pt { x: a.x1, y: a.y0 }, geom.Pt { x: a.x1, y: a.y1 }, geom.Pt { x: a.x0, y: a.y1 }]
+        for i in 0..4u64 {
+            add_line(mut out, corners[i], corners[(i + 1) % 4], 0.3, 2.5, SEL_RGB)
+        }
+    }
+    out
+}
+
+/// The colour of the frame of a part that Optimize moved.
+const MOVED_RGB: u32 = 0xff9f1au32
+
+/// A box round the part `ref`, to show that Optimize moved it.
+pub fn moved_frame(b: board.Board, ref: str) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    for p in part_boxes(b) {
+        if p.0 != ref {
+            continue
+        }
+        let a = Area { x0: p.1.x0 - 0.8, y0: p.1.y0 - 0.8, x1: p.1.x1 + 0.8, y1: p.1.y1 + 0.8 }
+        let corners = [geom.Pt { x: a.x0, y: a.y0 }, geom.Pt { x: a.x1, y: a.y0 }, geom.Pt { x: a.x1, y: a.y1 }, geom.Pt { x: a.x0, y: a.y1 }]
+        for i in 0..4u64 {
+            add_line(mut out, corners[i], corners[(i + 1) % 4], 0.5, 3.0, MOVED_RGB)
+        }
+    }
+    out
+}
+
+/// A thin frame where the present try of Optimize has the part `ref`.
+pub fn trial_frame(b: board.Board, ref: str) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    for p in part_boxes(b) {
+        if p.0 == ref {
+            let a = p.1
+            let corners = [geom.Pt { x: a.x0, y: a.y0 }, geom.Pt { x: a.x1, y: a.y0 }, geom.Pt { x: a.x1, y: a.y1 }, geom.Pt { x: a.x0, y: a.y1 }]
+            for i in 0..4u64 {
+                add_line(mut out, corners[i], corners[(i + 1) % 4], 0.2, 1.0, MOVED_RGB)
+            }
+        }
+    }
+    out
+}
+
+/// A veil over every part that is not in `lit`: it stands still.
+pub fn dim_parts(b: board.Board, lit: Vec<str>) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    for p in part_boxes(b) {
+        if lit.contains(p.0) {
+            continue
+        }
+        let a = p.1
+        for _ in 0..3 {
+            add_fill(mut out, [geom.Pt { x: a.x0, y: a.y0 }, geom.Pt { x: a.x1, y: a.y0 }, geom.Pt { x: a.x1, y: a.y1 }, geom.Pt { x: a.x0, y: a.y1 }].to_vec(), BOARD_RGB | SEE_THROUGH)
+        }
+    }
+    out
+}
+
+/// The drawing without the outlines and printed texts of the parts.
+pub fn copper_only(prims: Vec<Prim>) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    for p in prims {
+        if p.rgb == BODY_RGB || p.rgb == BODY_BACK_RGB || !p.tri && (p.rgb == 0xf4f4f4u32 || p.rgb == 0x8a8a8au32 || p.rgb == 0x6b7280u32) {
+            continue
+        }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// The drawing without the copper of the hidden sides.
+pub fn sides_of(prims: Vec<Prim>, front: bool, back: bool) -> Vec<Prim> {
+    // With one side chosen, the other side stays, pale and under the rest.
+    let out = Vec.new<Prim>()
+    let strong = Vec.new<Prim>()
+    for p in prims {
+        if p.rgb == BOARD_RGB || p.rgb == EDGE_RGB {
+            out.push(p.clone())
+            continue
+        }
+        // The half transparent fill has the colour of its side.
+        let rgb = p.rgb & 0xffffffu32
+        let other_front = !front && (rgb == FRONT_RGB || rgb == BODY_RGB)
+        let other_back = !back && (rgb == BACK_RGB || rgb == BODY_BACK_RGB)
+        if !other_front && !other_back {
+            strong.push(p.clone())
+        } else if rgb == p.rgb {
+            let q = p.clone()
+            q.rgb = if rgb == FRONT_RGB { 0x45202cu32 } else if rgb == BACK_RGB { 0x14345au32 } else { 0x3c4a66u32 }
+            out.push(q)
+        }
+    }
+    for p in strong {
+        out.push(p.clone())
+    }
+    out
+}
+
+/// The line of the text that declares the part, or None.
+pub fn part_line(lines: Vec<str>, ref: str) -> Option<u64> {
+    let tight = "\"ref\":\"${ref}\""
+    let spaced = "\"ref\": \"${ref}\""
+    for i in 0..lines.len() {
+        if lines[i].contains(tight) || lines[i].contains(spaced) {
+            return .Some(i)
+        }
+    }
+    .None
+}

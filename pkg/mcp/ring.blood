@@ -1,0 +1,42 @@
+namespace mcp
+
+// The copper ring of the pads of a part against the factory limit. It is a
+// property of the footprint, so it is known before any track.
+
+/// The smallest ring of a part when it is under the limit of JLCPCB:
+/// (ring, limit) in mm.
+pub fn thin_ring(p: Part) -> Option<(f64, f64)> {
+    let .Some(t) = type_of(p) else {
+        return .None
+    }
+    let limit = 0.0
+    try {
+        limit = verify.parse_rules(built_in_rules("jlcpcb") ?? "")?.pad_ring.min
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let worst = limit
+    for q in t.pads {
+        let size = std.f64.min(q.w, q.h)
+        // A hole without copper has no ring.
+        if q.drill > 0.0 && q.slot == 0.0 && size > q.drill {
+            worst = std.f64.min(worst, (size - q.drill) / 2.0)
+        }
+    }
+    if worst < limit - 0.0005 { .Some((worst, limit)) } else { .None }
+}
+
+/// A built-in footprint that does the same job with a wider ring, or "".
+fn other_footprint(p: Part) -> str {
+    let .Some(t) = type_of(p) else {
+        return ""
+    }
+    let name = "${p.kind} ${p.origin} ${p.value}"
+    if t.pads.len() == 3 && (name.contains("BC") || name.contains("TO92") || name.contains("TO-92") || p.ref.starts_with("Q")) {
+        if is_builtin(p.origin) { "" } else { "TO92-Wide" }
+    } else if t.pads.len() == 2 && p.ref.starts_with("LED") {
+        "LED-5mm"
+    } else {
+        ""
+    }
+}

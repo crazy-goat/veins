@@ -1,0 +1,255 @@
+// Zones and texts that belong to a part ("of"). The file gives their points
+// from pin 1 of the part at rotation 0, so they move and turn with it. Every
+// way of moving a part changes only the part: the absolute places are
+// computed here, when the file is loaded and when the places are resolved.
+namespace mcp
+
+/// How far a zone or a text may be from a part to look like a thing of it, mm.
+const BESIDE_ZONE: f64 = 1.0
+const BESIDE_TEXT: f64 = 2.0
+
+/// The part as it stands: a place that a person set by hand, or the generated
+/// place of a part without x and y, else the part itself.
+fn standing(f: BoardFile, ref: str) -> Option<Part> {
+    for p in f.parts {
+        if p.ref == ref {
+            let out = p.clone()
+            for o in f.overrides {
+                if o.ref == ref && (o.by_hand || !p.placed) {
+                    out.x = o.x
+                    out.y = o.y
+                    out.rotation = o.rotation
+                    if !o.side.is_empty() {
+                        out.side = o.side.clone()
+                    }
+                    out.placed = true
+                }
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// Compute the absolute places of what belongs to a part. A second call
+/// changes nothing. A part without a place leaves its zones without points.
+fn follow_owners(mut f: BoardFile) {
+    for i in 0..f.parts.len() {
+        if f.parts[i].of.is_empty() {
+            continue
+        }
+        f.parts[i].placed = false
+        if standing(f, f.parts[i].of) is .Some(p) && p.placed {
+            let at = place(p, f.parts[i].lx, f.parts[i].ly)
+            f.parts[i].x = at.x
+            f.parts[i].y = at.y
+            f.parts[i].placed = true
+            f.parts[i].fixed = true
+        }
+    }
+    for c in f.owned_cuts {
+        if c.index >= f.cutouts.len() {
+            continue
+        }
+        let path = Vec.new<Corner>()
+        if standing(f, c.of) is .Some(p) && p.placed {
+            for q in c.local {
+                let at = place(p, q.x, q.y)
+                // On the back the part is mirrored: an arc turns the other way.
+                path.push(Corner { x: at.x, y: at.y, r: if p.side == "back" { 0.0 - q.r } else { q.r } })
+            }
+        }
+        f.cutouts[c.index] = path
+    }
+    for i in 0..f.zones.len() {
+        if f.zones[i].of.is_empty() {
+            continue
+        }
+        let points = Vec.new<geom.Pt>()
+        if standing(f, f.zones[i].of) is .Some(p) && p.placed {
+            for q in f.zones[i].local {
+                points.push(place(p, q.x, q.y))
+            }
+        }
+        f.zones[i].points = points
+    }
+    for i in 0..f.silk_texts.len() {
+        if f.silk_texts[i].of.is_empty() {
+            continue
+        }
+        if standing(f, f.silk_texts[i].of) is .Some(p) && p.placed {
+            let at = place(p, f.silk_texts[i].lx, f.silk_texts[i].ly)
+            f.silk_texts[i].x = at.x
+            f.silk_texts[i].y = at.y
+            f.silk_texts[i].side = if p.side == "back" { "back" } else { f.silk_texts[i].written_side.clone() }
+        }
+    }
+}
+
+/// A zone may leave the board only where its part stands at that edge, for
+/// example the area of an antenna.
+fn owner_at_edge(f: BoardFile, z: Zone, at: geom.Pt) -> bool {
+    if z.of.is_empty() {
+        return false
+    }
+    let .Some(p) = standing(f, z.of) else {
+        return false
+    }
+    let .Some(box) = body_box(p) else {
+        return false
+    }
+    (at.x >= 0.0 || box.0.x <= 1.0) && (at.x <= f.width || box.1.x >= f.width - 1.0) && (at.y >= 0.0 || box.0.y <= 1.0) && (at.y <= f.height || box.1.y >= f.height - 1.0)
+}
+
+/// "of" must name a part.
+fn follow_faults(mut f: BoardFile) {
+    let owners = Vec.new<(str, str)>()
+    for z in f.zones {
+        if !z.of.is_empty() {
+            owners.push(("zone ${z.name}", z.of.clone()))
+        }
+    }
+    for t in f.silk_texts {
+        if !t.of.is_empty() {
+            owners.push(("text ${t.text}", t.of.clone()))
+        }
+    }
+    for c in f.owned_cuts {
+        owners.push(("cutout ${c.index + 1}", c.of.clone()))
+    }
+    for p in f.parts {
+        if !p.of.is_empty() {
+            owners.push(("part ${p.ref}", p.of.clone()))
+            if type_of(p) is .Some(t) && !(t.drill > 0.0 && t.pads.is_empty()) {
+                f.file_faults.push("part ${p.ref}: only a hole can have \"of\". For parts that move together use \"groups\".")
+            }
+        }
+    }
+    // Without parts they are not read yet (a script makes them one by one).
+    if f.parts.is_empty() {
+        return
+    }
+    if !f.owned_cuts.is_empty() {
+        let found = Vec.new<str>()
+        let _ = loops_of(f, mut found)
+        for m in found {
+            if !f.outline_faults.contains(m) { f.outline_faults.push(m.clone()) }
+        }
+    }
+    for o in owners {
+        if standing(f, o.1) is .None {
+            f.file_faults.push("${o.0}: \"of\" names ${o.1}, and there is no such part. Name a part of the board, or delete the line.")
+        }
+    }
+}
+
+/// A board point as seen from pin 1 of the part at rotation 0.
+fn local_of(p: Part, at: geom.Pt) -> geom.Pt {
+    let o = place(p, 0.0, 0.0)
+    let ex = place(p, 1.0, 0.0)
+    let ey = place(p, 0.0, 1.0)
+    let dx = at.x - o.x
+    let dy = at.y - o.y
+    geom.Pt { x: dx * (ex.x - o.x) + dy * (ex.y - o.y), y: dx * (ey.x - o.x) + dy * (ey.y - o.y) }
+}
+
+/// The only part that is within `by` mm of the box (x0, y0) - (x1, y1).
+fn only_beside(f: BoardFile, x0: f64, y0: f64, x1: f64, y1: f64, by: f64) -> Option<Part> {
+    let found: Option<Part> = .None
+    let many = false
+    for p in f.parts {
+        let .Some(box) = body_box(p) else {
+            continue
+        }
+        if p.ref.starts_with("H") || !p.placed {
+            continue
+        }
+        if x0 <= box.1.x + by && x1 >= box.0.x - by && y0 <= box.1.y + by && y1 >= box.0.y - by {
+            many = found.is_some()
+            found = .Some(p.clone())
+            if many {
+                return .None
+            }
+        }
+    }
+    found
+}
+
+/// Propose an owner for a zone or a text that lies on or beside one part.
+/// The file is never changed here.
+fn follow_hints(f: BoardFile, mut out: Vec<Hint>) {
+    for z in f.zones {
+        if !z.of.is_empty() || !z.group.is_empty() || z.points.len() < 3 {
+            continue
+        }
+        let x0 = 1e30
+        let y0 = 1e30
+        let x1 = -1e30
+        let y1 = -1e30
+        for q in z.points {
+            x0 = std.f64.min(x0, q.x)
+            y0 = std.f64.min(y0, q.y)
+            x1 = std.f64.max(x1, q.x)
+            y1 = std.f64.max(y1, q.y)
+        }
+        if only_beside(f, x0, y0, x1, y1, BESIDE_ZONE) is .Some(p) {
+            let pts = Vec.new<str>()
+            for q in z.points {
+                let l = local_of(p, q)
+                pts.push("[${num(l.x)}, ${num(l.y)}]")
+            }
+            add_hint(mut out, "zone ${z.name}", "zone-owner", "zone ${z.name} lies at ${p.ref} but does not move with it; to make it follow, write it as {\"name\": \"${z.name}\", \"of\": \"${p.ref}\", \"points\": [${std.text.join(pts, ", ")}]}")
+        }
+    }
+    for t in f.silk_texts {
+        if !t.of.is_empty() || t.r > 0.0 {
+            continue
+        }
+        if only_beside(f, t.x, t.y, t.x, t.y, BESIDE_TEXT) is .Some(p) {
+            let l = local_of(p, geom.Pt { x: t.x, y: t.y })
+            add_hint(mut out, "text ${t.text}", "text-owner", "text ${t.text} stands at ${p.ref} but does not move with it; to make it follow, give it \"of\": \"${p.ref}\", \"x\": ${num(l.x)}, \"y\": ${num(l.y)}")
+        }
+    }
+}
+
+/// The boxes that the zones and texts of part `p` take, `p` standing at the
+/// origin: (box, zone).
+fn attached_boxes(f: BoardFile, p: Part) -> Vec<place.Rect> {
+    let out = Vec.new<place.Rect>()
+    for z in f.zones {
+        if z.of == p.ref && z.local.len() >= 3 {
+            let box = nothing()
+            for q in z.local {
+                let at = place(p, q.x, q.y)
+                box = union(box, at.x, at.y, at.x, at.y)
+            }
+            out.push(box)
+        }
+    }
+    for t in f.silk_texts {
+        if t.of == p.ref && t.r <= 0.0 {
+            let at = place(p, t.lx, t.ly)
+            let h = std.f64.max(t.size, 0.8)
+            let half = std.f64.max(0.4, t.text.len().to_f64() * h * 0.75 - h * 0.25) / 2.0 + 0.6
+            out.push(union(nothing(), at.x - half, at.y - h / 2.0 - 0.6, at.x + half, at.y + h / 2.0 + 0.6))
+        }
+    }
+    for q in f.parts {
+        if q.of == p.ref && type_of(q) is .Some(t) {
+            let at = place(p, q.lx, q.ly)
+            let r = std.f64.max(t.keepout, t.drill / 2.0)
+            out.push(union(nothing(), at.x - r, at.y - r, at.x + r, at.y + r))
+        }
+    }
+    for c in f.owned_cuts {
+        if c.of == p.ref {
+            let box = nothing()
+            for q in c.local {
+                let at = place(p, q.x, q.y)
+                box = union(box, at.x, at.y, at.x, at.y)
+            }
+            out.push(box)
+        }
+    }
+    out
+}

@@ -1,0 +1,183 @@
+namespace mcp
+
+// Do the tracks of a routed file still fit the board? Only a change of copper
+// counts: pads, their nets, the size, holes, copper-free areas, a bigger
+// clearance. A width change is told apart, it does not make tracks outdated.
+
+const MOVED_MM: f64 = 0.001
+
+fn part_of(id: str) -> str {
+    id.split(".")[0].clone()
+}
+
+fn pin_of(id: str) -> str {
+    id.split("#")[0].clone()
+}
+
+fn pads_with_free(b: board.Board) -> Vec<board.Pad> {
+    let out = b.pads.clone()
+    for p in b.nonet_pads {
+        out.push(p.clone())
+    }
+    out
+}
+
+fn pad_by_id(pads: Vec<board.Pad>, id: str) -> Option<board.Pad> {
+    for p in pads {
+        if p.id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+fn same_area(a: Vec<geom.Pt>, b: Vec<geom.Pt>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if geom.dist(a[i], b[i]) > MOVED_MM {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the box of a route, a little larger, meets the box of an area.
+fn near_one(r: board.Route, areas: Vec<Vec<geom.Pt>>) -> bool {
+    let x0 = 1e30
+    let y0 = 1e30
+    let x1 = -1e30
+    let y1 = -1e30
+    for p in r.pieces {
+        let pts = if p.kind == "arc" {
+            [(p.cx - p.r, p.cy - p.r), (p.cx + p.r, p.cy + p.r)].to_vec()
+        } else if p.kind == "bezier" {
+            [(p.x0, p.y0), (p.x1, p.y1), (p.p1x, p.p1y), (p.p2x, p.p2y)].to_vec()
+        } else {
+            [(p.x0, p.y0), (p.x1, p.y1)].to_vec()
+        }
+        for q in pts {
+            x0 = std.f64.min(x0, q.0 - r.width)
+            y0 = std.f64.min(y0, q.1 - r.width)
+            x1 = std.f64.max(x1, q.0 + r.width)
+            y1 = std.f64.max(y1, q.1 + r.width)
+        }
+    }
+    for a in areas {
+        let left = 1e30
+        let top = 1e30
+        let right = -1e30
+        let bottom = -1e30
+        for q in a {
+            left = std.f64.min(left, q.x)
+            top = std.f64.min(top, q.y)
+            right = std.f64.max(right, q.x)
+            bottom = std.f64.max(bottom, q.y)
+        }
+        if left <= x1 && right >= x0 && top <= y1 && bottom >= y0 {
+            return true
+        }
+    }
+    false
+}
+
+/// The first change of copper from the board of the tracks to the board now,
+/// in words, or None when the tracks still fit.
+pub fn copper_change(now: board.Board, old: board.Board) -> Option<str> {
+    if std.f64.abs(now.width - old.width) > MOVED_MM || std.f64.abs(now.height - old.height) > MOVED_MM {
+        return .Some("the board size changed from ${num(old.width)} x ${num(old.height)} mm to ${num(now.width)} x ${num(now.height)} mm")
+    }
+    let a = pads_with_free(now)
+    let b = pads_with_free(old)
+    for p in a {
+        let .Some(q) = pad_by_id(b, p.id) else {
+            return .Some("pad ${p.id} is new")
+        }
+        let moved = geom.dist(geom.Pt { x: p.x, y: p.y }, geom.Pt { x: q.x, y: q.y })
+        if moved > MOVED_MM {
+            return .Some("part ${part_of(p.id)} moved or turned: pad ${p.id} is ${num(std.f64.floor(moved * 10.0 + 0.5) / 10.0)} mm away")
+        }
+        if p.net != q.net {
+            return .Some(if p.net.is_empty() { "pin ${pin_of(p.id)} left net ${q.net}" } else { "net ${p.net} has a new pin ${pin_of(p.id)}" })
+        }
+        if std.f64.abs(p.w - q.w) > MOVED_MM || std.f64.abs(p.h - q.h) > MOVED_MM || std.f64.abs(p.hole - q.hole) > MOVED_MM || p.side != q.side || p.shape != q.shape {
+            return .Some("the pad ${p.id} has another size or side")
+        }
+    }
+    for q in b {
+        if pad_by_id(a, q.id) is .None {
+            return .Some("pad ${q.id} was removed")
+        }
+    }
+    for h in now.holes {
+        let found = false
+        for o in old.holes {
+            found = found || std.f64.abs(h.x - o.x) <= MOVED_MM && std.f64.abs(h.y - o.y) <= MOVED_MM && std.f64.abs(h.drill - o.drill) <= MOVED_MM
+        }
+        if !found {
+            return .Some("the hole of ${h.ref} at x ${num(h.x)} mm, y ${num(h.y)} mm is new or changed")
+        }
+    }
+    // A copper-free area may be written with other points, so ask the
+    // checker whether the old tracks enter one of the areas of today.
+    let fresh = Vec.new<Vec<geom.Pt>>()
+    for k in now.keepouts {
+        let found = false
+        for o in old.keepouts {
+            found = found || same_area(k, o)
+        }
+        if !found && !k.is_empty() {
+            fresh.push(k.clone())
+        }
+    }
+    if !fresh.is_empty() {
+        // Only the copper near a new area goes to the checker, so it is quick.
+        let both = now.clone()
+        both.pads = Vec.new<board.Pad>()
+        both.nonet_pads = Vec.new<board.Pad>()
+        both.nets = Vec.new<str>()
+        both.keepouts = fresh.clone()
+        both.routes = Vec.new<board.Route>()
+        for r in old.routes {
+            if near_one(r, fresh) {
+                both.routes.push(r.clone())
+            }
+        }
+        both.vias = old.vias.clone()
+        for v in verify.verify_board(both).violations {
+            if v.rule == "keepout" {
+                let words = v.detail.split(" ")
+                let at = std.num.parse_u64(words[words.len() - 1]) ?? 0
+                let place = if at < fresh.len() { " near x ${num(fresh[at][0].x)} mm, y ${num(fresh[at][0].y)} mm" } else { "" }
+                return .Some("a track or via enters a copper-free area that is new (zone, hole, free pad or antenna)${place}")
+            }
+        }
+    }
+    if now.clearance > old.clearance + 1e-9 || now.edge_clearance > old.edge_clearance + 1e-9 {
+        return .Some("the clearance is larger now")
+    }
+    .None
+}
+
+fn width_of(b: board.Board, net: str) -> f64 {
+    for r in b.net_rules {
+        if r.net == net {
+            return r.width
+        }
+    }
+    b.track_width
+}
+
+/// The nets whose track width differs from that of the routing.
+pub fn width_differences(now: board.Board, old: board.Board) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for n in now.nets {
+        let a = width_of(now, n)
+        let b = width_of(old, n)
+        if std.f64.abs(a - b) > MOVED_MM {
+            out.push((n.clone(), "net ${n}: the file says width ${num(a)} mm, the tracks were routed with ${num(b)} mm"))
+        }
+    }
+    out
+}

@@ -1,0 +1,190 @@
+namespace place
+
+// The bold search: many annealing runs on the quick price with legal moves
+// only. Parts may fly over the whole board. The same seed gives the same
+// result on each computer; the router judges the places afterwards.
+
+/// Chains of runs: hot ones may go anywhere, cool ones stay near the start.
+const CHAINS: u64 = 8
+const HOT: u64 = 3
+const WARM: u64 = 3
+
+/// One result: the places of all items and their quick price.
+pub struct Found {
+    spots: Vec<Spot>
+    price: f64
+}
+
+fn centre_of(p: Problem, i: u64, turn: u64) -> geom.Pt {
+    let r = p.items[i].shapes[turn].box
+    geom.Pt { x: (r.x0 + r.x1) / 2.0, y: (r.y0 + r.y1) / 2.0 }
+}
+
+/// Item i with its body centre at c, turned to `turn`.
+fn at_centre(p: Problem, i: u64, x: f64, y: f64, turn: u64) -> Spot {
+    let o = centre_of(p, i, turn)
+    Spot { x: snap(x - o.x), y: snap(y - o.y), turn: turn }
+}
+
+/// Do the move when it breaks no rule more than before. Returns the change of
+/// the price; .None: not legal, nothing changed.
+fn step(mut q: Quick, spots: [(u64, Spot)]) -> Option<f64> {
+    let before = 0.0
+    for s in spots {
+        before += broken(q, s.0)
+    }
+    let delta = shift(mut q, spots)
+    let after = 0.0
+    for s in spots {
+        after += broken(q, s.0)
+    }
+    if after > before + 1.0e-9 {
+        undo(mut q)
+        return .None
+    }
+    .Some(delta)
+}
+
+/// One random move of one item, or of two for a swap, within `w` mm.
+fn propose(q: Quick, movable: Vec<u64>, mut rng: std.rand.Rng, w: f64) -> Vec<(u64, Spot)> {
+    let i = movable[std.rand.Rng.below(mut rng, movable.len())]
+    let here = spot(q, i)
+    let kind = std.rand.Rng.below(mut rng, 20)
+    let o = centre_of(q.p, i, here.turn)
+    let cx = here.x + o.x
+    let cy = here.y + o.y
+    let turn = here.turn
+    if kind >= 8 && kind < 13 {
+        turn = (here.turn + 1 + std.rand.Rng.below(mut rng, 3)) % 4
+    }
+    if kind < 8 || kind >= 11 && kind < 13 {
+        // Shift, or shift and turn.
+        cx += (std.rand.Rng.unit(mut rng) * 2.0 - 1.0) * w
+        cy += (std.rand.Rng.unit(mut rng) * 2.0 - 1.0) * w
+    } else if kind >= 13 && kind < 16 {
+        let j = movable[std.rand.Rng.below(mut rng, movable.len())]
+        if j == i { return Vec.new<(u64, Spot)>() }
+        let there = spot(q, j)
+        let oj = centre_of(q.p, j, there.turn)
+        return [(i, at_centre(q.p, i, there.x + oj.x, there.y + oj.y, std.rand.Rng.below(mut rng, 4))), (j, at_centre(q.p, j, cx, cy, std.rand.Rng.below(mut rng, 4)))].to_vec()
+    } else if kind == 16 || kind == 17 {
+        // Jump anywhere.
+        cx = std.rand.Rng.unit(mut rng) * q.p.width
+        cy = std.rand.Rng.unit(mut rng) * q.p.height
+        turn = std.rand.Rng.below(mut rng, 4)
+    } else if kind == 18 || kind == 19 {
+        // Jump near the pads that the item connects to.
+        let x = 0.0
+        let y = 0.0
+        let n: f64 = 0.0
+        for pin in q.p.items[i].shapes[here.turn].pins {
+            for other in q.nets[pin.net] {
+                if other.0 == i { continue }
+                let at = q.p.items[other.0].shapes[q.p.items[other.0].turn].pins[other.1]
+                x += q.p.items[other.0].x + at.dx
+                y += q.p.items[other.0].y + at.dy
+                n += 1.0
+            }
+        }
+        if n == 0.0 { return Vec.new<(u64, Spot)>() }
+        cx = x / n + (std.rand.Rng.unit(mut rng) - 0.5) * w / 2.0
+        cy = y / n + (std.rand.Rng.unit(mut rng) - 0.5) * w / 2.0
+        turn = std.rand.Rng.below(mut rng, 4)
+    }
+    [(i, at_centre(q.p, i, cx, cy, turn))].to_vec()
+}
+
+/// One annealing run from the start. heat: 0 hot, 1 warm, 2 cool.
+fn run(p: Problem, movable: Vec<u64>, seed: u64, heat: u64) -> Found {
+    let q = quick(p)
+    let rng = std.rand.seeded(seed)
+    let price = whole(q)
+    let width = std.f64.max(p.width, p.height)
+    let w = if heat == 0 { width } else if heat == 1 { 10.0 } else { 3.0 }
+    // The start temperature, from the size of the changes of random moves.
+    let sum = 0.0
+    let squares = 0.0
+    let n: f64 = 0.0
+    let worse = 0.0
+    let bad: f64 = 0.0
+    for _ in 0..200 {
+        let m = propose(q, movable, mut rng, w)
+        if m.is_empty() { continue }
+        if step(mut q, m.view_of()) is .Some(d) {
+            undo(mut q)
+            sum += d
+            squares += d * d
+            n += 1.0
+            if d > 0.0 {
+                worse += d
+                bad += 1.0
+            }
+        }
+    }
+    let spread = if n > 1.0 { std.f64.sqrt(std.f64.max(squares / n - sum * sum / n / n, 1.0)) } else { 10.0 }
+    let mean = if bad > 0.0 { worse / bad } else { 5.0 }
+    let t = if heat == 0 { 20.0 * spread } else if heat == 1 { mean / 1.2 } else { mean / 3.0 }
+    let per = std.f64.floor(10.0 * std.f64.pow(movable.len().to_f64(), 1.33)).to_u64()
+    let nets: f64 = 1.0
+    for k in q.nets {
+        if k.len() > 1 { nets += 1.0 }
+    }
+    let best = price
+    let spots = Vec.new<Spot>()
+    for i in 0..p.items.len() {
+        spots.push(spot(q, i))
+    }
+    for _ in 0..150 {
+        let taken: f64 = 0.0
+        let tried: f64 = 0.0
+        for _ in 0..per {
+            let m = propose(q, movable, mut rng, w)
+            if m.is_empty() { continue }
+            let .Some(d) = step(mut q, m.view_of()) else { continue }
+            tried += 1.0
+            if d <= 0.0 || t > 0.0 && std.rand.Rng.unit(mut rng) < std.f64.exp((0.0 - d) / t) {
+                price += d
+                taken += 1.0
+                if price < best - 1.0e-6 {
+                    best = price
+                    for i in movable {
+                        spots[i] = spot(q, i)
+                    }
+                }
+            } else {
+                undo(mut q)
+            }
+        }
+        if t <= 0.0 { break }
+        let share = if tried > 0.0 { taken / tried } else { 0.0 }
+        t = t * (if share > 0.96 { 0.5 } else if share > 0.8 { 0.9 } else if share > 0.15 { 0.95 } else { 0.8 })
+        w = std.f64.min(std.f64.max(w * (1.0 - 0.44 + share), 1.0), width)
+        // The last round takes gains only.
+        if t < 0.005 * price / nets { t = 0.0 }
+    }
+    Found { spots: spots, price: best }
+}
+
+/// `round` makes new runs; the result is one best place set of each run, the
+/// cheapest first. p holds the places to start from.
+/// With `near` all runs are cool: they keep most of a good board.
+pub fn search(p: Problem, seed: u64, round: u64, near: bool) -> Vec<Found> needs { std.tasks.Tasks } {
+    let movable = Vec.new<u64>()
+    for i in 0..p.items.len() {
+        if p.items[i].movable { movable.push(i) }
+    }
+    if movable.is_empty() { return Vec.new<Found>() }
+    let chains = Vec.new<u64>()
+    for k in 0..CHAINS {
+        chains.push(k)
+    }
+    let out = std.tasks.par_map(chains.view_of(), {
+        (k: u64) -> Found => {
+            let heat: u64 = if near { 2 } else if k < HOT { 0 } else if k < HOT + WARM { 1 } else { 2 }
+            run(p.clone(), movable.clone(), seed * 1000 + round * CHAINS + k + 1, heat)
+        }
+    })
+    let sorted = out.clone()
+    sorted.sort_by { a, b => if a.price < b.price { Ordering.Less } else if a.price > b.price { Ordering.Greater } else { Ordering.Equal } }
+    sorted
+}

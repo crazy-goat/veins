@@ -1,0 +1,557 @@
+namespace mcp
+
+// part_search and component_show.
+
+/// Most results of part_search.
+const SEARCH_LIMIT: u64 = 30
+
+/// True when the text has all words (lower case).
+fn has_words(text: str, words: Vec<str>) -> bool {
+    let low = lower(text)
+    for w in words {
+        if !low.contains(w) {
+            return false
+        }
+    }
+    true
+}
+
+fn lower(s: str) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8(out) catch { _ => s.clone() }
+}
+
+fn entry(name: str, description: str, pins: u64, from: str) -> str {
+    "{\"name\": ${std.json.encode(name)}, \"description\": ${std.json.encode(description)}, \"pins\": ${pins}, \"from\": ${std.json.encode(from)}}"
+}
+
+/// The names of a directory, sorted. Empty when it cannot be read.
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in list ?? Vec.new<std.sys.DirEntry>() {
+        out.push(e.name.clone())
+    }
+    out.sort()
+    out
+}
+
+fn search_builtin(words: Vec<str>, mut out: Vec<str>) {
+    for name in known_type_names() {
+        if !has_words(name, words) {
+            continue
+        }
+        // A family with N pins shows its smallest member.
+        let one = if name.ends_with("1xN") {
+            "${name[0..name.len() - 1]}2"
+        } else if name == "DIP-N" {
+            "DIP-4"
+        } else {
+            name.clone()
+        }
+        if part_type(one) is .Some(t) {
+            let pins = Vec.new<str>()
+            for p in t.pads {
+                if !pins.contains(p.pin) {
+                    pins.push(p.pin.clone())
+                }
+            }
+            let note = if one == name { "built-in type" } else { "built-in family; write the number of pins in the place of N" }
+            out.push(entry(name, note, if one == name { pins.len() } else { 0 }, "builtin"))
+        }
+    }
+}
+
+fn search_own(dir: str, prefix: str, words: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    for file in names_in(dir) {
+        if !file.ends_with(".part.json") || out.len() >= SEARCH_LIMIT {
+            continue
+        }
+        if read_maybe("${dir}/${file}") is .Some(text) {
+            if parts.decode(text) is .Some(c) && has_words("${file} ${c.name} ${c.description} ${c.keywords}", words) {
+                let from = if prefix == "user:" { "user:${file[0..file.len() - ".part.json".len()]}" } else { "${prefix}${file}" }
+                out.push(entry(c.name, c.description, parts.pin_count(c), from))
+            }
+        }
+    }
+}
+
+fn search_libraries(dir: str, words: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    for item in names_in(dir) {
+        if out.len() >= SEARCH_LIMIT {
+            return
+        }
+        if item.ends_with(".pretty") {
+            let library = item[0..item.len() - ".pretty".len()].clone()
+            for file in names_in("${dir}/${item}") {
+                if !file.ends_with(".kicad_mod") || out.len() >= SEARCH_LIMIT {
+                    continue
+                }
+                let name = file[0..file.len() - ".kicad_mod".len()].clone()
+                if has_words("${library} ${name}", words) && footprint_file(dir, library, name) is .Some(c) {
+                    out.push(entry(name, c.description, parts.pin_count(c), "kicad:${library}:${name}"))
+                }
+            }
+        } else if item.ends_with(".kicad_sym") {
+            let library = item[0..item.len() - ".kicad_sym".len()].clone()
+            if symbol_file(dir, library) is .Some(lib) {
+                for s in parts.symbol_names(lib) {
+                    if out.len() < SEARCH_LIMIT && has_words("${library} ${s.0} ${s.1}", words) {
+                        if parts.symbol_of(lib, s.0, library) is .Some(found) {
+                            out.push(entry(s.0, s.1, parts.pin_count(found.component), "kicad:${library}:${s.0}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Most footprints without a symbol in the results of part_search.
+const FOOTPRINT_HITS: u64 = 10
+
+/// Footprints of the collection whose library and name have all words, for
+/// example a battery holder that no symbol names. Best names first.
+fn search_footprints(dir: str, words: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    if words.is_empty() {
+        return out
+    }
+    let hits = Vec.new<(u64, str, str)>()
+    for file in names_in("${dir}/collection/f") {
+        if !file.ends_with(".jsonl") {
+            continue
+        }
+        let library = file[0..file.len() - ".jsonl".len()].clone()
+        let .Some(text) = read_maybe("${dir}/collection/f/${file}") else {
+            continue
+        }
+        for line in text.split("\n") {
+            let head = line.split("\"name\": \"")
+            if head.len() < 2 {
+                continue
+            }
+            let name = head[1].split("\"")[0].clone()
+            if has_words("${library} ${name}", words) {
+                hits.push((name_rank(name, words), library.clone(), name))
+            }
+        }
+    }
+    let taken: u64 = 0
+    let last = (0u64, "")
+    while out.len() < FOOTPRINT_HITS && taken < hits.len() {
+        let best: Option<u64> = .None
+        for i in 0..hits.len() {
+            let after = hits[i].0 > last.0 || (hits[i].0 == last.0 && "${hits[i].1}:${hits[i].2}" > last.1)
+            if after {
+                if best is .Some(b) {
+                    if hits[i].0 < hits[b].0 || (hits[i].0 == hits[b].0 && "${hits[i].1}:${hits[i].2}" < "${hits[b].1}:${hits[b].2}") {
+                        best = .Some(i)
+                    }
+                } else {
+                    best = .Some(i)
+                }
+            }
+        }
+        let .Some(b) = best else {
+            break
+        }
+        taken += 1
+        last = (hits[b].0, "${hits[b].1}:${hits[b].2}")
+        if parts.footprint_named(dir, hits[b].1, hits[b].2) is .Some(c) {
+            out.push(entry(hits[b].2, "footprint only (no symbol), ${mounting(c)}: ${c.description}", parts.pin_count(c), "kicad:${hits[b].1}:${hits[b].2}"))
+        }
+    }
+    out
+}
+
+/// Search parts/ of the project, the user directory, the fetched libraries and
+/// the built-in types, in this order.
+pub fn part_search(args: std.json.Value) -> ToolOut needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let out = search_answer(args)
+    // Without the library this comes first, whatever was asked.
+    if !parts.library_missing(parts.default_dir()) || out.text.starts_with(parts.LIBRARY_GET) {
+        return out
+    }
+    ToolOut { text: "${parts.LIBRARY_GET}\n${out.text}", is_error: out.is_error, image: out.image.clone() }
+}
+
+fn search_answer(args: std.json.Value) -> ToolOut needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let needs_list = Vec.new<str>()
+    if args.get_view("needs") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(v) {
+                needs_list.push(v.as_str() ?? "")
+            }
+        }
+        searches_end()
+    }
+    let all = match args.get_view("all") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if !needs_list.is_empty() && !all {
+        return ToolOut { text: find_text(needs_list), is_error: false, image: "" }
+    }
+    // Models often call the argument "query".
+    let asked = arg_text(args, "words")
+    if asked is .None {
+        asked = arg_text(args, "query")
+    }
+    let query = match asked {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: words (for example \"resistor 0207\")"),
+    }
+    let words = Vec.new<str>()
+    for w in lower(query).split(" ") {
+        if !w.is_empty() {
+            words.push(padded(w))
+        }
+    }
+    if !all && needs_list.is_empty() {
+        let text = find_text([query.clone()].to_vec())
+        return ToolOut { text: "${text}${search_reminder(query)}", is_error: false, image: "" }
+    }
+    let file = arg_text(args, "file")
+    // What the words usually mean comes first.
+    let out = Vec.new<str>()
+    let joined = std.text.join(words, " ")
+    if joined.contains("isp") || joined.contains("programming") || joined.contains("2x03") {
+        for e in parts.search_index(parts.default_dir(), ["avr-isp-6"].to_vec(), 2) {
+            out.push(entry(e.name, "for an ISP programming header: ${e.description}", e.pins, "lib:${e.name}"))
+        }
+    }
+    if joined.contains("crystal") {
+        for e in parts.search_index(parts.default_dir(), ["crystal"].to_vec(), 40) {
+            if e.name == "Crystal" {
+                out.push(entry(e.name, "generic two-pin crystal: give the frequency as value. ${e.description}", e.pins, "lib:${e.name}"))
+            }
+        }
+    }
+    if joined.contains("2n2222") {
+        for e in parts.search_index(parts.default_dir(), ["pn2222"].to_vec(), 3) {
+            out.push(entry(e.name, "the same transistor as 2N2222: ${e.description}", e.pins, "lib:${e.name}"))
+        }
+    }
+    let common = common_type(words)
+    // "terminal 2": the ready name.
+    if common.ends_with("xN") {
+        for w in words {
+            for n: u64 in 1..25 {
+                if w == "${n}" {
+                    common = "${common[0..common.len() - 1]}${n}"
+                }
+            }
+        }
+    }
+    if !common.is_empty() {
+        out.push(entry(common, "built-in type; N is the number of pins. ${pin_meaning(common)}", 0, "builtin"))
+    }
+    // An order code ends with letters for the case or the reel: cut them.
+    if words.len() == 1 && words[0].len() > 6 {
+        for cut in 1..4 {
+            if words[0].len() <= cut + 5 || !parts.search_index(parts.default_dir(), words.clone(), 1).is_empty() {
+                break
+            }
+            let short = words[0][0..words[0].len() - 1].clone()
+            words[0] = short
+        }
+    }
+    let dropped = Vec.new<str>()
+    let found = hits_of(words, file)
+    // Nothing with all words: leave one out, then the last ones.
+    if found.is_empty() && words.len() > 1 {
+        for i in 0..words.len() {
+            let less = Vec.new<str>()
+            for k in 0..words.len() {
+                if k != i {
+                    less.push(words[k].clone())
+                }
+            }
+            found = hits_of(less, file)
+            if !found.is_empty() {
+                dropped.push(words[i].clone())
+                break
+            }
+        }
+        let keep = words.len() - 1
+        while found.is_empty() && keep > 1 {
+            keep -= 1
+            let less = Vec.new<str>()
+            for k in 0..keep {
+                less.push(words[k].clone())
+            }
+            found = hits_of(less, file)
+            if !found.is_empty() {
+                for k in keep..words.len() {
+                    dropped.push(words[k].clone())
+                }
+            }
+        }
+    }
+    for x in found {
+        if out.len() < SEARCH_LIMIT {
+            out.push(x.clone())
+        }
+    }
+    let more = if !dropped.is_empty() { ", \"note\": \"nothing has all words; left out\", \"dropped\": ${std.json.encode(dropped)}" } else if out.is_empty() { ", \"note\": \"nothing found: use fewer words\"" } else if out.len() >= SEARCH_LIMIT { ", \"note\": \"the list is cut; give more words\"" } else { "" }
+    if all {
+        return ToolOut { text: long_lines(query, out, dropped), is_error: false, image: "" }
+    }
+    ToolOut { text: "{\"found\": [${std.text.join(out, ", ")}]${more}}", is_error: false, image: "" }
+}
+
+/// All components with these words.
+fn hits_of(words: Vec<str>, file: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<str>()
+    if file is .Some(path) {
+        search_own("${dir_of(path)}/parts", "file:parts/", words, mut out)
+    }
+    search_own(parts.user_dir(), "user:", words, mut out)
+    let found = parts.search_index(parts.default_dir(), words, SEARCH_LIMIT)
+    if found.is_empty() {
+        search_libraries(parts.default_dir(), words, mut out)
+    }
+    let footprints = search_footprints(parts.default_dir(), words)
+    let shown: u64 = 0
+    for e in found {
+        if out.len() + footprints.len() < SEARCH_LIMIT {
+            // How it is soldered, for the first hits: a model may need legs.
+            let how = ""
+            if shown < 6 && parts.component_named(parts.default_dir(), e.name) is .Some(c) {
+                how = "${mounting(c)}: "
+            }
+            shown += 1
+            let more = if e.choices > 1 { " (${e.choices} footprints fit; component_show lists them)" } else { "" }
+            out.push(entry(e.name, "${how}${e.description}$more", e.pins, "lib:${e.name}"))
+        }
+    }
+    for f in footprints {
+        if out.len() < SEARCH_LIMIT {
+            out.push(f.clone())
+        }
+    }
+    search_builtin(words, mut out)
+    out
+}
+
+/// A built-in type as a component.
+pub fn component_of_type(t: PartType) -> parts.Component {
+    let pads = Vec.new<parts.CPad>()
+    for p in t.pads {
+        pads.push(parts.CPad { number: p.pin.clone(), x: p.x, y: p.y, w: p.w, h: p.h, drill: p.drill, shape: p.shape.clone(), side: "both" })
+    }
+    let holes = Vec.new<parts.CHole>()
+    if t.drill > 0.0 {
+        holes.push(parts.CHole { x: 0.0, y: 0.0, drill: t.drill })
+    }
+    parts.Component { name: t.name.clone(), footprint: parts.Footprint { pads: pads, holes: holes, body: parts.Box { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1 }, height: height_of(t.name) }, origin: parts.Origin { source: "builtin" } }
+}
+
+/// The footprint as an SVG picture with dimensions, seen from the front.
+pub fn component_svg(c: parts.Component) -> str {
+    let t = type_from(c)
+    let x0 = t.x0
+    let y0 = t.y0
+    let x1 = t.x1
+    let y1 = t.y1
+    for p in c.footprint.pads {
+        x0 = std.f64.min(x0, p.x - p.w / 2.0)
+        y0 = std.f64.min(y0, p.y - p.h / 2.0)
+        x1 = std.f64.max(x1, p.x + p.w / 2.0)
+        y1 = std.f64.max(y1, p.y + p.h / 2.0)
+    }
+    let w = std.f64.max(x1 - x0 + 2.0, 16.0)
+    let size = std.f64.max(0.7, (y1 - y0) / 45.0)
+    w = std.f64.max(w, size * 28.0)
+    let h = y1 - y0 + 2.0 + 6.0 * size
+    let k = c.footprint.keepout.clone()
+    let scale = 600.0 / std.f64.max(std.f64.max(w, h), 1.0)
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${num(w * scale)}\" height=\"${num(h * scale)}\" viewBox=\"${num(x0 - 1.0)} ${num(y0 - 1.0)} ${num(w)} ${num(h)}\">"
+    s.push("<rect x=\"${num(x0 - 1.0)}\" y=\"${num(y0 - 1.0)}\" width=\"${num(w)}\" height=\"${num(h)}\" fill=\"#0b1220\"/>")
+    s.push("<rect x=\"${num(t.x0)}\" y=\"${num(t.y0)}\" width=\"${num(t.x1 - t.x0)}\" height=\"${num(t.y1 - t.y0)}\" fill=\"none\" stroke=\"#94a3b8\" stroke-width=\"0.12\"/>")
+    for p in c.footprint.pads {
+        let rx = if p.shape == "rect" { 0.0 } else { std.f64.min(p.w, p.h) / 2.0 }
+        s.push("<rect x=\"${num(p.x - p.w / 2.0)}\" y=\"${num(p.y - p.h / 2.0)}\" width=\"${num(p.w)}\" height=\"${num(p.h)}\" rx=\"${num(rx)}\" fill=\"#d97706\"/>")
+        if p.drill > 0.0 {
+            s.push("<circle cx=\"${num(p.x)}\" cy=\"${num(p.y)}\" r=\"${num(p.drill / 2.0)}\" fill=\"#0b1220\"/>")
+        }
+        // The pin name stands beside the pad, on the inner side.
+        let pin = pin_name(c, p.number)
+        if !pin.is_empty() && pin != p.number && c.footprint.pads.len() > 3 {
+            let right = p.x > (t.x0 + t.x1) / 2.0
+            let nx = if right { p.x - p.w / 2.0 - 0.3 } else { p.x + p.w / 2.0 + 0.3 }
+            s.push("<text x=\"${num(nx)}\" y=\"${num(p.y + 0.3)}\" font-size=\"0.9\" font-family=\"Helvetica\" fill=\"#e2e8f0\" text-anchor=\"${if right { "end" } else { "start" }}\">${esc(pin)}</text>")
+        }
+        s.push("<text x=\"${num(p.x)}\" y=\"${num(p.y + 0.3)}\" font-size=\"0.8\" font-family=\"Helvetica\" fill=\"#fff\" text-anchor=\"middle\">${esc(p.number)}</text>")
+    }
+    for hole in c.footprint.holes {
+        s.push("<circle cx=\"${num(hole.x)}\" cy=\"${num(hole.y)}\" r=\"${num(hole.drill / 2.0)}\" fill=\"none\" stroke=\"#e2e8f0\" stroke-width=\"0.15\"/>")
+    }
+    if k.x1 > k.x0 && k.y1 > k.y0 {
+        s.push("<rect x=\"${num(k.x0)}\" y=\"${num(k.y0)}\" width=\"${num(k.x1 - k.x0)}\" height=\"${num(k.y1 - k.y0)}\" fill=\"none\" stroke=\"#f43f5e\" stroke-width=\"0.2\" stroke-dasharray=\"0.8 0.5\"/>")
+        s.push("<text x=\"${num((k.x0 + k.x1) / 2.0)}\" y=\"${num((k.y0 + k.y1) / 2.0 + 0.4)}\" font-size=\"1.1\" font-family=\"Helvetica\" fill=\"#f43f5e\" text-anchor=\"middle\">no copper</text>")
+    }
+    let lines = Vec.new<str>()
+    lines.push("body ${num(t.x1 - t.x0)} x ${num(t.y1 - t.y0)} mm")
+    let pads = c.footprint.pads.clone()
+    if pads.len() >= 2 {
+        let dx = pads[1].x - pads[0].x
+        let dy = pads[1].y - pads[0].y
+        let far: f64 = 0.0
+        let down: f64 = 0.0
+        for p in pads {
+            far = std.f64.max(far, std.f64.abs(p.x - pads[0].x))
+            down = std.f64.max(down, std.f64.abs(p.y - pads[0].y))
+        }
+        let across = if down > 0.0 && far > 0.0 { "row distance" } else { "first to last pad" }
+        let span = if far > 0.0 { far } else { down }
+        lines.push("pitch 1-2: ${num(std.f64.sqrt(dx * dx + dy * dy))} mm, ${across} ${num(span)} mm")
+        lines.push("pad ${num(pads[0].w)} x ${num(pads[0].h)}, hole ${num(pads[0].drill)} mm")
+    }
+    if c.confidence == "estimated" {
+        lines.push("ESTIMATED: check the dimensions before you order")
+    }
+    for i in 0..lines.len() {
+        s.push("<text x=\"${num(x0 - 0.8)}\" y=\"${num(y1 + 1.0 + (i.to_f64() + 0.5) * size * 1.2)}\" font-size=\"${num(size)}\" font-family=\"Helvetica\" fill=\"#e2e8f0\">${esc(lines[i])}</text>")
+    }
+    s.push("</svg>")
+    s
+}
+
+/// The data of one element: footprint, symbol with pin names, and origin.
+pub fn component_show(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    // Models also give "name": "lib:X".
+    let named: str = arg_text(args, "name") ?? ""
+    let from = arg_text(args, "from") ?? (if named.contains(":") { named } else { "builtin" })
+    let file = arg_text(args, "file")
+    let c = if from.starts_with("lib:") {
+        let .Some(found) = parts.component_named(parts.default_dir(), from[4..from.len()].clone()) else {
+            return tool_error("the element ${from} is not found. Search with part_search.")
+        }
+        found
+    } else if is_builtin(from) {
+        let .Some(t) = part_type(arg_text(args, "type") ?? "") else {
+            return tool_error("give type (a built-in type), or from (see part_search)")
+        }
+        component_of_type(t)
+    } else {
+        let .Some(rel) = component_path(from) else {
+            return tool_error("from must be builtin, user:<name>, kicad:<Library>:<Name> or file:parts/<name>.part.json")
+        }
+        let cached = element_of(from)
+        let own: Option<parts.Component> = match file {
+            .Some(path) => match read_maybe("${dir_of(path)}/${rel}") {
+                .Some(text) => parts.decode(text),
+                .None => cached,
+            },
+            .None => cached,
+        }
+        let .Some(found) = own else {
+            return tool_error("the element ${from} is not found. Search with part_search; give file for an own component.")
+        }
+        found
+    }
+    let image = ""
+    if file is .Some(path) && !c.footprint.pads.is_empty() {
+        let base = "${stem(path)}.component"
+        if write_whole("${base}.svg", component_svg(c)) && render_png("${base}.svg", "${base}.png").is_empty() {
+            image = png_base64("${base}.png") catch { _ => "" }
+        }
+    }
+    ToolOut { text: parts.encode(parts.with_model(c)), is_error: false, image: image }
+}
+
+/// The libraries that can be fetched, which of them are there, and the open
+/// requests. It fetches nothing.
+pub fn library_list(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env } {
+    // There are hundreds: without words, only the fetched and the recommended.
+    let words = arg_text(args, "words") ?? ""
+    let dir = parts.default_dir()
+    let out = Vec.new<str>()
+    for l in parts.list(dir, parts.catalog()) {
+        let wanted = if words.is_empty() { l.item.recommended || l.fetched.is_some() } else { "${l.item.name} ${l.item.group} ${l.item.description}".contains(words) }
+        if !wanted {
+            continue
+        }
+        let state = match l.fetched {
+            .Some(r) => "\"fetched\": true, \"bytes\": ${r.bytes}, \"date\": ${std.json.encode(r.date)}",
+            .None => "\"fetched\": false",
+        }
+        out.push("{\"name\": ${std.json.encode(l.item.name)}, \"library\": ${std.json.encode(l.item.file)}, \"kind\": ${std.json.encode(l.item.kind)}, \"description\": ${std.json.encode(l.item.description)}, \"version\": ${std.json.encode(l.item.version)}, \"licence\": ${std.json.encode(l.item.licence)}, ${state}}")
+    }
+    ToolOut { text: "{\"directory\": ${std.json.encode(dir)}, \"libraries\": [${std.text.join(out, ", ")}], \"requests\": ${std.json.encode(parts.requests(dir))}}", is_error: false, image: "" }
+}
+
+/// Ask the person to fetch a library. The window shows the request.
+pub fn library_request(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env } {
+    let name = match arg_text(args, "name") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: name (a name of library_list)"),
+    }
+    let known = false
+    for i in parts.catalog() {
+        if i.name == name {
+            known = true
+        }
+    }
+    if !known {
+        return tool_error("the catalogue has no library ${name}. See library_list.")
+    }
+    try {
+        parts.add_request(parts.default_dir(), name, arg_text(args, "reason") ?? "")?
+    } catch {
+        parts.LibraryError { message } => return tool_error(message),
+    }
+    ToolOut { text: "{\"requested\": ${std.json.encode(name)}, \"next\": \"The person decides in the window. Nothing is fetched now; check later with library_list.\"}", is_error: false, image: "" }
+}
+
+/// The name of a pin of the symbol, or "".
+fn pin_name(c: parts.Component, number: str) -> str {
+    for u in c.symbol.units {
+        for p in u.pins {
+            if p.number == number {
+                return p.name.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// The long list of one need, one short line for each part, each part once.
+/// At most `most` bytes, cut between two characters, with "..." after a cut.
+fn shortened(s: str, most: u64) -> str {
+    if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most)]}..." }
+}
+
+fn long_lines(need: str, found: Vec<str>, dropped: Vec<str>) -> str {
+    let text = "${need}\n"
+    if !dropped.is_empty() {
+        text.push("  nothing has all words; left out: ${std.text.join(dropped, ", ")}\n")
+    }
+    let seen = Vec.new<str>()
+    for row in found {
+        try {
+            let v = std.json.Value.parse(row)?
+            let from = text_or(v, "from", "")
+            let name = text_or(v, "name", "")
+            let key = if from == "builtin" { "\"type\": ${std.json.encode(name)}" } else { "\"from\": ${std.json.encode(from)}" }
+            if !seen.contains(key) {
+                seen.push(key.clone())
+                let about = text_or(v, "description", "")
+                let short = shortened(about, 80)
+                text.push("  ${seen.len()} ${key}  ${num(num_or(v, "pins", 0.0))} pins; ${short}\n")
+            }
+        } catch {
+            std.json.Bad { .. } => (),
+        }
+    }
+    if seen.is_empty() {
+        text.push("  nothing found: use fewer words\n")
+    }
+    text
+}

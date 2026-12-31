@@ -1,0 +1,45 @@
+namespace mcp
+
+test "a note comes one time in the next answer; the answer of the agent is kept" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/notes-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let _ = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board_new\",\"arguments\":{\"file\":\"${path}\",\"name\":\"a\",\"width\":20,\"height\":20}}}")
+        assert note_add(path, "Pump", "the pump takes 12 V")
+        assert note_add(path, "", "second")
+        let ask = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"board_check\",\"arguments\":{\"file\":\"${path}\"}}}"
+        let first = handle_line(ask)
+        assert first.contains("the pump takes 12 V") && first.contains("second")
+        assert !handle_line(ask).contains("the pump takes 12 V")
+        let _ = handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"note_answer\",\"arguments\":{\"file\":\"${path}\",\"id\":1,\"text\":\"done\"}}}")
+        let all = notes(path)
+        assert all.len() == 2 && all[0].read && all[0].answer == "done"
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+    }
+
+test "two writers of notes lose nothing" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/writers-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let writers = ["window", "agent"].to_vec()
+        let _ = std.tasks.par_map(writers.view_of(), {
+            (who: str) -> u64 => {
+                for i in 0..20 {
+                    let _ = note_add(path, who, "note ${i}")
+                }
+                0u64
+            }
+        })
+        assert notes(path).len() == 40
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

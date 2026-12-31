@@ -1,0 +1,1377 @@
+namespace route
+
+/// Event sink for the live viewer. The default Null sink disables all event work.
+pub shareable service Sink default Sink.Null {
+    fn emit(line: str)
+    fn enabled() -> bool
+}
+
+pub layer Sink.Null: Sink {
+    fn emit(line: str) { let _ = line }
+    fn enabled() -> bool { false }
+}
+
+/// Millisecond clock for the router's far safety stop. The default never advances,
+/// so pure callers have no wall-clock stop. warn prints the stop reason.
+pub shareable service Timer default Timer.Null {
+    fn now_ms() -> u64
+    fn warn(msg: str)
+    /// `done` of `total` connections of the board are routed now.
+    fn progress(done: u64, total: u64)
+    /// True when somebody wants to see the present solution.
+    fn watching() -> bool
+    /// The present solution changed: {"routes":[...],"vias":[...]} with the
+    /// field names of a routed file, the open connections and the phase.
+    fn solution(routes_vias_json: str, open: u64, phase: str)
+    /// One try of a later stage, on top of the present solution: what it lifts
+    /// or what it kept. The newest one wins.
+    fn change(record_json: str)
+}
+
+pub layer Timer.Null: Timer {
+    fn now_ms() -> u64 { 0 }
+    fn warn(msg: str) { let _ = msg }
+    fn progress(done: u64, total: u64) { let _ = done + total }
+    fn watching() -> bool { false }
+    fn solution(routes_vias_json: str, open: u64, phase: str) { let _ = routes_vias_json.len() + open + phase.len() }
+    fn change(record_json: str) { let _ = record_json.len() }
+}
+
+/// Work counter of one routing job. One unit is one expanded search node. The
+/// searches add to `used`; the router stops the job when `used` reaches `end`
+/// (0: no end). `wall` (0: none) is a Timer.now_ms() value, the far safety stop.
+@derive(Copy)
+pub struct Work {
+    used: u64
+    end: u64
+    wall: u64
+}
+
+/// Append one JSONL line per emit. Open-append-close keeps each batch visible to SSE.
+pub layer Sink.File(path: str): Sink needs { std.sys.Fs } {
+    fn emit(line: str) {
+        let _ = try {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+            let ok = try {
+                std.sys.Fs.write_all(fd, std.bytes.of_str("${line}\n"))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            std.sys.Fs.close_quiet(move fd)
+            ok
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    fn enabled() -> bool { true }
+}
+
+/// Quote a string as a JSON string literal.
+pub fn json_str(s: str) -> str {
+    let t = std.text.replace(s, "\\", "\\\\")
+    let t = std.text.replace(t, "\"", "\\\"")
+    let t = std.text.replace(t, "\n", "\\n")
+    let t = std.text.replace(t, "\r", "\\r")
+    let t = std.text.replace(t, "\t", "\\t")
+    "\"${t}\""
+}
+
+/// Search configuration for the grid A* router.
+@derive(Copy)
+pub struct Config {
+    cell: f64 = 0.5
+    max_expansions: u64 = 500000
+    ox: f64 = 0.0
+    oy: f64 = 0.0
+}
+
+@derive(Copy)
+struct PadObs {
+    x: f64
+    y: f64
+    hw: f64
+    hh: f64
+    round: bool
+}
+
+@derive(Copy)
+struct SegObs {
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+    rad: f64
+}
+
+struct Obs {
+    pads: Vec<PadObs>
+    segs: Vec<SegObs>
+    keepouts: Vec<Vec<geom.Pt>>
+    /// Offset that turns a keepout distance into the pad/track margin scale.
+    ko_shift: f64
+}
+
+@derive(Copy)
+struct HeapItem {
+    f: f64
+    h: f64
+    idx: u64
+}
+
+const EPS: f64 = 1e-9
+const INF: f64 = 1e30
+const SQRT2: f64 = 1.4142135623730951
+const MAX_FLOOD_EVENTS: u64 = 200
+const FLOOD_BATCH: u64 = 200
+
+/// Default configuration (0.5 mm cells).
+pub fn default_config() -> Config {
+    Config { cell: 0.5, max_expansions: 500000 }
+}
+
+/// Suggested first-attempt cell size. Large boards use a coarser grid.
+pub fn cell_for_board(b: board.Board) -> f64 {
+    if b.pads.len() > 80 || b.width * b.height > 2500.0 {
+        0.75
+    } else {
+        0.5
+    }
+}
+
+fn add_chord(mut segs: Vec<SegObs>, net: str, r: board.Route, extra: f64, p0: geom.Pt, p1: geom.Pt) {
+    if r.net != net {
+        let half = r.width / 2.0 + extra
+        segs.push(SegObs { ax: p0.x, ay: p0.y, bx: p1.x, by: p1.y, rad: half })
+    }
+}
+
+fn add_piece(mut segs: Vec<SegObs>, net: str, r: board.Route, extra: f64, p: board.Piece) {
+    if p.kind == "line" {
+        let a = geom.Pt { x: p.x0, y: p.y0 }
+        let b = geom.Pt { x: p.x1, y: p.y1 }
+        add_chord(mut segs, net, r, extra, a, b)
+    } else if p.kind == "arc" {
+        let nf = std.f64.ceil(std.f64.abs(p.sweep) * 12.0 / 360.0)
+        let n = if nf < 1.0 { 1u64 } else { nf.to_u64() }
+        let prev = geom.arc_pt(p.cx, p.cy, p.r, p.a0)
+        for i in 1..=n {
+            let ang = p.a0 + p.sweep * i.to_f64() / n.to_f64()
+            let q = geom.arc_pt(p.cx, p.cy, p.r, ang)
+            add_chord(mut segs, net, r, extra, prev, q)
+            prev = q
+        }
+    } else if p.kind == "bezier" {
+        let p0 = geom.Pt { x: p.x0, y: p.y0 }
+        let p1 = geom.Pt { x: p.p1x, y: p.p1y }
+        let p2 = geom.Pt { x: p.p2x, y: p.p2y }
+        let p3 = geom.Pt { x: p.x1, y: p.y1 }
+        let steps = 16u64
+        let prev = p0
+        for i in 1..=steps {
+            let t = i.to_f64() / steps.to_f64()
+            let q = geom.bez_pt(p0, p1, p2, p3, t)
+            add_chord(mut segs, net, r, extra, prev, q)
+            prev = q
+        }
+    }
+}
+
+/// How much more clearance another net needs than `net` does. Obstacles grow by
+/// this, so one margin serves all of them.
+fn extra_clearance(b: board.Board, net: str, other: str) -> f64 {
+    std.f64.max(0.0, board.net_clearance(b, other) - board.net_clearance(b, net))
+}
+
+fn build_obs(b: board.Board, net: str) -> Obs {
+    let pads = Vec.new<PadObs>()
+    for p in b.pads {
+        if p.net != net {
+            let extra = extra_clearance(b, net, p.net)
+            pads.push(PadObs {
+                x: p.x,
+                y: p.y,
+                hw: p.w / 2.0 + extra,
+                hh: if p.shape == "round" { p.w / 2.0 + extra } else { p.h / 2.0 + extra },
+                round: p.shape == "round",
+            })
+        }
+    }
+    let segs = Vec.new<SegObs>()
+    for r in b.routes {
+        for p in r.pieces {
+            add_piece(mut segs, net, r, extra_clearance(b, net, r.net), p)
+        }
+    }
+    Obs { pads: pads, segs: segs, keepouts: b.keepouts.clone(), ko_shift: board.net_clearance(b, net) - board.KEEPOUT_GAP }
+}
+
+fn pt_rect_dist(px: f64, py: f64, p: PadObs) -> f64 {
+    let dx = if px < p.x - p.hw { p.x - p.hw - px } else if px > p.x + p.hw { px - p.x - p.hw } else { 0.0 }
+    let dy = if py < p.y - p.hh { p.y - p.hh - py } else if py > p.y + p.hh { py - p.y - p.hh } else { 0.0 }
+    // hypot(x, 0) is |x| exactly; skip the call for the common side cases.
+    if dy == 0.0 { return dx }
+    if dx == 0.0 { return dy }
+    std.f64.hypot(dx, dy)
+}
+
+fn seg_rect_dist(a: geom.Pt, b: geom.Pt, p: PadObs) -> f64 {
+    let x0 = p.x - p.hw
+    let x1 = p.x + p.hw
+    let y0 = p.y - p.hh
+    let y1 = p.y + p.hh
+    let d0 = pt_rect_dist(a.x, a.y, p)
+    let d1 = pt_rect_dist(b.x, b.y, p)
+    let m0 = std.f64.min(d0, d1)
+    let c0 = geom.Pt { x: x0, y: y0 }
+    let c1 = geom.Pt { x: x1, y: y0 }
+    let c2 = geom.Pt { x: x1, y: y1 }
+    let c3 = geom.Pt { x: x0, y: y1 }
+    let e0 = geom.seg_seg_dist(a, b, c0, c1)
+    let e1 = geom.seg_seg_dist(a, b, c1, c2)
+    let e2 = geom.seg_seg_dist(a, b, c2, c3)
+    let e3 = geom.seg_seg_dist(a, b, c3, c0)
+    let m = std.f64.min(m0, std.f64.min(std.f64.min(e0, e1), std.f64.min(e2, e3)))
+    m
+}
+
+/// A prepared search grid for one (board state, net, effective width, config).
+/// Build it once and reuse it for every branch of a net.
+pub struct Prepared {
+    net: str
+    margin: f64
+    /// Centre-line distance from the board edge: edge_clearance + half width.
+    edge: f64
+    bw: f64
+    bh: f64
+    nx: u64
+    ny: u64
+    cell: f64
+    ox: f64
+    oy: f64
+    max_expansions: u64
+    obs: Obs
+    blocked: Vec<bool>
+    safe: Vec<bool>
+    bs: f64
+    bnx: u64
+    bny: u64
+    pad_bins: Vec<Vec<u64>>
+    ko_bins: Vec<Vec<u64>>
+    seg_bins: Vec<Vec<u64>>
+}
+
+fn bin_of(bw: f64, bh: f64, bs: f64, bnx: u64, bny: u64, x: f64, y: f64) -> u64 {
+    let fx = std.f64.floor(x / bs)
+    let fy = std.f64.floor(y / bs)
+    let ix0 = if fx < 0.0 { 0i64 } else { fx.to_i64() }
+    let iy0 = if fy < 0.0 { 0i64 } else { fy.to_i64() }
+    let ix = if ix0 >= bnx.to_i64() { bnx - 1 } else { ix0.to_u64() }
+    let iy = if iy0 >= bny.to_i64() { bny - 1 } else { iy0.to_u64() }
+    iy * bnx + ix
+}
+
+fn insert_pad_bins(mut bins: Vec<Vec<u64>>, bs: f64, bnx: u64, bny: u64, idx: u64, p: PadObs, r: f64) {
+    let x0 = std.f64.max(0.0, p.x - p.hw - r)
+    let y0 = std.f64.max(0.0, p.y - p.hh - r)
+    let x1 = p.x + p.hw + r
+    let y1 = p.y + p.hh + r
+    let ix0 = std.f64.floor(x0 / bs).to_i64()
+    let iy0 = std.f64.floor(y0 / bs).to_i64()
+    let nx_f = std.f64.ceil(x1 / bs)
+    let ny_f = std.f64.ceil(y1 / bs)
+    let ix1 = if nx_f < 0.0 { -1i64 } else { nx_f.to_i64() }
+    let iy1 = if ny_f < 0.0 { -1i64 } else { ny_f.to_i64() }
+    let y = iy0
+    while y <= iy1 && y < bny.to_i64() {
+        if y >= 0 {
+            let x = ix0
+            while x <= ix1 && x < bnx.to_i64() {
+                if x >= 0 {
+                    let bi = y.to_u64() * bnx + x.to_u64()
+                    bins[bi].push(idx)
+                }
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+}
+
+fn insert_seg_bins(mut bins: Vec<Vec<u64>>, bs: f64, bnx: u64, bny: u64, idx: u64, s: SegObs, r: f64) {
+    let mnx = std.f64.min(s.ax, s.bx) - r
+    let mny = std.f64.min(s.ay, s.by) - r
+    let mxx = std.f64.max(s.ax, s.bx) + r
+    let mxy = std.f64.max(s.ay, s.by) + r
+    let x0 = std.f64.max(0.0, mnx)
+    let y0 = std.f64.max(0.0, mny)
+    let ix0 = std.f64.floor(x0 / bs).to_i64()
+    let iy0 = std.f64.floor(y0 / bs).to_i64()
+    let nxf = std.f64.ceil(mxx / bs)
+    let nyf = std.f64.ceil(mxy / bs)
+    let ix1 = if nxf < 0.0 { -1i64 } else { nxf.to_i64() }
+    let iy1 = if nyf < 0.0 { -1i64 } else { nyf.to_i64() }
+    let y = iy0
+    while y <= iy1 && y < bny.to_i64() {
+        if y >= 0 {
+            let x = ix0
+            while x <= ix1 && x < bnx.to_i64() {
+                if x >= 0 {
+                    let bi = y.to_u64() * bnx + x.to_u64()
+                    bins[bi].push(idx)
+                }
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+}
+
+/// Grid cells whose centres can be inside the box: indices lo..hi (hi excluded).
+fn cell_range(lo: f64, hi: f64, origin: f64, cell: f64, n: u64) -> (u64, u64) {
+    let a = std.f64.floor((lo - origin) / cell - 0.5)
+    let b = std.f64.ceil((hi - origin) / cell - 0.5) + 1.0
+    let i0 = if a <= 0.0 { 0u64 } else if a >= n.to_f64() { n } else { a.to_u64() }
+    let i1 = if b <= 0.0 { 0u64 } else if b >= n.to_f64() { n } else { b.to_u64() }
+    (i0, i1)
+}
+
+fn seg_clear_obs(obs: Obs, margin: f64, bw: f64, bh: f64, a: geom.Pt, b: geom.Pt) -> bool {
+    if a.x < margin || a.x > bw - margin || a.y < margin || a.y > bh - margin {
+        return false
+    }
+    if b.x < margin || b.x > bw - margin || b.y < margin || b.y > bh - margin {
+        return false
+    }
+    for pad in obs.pads {
+        if pad.round {
+            let c = geom.Pt { x: pad.x, y: pad.y }
+            if geom.pt_seg_dist(c, a, b) < margin + pad.hw - EPS {
+                return false
+            }
+        } else {
+            if seg_rect_dist(a, b, pad) < margin - EPS {
+                return false
+            }
+        }
+    }
+    for k in obs.keepouts {
+        if board.seg_poly_within(a, b, k, margin - EPS - obs.ko_shift) {
+            return false
+        }
+    }
+    for s in obs.segs {
+        let s0 = geom.Pt { x: s.ax, y: s.ay }
+        let s1 = geom.Pt { x: s.bx, y: s.by }
+        if geom.seg_seg_dist(a, b, s0, s1) < margin + s.rad - EPS {
+            return false
+        }
+    }
+    true
+}
+
+fn seg_clear_prep(p: Prepared, a: geom.Pt, b: geom.Pt) -> bool {
+    if a.x < p.edge || a.x > p.bw - p.edge || a.y < p.edge || a.y > p.bh - p.edge {
+        return false
+    }
+    if b.x < p.edge || b.x > p.bw - p.edge || b.y < p.edge || b.y > p.bh - p.edge {
+        return false
+    }
+    let bs = p.bs
+    let bnx = p.bnx
+    let bny = p.bny
+    let x0 = std.f64.max(0.0, std.f64.min(a.x, b.x) - EPS)
+    let y0 = std.f64.max(0.0, std.f64.min(a.y, b.y) - EPS)
+    let x1 = std.f64.max(a.x, b.x) + EPS
+    let y1 = std.f64.max(a.y, b.y) + EPS
+    let ix0 = std.f64.floor(x0 / bs).to_i64()
+    let iy0 = std.f64.floor(y0 / bs).to_i64()
+    let nxf = std.f64.ceil(x1 / bs)
+    let nyf = std.f64.ceil(y1 / bs)
+    let ix1 = if nxf < 0.0 { -1i64 } else { nxf.to_i64() }
+    let iy1 = if nyf < 0.0 { -1i64 } else { nyf.to_i64() }
+    // An obstacle that is farther from a-b than its limit on one axis, or lies
+    // fully on one side of the line beyond the limit, cannot fail the test.
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let ln = std.f64.sqrt(dx * dx + dy * dy)
+    let bin_reach = (bs * 0.7072 + 1e-6) * ln
+    let y = iy0
+    while y <= iy1 && y < bny.to_i64() {
+        if y >= 0 {
+            let x = ix0
+            while x <= ix1 && x < bnx.to_i64() {
+                if x >= 0 {
+                    // The nearest point of a violating obstacle is in a bin that
+                    // the segment crosses, so other bins of the box can be skipped.
+                    let mx = (x.to_f64() + 0.5) * bs
+                    let my = (y.to_f64() + 0.5) * bs
+                    if std.f64.abs(dx * (my - a.y) - dy * (mx - a.x)) > bin_reach {
+                        x = x + 1
+                        continue
+                    }
+                    let bi = y.to_u64() * bnx + x.to_u64()
+                    for pi in p.pad_bins[bi] {
+                        let pad = p.obs.pads[pi]
+                        let lim = p.margin + 1e-6
+                        if pad.x - pad.hw - x1 > lim || x0 - pad.x - pad.hw > lim { continue }
+                        if pad.y - pad.hh - y1 > lim || y0 - pad.y - pad.hh > lim { continue }
+                        if pad.round {
+                            let c = geom.Pt { x: pad.x, y: pad.y }
+                            if geom.pt_seg_dist(c, a, b) < p.margin + pad.hw - EPS {
+                                return false
+                            }
+                        } else {
+                            if seg_rect_dist(a, b, pad) < p.margin - EPS {
+                                return false
+                            }
+                        }
+                    }
+                    for ki in p.ko_bins[bi] {
+                        if board.seg_poly_within(a, b, p.obs.keepouts[ki], p.margin - EPS - p.obs.ko_shift) {
+                            return false
+                        }
+                    }
+                    for si in p.seg_bins[bi] {
+                        let s = p.obs.segs[si]
+                        let lim = p.margin + s.rad + 1e-6
+                        if std.f64.min(s.ax, s.bx) - x1 > lim || x0 - std.f64.max(s.ax, s.bx) > lim { continue }
+                        if std.f64.min(s.ay, s.by) - y1 > lim || y0 - std.f64.max(s.ay, s.by) > lim { continue }
+                        let c0 = dx * (s.ay - a.y) - dy * (s.ax - a.x)
+                        let c1 = dx * (s.by - a.y) - dy * (s.bx - a.x)
+                        let side = lim * ln
+                        if (c0 > side && c1 > side) || (c0 < -side && c1 < -side) { continue }
+                        let s0 = geom.Pt { x: s.ax, y: s.ay }
+                        let s1 = geom.Pt { x: s.bx, y: s.by }
+                        if geom.seg_seg_dist(a, b, s0, s1) < p.margin + s.rad - EPS {
+                            return false
+                        }
+                    }
+                }
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+    true
+}
+
+/// Build the obstacle set, spatial bins and static occupancy grid once.
+pub fn prepare(b: board.Board, net: str, width: f64, config: Config) -> Prepared {
+    let w = if width > 0.0 { width } else { board.net_width(b, net) }
+    let margin = board.net_clearance(b, net) + w / 2.0
+    let edge = b.edge_clearance + w / 2.0
+    let cell = if config.cell > 0.0 { config.cell } else { 0.5 }
+    let ox = config.ox
+    let oy = config.oy
+    let obs = build_obs(b, net)
+    let nxf = std.f64.ceil(b.width / cell)
+    let nyf = std.f64.ceil(b.height / cell)
+    let nx = if nxf < 1.0 { 1u64 } else { nxf.to_u64() }
+    let ny = if nyf < 1.0 { 1u64 } else { nyf.to_u64() }
+    let n = nx * ny
+
+    let bs = 2.0
+    let bnx_f = std.f64.ceil(b.width / bs)
+    let bny_f = std.f64.ceil(b.height / bs)
+    let bnx = if bnx_f < 1.0 { 1u64 } else { bnx_f.to_u64() }
+    let bny = if bny_f < 1.0 { 1u64 } else { bny_f.to_u64() }
+    let nb = bnx * bny
+    let pad_bins = Vec.new<Vec<u64>>()
+    for _ in 0..nb {
+        pad_bins.push(Vec.new<u64>())
+    }
+    let seg_bins = Vec.new<Vec<u64>>()
+    for _ in 0..nb {
+        seg_bins.push(Vec.new<u64>())
+    }
+    let reach = margin + cell * SQRT2 + 1e-6
+    let pidx: u64 = 0
+    for pad in obs.pads {
+        insert_pad_bins(mut pad_bins, bs, bnx, bny, pidx, pad, reach)
+        pidx = pidx + 1
+    }
+    let sidx: u64 = 0
+    for s in obs.segs {
+        insert_seg_bins(mut seg_bins, bs, bnx, bny, sidx, s, reach + s.rad)
+        sidx = sidx + 1
+    }
+
+    let ko_bins = Vec.new<Vec<u64>>()
+    for _ in 0..nb {
+        ko_bins.push(Vec.new<u64>())
+    }
+    let kidx: u64 = 0
+    for k in obs.keepouts {
+        if !k.is_empty() {
+            let x0 = INF
+            let y0 = INF
+            let x1 = -INF
+            let y1 = -INF
+            for q in k {
+                x0 = std.f64.min(x0, q.x)
+                y0 = std.f64.min(y0, q.y)
+                x1 = std.f64.max(x1, q.x)
+                y1 = std.f64.max(y1, q.y)
+            }
+            let box = PadObs { x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0, hw: (x1 - x0) / 2.0, hh: (y1 - y0) / 2.0, round: false }
+            insert_pad_bins(mut ko_bins, bs, bnx, bny, kidx, box, reach)
+        }
+        kidx = kidx + 1
+    }
+
+    let blocked = Vec.filled<bool>(n, false)
+    let safe = Vec.filled<bool>(n, false)
+    let pw = Prepared {
+        net: net.clone(),
+        margin: margin,
+        edge: edge,
+        bw: b.width,
+        bh: b.height,
+        nx: nx,
+        ny: ny,
+        cell: cell,
+        ox: ox,
+        oy: oy,
+        max_expansions: config.max_expansions,
+        obs: obs,
+        blocked: blocked,
+        safe: safe,
+        bs: bs,
+        bnx: bnx,
+        bny: bny,
+        pad_bins: pad_bins,
+        ko_bins: ko_bins,
+        seg_bins: seg_bins,
+    }
+    let bnd = std.f64.max(margin, edge) + cell * SQRT2
+    for iy in 0..ny {
+        let y = oy + (iy.to_f64() + 0.5) * cell
+        for ix in 0..nx {
+            let idx = iy * nx + ix
+            let x = ox + (ix.to_f64() + 0.5) * cell
+            if x < edge || x > b.width - edge || y < edge || y > b.height - edge {
+                pw.blocked[idx] = true
+            } else if x > bnd && x < b.width - bnd && y > bnd && y < b.height - bnd {
+                pw.safe[idx] = true
+            }
+        }
+    }
+    mark_obstacles(mut pw)
+    pw
+}
+
+/// Block the cells closer than the margin to an obstacle, and clear the safe
+/// flag within one more cell diagonal. Each obstacle visits only its own cells.
+fn mark_obstacles(mut p: Prepared) {
+    let stop = p.margin - EPS
+    let near = p.margin + p.cell * SQRT2 + EPS
+    let reach = p.margin + p.cell * SQRT2 + 1e-6
+    let nx = p.nx
+    let cell = p.cell
+    let ox = p.ox
+    let oy = p.oy
+    for pad in p.obs.pads {
+        let hh = std.f64.max(pad.hh, 0.0)
+        let xs = cell_range(pad.x - pad.hw - reach, pad.x + pad.hw + reach, ox, cell, nx)
+        let ys = cell_range(pad.y - hh - reach, pad.y + hh + reach, oy, cell, p.ny)
+        for iy in ys.0..ys.1 {
+            let y = oy + (iy.to_f64() + 0.5) * cell
+            for ix in xs.0..xs.1 {
+                let idx = iy * nx + ix
+                if p.blocked[idx] { continue }
+                let x = ox + (ix.to_f64() + 0.5) * cell
+                let d = if pad.round {
+                    geom.dist(geom.Pt { x: pad.x, y: pad.y }, geom.Pt { x: x, y: y }) - pad.hw
+                } else {
+                    pt_rect_dist(x, y, pad)
+                }
+                if d < stop {
+                    p.blocked[idx] = true
+                    p.safe[idx] = false
+                } else if d <= near {
+                    p.safe[idx] = false
+                }
+            }
+        }
+    }
+    for s in p.obs.segs {
+        let e = reach + s.rad
+        let xs = cell_range(std.f64.min(s.ax, s.bx) - e, std.f64.max(s.ax, s.bx) + e, ox, cell, nx)
+        let ys = cell_range(std.f64.min(s.ay, s.by) - e, std.f64.max(s.ay, s.by) + e, oy, cell, p.ny)
+        let a = geom.Pt { x: s.ax, y: s.ay }
+        let c = geom.Pt { x: s.bx, y: s.by }
+        let dy = s.by - s.ay
+        for iy in ys.0..ys.1 {
+            let y = oy + (iy.to_f64() + 0.5) * cell
+            // A long slanted segment fills little of its box: take per row only
+            // the part of the segment that is near this row.
+            let span = xs
+            if std.f64.abs(dy) > 1e-9 {
+                let t0 = std.f64.clamp((y - e - s.ay) / dy, 0.0, 1.0)
+                let t1 = std.f64.clamp((y + e - s.ay) / dy, 0.0, 1.0)
+                let x0 = s.ax + (s.bx - s.ax) * t0
+                let x1 = s.ax + (s.bx - s.ax) * t1
+                span = cell_range(std.f64.min(x0, x1) - e, std.f64.max(x0, x1) + e, ox, cell, nx)
+            }
+            for ix in span.0..span.1 {
+                let idx = iy * nx + ix
+                if p.blocked[idx] { continue }
+                let x = ox + (ix.to_f64() + 0.5) * cell
+                let d = geom.pt_seg_dist(geom.Pt { x: x, y: y }, a, c) - s.rad
+                if d < stop {
+                    p.blocked[idx] = true
+                    p.safe[idx] = false
+                } else if d <= near {
+                    p.safe[idx] = false
+                }
+            }
+        }
+    }
+    for k in p.obs.keepouts {
+        if k.is_empty() { continue }
+        let x0 = INF
+        let y0 = INF
+        let x1 = -INF
+        let y1 = -INF
+        for q in k {
+            x0 = std.f64.min(x0, q.x)
+            y0 = std.f64.min(y0, q.y)
+            x1 = std.f64.max(x1, q.x)
+            y1 = std.f64.max(y1, q.y)
+        }
+        let xs = cell_range(x0 - reach, x1 + reach, ox, cell, nx)
+        let ys = cell_range(y0 - reach, y1 + reach, oy, cell, p.ny)
+        for iy in ys.0..ys.1 {
+            let y = oy + (iy.to_f64() + 0.5) * cell
+            for ix in xs.0..xs.1 {
+                let idx = iy * nx + ix
+                if p.blocked[idx] { continue }
+                let pt = geom.Pt { x: ox + (ix.to_f64() + 0.5) * cell, y: y }
+                let d = board.pt_poly_dist(pt, k) + p.obs.ko_shift
+                if d < stop {
+                    p.blocked[idx] = true
+                    p.safe[idx] = false
+                } else if d <= near {
+                    p.safe[idx] = false
+                }
+            }
+        }
+    }
+}
+
+fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+    if a.f != b.f { return a.f < b.f }
+    if a.h != b.h { return a.h < b.h }
+    a.idx < b.idx
+}
+
+fn heap_push(mut h: Vec<HeapItem>, it: HeapItem) {
+    h.push(it)
+    loop (i: u64 = h.len() - 1) {
+        if i == 0 { break }
+        let p = (i - 1) / 2
+        if !heap_less(h[i], h[p]) { break }
+        let tmp = h[i]
+        h[i] = h[p]
+        h[p] = tmp
+        continue(p)
+    }
+}
+
+fn heap_pop(mut h: Vec<HeapItem>) -> Option<HeapItem> {
+    if h.is_empty() { return .None }
+    let top = h[0]
+    let last = h[h.len() - 1]
+    let _ = h.pop() ?? top
+    if h.is_empty() { return .Some(top) }
+    h[0] = last
+    let n = h.len()
+    loop (i: u64 = 0) {
+        let l = i * 2 + 1
+        if l >= n { break }
+        let r = l + 1
+        let c = l
+        if r < n && heap_less(h[r], h[l]) { c = r }
+        if !heap_less(h[c], h[i]) { break }
+        let tmp = h[i]
+        h[i] = h[c]
+        h[c] = tmp
+        continue(c)
+    }
+    .Some(top)
+}
+
+fn node_center(idx: u64, nx: u64, cell: f64, ox: f64, oy: f64) -> geom.Pt {
+    let ix = idx % nx
+    let iy = idx / nx
+    geom.Pt { x: ox + (ix.to_f64() + 0.5) * cell, y: oy + (iy.to_f64() + 0.5) * cell }
+}
+
+fn pick_node(px: f64, py: f64, blocked: Vec<bool>, p: Prepared) -> Option<u64> {
+    let fcx = std.f64.floor((px - p.ox) / p.cell)
+    let fcy = std.f64.floor((py - p.oy) / p.cell)
+    let cx = if fcx < 0.0 { 0u64 } else { fcx.to_u64() }
+    let cy = if fcy < 0.0 { 0u64 } else { fcy.to_u64() }
+    let cxi = if cx >= p.nx { p.nx - 1 } else { cx }
+    let cyi = if cy >= p.ny { p.ny - 1 } else { cy }
+    let pt = geom.Pt { x: px, y: py }
+    let best: Option<u64> = .None
+    let best_d = INF
+    for dyi in 0..5u64 {
+        let iy: i64 = cyi.to_i64() + dyi.to_i64() - 2
+        if iy < 0 || iy >= p.ny.to_i64() { continue }
+        for dxi in 0..5u64 {
+            let ix: i64 = cxi.to_i64() + dxi.to_i64() - 2
+            if ix < 0 || ix >= p.nx.to_i64() { continue }
+            let idx = iy.to_u64() * p.nx + ix.to_u64()
+            if blocked[idx] { continue }
+            let c = node_center(idx, p.nx, p.cell, p.ox, p.oy)
+            if !seg_clear_prep(p, pt, c) { continue }
+            let d = geom.dist(pt, c)
+            let better = if d < best_d - EPS {
+                true
+            } else if std.f64.abs(d - best_d) <= EPS {
+                if best is .Some(b) { idx < b } else { true }
+            } else {
+                false
+            }
+            if better {
+                best_d = d
+                best = .Some(idx)
+            }
+        }
+    }
+    best
+}
+
+fn octile(ix: u64, iy: u64, gx: u64, gy: u64) -> f64 {
+    let dx = if ix > gx { (ix - gx).to_f64() } else { (gx - ix).to_f64() }
+    let dy = if iy > gy { (iy - gy).to_f64() } else { (gy - iy).to_f64() }
+    let mn = std.f64.min(dx, dy)
+    let mx = std.f64.max(dx, dy)
+    mx + (SQRT2 - 1.0) * mn
+}
+
+fn push_pt(mut pts: Vec<geom.Pt>, p: geom.Pt) {
+    if pts.is_empty() {
+        pts.push(p)
+        return
+    }
+    let last = pts[pts.len() - 1]
+    if geom.dist(last, p) > EPS {
+        pts.push(p)
+    }
+}
+
+/// Find a centerline polyline from from to to for one connection on one copper layer.
+pub fn find_path(b: board.Board, net: str, from: geom.Pt, to: geom.Pt, width: f64) -> Option<Vec<geom.Pt>> {
+    find_path_with(b, net, from, to, width, default_config())
+}
+
+/// Same as find_path with an explicit grid configuration.
+pub fn find_path_with(b: board.Board, net: str, from: geom.Pt, to: geom.Pt, width: f64, config: Config) -> Option<Vec<geom.Pt>> {
+    find_path_multi_with(b, net, [from], to, width, config)
+}
+
+/// Find a centerline polyline from the nearest source point to to (multi-source search).
+/// Use this to connect a new terminal to any point of an already routed tree.
+pub fn find_path_multi(b: board.Board, net: str, sources: [geom.Pt], to: geom.Pt, width: f64) -> Option<Vec<geom.Pt>> {
+    find_path_multi_with(b, net, sources, to, width, default_config())
+}
+
+/// Same as find_path_multi with an explicit grid configuration.
+pub fn find_path_multi_with(b: board.Board, net: str, sources: [geom.Pt], to: geom.Pt, width: f64, config: Config) -> Option<Vec<geom.Pt>> {
+    provide { Sink.Null } {
+        let p = prepare(b, net, width, config)
+        let clk = unlimited()
+        find_path_multi_prepared_core(p, sources, to, mut clk, 0, false)
+    }
+}
+
+/// Run multi-source A* on a grid prepared earlier.
+pub fn find_path_multi_prepared(p: Prepared, sources: [geom.Pt], to: geom.Pt) -> Option<Vec<geom.Pt>> {
+    provide { Sink.Null } {
+        let clk = unlimited()
+        find_path_multi_prepared_core(p, sources, to, mut clk, 0, false)
+    }
+}
+
+/// Live variant on a prepared grid.
+pub fn find_path_multi_prepared_live(p: Prepared, sources: [geom.Pt], to: geom.Pt) -> Option<Vec<geom.Pt>> needs { Sink } {
+    let clk = unlimited()
+    find_path_multi_prepared_core(p, sources, to, mut clk, 0, true)
+}
+
+/// Work variant: gives up when clk.used reaches limit (0: no limit). Adds the
+/// expanded nodes to clk.used.
+pub fn find_path_with_limit(p: Prepared, sources: [geom.Pt], to: geom.Pt, mut clk: Work, limit: u64, emit: bool) -> Option<Vec<geom.Pt>> needs { Sink } {
+    find_path_multi_prepared_core(p, sources, to, mut clk, limit, emit)
+}
+
+/// Live variant: emits flood batches and attempt_fail events to the Sink.
+pub fn find_path_multi_live(b: board.Board, net: str, sources: [geom.Pt], to: geom.Pt, width: f64, config: Config) -> Option<Vec<geom.Pt>> needs { Sink } {
+    let p = prepare(b, net, width, config)
+    let clk = unlimited()
+    find_path_multi_prepared_core(p, sources, to, mut clk, 0, true)
+}
+
+/// A work counter without end and without wall-clock stop.
+pub fn unlimited() -> Work {
+    Work { used: 0, end: 0, wall: 0 }
+}
+
+/// Flood event line. Cell indices refer to the grid of p, so the line carries that grid.
+fn flood_line(p: Prepared, net_json: str, cells: str) -> str {
+    "{\"event\":\"flood\",\"net\":${net_json},\"cell\":${p.cell},\"ox\":${p.ox},\"oy\":${p.oy},\"cells\":[${cells}]}"
+}
+
+fn find_path_multi_prepared_core(p: Prepared, sources: [geom.Pt], to: geom.Pt, mut clk: Work, limit: u64, emit: bool) -> Option<Vec<geom.Pt>> needs { Sink } {
+    let live = emit && Sink.enabled()
+    let net_json = if live { json_str(p.net) } else { "" }
+
+    if sources.len() == 0 {
+        return .None
+    }
+
+    // Direct clear connection from the nearest source point.
+    let best_i: i64 = -1
+    let best_d = INF
+    let si0: u64 = 0
+    for s in sources {
+        if seg_clear_prep(p, s, to) {
+            let d = geom.dist(s, to)
+            if best_i < 0 || d < best_d - EPS || (std.f64.abs(d - best_d) <= EPS && si0 < best_i.to_u64()) {
+                best_i = si0.to_i64()
+                best_d = d
+            }
+        }
+        si0 = si0 + 1
+    }
+    if best_i >= 0 {
+        let s = sources[best_i.to_u64()]
+        let pts = Vec.new<geom.Pt>()
+        pts.push(s)
+        pts.push(to)
+        return .Some(pts)
+    }
+
+    let nx = p.nx
+    let ny = p.ny
+    let n = nx * ny
+    let cell = p.cell
+    let ox = p.ox
+    let oy = p.oy
+    let blocked = p.blocked.clone()
+
+    let g_opt = pick_node(to.x, to.y, blocked, p)
+    let g = g_opt ?? {
+        if live {
+            Sink.emit("{\"event\":\"attempt_fail\",\"net\":${net_json},\"reason\":\"no_path\"}")
+        }
+        return .None
+    }
+    blocked[g] = false
+    let gx = g % nx
+    let gy = g / nx
+
+    let gscore = Vec.filled<f64>(n, INF)
+    let parent = Vec.filled<i64>(n, -1)
+    let root_src = Vec.filled<i64>(n, -1)
+    let closed = Vec.filled<bool>(n, false)
+    let open = Vec.with_capacity<HeapItem>(256)
+
+    let seeded: u64 = 0
+    let si: u64 = 0
+    for s in sources {
+        let s_opt = pick_node(s.x, s.y, blocked, p)
+        if s_opt is .Some(sidx) {
+            blocked[sidx] = false
+            if root_src[sidx] < 0 {
+                gscore[sidx] = 0.0
+                parent[sidx] = -2
+                root_src[sidx] = si.to_i64()
+                let sx = sidx % nx
+                let sy = sidx / nx
+                let h = octile(sx, sy, gx, gy)
+                heap_push(mut open, HeapItem { f: h, h: h, idx: sidx })
+                seeded += 1
+            }
+        }
+        si = si + 1
+    }
+    if seeded == 0 {
+        if live {
+            Sink.emit("{\"event\":\"attempt_fail\",\"net\":${net_json},\"reason\":\"no_path\"}")
+        }
+        return .None
+    }
+
+    let expanded: u64 = 0
+    let found = false
+    let pops: u64 = 0
+    let stride: u64 = 1
+    let flood_events: u64 = 0
+    let cells = ""
+    let cells_n: u64 = 0
+    loop {
+        if open.is_empty() { break }
+        let it_opt = heap_pop(mut open)
+        let it = it_opt ?? { break }
+        if closed[it.idx] { continue }
+        if it.idx == g {
+            found = true
+            break
+        }
+        closed[it.idx] = true
+        expanded = expanded + 1
+        clk.used = clk.used + 1
+        if limit != 0 && clk.used >= limit {
+            if live {
+                Sink.emit("{\"event\":\"attempt_fail\",\"net\":${net_json},\"reason\":\"budget\"}")
+            }
+            return .None
+        }
+        if expanded > p.max_expansions {
+            if live {
+                if cells_n > 0 && flood_events < MAX_FLOOD_EVENTS {
+                    Sink.emit(flood_line(p, net_json, cells))
+                    flood_events = flood_events + 1
+                }
+                Sink.emit("{\"event\":\"attempt_fail\",\"net\":${net_json},\"reason\":\"max_expansions\"}")
+            }
+            return .None
+        }
+        let cx = it.idx % nx
+        let cy = it.idx / nx
+        if live && flood_events < MAX_FLOOD_EVENTS {
+            pops = pops + 1
+            if flood_events >= 120u64 {
+                stride = 8u64
+            } else if flood_events >= 60u64 {
+                stride = 4u64
+            } else if flood_events >= 20u64 {
+                stride = 2u64
+            }
+            if pops % stride == 0u64 {
+                if cells_n > 0u64 {
+                    cells.push(",")
+                }
+                cells.push("[${cx},${cy}]")
+                cells_n = cells_n + 1u64
+                if cells_n >= FLOOD_BATCH {
+                    Sink.emit(flood_line(p, net_json, cells))
+                    flood_events = flood_events + 1
+                    cells = ""
+                    cells_n = 0u64
+                }
+            }
+        }
+        let cur = geom.Pt { x: ox + (cx.to_f64() + 0.5) * cell, y: oy + (cy.to_f64() + 0.5) * cell }
+        let cur_safe = p.safe[it.idx]
+        for k in 0..8u64 {
+            let dx: i64 = if k == 0 || k == 3 || k == 5 { -1 } else if k == 2 || k == 4 || k == 7 { 1 } else { 0 }
+            let dy: i64 = if k == 0 || k == 1 || k == 2 { -1 } else if k == 5 || k == 6 || k == 7 { 1 } else { 0 }
+            let nxi = cx.to_i64() + dx
+            let nyi = cy.to_i64() + dy
+            if nxi < 0 || nyi < 0 || nxi >= nx.to_i64() || nyi >= ny.to_i64() { continue }
+            let nix = nxi.to_u64()
+            let niy = nyi.to_u64()
+            let nidx = niy * nx + nix
+            if blocked[nidx] || closed[nidx] { continue }
+            let diag = dx != 0 && dy != 0
+            if diag {
+                let o1 = cy * nx + nix
+                let o2 = niy * nx + cx
+                if blocked[o1] || blocked[o2] { continue }
+            }
+            if !(cur_safe && p.safe[nidx]) {
+                let nc = node_center(nidx, nx, cell, ox, oy)
+                if !seg_clear_prep(p, cur, nc) { continue }
+            }
+            let step = if diag { SQRT2 } else { 1.0 }
+            let ng = gscore[it.idx] + step
+            if ng < gscore[nidx] - EPS {
+                gscore[nidx] = ng
+                parent[nidx] = it.idx.to_i64()
+                root_src[nidx] = root_src[it.idx]
+                let h = octile(nix, niy, gx, gy)
+                heap_push(mut open, HeapItem { f: ng + h, h: h, idx: nidx })
+            }
+        }
+    }
+    if live && cells_n > 0 && flood_events < MAX_FLOOD_EVENTS {
+        Sink.emit(flood_line(p, net_json, cells))
+        flood_events = flood_events + 1
+        cells = ""
+        cells_n = 0u64
+    }
+    if !found {
+        if live {
+            Sink.emit("{\"event\":\"attempt_fail\",\"net\":${net_json},\"reason\":\"no_path\"}")
+        }
+        return .None
+    }
+
+    let rev = Vec.new<u64>()
+    let cur_idx = g
+    let root_node = g
+    loop {
+        rev.push(cur_idx)
+        let pi = parent[cur_idx]
+        if pi < 0 {
+            root_node = cur_idx
+            break
+        }
+        cur_idx = pi.to_u64()
+    }
+    let ri = root_src[root_node]
+    if ri < 0 { return .None }
+    let start_pt = sources[ri.to_u64()]
+    let pts = Vec.new<geom.Pt>()
+    push_pt(mut pts, start_pt)
+    loop (i: u64 = rev.len()) {
+        if i == 0 { break }
+        let idx = rev[i - 1]
+        let q = node_center(idx, nx, cell, ox, oy)
+        push_pt(mut pts, q)
+        continue(i - 1)
+    }
+    push_pt(mut pts, to)
+    .Some(pts)
+}
+
+/// One end of a layered connection. layer is "top", "bottom" or "both"
+/// (a through-hole pad, a via, or copper that exists on both sides).
+pub struct Terminal {
+    x: f64
+    y: f64
+    layer: str = "both"
+}
+
+/// Settings of the two-layer search.
+@derive(Copy)
+pub struct LayerConfig {
+    cell: f64 = 0.5
+    max_expansions: u64 = 1000000
+    ox: f64 = 0.0
+    oy: f64 = 0.0
+    /// false: the path stays on one side. Set it only after that search failed.
+    allow_vias: bool = false
+    /// Extra path length (mm) that one via costs.
+    via_cost: f64 = 10.0
+    /// 0: use board.via_d.
+    via_d: f64 = 0.0
+    /// Above 0: top prefers horizontal and bottom prefers vertical. A step
+    /// across the preferred direction costs this fraction more.
+    dir_penalty: f64 = 0.0
+    /// A step on the bottom side costs this fraction more (a copper plane).
+    back_cost: f64 = 0.0
+}
+
+/// Centerline on one layer.
+pub struct Run {
+    layer: str
+    pts: Vec<geom.Pt>
+}
+
+/// A connection: runs in order from the source to the target. vias[i] joins
+/// runs[i] and runs[i + 1].
+pub struct LayeredPath {
+    runs: Vec<Run>
+    vias: Vec<geom.Pt>
+}
+
+fn layer_name(l: u64) -> str {
+    if l == 0 { "top" } else { "bottom" }
+}
+
+fn on_layer(t: Terminal, l: u64) -> bool {
+    t.layer == "both" || t.layer == layer_name(l)
+}
+
+/// A new via must not touch a pad or a via of any net (no via in a solder pad):
+/// clear those cells. Each pad and via visits only the cells near it.
+/// The margin test against other nets comes from the prepared via grid.
+fn via_free(b: board.Board, net: str, d: f64, nx: u64, ny: u64, cell: f64, ox: f64, oy: f64, mut via_at: Vec<bool>) {
+    let own = board.net_clearance(b, net)
+    for p in b.pads {
+        let hw = p.w / 2.0
+        let hh = if p.shape == "round" { p.w / 2.0 } else { p.h / 2.0 }
+        let limit = d / 2.0 + std.f64.max(own, board.net_clearance(b, p.net)) - EPS
+        let xs = cell_range(p.x - hw - limit - cell, p.x + hw + limit + cell, ox, cell, nx)
+        let ys = cell_range(p.y - hh - limit - cell, p.y + hh + limit + cell, oy, cell, ny)
+        for iy in ys.0..ys.1 {
+            for ix in xs.0..xs.1 {
+                let i = iy * nx + ix
+                if !via_at[i] { continue }
+                let c = node_center(i, nx, cell, ox, oy)
+                let gap = if p.shape == "round" {
+                    geom.dist(c, geom.Pt { x: p.x, y: p.y }) - hw
+                } else {
+                    pt_rect_dist(c.x, c.y, PadObs { x: p.x, y: p.y, hw: hw, hh: hh, round: false })
+                }
+                if gap < limit { via_at[i] = false }
+            }
+        }
+    }
+    for v in b.vias {
+        let limit = (d + v.d) / 2.0 - EPS
+        let xs = cell_range(v.x - limit - cell, v.x + limit + cell, ox, cell, nx)
+        let ys = cell_range(v.y - limit - cell, v.y + limit + cell, oy, cell, ny)
+        for iy in ys.0..ys.1 {
+            for ix in xs.0..xs.1 {
+                let i = iy * nx + ix
+                if geom.dist(node_center(i, nx, cell, ox, oy), geom.Pt { x: v.x, y: v.y }) < limit { via_at[i] = false }
+            }
+        }
+    }
+}
+
+/// Two-layer A* over (x, y, layer). It joins the nearest source to the target.
+/// Without allow_vias it searches each layer alone; a path can still start or
+/// end on either side of a "both" terminal. Returns .None when there is no path.
+pub fn find_path_layered(b: board.Board, net: str, sources: [Terminal], to: Terminal, width: f64, config: LayerConfig) -> Option<LayeredPath> {
+    let clk = unlimited()
+    find_path_layered_limit(b, net, sources, to, width, config, mut clk, 0)
+}
+
+/// find_path_layered that gives up when clk.used reaches limit (0: no limit). Each
+/// expanded node adds one unit to clk.used.
+pub fn find_path_layered_limit(b: board.Board, net: str, sources: [Terminal], to: Terminal, width: f64, config: LayerConfig, mut clk: Work, limit: u64) -> Option<LayeredPath> {
+    provide { Sink.Null } {
+        find_path_layered_live(b, net, sources, to, width, config, mut clk, limit)
+    }
+}
+
+/// find_path_layered_limit that also sends the searched cells to the Sink.
+pub fn find_path_layered_live(b: board.Board, net: str, sources: [Terminal], to: Terminal, width: f64, config: LayerConfig, mut clk: Work, limit: u64) -> Option<LayeredPath> needs { Sink } {
+    let grid = Config { cell: config.cell, max_expansions: config.max_expansions, ox: config.ox, oy: config.oy }
+    let w = if width > 0.0 { width } else { board.net_width(b, net) }
+    let top = board.layer_view(b, "top")
+    let bottom = board.layer_view(b, "bottom")
+    let prep = Vec.new<Prepared>()
+    // Without vias a side with no source and not the target is never searched.
+    for l in 0..2u64 {
+        let used = config.allow_vias || on_layer(to, l)
+        for s in sources {
+            if on_layer(s, l) { used = true }
+        }
+        let side = if l == 0 { top.clone() } else { bottom.clone() }
+        if used {
+            prep.push(prepare(side, net, w, grid))
+        } else {
+            let none = side.clone()
+            none.pads = Vec.new()
+            none.nonet_pads = Vec.new()
+            none.routes = Vec.new()
+            none.vias = Vec.new()
+            none.holes = Vec.new()
+            none.keepouts = Vec.new()
+            prep.push(prepare(none, net, w, grid))
+        }
+    }
+
+    // The layer that shall stay free of tracks: 0 top, 1 bottom, 2 none.
+    let clean: u64 = if b.clean_side == "front" { 0 } else if b.clean_side == "back" { 1 } else { 2 }
+
+    // A clear straight line on one side needs no search.
+    let best: Option<(u64, u64)> = .None
+    let best_d = INF
+    for l in 0..2u64 {
+        if !on_layer(to, l) || config.dir_penalty > 0.0 || l == clean { continue }
+        for i in 0..sources.len() {
+            if !on_layer(sources[i], l) { continue }
+            let a = geom.Pt { x: sources[i].x, y: sources[i].y }
+            let c = geom.Pt { x: to.x, y: to.y }
+            let d = geom.dist(a, c)
+            if d < best_d - EPS && seg_clear_prep(prep[l], a, c) {
+                best_d = d
+                best = .Some((l, i))
+            }
+        }
+    }
+    if best is .Some(hit) {
+        let s = sources[hit.1]
+        let pts = Vec.new<geom.Pt>()
+        pts.push(geom.Pt { x: s.x, y: s.y })
+        pts.push(geom.Pt { x: to.x, y: to.y })
+        let runs = Vec.new<Run>()
+        runs.push(Run { layer: layer_name(hit.0), pts: pts })
+        return .Some(LayeredPath { runs: runs, vias: Vec.new<geom.Pt>() })
+    }
+
+    let nx = prep[0].nx
+    let ny = prep[0].ny
+    let n = nx * ny
+    let cell = prep[0].cell
+    let ox = prep[0].ox
+    let oy = prep[0].oy
+
+    // Cells where a new via fits on both layers.
+    let via_d = if config.via_d > 0.0 { config.via_d } else { b.via_d }
+    let via_at = Vec.filled<bool>(n, false)
+    if config.allow_vias {
+        let vt = prepare(top, net, via_d, grid)
+        let vb = prepare(bottom, net, via_d, grid)
+        for i in 0..n {
+            via_at[i] = !vt.blocked[i] && !vb.blocked[i]
+        }
+        via_free(b, net, via_d, nx, ny, cell, ox, oy, mut via_at)
+    }
+    let via_step = config.via_cost / cell
+    // State = layer * n + cell index.
+    let blocked = Vec.filled<bool>(2 * n, false)
+    for l in 0..2u64 {
+        for i in 0..n {
+            blocked[l * n + i] = prep[l].blocked[i]
+        }
+    }
+    let goal = Vec.filled<bool>(2 * n, false)
+    let goals: u64 = 0
+    let gx: u64 = 0
+    let gy: u64 = 0
+    for l in 0..2u64 {
+        if !on_layer(to, l) { continue }
+        if pick_node(to.x, to.y, prep[l].blocked, prep[l]) is .Some(g) {
+            goal[l * n + g] = true
+            blocked[l * n + g] = false
+            gx = g % nx
+            gy = g / nx
+            goals += 1
+        }
+    }
+    if goals == 0 { return .None }
+    // The two goal cells can differ by a few cells; lower the estimate for that.
+    let slack = if goals > 1 { 6.0 } else { 0.0 }
+
+    let gscore = Vec.filled<f64>(2 * n, INF)
+    let parent = Vec.filled<i64>(2 * n, -1)
+    let root_src = Vec.filled<i64>(2 * n, -1)
+    let closed = Vec.filled<bool>(2 * n, false)
+    let open = Vec.with_capacity<HeapItem>(256)
+    for si in 0..sources.len() {
+        let s = sources[si]
+        for l in 0..2u64 {
+            if !on_layer(s, l) { continue }
+            if pick_node(s.x, s.y, prep[l].blocked, prep[l]) is .Some(c) {
+                let st = l * n + c
+                if root_src[st] >= 0 { continue }
+                blocked[st] = false
+                gscore[st] = 0.0
+                root_src[st] = si.to_i64()
+                let h = std.f64.max(0.0, octile(c % nx, c / nx, gx, gy) - slack)
+                heap_push(mut open, HeapItem { f: h, h: h, idx: st })
+            }
+        }
+    }
+
+    let live = Sink.enabled()
+    let net_json = if live { json_str(net) } else { "" }
+    let flood_events: u64 = 0
+    let cells = ""
+    let cells_n: u64 = 0
+    let expanded: u64 = 0
+    let found: i64 = -1
+    loop {
+        let it = heap_pop(mut open) ?? { break }
+        if closed[it.idx] { continue }
+        if goal[it.idx] {
+            found = it.idx.to_i64()
+            break
+        }
+        closed[it.idx] = true
+        expanded += 1
+        clk.used = clk.used + 1
+        if expanded > config.max_expansions { return .None }
+        if limit != 0 && clk.used >= limit { return .None }
+        let l = it.idx / n
+        let idx = it.idx % n
+        let cx = idx % nx
+        let cy = idx / nx
+        let cur = node_center(idx, nx, cell, ox, oy)
+        let cur_safe = prep[l].safe[idx]
+        if live && flood_events < MAX_FLOOD_EVENTS {
+            if cells_n > 0 { cells.push(",") }
+            cells.push("[${cx},${cy}]")
+            cells_n += 1
+            if cells_n >= FLOOD_BATCH {
+                Sink.emit(flood_line(prep[l], net_json, cells))
+                flood_events += 1
+                cells = ""
+                cells_n = 0
+            }
+        }
+        for k in 0..9u64 {
+            let next = it.idx
+            let step = via_step
+            if k == 8 {
+                if !via_at[idx] { continue }
+                next = (1 - l) * n + idx
+            } else {
+                let dx: i64 = if k == 0 || k == 3 || k == 5 { -1 } else if k == 2 || k == 4 || k == 7 { 1 } else { 0 }
+                let dy: i64 = if k == 0 || k == 1 || k == 2 { -1 } else if k == 5 || k == 6 || k == 7 { 1 } else { 0 }
+                let nxi = cx.to_i64() + dx
+                let nyi = cy.to_i64() + dy
+                if nxi < 0 || nyi < 0 || nxi >= nx.to_i64() || nyi >= ny.to_i64() { continue }
+                let nidx = nyi.to_u64() * nx + nxi.to_u64()
+                next = l * n + nidx
+                let diag = dx != 0 && dy != 0
+                if diag && (blocked[l * n + cy * nx + nxi.to_u64()] || blocked[l * n + nyi.to_u64() * nx + cx]) { continue }
+                if blocked[next] || closed[next] { continue }
+                if !(cur_safe && prep[l].safe[nidx]) {
+                    if !seg_clear_prep(prep[l], cur, node_center(nidx, nx, cell, ox, oy)) { continue }
+                }
+                step = if diag { SQRT2 } else { 1.0 }
+                if config.dir_penalty > 0.0 {
+                    let across = if l == 0 { dy != 0 } else { dx != 0 }
+                    if across { step = step * (1.0 + if diag { config.dir_penalty / 2.0 } else { config.dir_penalty }) }
+                }
+                if l == 1 { step = step * (1.0 + config.back_cost) }
+                if l == clean { step = step * (1.0 + board.CLEAN_COST) }
+            }
+            if blocked[next] || closed[next] { continue }
+            let ng = gscore[it.idx] + step
+            if ng < gscore[next] - EPS {
+                gscore[next] = ng
+                parent[next] = it.idx.to_i64()
+                root_src[next] = root_src[it.idx]
+                let c = next % n
+                let h = std.f64.max(0.0, octile(c % nx, c / nx, gx, gy) - slack)
+                heap_push(mut open, HeapItem { f: ng + h, h: h, idx: next })
+            }
+        }
+    }
+    if found < 0 { return .None }
+
+    let rev = Vec.new<u64>()
+    let st = found.to_u64()
+    loop {
+        rev.push(st)
+        if parent[st] < 0 { break }
+        st = parent[st].to_u64()
+    }
+    let src = sources[root_src[found.to_u64()].to_u64()]
+    let runs = Vec.new<Run>()
+    let vias = Vec.new<geom.Pt>()
+    let pts = Vec.new<geom.Pt>()
+    push_pt(mut pts, geom.Pt { x: src.x, y: src.y })
+    let layer = rev[rev.len() - 1] / n
+    loop (i: u64 = rev.len()) {
+        if i == 0 { break }
+        let s = rev[i - 1]
+        let q = node_center(s % n, nx, cell, ox, oy)
+        if s / n != layer {
+            // The last point of the old run is this cell center.
+            vias.push(q)
+            runs.push(Run { layer: layer_name(layer), pts: pts.clone() })
+            pts = Vec.new<geom.Pt>()
+            layer = s / n
+        }
+        push_pt(mut pts, q)
+        continue(i - 1)
+    }
+    push_pt(mut pts, geom.Pt { x: to.x, y: to.y })
+    runs.push(Run { layer: layer_name(layer), pts: pts })
+    .Some(LayeredPath { runs: runs, vias: vias })
+}

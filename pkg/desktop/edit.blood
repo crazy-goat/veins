@@ -1,0 +1,619 @@
+namespace desktop
+
+// The switch "Edit" of the Board view: move parts with the mouse. While a
+// part is in the hand only boxes and lines are drawn; the file is checked and
+// written at the drop (mcp.move_part).
+
+/// Points the pointer moves before a press is a drag.
+const HOLD_PX: f64 = 3.0
+/// A guide catches a part this near to the line of a neighbour, in mm.
+const SNAP_MM: f64 = 0.4
+/// The part is at a place it cannot take.
+const BAD_RGB: u32 = 0xff4040
+const GHOST_RGB: u32 = 0x40ff80
+const GUIDE_RGB: u32 = 0xffd43b
+
+/// A part in the hand.
+pub struct Drag {
+    ref: str
+    from: mcp.HandPose
+    /// Where the pointer took it: mm on the board and points on the screen.
+    at_x: f64
+    at_y: f64
+    px: f64
+    py: f64
+    /// The move and the turn so far.
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    turn: f64 = 0.0
+    moved: bool = false
+    guide_x: Option<f64> = .None
+    guide_y: Option<f64> = .None
+}
+
+/// A pose of a part, or whether it had a set place.
+pub enum EditStep {
+    Pose(mcp.HandPose),
+    Fixed(bool),
+    Side,
+}
+
+pub struct EditState {
+    on: bool = false
+    /// The fields X, Y and angle of the chosen part; `typing`: the keys are
+    /// for them, not for the board.
+    fx: ui.TextField = ui.TextField {}
+    fy: ui.TextField = ui.TextField {}
+    fr: ui.TextField = ui.TextField {}
+    typing: bool = false
+    /// The part under the pointer.
+    hover: str = ""
+    /// The chosen part.
+    sel: str = ""
+    drag: Option<Drag> = .None
+    /// What to go back to and forward to, per part.
+    undo: Vec<(str, EditStep)> = []
+    redo: Vec<(str, EditStep)> = []
+    /// The history change before the first move: places and tracks together.
+    back: u64 = 0
+    /// The parts that moved since the tracks were drawn.
+    moved: Vec<str> = []
+}
+
+/// Why the parts cannot be moved now, "" when they can.
+pub fn edit_shut(s: Viewer) -> str {
+    let shut = locked(s, mcp.PLACEMENT)
+    if !shut.is_empty() {
+        shut
+    } else if s.run.running {
+        "The program draws tracks now. Stop it first."
+    } else if dirty(s.editor) {
+        "Save or undo your text in Code first."
+    } else {
+        ""
+    }
+}
+
+pub fn edit_switch(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.edit.on {
+        s.edit.on = false
+        s.edit.drag = .None
+        s.edit.sel = ""
+        draw_again(mut s)
+        return
+    }
+    let why = edit_shut(s)
+    if !why.is_empty() {
+        s.notice = why
+        return
+    }
+    s.edit.on = true
+    s.picked = ""
+    s.panel = ""
+}
+
+fn part_of(id: str) -> str {
+    std.text.split(id, ".")[0].clone()
+}
+
+/// A point of the dragged part at its new place.
+fn moved(d: Drag, x: f64, y: f64) -> geom.Pt {
+    let r = mcp.turned(x - d.from.x, y - d.from.y, (d.turn / 90.0).to_u64())
+    geom.Pt { x: d.from.x + d.dx + r.x, y: d.from.y + d.dy + r.y }
+}
+
+fn moved_pads(b: board.Board, d: Drag) -> Vec<board.Pad> {
+    let out = Vec.new<board.Pad>()
+    let flat = (d.turn / 90.0).to_u64() % 2 == 1
+    for p in all_pads(b) {
+        if part_of(p.id) == d.ref {
+            let q = p.clone()
+            let at = moved(d, p.x, p.y)
+            q.x = at.x
+            q.y = at.y
+            if flat {
+                q.w = p.h
+                q.h = p.w
+            }
+            out.push(q)
+        }
+    }
+    out
+}
+
+/// The box of the pads of each part but `skip`, without the margin of a click.
+fn boxes(b: board.Board, skip: str) -> Vec<(str, Area)> {
+    let out = Vec.new<(str, Area)>()
+    for p in part_boxes(b) {
+        if p.0 != skip {
+            let a = p.1
+            out.push((p.0.clone(), Area { x0: a.x0 + AROUND, y0: a.y0 + AROUND, x1: a.x1 - AROUND, y1: a.y1 - AROUND }))
+        }
+    }
+    out
+}
+
+/// The quick test while the part is in the hand: over the edge or over the
+/// pads of a neighbour. The drop asks the full check.
+pub fn bad_place(b: board.Board, d: Drag) -> str {
+    let pads = moved_pads(b, d)
+    let others = boxes(b, d.ref)
+    for p in pads {
+        let x0 = p.x - p.w / 2.0
+        let y0 = p.y - p.h / 2.0
+        let x1 = p.x + p.w / 2.0
+        let y1 = p.y + p.h / 2.0
+        let radii = board.corner_radii(b.shape, b.width, b.height, b.corner_radius)
+        let cut = !b.edges.is_empty() && !board.box_inside(b.width, b.height, radii, b.edges.view_of(), geom.Pt { x: x0, y: y0 }, geom.Pt { x: x1, y: y1 }, 0.0) || radii.0 > 0.0 && b.edges.is_empty() && (!board.inside_outline(b.width, b.height, radii, b.edges.view_of(), p.x, y0, 0.0) || !board.inside_outline(b.width, b.height, radii, b.edges.view_of(), p.x, y1, 0.0) || !board.inside_outline(b.width, b.height, radii, b.edges.view_of(), x0, p.y, 0.0) || !board.inside_outline(b.width, b.height, radii, b.edges.view_of(), x1, p.y, 0.0))
+        if cut || x0 < 0.0 || y0 < 0.0 || x1 > b.width || y1 > b.height {
+            return "outside the board"
+        }
+        for o in others {
+            let a = o.1
+            if x0 < a.x1 && x1 > a.x0 && y0 < a.y1 && y1 > a.y0 {
+                return "over ${o.0}"
+            }
+        }
+    }
+    ""
+}
+
+fn grid(v: f64, step: f64) -> f64 {
+    std.f64.round(v / step) * step
+}
+
+/// Take the part under the pointer; true when there is one.
+pub fn edit_press(mut s: Viewer, mx: f64, my: f64, px: f64, py: f64, scale: f64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(m) = s.good else {
+        return false
+    }
+    let .Some(hit) = part_under(m, mx, my, scale) else {
+        s.edit.sel = ""
+        s.picked = ""
+        return false
+    }
+    s.edit.sel = hit.clone()
+    s.picked = hit.clone()
+    let why = edit_shut(s)
+    if !why.is_empty() {
+        s.notice = why
+        return true
+    }
+    let loaded = try {
+        Option<mcp.BoardFile>.Some(mcp.load(s.file)?)
+    } catch {
+        _ => .None,
+    }
+    if loaded is .Some(f) {
+        match mcp.movable_pose(f, hit) {
+            .Ok(from) => {
+                s.notice = ""
+                s.edit.drag = .Some(Drag { ref: hit.clone(), from: from.clone(), at_x: mx, at_y: my, px: px, py: py })
+                s.edit.sel = hit.clone()
+                fill_fields(mut s)
+            }
+            .Err(no) => {
+                // A set place: the panel says so and has the button.
+                s.notice = if set_place(m, hit) is .Some(_) { "" } else { no.clone() }
+                s.edit.sel = hit.clone()
+            }
+        }
+    }
+    true
+}
+
+/// The pointer moved with the part. `scale` is points per mm: a near view
+/// takes finer steps. Shift moves a fifth as far, Alt leaves grid and guides.
+pub fn edit_move(mut s: Viewer, mx: f64, my: f64, px: f64, py: f64, scale: f64, shift: bool, alt: bool) {
+    let .Some(d) = s.edit.drag else {
+        return
+    }
+    s.camera.hand_x = px
+    s.camera.hand_y = py
+    let n = d.clone()
+    if !n.moved && std.f64.abs(px - n.px) < HOLD_PX && std.f64.abs(py - n.py) < HOLD_PX {
+        return
+    }
+    n.moved = true
+    let slow = if shift { 0.2 } else { 1.0 }
+    let dx = (mx - n.at_x) * slow
+    let dy = (my - n.at_y) * slow
+    let step = if scale >= 5.0 { 0.1 } else { 0.5 }
+    n.dx = if alt { dx } else { grid(dx, step) }
+    n.dy = if alt { dy } else { grid(dy, step) }
+    n.guide_x = .None
+    n.guide_y = .None
+    if !alt && s.good is .Some(m) {
+        for o in boxes(m.board, n.ref) {
+            let cx = (o.1.x0 + o.1.x1) / 2.0
+            let cy = (o.1.y0 + o.1.y1) / 2.0
+            if n.guide_x is .None && std.f64.abs(n.from.x + n.dx - cx) < SNAP_MM {
+                n.dx = cx - n.from.x
+                n.guide_x = .Some(cx)
+            }
+            if n.guide_y is .None && std.f64.abs(n.from.y + n.dy - cy) < SNAP_MM {
+                n.dy = cy - n.from.y
+                n.guide_y = .Some(cy)
+            }
+        }
+    }
+    s.edit.drag = .Some(n)
+}
+
+/// The drop: write the place, or go back and say why.
+pub fn edit_drop(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(d) = s.edit.drag else {
+        return
+    }
+    let done = d.clone()
+    s.edit.drag = .None
+    if !done.moved && done.turn == 0.0 {
+        return
+    }
+    let to = mcp.HandPose { x: round_mm(done.from.x + done.dx), y: round_mm(done.from.y + done.dy), rotation: turned_by(done.from.rotation, done.turn) }
+    if put(mut s, done.ref, to) {
+        s.edit.undo.push((done.ref.clone(), .Pose(done.from.clone())))
+        s.edit.redo = []
+    }
+}
+
+fn round_mm(v: f64) -> f64 {
+    std.f64.round(v * 1000.0) / 1000.0
+}
+
+fn turned_by(rotation: f64, turn: f64) -> f64 {
+    let r = rotation + turn
+    r - std.f64.floor(r / 360.0) * 360.0
+}
+
+/// Write a pose and show the board again.
+fn put(mut s: Viewer, ref: str, pose: mcp.HandPose) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let why = mcp.move_part(s.file, ref, pose)
+    if !why.is_empty() {
+        s.notice = why
+        return false
+    }
+    after_write(mut s, ref)
+    true
+}
+
+/// The part was written: keep what "Back" and the new tracks need.
+fn after_write(mut s: Viewer, ref: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fill_fields(mut s)
+    if s.edit.back == 0 {
+        // The change before "Moved ..." holds the places and tracks of before.
+        let entries = mcp.history(s.file)
+        for i in 0..entries.len() {
+            let at = entries.len() - 1 - i
+            if !entries[at].text.starts_with("Moved ") {
+                s.edit.back = entries[at].id
+                break
+            }
+        }
+    }
+    if !s.edit.moved.contains(ref) {
+        s.edit.moved.push(ref.clone())
+    }
+    s.notice = ""
+    s.live = Live {}
+    s.seen_valid = false
+    look(mut s)
+}
+
+/// F: the chosen part to the other side.
+pub fn edit_flip(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ref = s.edit.sel.clone()
+    if !s.edit.on || ref.is_empty() || !edit_shut(s).is_empty() {
+        return
+    }
+    if flip(mut s, ref) {
+        s.edit.undo.push((ref, .Side))
+        s.edit.redo = []
+    }
+}
+
+fn flip(mut s: Viewer, ref: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let why = mcp.flip_part(s.file, ref)
+    if !why.is_empty() {
+        s.notice = why
+        return false
+    }
+    after_write(mut s, ref)
+    true
+}
+
+/// R: a quarter turn of the part in the hand or of the chosen part.
+pub fn edit_turn(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.edit.drag is .Some(d) {
+        let n = d.clone()
+        n.turn = turned_by(n.turn, 90.0)
+        n.moved = true
+        s.edit.drag = .Some(n)
+        return
+    }
+    nudge(mut s, 0.0, 0.0, 90.0)
+}
+
+/// An arrow key: move or turn the chosen part.
+pub fn nudge(mut s: Viewer, dx: f64, dy: f64, turn: f64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !s.edit.on || s.edit.sel.is_empty() || !edit_shut(s).is_empty() {
+        return
+    }
+    let loaded = try {
+        Option<mcp.BoardFile>.Some(mcp.load(s.file)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(f) = loaded else {
+        return
+    }
+    match mcp.movable_pose(f, s.edit.sel) {
+        .Ok(from) => {
+            let ref = s.edit.sel.clone()
+            if put(mut s, ref, mcp.HandPose { x: round_mm(from.x + dx), y: round_mm(from.y + dy), rotation: turned_by(from.rotation, turn) }) {
+                s.edit.undo.push((ref, .Pose(from.clone())))
+                s.edit.redo = []
+            }
+        }
+        .Err(no) => s.notice = no.clone(),
+    }
+}
+
+/// Cmd+Z (`forward` false) and Shift+Cmd+Z.
+pub fn edit_undo(mut s: Viewer, forward: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let n = if forward { s.edit.redo.len() } else { s.edit.undo.len() }
+    if n == 0 || !edit_shut(s).is_empty() {
+        return
+    }
+    let (ref, step) = if forward { s.edit.redo[n - 1].clone() } else { s.edit.undo[n - 1].clone() }
+    let now: EditStep = match step {
+        .Fixed(to) => {
+            if !write_set_place(mut s, ref, to) {
+                return
+            }
+            .Fixed(!to)
+        }
+        .Side => {
+            if !flip(mut s, ref) {
+                return
+            }
+            .Side
+        }
+        .Pose(pose) => {
+            let loaded = try {
+                Option<mcp.BoardFile>.Some(mcp.load(s.file)?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(f) = loaded else {
+                return
+            }
+            let here = match mcp.movable_pose(f, ref) {
+                .Ok(p) => p.clone(),
+                .Err(_) => return,
+            }
+            if !put(mut s, ref, pose) {
+                return
+            }
+            .Pose(here)
+        }
+    }
+    if forward {
+        let _ = try s.edit.redo.pop()
+        s.edit.undo.push((ref, now))
+    } else {
+        let _ = try s.edit.undo.pop()
+        s.edit.redo.push((ref, now))
+    }
+}
+
+/// Escape: the part in the hand goes back; else the choice ends.
+pub fn edit_escape(mut s: Viewer) {
+    if s.edit.drag is .Some(_) {
+        s.edit.drag = .None
+    } else {
+        s.edit.sel = ""
+        s.picked = ""
+    }
+}
+
+/// The places and tracks from before the first move.
+pub fn edit_back(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.edit.back == 0 {
+        return
+    }
+    if s.run.running {
+        let _ = press_button(.Stop, s.file)
+    }
+    let why = mcp.history_back(s.file, s.edit.back, "person")
+    s.notice = if why.is_empty() { "back to the previous state" } else { why.clone() }
+    if why.is_empty() {
+        s.edit.back = 0
+        s.edit.undo = []
+        s.edit.redo = []
+        s.edit.moved = []
+    }
+    s.live = Live {}
+    s.seen_valid = false
+    look(mut s)
+}
+
+/// "U1: 1.0 mm right, 0.5 mm up, turned 90°".
+pub fn move_words(d: Drag) -> str {
+    let out = Vec.new<str>()
+    if d.dx > 0.05 { out.push("${tenth(d.dx)} mm right") }
+    if d.dx < -0.05 { out.push("${tenth(0.0 - d.dx)} mm left") }
+    if d.dy > 0.05 { out.push("${tenth(d.dy)} mm down") }
+    if d.dy < -0.05 { out.push("${tenth(0.0 - d.dy)} mm up") }
+    if d.turn != 0.0 { out.push("turned ${d.turn.to_u64()}°") }
+    if out.is_empty() { "${d.ref}" } else { "${d.ref}: ${std.text.join(out, ", ")}" }
+}
+
+/// The part in the hand, its airwires and the guides.
+pub fn ghost(b: board.Board, d: Drag) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    let rgb = if bad_place(b, d).is_empty() { GHOST_RGB } else { BAD_RGB }
+    // The tracks that end at the part are pale: they will be drawn again.
+    for r in b.routes {
+        for piece in r.pieces {
+            let pts = piece_pts(piece)
+            if pts.len() > 1 && ends_at(b, d.ref, r.net, pts) {
+                add_track(mut out, pts, r.width, BOARD_RGB | VEIL)
+            }
+        }
+    }
+    let pads = moved_pads(b, d)
+    let area: Option<Area> = .None
+    for p in pads {
+        pad_shape(mut out, p, 0.15, rgb)
+        let a = Area { x0: p.x - p.w / 2.0, y0: p.y - p.h / 2.0, x1: p.x + p.w / 2.0, y1: p.y + p.h / 2.0 }
+        area = .Some(match area {
+            .Some(o) => Area { x0: std.f64.min(o.x0, a.x0), y0: std.f64.min(o.y0, a.y0), x1: std.f64.max(o.x1, a.x1), y1: std.f64.max(o.y1, a.y1) },
+            .None => a,
+        })
+        // One airwire to the nearest pad of the net outside the part.
+        if !p.net.is_empty() {
+            let best: Option<geom.Pt> = .None
+            let near = 0.0
+            for q in b.pads {
+                if q.net == p.net && part_of(q.id) != d.ref {
+                    let far = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)
+                    if best is .None || far < near {
+                        best = .Some(geom.Pt { x: q.x, y: q.y })
+                        near = far
+                    }
+                }
+            }
+            if best is .Some(to) {
+                add_line(mut out, geom.Pt { x: p.x, y: p.y }, to, 0.0, 1.2, GHOST_RGB)
+            }
+        }
+    }
+    if area is .Some(a) {
+        let c = [geom.Pt { x: a.x0 - 0.5, y: a.y0 - 0.5 }, geom.Pt { x: a.x1 + 0.5, y: a.y0 - 0.5 }, geom.Pt { x: a.x1 + 0.5, y: a.y1 + 0.5 }, geom.Pt { x: a.x0 - 0.5, y: a.y1 + 0.5 }]
+        for i in 0..4u64 {
+            add_line(mut out, c[i], c[(i + 1) % 4], 0.2, 1.5, rgb)
+        }
+    }
+    if d.guide_x is .Some(x) {
+        add_line(mut out, geom.Pt { x: x, y: 0.0 }, geom.Pt { x: x, y: b.height }, 0.0, 1.0, GUIDE_RGB)
+    }
+    if d.guide_y is .Some(y) {
+        add_line(mut out, geom.Pt { x: 0.0, y: y }, geom.Pt { x: b.width, y: y }, 0.0, 1.0, GUIDE_RGB)
+    }
+    out
+}
+
+fn ends_at(b: board.Board, ref: str, net: str, pts: Vec<geom.Pt>) -> bool {
+    let first = pts[0]
+    let last = pts[pts.len() - 1]
+    for p in b.pads {
+        if p.net == net && part_of(p.id) == ref {
+            if std.f64.abs(first.x - p.x) <= p.w / 2.0 && std.f64.abs(first.y - p.y) <= p.h / 2.0 {
+                return true
+            }
+            if std.f64.abs(last.x - p.x) <= p.w / 2.0 && std.f64.abs(last.y - p.y) <= p.h / 2.0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A few points round the body of a part still take it.
+const REACH_PX: f64 = 4.0
+
+/// The part under the pointer while Edit is on: its body or its pads, the
+/// smallest one when boxes overlap. `scale` is points per mm.
+pub fn part_under(m: Model, x: f64, y: f64, scale: f64) -> Option<str> {
+    let reach = REACH_PX / std.f64.max(scale, 1.0)
+    let found: Option<str> = .None
+    let size = 0.0
+    for b in m.outline.boxes {
+        if x >= b.x0 - reach && x <= b.x1 + reach && y >= b.y0 - reach && y <= b.y1 + reach {
+            let n = (b.x1 - b.x0) * (b.y1 - b.y0)
+            if found is .None || n < size {
+                found = .Some(b.ref.clone())
+                size = n
+            }
+        }
+    }
+    if found is .None && part_at(m.board, x, y) is .Some(hit) {
+        return .Some(hit.0.clone())
+    }
+    found
+}
+
+/// Draw the tracks of the moved parts again, in the worker; when the partial
+/// way fails, the worker draws the whole board.
+pub fn draw_again(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.edit.moved.is_empty() || s.run.running {
+        return
+    }
+    if stamp_of("${run_base(s.file)}.routed.json") is .None {
+        return
+    }
+    let out = mcp.board_reroute(s.file)
+    if out.is_error {
+        s.notice = out.text.clone()
+    } else {
+        s.edit.moved = []
+        s.run = look_run(s.file)
+    }
+    look(mut s)
+}
+
+/// Put the place of the chosen part into the fields.
+pub fn fill_fields(mut s: Viewer) needs { std.sys.Fs } {
+    let ref = s.edit.sel.clone()
+    let loaded = try {
+        Option<mcp.BoardFile>.Some(mcp.load(s.file)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(f) = loaded else {
+        return
+    }
+    for p in mcp.resolved(f).parts {
+        if p.ref == ref {
+            ui.TextField.set(mut s.edit.fx, "${round_mm(p.x)}")
+            ui.TextField.set(mut s.edit.fy, "${round_mm(p.y)}")
+            ui.TextField.set(mut s.edit.fr, "${round_mm(p.rotation)}")
+        }
+    }
+    s.edit.typing = false
+}
+
+fn number(text: str) -> Option<f64> {
+    match try std.num.parse_f64(text.trim().replace(",", ".")) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// "Move there": the chosen part goes to the numbers of the fields.
+pub fn place_at(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ref = s.edit.sel.clone()
+    if !s.edit.on || ref.is_empty() || !edit_shut(s).is_empty() {
+        return
+    }
+    let (.Some(x), .Some(y), .Some(r)) = (number(s.edit.fx.value), number(s.edit.fy.value), number(s.edit.fr.value)) else {
+        s.notice = "X, Y and angle must be numbers"
+        return
+    }
+    let loaded = try {
+        Option<mcp.BoardFile>.Some(mcp.load(s.file)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(f) = loaded else {
+        return
+    }
+    match mcp.movable_pose(f, ref) {
+        .Ok(from) => if put(mut s, ref, mcp.HandPose { x: round_mm(x), y: round_mm(y), rotation: turned_by(r, 0.0) }) {
+            s.edit.undo.push((ref, .Pose(from.clone())))
+            s.edit.redo = []
+        }
+        .Err(no) => s.notice = no.clone(),
+    }
+}

@@ -1,0 +1,1083 @@
+/// Wires between labels: where a clean way exists, a wire replaces the two
+/// names. Each wire then carries the name of its net.
+namespace schematic
+
+/// Distance between lanes of wires.
+const LANE: f64 = 8.0
+const BEND: i64 = 24
+const CROSSING: i64 = 14
+const LIMIT: i64 = 5000
+
+fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.6
+}
+
+fn root(mut up: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    while up[k] != k {
+        up[k] = up[up[k]]
+        k = up[k]
+    }
+    k
+}
+
+fn join(mut up: Vec<u64>, a: u64, b: u64) {
+    let x = root(mut up, a)
+    let y = root(mut up, b)
+    if x != y {
+        up[x] = y
+    }
+}
+
+fn on_line(x: f64, y: f64, l: Line) -> bool {
+    // Far from the box of the line: no need to measure.
+    if x < l.x0 - 0.6 && x < l.x1 - 0.6 || x > l.x0 + 0.6 && x > l.x1 + 0.6 || y < l.y0 - 0.6 && y < l.y1 - 0.6 || y > l.y0 + 0.6 && y > l.y1 + 0.6 {
+        return false
+    }
+    let dx = l.x1 - l.x0
+    let dy = l.y1 - l.y0
+    let len = dx * dx + dy * dy
+    let t = if len > 0.0 { std.f64.max(0.0, std.f64.min(1.0, ((x - l.x0) * dx + (y - l.y0) * dy) / len)) } else { 0.0 }
+    let ox = x - l.x0 - t * dx
+    let oy = y - l.y0 - t * dy
+    ox * ox + oy * oy < 0.36
+}
+
+/// True for a line that can carry a signal: not of a symbol and not a frame.
+fn conducts(d: Drawing, l: Line) -> bool {
+    if l.ink == FRAME {
+        return false
+    }
+    for s in d.spots {
+        if l.x0 >= s.x0 - 0.1 && l.x0 <= s.x1 + 0.1 && l.x1 >= s.x0 - 0.1 && l.x1 <= s.x1 + 0.1 && l.y0 >= s.y0 - 0.1 && l.y0 <= s.y1 + 0.1 && l.y1 >= s.y0 - 0.1 && l.y1 <= s.y1 + 0.1 {
+            return false
+        }
+    }
+    true
+}
+
+/// The joined groups of the lines: lines touch where one ends on the other.
+/// A crossing is no joint.
+fn groups(d: Drawing) -> (Vec<u64>, Vec<bool>) {
+    let up = Vec.new<u64>()
+    let live = Vec.new<bool>()
+    for i in 0..d.lines.len() {
+        up.push(i)
+        live.push(conducts(d, d.lines[i]))
+    }
+    for i in 0..d.lines.len() {
+        if !live[i] {
+            continue
+        }
+        let a = d.lines[i]
+        for j in 0..d.lines.len() {
+            if j == i || !live[j] {
+                continue
+            }
+            let b = d.lines[j]
+            if on_line(a.x0, a.y0, b) || on_line(a.x1, a.y1, b) {
+                join(mut up, i, j)
+            }
+        }
+    }
+    (up, live)
+}
+
+/// The group of the line at a point.
+fn group_at(d: Drawing, mut up: Vec<u64>, live: Vec<bool>, x: f64, y: f64) -> Option<u64> {
+    for i in 0..d.lines.len() {
+        if live[i] && (near(d.lines[i].x0, x) && near(d.lines[i].y0, y) || near(d.lines[i].x1, x) && near(d.lines[i].y1, y)) {
+            return .Some(root(mut up, i))
+        }
+    }
+    for i in 0..d.lines.len() {
+        if live[i] && on_line(x, y, d.lines[i]) {
+            return .Some(root(mut up, i))
+        }
+    }
+    .None
+}
+
+struct Grid {
+    xs: Vec<f64>
+    ys: Vec<f64>
+    /// 1: no wire. 2: a level line runs here. 4: an upright line runs here.
+    cell: Vec<u8>
+}
+
+/// The sorted grid lines: all given places, then lanes in the free room.
+fn lines_of(at: Vec<f64>, end: f64) -> Vec<f64> {
+    let slots = (end * 2.0).to_u64() + 1
+    let used = Vec.new<u8>()
+    for _ in 0..slots {
+        used.push(0u8)
+    }
+    for v in at {
+        if v >= 0.0 && v <= end {
+            used[std.num.min((v * 2.0 + 0.5).to_u64(), slots - 1)] = 1u8
+        }
+    }
+    let lane: f64 = 12.0
+    while lane < end {
+        let k = (lane * 2.0).to_u64()
+        let free = true
+        for j in std.num.max(k, 10) - 10..std.num.min(k + 11, slots) {
+            free = free && used[j] == 0u8
+        }
+        if free {
+            used[k] = 1u8
+        }
+        lane += LANE
+    }
+    let out = Vec.new<f64>()
+    for k in 0..slots {
+        if used[k] == 1u8 {
+            out.push(k.to_f64() / 2.0)
+        }
+    }
+    out
+}
+
+/// The first grid line at or after v.
+fn first_at(list: Vec<f64>, v: f64) -> u64 {
+    let lo = 0u64
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid] < v { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn mark(mut g: Grid, x0: f64, y0: f64, x1: f64, y1: f64, bit: u8) {
+    let nx = g.xs.len()
+    for r in first_at(g.ys, y0)..first_at(g.ys, y1 + 0.01) {
+        for c in first_at(g.xs, x0)..first_at(g.xs, x1 + 0.01) {
+            g.cell[r * nx + c] |= bit
+        }
+    }
+}
+
+/// A line that wires must not run along nor touch at its ends.
+fn mark_line(mut g: Grid, l: Line) {
+    let x0 = std.f64.min(l.x0, l.x1)
+    let x1 = std.f64.max(l.x0, l.x1)
+    let y0 = std.f64.min(l.y0, l.y1)
+    let y1 = std.f64.max(l.y0, l.y1)
+    if x1 - x0 < 15.0 && y1 - y0 < 15.0 {
+        // A small piece of a symbol, such as a ground sign: no wire here.
+        mark(mut g, x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0, 1u8)
+    }
+    if y1 - y0 < 0.6 {
+        mark(mut g, x0, y0 - 4.0, x1, y1 + 4.0, 2u8)
+    } else if x1 - x0 < 0.6 {
+        mark(mut g, x0 - 4.0, y0, x1 + 4.0, y1, 4u8)
+    } else {
+        mark(mut g, x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0, 1u8)
+    }
+    for (x, y) in [(l.x0, l.y0), (l.x1, l.y1)] {
+        mark(mut g, x - 2.0, y - 2.0, x + 2.0, y + 2.0, 1u8)
+    }
+}
+
+fn text_box(t: Text) -> (f64, f64, f64, f64) {
+    let w = t.text.len().to_f64() * t.size * CHAR_W
+    let a = if t.anchor == 0 { t.x } else if t.anchor == 1 { t.x - w / 2.0 } else { t.x - w }
+    (a, t.y - t.size, a + w, t.y + 1.0)
+}
+
+fn grid_of(d: Drawing, net: str, skip: Vec<u64>) -> Grid {
+    let atx = Vec.new<f64>()
+    let aty = Vec.new<f64>()
+    for t in d.tags {
+        atx.push(t.x)
+        aty.push(t.y)
+    }
+    let xs = lines_of(atx, d.width)
+    let ys = lines_of(aty, d.height)
+    let cell = Vec.new<u8>()
+    for _ in 0..xs.len() * ys.len() {
+        cell.push(0u8)
+    }
+    let g = Grid { xs: xs, ys: ys, cell: cell }
+    for s in d.spots {
+        mark(mut g, s.x0 - 4.0, s.y0 - 4.0, s.x1 + 4.0, s.y1 + 4.0, 1u8)
+    }
+    for i in 0..d.texts.len() {
+        let mine = false
+        for k in skip {
+            mine = mine || k == i
+        }
+        if !mine && !d.texts[i].text.is_empty() {
+            let b = text_box(d.texts[i])
+            let pad = if d.texts[i].size > 10.0 { 7.0 } else { 1.0 }
+            mark(mut g, b.0 - pad - 1.0, b.1 - pad, b.2 + pad + 1.0, b.3 + pad, 1u8)
+        }
+    }
+    for l in d.lines {
+        mark_line(mut g, l)
+    }
+    // A block that the net does not visit: go round it.
+    for f in d.frames {
+        let visits = false
+        for t in d.tags {
+            visits = visits || t.net == net && t.x >= f.0 && t.x <= f.2 && t.y >= f.1 && t.y <= f.3
+        }
+        if !visits {
+            mark(mut g, f.0, f.1, f.2, f.3, 1u8)
+        }
+    }
+    for c in d.circles {
+        mark(mut g, c.x - c.r - 1.0, c.y - c.r - 1.0, c.x + c.r + 1.0, c.y + c.r + 1.0, 1u8)
+    }
+    g
+}
+
+/// The cheapest way of right angles from a start to a marked node: the nodes
+/// from the start on. Empty: none within the limit.
+fn way(g: Grid, from: u64, toward: f64, goal: Vec<bool>, gx: f64, gy: f64) -> Vec<u64> {
+    let nx = g.xs.len()
+    let n = nx * g.ys.len()
+    let cost = Vec.new<i64>()
+    let back = Vec.new<i64>()
+    for _ in 0..n * 4 {
+        cost.push(LIMIT)
+        back.push(-1)
+    }
+    let queue = Vec.new<Vec<u64>>()
+    for _ in 0..LIMIT.to_u64() {
+        queue.push(Vec.new<u64>())
+    }
+    // Directions: 0 right, 1 left, 2 down, 3 up.
+    let first: u64 = if toward > 0.0 { 0 } else { 1 }
+    cost[from * 4 + first] = 0
+    queue[std.num.min((std.f64.abs(g.xs[from % nx] - gx) + std.f64.abs(g.ys[from / nx] - gy)).to_u64(), LIMIT.to_u64() - 1)].push(from * 4 + first)
+    for q in 0..LIMIT.to_u64() {
+        let k = 0u64
+        while k < queue[q].len() {
+            let state = queue[q][k]
+            k += 1
+            let node = state / 4
+            let dir = state % 4
+            let c = node % nx
+            let r = node / nx
+            let spent = cost[state]
+            let guess = spent + (std.f64.abs(g.xs[c] - gx) + std.f64.abs(g.ys[r] - gy)).to_i64()
+            if guess + 3 < q.to_i64() {
+                continue
+            }
+            if goal[node] && node != from {
+                let out = Vec.new<u64>()
+                let at = state.to_i64()
+                while at >= 0 {
+                    out.push(at.to_u64() / 4)
+                    at = back[at.to_u64()]
+                }
+                let turned = Vec.new<u64>()
+                for i in 0..out.len() {
+                    turned.push(out[out.len() - 1 - i])
+                }
+                return turned
+            }
+            let here = g.cell[node]
+            for nd in 0..4u64 {
+                // No way back, and no turn on a line of another net.
+                if nd == (dir ^ 1u64) || nd != dir && node != from && (here & 6u8) != 0u8 {
+                    continue
+                }
+                if nd == 0 && c + 1 >= nx || nd == 1 && c == 0 || nd == 2 && r + 1 >= g.ys.len() || nd == 3 && r == 0 {
+                    continue
+                }
+                let to = if nd == 0 { node + 1 } else if nd == 1 { node - 1 } else if nd == 2 { node + nx } else { node - nx }
+                let along: u8 = if nd < 2 { 2u8 } else { 4u8 }
+                let cell = g.cell[to]
+                if !goal[to] && ((cell & 1u8) != 0u8 || (cell & along) != 0u8) {
+                    continue
+                }
+                let step = if nd < 2 { std.f64.abs(g.xs[to % nx] - g.xs[c]) } else { std.f64.abs(g.ys[to / nx] - g.ys[r]) }
+                let slow: i64 = if (cell & 8u8) != 0u8 { 4 } else { 1 }
+                let total = spent + slow * std.num.max(step.to_i64(), 1i64) + if nd != dir { BEND } else { 0i64 } + if (cell & 6u8) != 0u8 { CROSSING } else { 0i64 }
+                if total < cost[to * 4 + nd] {
+                    cost[to * 4 + nd] = total
+                    back[to * 4 + nd] = state.to_i64()
+                    let est = total + (std.f64.abs(g.xs[to % nx] - gx) + std.f64.abs(g.ys[to / nx] - gy)).to_i64()
+                    if est < LIMIT {
+                        queue[std.num.max(est, q.to_i64()).to_u64()].push(to * 4 + nd)
+                    }
+                }
+            }
+        }
+    }
+    Vec.new<u64>()
+}
+
+/// The straight pieces of a way.
+fn pieces(g: Grid, path: Vec<u64>) -> Vec<Line> {
+    let nx = g.xs.len()
+    let out = Vec.new<Line>()
+    let start = 0u64
+    for i in 1..path.len() {
+        let last = i + 1 == path.len()
+        if last || (path[i] % nx == path[i - 1] % nx) != (path[i + 1] % nx == path[i] % nx) {
+            let a = path[start]
+            let b = path[i]
+            out.push(Line { x0: g.xs[a % nx], y0: g.ys[a / nx], x1: g.xs[b % nx], y1: g.ys[b / nx], ink: INK })
+            start = i
+        }
+    }
+    out
+}
+
+/// True when no text, symbol or line is in the box.
+fn room(d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    for t in d.texts {
+        let b = text_box(t)
+        if !t.text.is_empty() && b.0 < x1 && x0 < b.2 && b.1 < y1 && y0 < b.3 {
+            return false
+        }
+    }
+    for s in d.spots {
+        if s.x0 < x1 && x0 < s.x1 && s.y0 < y1 && y0 < s.y1 {
+            return false
+        }
+    }
+    for l in d.lines {
+        if std.f64.min(l.x0, l.x1) < x1 && x0 < std.f64.max(l.x0, l.x1) && std.f64.min(l.y0, l.y1) < y1 && y0 < std.f64.max(l.y0, l.y1) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when something holds the end (x, y) of line `i`.
+fn held(d: Drawing, i: u64, x: f64, y: f64) -> bool {
+    for e in d.ends {
+        if near(e.x, x) && near(e.y, y) {
+            return true
+        }
+    }
+    for t in d.tags {
+        if t.text >= 0 && near(t.x, x) && near(t.y, y) && !d.texts[t.text.to_u64()].text.is_empty() {
+            return true
+        }
+    }
+    for s in d.spots {
+        if x >= s.x0 - 0.6 && x <= s.x1 + 0.6 && y >= s.y0 - 0.6 && y <= s.y1 + 0.6 {
+            return true
+        }
+    }
+    for c in d.circles {
+        if !c.filled && std.f64.hypot(c.x - x, c.y - y) < c.r + 1.0 {
+            return true
+        }
+    }
+    for j in 0..d.lines.len() {
+        if j != i && d.lines[j].ink != FRAME && !is_dot_line(d.lines[j]) && on_line(x, y, d.lines[j]) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_dot_line(l: Line) -> bool {
+    near(l.x0, l.x1) && near(l.y0, l.y1)
+}
+
+/// The point of line `i` nearest to (x, y) at which something hangs: the free
+/// end can go back to it.
+fn hold_near(d: Drawing, i: u64, x: f64, y: f64, ox: f64, oy: f64) -> (f64, f64) {
+    let l = d.lines[i]
+    let best = (ox, oy)
+    let far = std.f64.hypot(ox - x, oy - y)
+    let at = Vec.new<(f64, f64)>()
+    for e in d.ends {
+        at.push((e.x, e.y))
+    }
+    for t in d.tags {
+        if t.text >= 0 && !d.texts[t.text.to_u64()].text.is_empty() {
+            at.push((t.x, t.y))
+        }
+    }
+    for j in 0..d.lines.len() {
+        if j != i && d.lines[j].ink != FRAME && !is_dot_line(d.lines[j]) {
+            at.push((d.lines[j].x0, d.lines[j].y0))
+            at.push((d.lines[j].x1, d.lines[j].y1))
+        }
+    }
+    for p in at {
+        let w = std.f64.hypot(p.0 - x, p.1 - y)
+        if w < far && on_line(p.0, p.1, l) {
+            far = w
+            best = p
+        }
+    }
+    best
+}
+
+/// True for a wire long enough to be no part of a sign or symbol.
+fn loose(d: Drawing, l: Line) -> bool {
+    std.f64.abs(l.x1 - l.x0) + std.f64.abs(l.y1 - l.y0) >= 15.0 && conducts(d, l)
+}
+
+/// Cut away the wire ends that lead nowhere, then the dots that are no joint.
+fn prune(mut d: Drawing) {
+    for _ in 0..6u64 {
+        let cut = false
+        for i in 0..d.lines.len() {
+            let l = d.lines[i]
+            if !loose(d, l) {
+                continue
+            }
+            if !held(d, i, l.x1, l.y1) {
+                let p = hold_near(d, i, l.x1, l.y1, l.x0, l.y0)
+                d.lines[i].x1 = p.0
+                d.lines[i].y1 = p.1
+                cut = true
+            } else if !held(d, i, l.x0, l.y0) {
+                let p = hold_near(d, i, l.x0, l.y0, l.x1, l.y1)
+                d.lines[i].x0 = p.0
+                d.lines[i].y0 = p.1
+                cut = true
+            }
+        }
+        if !cut {
+            break
+        }
+    }
+    let lines = Vec.new<Line>()
+    for l in d.lines {
+        if !is_dot_line(l) {
+            lines.push(l.clone())
+        }
+    }
+    d.lines = lines
+    let circles = Vec.new<Circle>()
+    for c in d.circles {
+        if c.filled && c.r == 2.5 {
+            // The ways out of the dot: a joint has three or more.
+            let ways = 0u64
+            for l in d.lines {
+                if conducts(d, l) && on_line(c.x, c.y, l) {
+                    let inner = !(near(l.x0, c.x) && near(l.y0, c.y)) && !(near(l.x1, c.x) && near(l.y1, c.y))
+                    ways += if inner { 2u64 } else { 1u64 }
+                }
+            }
+            if ways < 3 {
+                continue
+            }
+        }
+        circles.push(c.clone())
+    }
+    d.circles = circles
+}
+
+/// A family between two blocks as an ordered bundle: level, upright in its
+/// own lane, level. No two of its wires cross. False when it cannot be.
+fn bundle(mut d: Drawing, names: Vec<str>) -> bool {
+    // (start y, end y, start x, end x, label, label): the start is the right.
+    let list = Vec.new<(f64, f64, f64, f64, u64, u64)>()
+    for name in names {
+        let found = Vec.new<Tag>()
+        for t in d.tags {
+            if t.net == name && t.text >= 0 && !d.texts[t.text.to_u64()].text.is_empty() {
+                found.push(t.clone())
+            }
+        }
+        if found.len() != 2 {
+            return false
+        }
+        let a = found[0].clone()
+        let b = found[1].clone()
+        if a.x < b.x {
+            a = found[1].clone()
+            b = found[0].clone()
+        }
+        if a.dir > 0.0 || b.dir < 0.0 {
+            return false
+        }
+        let k = list.len()
+        let row = (a.y, b.y, a.x, b.x, a.text.to_u64(), b.text.to_u64())
+        list.push(row)
+        while k > 0 && list[k - 1].0 > a.y {
+            list[k] = list[k - 1]
+            k -= 1
+        }
+        list[k] = row
+    }
+    let right = 1e30
+    let left = -1e30
+    for k in 0..list.len() {
+        right = std.f64.min(right, list[k].2)
+        left = std.f64.max(left, list[k].3)
+        // The same order at both ends.
+        if k > 0 && list[k].1 <= list[k - 1].1 {
+            return false
+        }
+    }
+    // The lanes stay clear of a block that the family does not visit.
+    let top = 1e30
+    let low = -1e30
+    for r in list {
+        top = std.f64.min(top, std.f64.min(r.0, r.1))
+        low = std.f64.max(low, std.f64.max(r.0, r.1))
+    }
+    for f in d.frames {
+        if f.1 < low && f.3 > top {
+            if f.0 > left && f.0 < right {
+                right = f.0 - 6.0
+            }
+        }
+    }
+    let step = std.f64.min(12.0, (right - left - 48.0) / list.len().to_f64())
+    if step < 5.0 {
+        return false
+    }
+    let up = 0u64
+    let down = 0u64
+    for r in list {
+        if r.1 < r.0 {
+            up += 1
+        }
+    }
+    let lines = Vec.new<Line>()
+    let ups = 0u64
+    let downs = list.len() - up
+    for r in list {
+        // Going up, the upper wire turns first; going down, the lower one.
+        let lane = if r.1 < r.0 {
+            ups += 1
+            ups - 1
+        } else {
+            downs -= 1
+            downs
+        }
+        // Room near the start for the name of the net.
+        let x = right - 40.0 - step * lane.to_f64()
+        if x < left + 4.0 {
+            return false
+        }
+        lines.push(Line { x0: r.2, y0: r.0, x1: x, y1: r.0, ink: INK })
+        lines.push(Line { x0: x, y0: r.0, x1: x, y1: r.1, ink: INK })
+        lines.push(Line { x0: x, y0: r.1, x1: r.3, y1: r.1, ink: INK })
+    }
+    for l in lines {
+        for s in d.spots {
+            if std.f64.min(l.x0, l.x1) < s.x1 - 0.5 && s.x0 + 0.5 < std.f64.max(l.x0, l.x1) && std.f64.min(l.y0, l.y1) < s.y1 - 0.5 && s.y0 + 0.5 < std.f64.max(l.y0, l.y1) {
+                return false
+            }
+        }
+    }
+    // Not through a block that the family does not visit.
+    for f in d.frames {
+        let visits = false
+        for r in list {
+            visits = visits || r.2 >= f.0 && r.2 <= f.2 && r.0 >= f.1 && r.0 <= f.3 || r.3 >= f.0 && r.3 <= f.2 && r.1 >= f.1 && r.1 <= f.3
+        }
+        if !visits {
+            for l in lines {
+                if std.f64.min(l.x0, l.x1) < f.2 && f.0 < std.f64.max(l.x0, l.x1) && std.f64.min(l.y0, l.y1) < f.3 && f.1 < std.f64.max(l.y0, l.y1) {
+                    return false
+                }
+            }
+        }
+    }
+    for k in 0..list.len() {
+        d.texts[list[k].4].text = ""
+        d.texts[list[k].5].text = ""
+    }
+    for l in lines {
+        d.lines.push(l.clone())
+    }
+    for k in 0..list.len() {
+        let name = names[0].clone()
+        for t in d.tags {
+            if t.text >= 0 && t.text.to_u64() == list[k].4 {
+                name = t.net.clone()
+            }
+        }
+        text(mut d, list[k].2 - 4.0, list[k].0 - 2.0, name, 2, NAME)
+    }
+    true
+}
+
+/// Try to draw one net with wires only. All or nothing.
+fn wire_net(mut d: Drawing, name: str, mut up: Vec<u64>, live: Vec<bool>) -> bool {
+    // One label of each group of the net.
+    let seen = Vec.new<u64>()
+    let points = Vec.new<Tag>()
+    for t in d.tags {
+        if t.net != name || t.text < 0 {
+            continue
+        }
+        if group_at(d, mut up, live, t.x, t.y) is .Some(q) {
+            let old = false
+            for s in seen {
+                old = old || s == q
+            }
+            if !old {
+                seen.push(q)
+                points.push(t.clone())
+            }
+        }
+    }
+    if points.len() < 2 {
+        return false
+    }
+    let skip = Vec.new<u64>()
+    for t in points {
+        skip.push(t.text.to_u64())
+    }
+    let g = grid_of(d, name, skip)
+    let nx = g.xs.len()
+    let goal = Vec.new<bool>()
+    for _ in g.cell {
+        goal.push(false)
+    }
+    let node_of = Vec.new<u64>()
+    for t in points {
+        node_of.push(first_at(g.ys, t.y - 0.6) * nx + first_at(g.xs, t.x - 0.6))
+    }
+    goal[node_of[0]] = true
+    let drawn = Vec.new<Line>()
+    let dots = Vec.new<(f64, f64)>()
+    for k in 1..points.len() {
+        let path = way(g, node_of[k], points[k].dir, goal, points[0].x, points[0].y)
+        if path.len() < 2 {
+            return false
+        }
+        let end = path[path.len() - 1]
+        if end != node_of[0] {
+            dots.push((g.xs[end % nx], g.ys[end / nx]))
+        }
+        let found = pieces(g, path)
+        if found.len() > 9 {
+            return false
+        }
+        for l in found {
+            drawn.push(l.clone())
+        }
+        for i in 1..path.len() {
+            goal[path[i]] = true
+        }
+        for i in 0..path.len() - 1 {
+            goal[path[i]] = true
+        }
+    }
+    // A wire that crosses too much is harder to follow than its name.
+    let crossed = 0u64
+    for a in drawn {
+        for b in d.lines {
+            let (h, v) = if a.y0 == a.y1 { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+            if h.y0 == h.y1 && v.x0 == v.x1 && v.x0 > std.f64.min(h.x0, h.x1) && v.x0 < std.f64.max(h.x0, h.x1) && h.y0 > std.f64.min(v.y0, v.y1) && h.y0 < std.f64.max(v.y0, v.y1) {
+                crossed += 1
+            }
+        }
+    }
+    if d.cap > 0 && crossed > d.cap {
+        return false
+    }
+    let total = 0.0
+    for l in drawn {
+        d.lines.push(l.clone())
+        total += std.f64.abs(l.x1 - l.x0) + std.f64.abs(l.y1 - l.y0)
+    }
+    for p in dots {
+        dot(mut d, p.0, p.1)
+    }
+    for t in points {
+        d.texts[t.text.to_u64()].text = ""
+    }
+    // A long wire keeps its name once, where there is room.
+    let wide = name.len().to_f64() * SIZE * CHAR_W
+    if total > 180.0 {
+        for l in drawn {
+            if !near(l.y0, l.y1) || std.f64.abs(l.x1 - l.x0) < wide + 20.0 {
+                continue
+            }
+            let x = std.f64.min(l.x0, l.x1) + 8.0
+            if room(d, x - 2.0, l.y0 - SIZE - 3.0, x + wide + 2.0, l.y0 - 1.0) {
+                text(mut d, x, l.y0 - 2.0, name, 0, NAME)
+                break
+            }
+        }
+    }
+    true
+}
+
+/// A label beside a finished wire that has its name already says nothing.
+fn unname(mut d: Drawing, nets: Vec<Wiring>) {
+    let (up, live) = groups(d)
+    let gone = Vec.new<u64>()
+    for n in nets {
+        if is_power(n) || n.pins.len() < 2 {
+            continue
+        }
+        let found = Vec.new<u64>()
+        for p in n.pins {
+            for e in d.ends {
+                if e.pin == p && group_at(d, mut up, live, e.x, e.y) is .Some(q) {
+                    found.push(q)
+                }
+            }
+        }
+        let one = found.len() == n.pins.len()
+        for q in found {
+            one = one && q == found[0]
+        }
+        if !one {
+            continue
+        }
+        let named = false
+        for t in d.tags {
+            if t.net == n.name && t.text < 0 {
+                named = true
+            }
+        }
+        if named {
+            for t in d.tags {
+                if t.net == n.name && t.text >= 0 {
+                    d.texts[t.text.to_u64()].text = ""
+                }
+            }
+        }
+    }
+}
+
+/// The blocks that a net joins, as bits; 0 when it stays in one block.
+fn between(d: Drawing, net: str) -> u64 {
+    let bits = 0u64
+    let count = 0u64
+    for k in 0..d.frames.len() {
+        let f = d.frames[k]
+        for t in d.tags {
+            if t.net == net && t.x >= f.0 && t.x <= f.2 && t.y >= f.1 && t.y <= f.3 {
+                bits = bits | 1u64 << (k % 60).to_u32()
+                count += 1
+                break
+            }
+        }
+    }
+    if count < 2 { 0 } else { bits }
+}
+
+/// Replace labels by wires, then give each line its net and take the numbers.
+fn wire_up(mut d: Drawing, nets: Vec<Wiring>) {
+    // The shortest nets first, so that the near things get the straight ways.
+    let order = Vec.new<(f64, u64)>()
+    for n in 0..nets.len() {
+        if has(d.named, nets[n].name) {
+            continue
+        }
+        if is_power(nets[n]) {
+            continue
+        }
+        let x0 = 1e30
+        let x1 = -1e30
+        let y0 = 1e30
+        let y1 = -1e30
+        for t in d.tags {
+            if t.net == nets[n].name {
+                x0 = std.f64.min(x0, t.x)
+                x1 = std.f64.max(x1, t.x)
+                y0 = std.f64.min(y0, t.y)
+                y1 = std.f64.max(y1, t.y)
+            }
+        }
+        let size = x1 - x0 + y1 - y0
+        let k = order.len()
+        order.push((size, n))
+        while k > 0 && order[k - 1].0 > size {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[k] = (size, n)
+    }
+    let (up, live) = groups(d)
+    // A family goes all as wires or all as names.
+    let tried = Vec.new<str>()
+    for o in order {
+        let head = family(nets[o.1].name).0
+        let kin = Vec.new<u64>()
+        if !head.is_empty() {
+            for p in order {
+                if family(nets[p.1].name).0 == head && between(d, nets[p.1].name) == between(d, nets[o.1].name) {
+                    kin.push(p.1)
+                }
+            }
+        }
+        if kin.len() < 4 || between(d, nets[o.1].name) == 0 {
+            if wire_net(mut d, nets[o.1].name, mut up, live) {
+                let next = groups(d)
+                up = next.0
+                live = next.1
+            }
+            continue
+        }
+        let key = "$head${between(d, nets[o.1].name)}"
+        let old = false
+        for t in tried {
+            old = old || t == key
+        }
+        if old {
+            continue
+        }
+        tried.push(key)
+        let members = Vec.new<str>()
+        for n in kin {
+            members.push(nets[n].name.clone())
+        }
+        if bundle(mut d, members) {
+            let next = groups(d)
+            up = next.0
+            live = next.1
+            continue
+        }
+        let lines = d.lines.clone()
+        let circles = d.circles.clone()
+        let texts = d.texts.clone()
+        let failed = false
+        for n in kin {
+            let wanted = 0u64
+            for t in d.tags {
+                if t.net == nets[n].name && t.text >= 0 {
+                    wanted += 1
+                }
+            }
+            if !wire_net(mut d, nets[n].name, mut up, live) {
+                failed = failed || wanted >= 2
+            } else {
+                let next = groups(d)
+                up = next.0
+                live = next.1
+            }
+        }
+        if failed {
+            d.lines = lines
+            d.circles = circles
+            d.texts = texts
+            let next = groups(d)
+            up = next.0
+            live = next.1
+        }
+    }
+    unname(mut d, nets)
+    prune(mut d)
+    finish(mut d, nets)
+}
+
+/// Name the lines of each net and count: connections drawn as wires, wrong
+/// joints, crossings, bends.
+/// True when the text box is on no symbol, wire or other text. Text i and
+/// its second line j are not counted against each other.
+fn clear_at(d: Drawing, t: Text, i: u64, j: u64) -> bool {
+    let a = text_box(t)
+    for s in d.spots {
+        if a.0 < s.x1 - 1.0 && s.x0 < a.2 - 1.0 && a.1 < s.y1 - 1.0 && s.y0 < a.3 - 1.0 {
+            return false
+        }
+    }
+    for l in d.lines {
+        if a.0 < std.f64.max(l.x0, l.x1) - 0.5 && std.f64.min(l.x0, l.x1) < a.2 - 0.5 && a.1 < std.f64.max(l.y0, l.y1) - 0.5 && std.f64.min(l.y0, l.y1) < a.3 - 0.5 {
+            return false
+        }
+    }
+    for k in 0..d.texts.len() {
+        if k == i || k == j || d.texts[k].text.is_empty() {
+            continue
+        }
+        let b = text_box(d.texts[k])
+        if a.0 < b.2 - 1.0 && b.0 < a.2 - 1.0 && a.1 < b.3 - 1.0 && b.1 < a.3 - 1.0 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the text box is on a symbol.
+fn on_symbol(d: Drawing, t: Text) -> bool {
+    let a = text_box(t)
+    for s in d.spots {
+        if a.0 < s.x1 - 1.0 && s.x0 < a.2 - 1.0 && a.1 < s.y1 - 1.0 && s.y0 < a.3 - 1.0 {
+            return true
+        }
+    }
+    false
+}
+
+fn moved_text(t: Text, x: f64, y: f64, anchor: u8) -> Text {
+    Text { x: x, y: y, size: t.size, text: t.text.clone(), anchor: anchor, ink: t.ink.clone() }
+}
+
+/// Move a part name that stands on the symbol of another part to a free place:
+/// the other side of its own symbol, or above or below it. A name with no free
+/// place stays.
+fn settle(mut d: Drawing) {
+    for s in 0..d.spots.len() {
+        let own = d.spots[s].clone()
+        for i in 0..d.texts.len() {
+            let t = d.texts[i].clone()
+            // The name of a part begins at its right side, by its middle.
+            if t.anchor != 0 || t.x < own.x1 - 0.5 || t.x > own.x1 + 4.0 || t.y < own.y0 || t.y > own.y1 + 4.0 {
+                continue
+            }
+            if !(t.text == own.ref || t.text.starts_with("${own.ref} ")) {
+                continue
+            }
+            // An upright part has its value as a second line.
+            let two = i + 1 < d.texts.len() && near(d.texts[i + 1].x, t.x) && near(d.texts[i + 1].y, t.y + 10.0)
+            let j = if two { i + 1 } else { i }
+            let u = d.texts[j].clone()
+            if !on_symbol(d, t) && !on_symbol(d, u) {
+                continue
+            }
+            let mid = (own.x0 + own.x1) / 2.0
+            let places: [(f64, f64, u8); 5] = [(own.x0 - 2.0, t.y, 2), (mid, own.y0 - 2.0 - (u.y - t.y), 1), (mid, own.y1 + 10.0, 1), (own.x0 + 1.0, own.y1 + 3.0, 2), (t.x, own.y1 + 6.0, 0)]
+            for p in places {
+                let first = moved_text(t, p.0, p.1, p.2)
+                let second = moved_text(u, p.0, p.1 + u.y - t.y, p.2)
+                if clear_at(d, first, i, j) && (!two || clear_at(d, second, i, j)) {
+                    d.texts[i] = first
+                    if two {
+                        d.texts[j] = second
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn finish(mut d: Drawing, nets: Vec<Wiring>) {
+    settle(mut d)
+    let (up, live) = groups(d)
+    let owner = Vec.new<str>()
+    for _ in d.lines {
+        owner.push("")
+    }
+    let shorts = 0u64
+    let bad = ""
+    let claims = Vec.new<(u64, str)>()
+    for t in d.tags {
+        if group_at(d, mut up, live, t.x, t.y) is .Some(q) {
+            claims.push((q, t.net.clone()))
+        }
+    }
+    let lost = 0u64
+    let wired = 0u64
+    let all = 0u64
+    for n in nets {
+        let found = Vec.new<u64>()
+        for p in n.pins {
+            let seen = false
+            for e in d.ends {
+                if e.pin == p && group_at(d, mut up, live, e.x, e.y) is .Some(q) {
+                    if !seen {
+                        claims.push((q, n.name.clone()))
+                    }
+                    seen = true
+                    let old = false
+                    for f in found {
+                        old = old || f == q
+                    }
+                    if !old {
+                        found.push(q)
+                    }
+                }
+            }
+            if !seen {
+                lost += 1
+                bad.push(" lost:${p}")
+            }
+        }
+        if !is_power(n) && n.pins.len() > 1 && !found.is_empty() {
+            all += n.pins.len() - 1
+            if found.len() <= n.pins.len() {
+                wired += n.pins.len() - found.len()
+            }
+        }
+    }
+    for c in claims {
+        if owner[c.0].is_empty() {
+            owner[c.0] = c.1.clone()
+        } else if owner[c.0] != c.1 {
+            shorts += 1
+            bad.push(" ${owner[c.0]}+${c.1}")
+        }
+    }
+    for i in 0..d.lines.len() {
+        if live[i] {
+            d.lines[i].net = owner[root(mut up, i)].clone()
+        }
+    }
+    let crossings = 0u64
+    let bends = 0u64
+    for i in 0..d.lines.len() {
+        let a = d.lines[i]
+        if a.net.is_empty() || !near(a.y0, a.y1) {
+            continue
+        }
+        for j in 0..d.lines.len() {
+            let b = d.lines[j]
+            if b.net.is_empty() || !near(b.x0, b.x1) || near(b.y0, b.y1) {
+                continue
+            }
+            let lo = std.f64.min(a.x0, a.x1)
+            let hi = std.f64.max(a.x0, a.x1)
+            let top = std.f64.min(b.y0, b.y1)
+            let low = std.f64.max(b.y0, b.y1)
+            if b.x0 > lo + 0.6 && b.x0 < hi - 0.6 && a.y0 > top + 0.6 && a.y0 < low - 0.6 {
+                crossings += 1
+            } else if (near(b.x0, a.x0) || near(b.x0, a.x1)) && (near(a.y0, b.y0) || near(a.y0, b.y1)) {
+                bends += 1
+            }
+        }
+    }
+    let free = 0u64
+    for i in 0..d.lines.len() {
+        let l = d.lines[i]
+        if loose(d, l) {
+            if !held(d, i, l.x0, l.y0) {
+                free += 1
+            }
+            if !held(d, i, l.x1, l.y1) {
+                free += 1
+            }
+        }
+    }
+    let over = 0u64
+    for i in 0..d.spots.len() {
+        for j in i + 1..d.spots.len() {
+            let a = d.spots[i].clone()
+            let b = d.spots[j].clone()
+            if a.x0 < b.x1 - 0.5 && b.x0 < a.x1 - 0.5 && a.y0 < b.y1 - 0.5 && b.y0 < a.y1 - 0.5 {
+                over += 1
+            }
+        }
+    }
+    let texts = 0u64
+    for i in 0..d.texts.len() {
+        if d.texts[i].text.is_empty() {
+            continue
+        }
+        let a = text_box(d.texts[i])
+        for j in i + 1..d.texts.len() {
+            if d.texts[j].text.is_empty() {
+                continue
+            }
+            let b = text_box(d.texts[j])
+            if a.0 < b.2 - 1.0 && b.0 < a.2 - 1.0 && a.1 < b.3 - 1.0 && b.1 < a.3 - 1.0 {
+                texts += 1
+            }
+        }
+    }
+    let scale = std.f64.min(PAGE_W / d.width, PAGE_H / d.height)
+    let used = d.width * d.height * scale * scale / (PAGE_W * PAGE_H)
+    d.stats = "size=${d.width.to_i64()}x${d.height.to_i64()} used=${(used * 100.0).to_i64()}% title_px=${(TITLE * scale).to_i64()} wired=$wired/$all crossings=$crossings bends=$bends symbol_overlaps=$over free_ends=$free text_overlaps=$texts lost_pins=$lost joined_nets=$shorts$bad"
+    let keep = Vec.new<Text>()
+    for t in d.texts {
+        if !t.text.is_empty() {
+            keep.push(t.clone())
+        }
+    }
+    d.texts = keep
+}

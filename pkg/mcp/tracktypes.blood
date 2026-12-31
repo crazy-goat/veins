@@ -1,0 +1,449 @@
+namespace mcp
+
+// Track types: named sets of width and clearance for nets. All stages get the
+// values from board net_rules, and check.blood makes these rules only with
+// `net_width_of` and `net_clearance_of`.
+// Order: the own width of the net, its type, `default`.
+//
+// A width from a current uses IPC-2221 for an outer layer:
+// I = 0.048 * dT^0.44 * A^0.725 (I in A, dT = 10 K, A in square mil),
+// copper 35 um (1.378 mil). It is rounded up to 0.05 mm and is at least
+// 0.16 mm (above the largest factory minimum in the built-in rules, 0.152 mm).
+// Source: IPC-2221, "Generic Standard on Printed Board Design", chapter 6.2.
+
+/// One type. width 0: from the current. clearance 0: that of the board.
+pub struct TrackType {
+    name: str
+    width: f64 = 0.0
+    current: f64 = 0.0
+    clearance: f64 = 0.0
+    note: str = ""
+}
+
+/// 0.048 * 10^0.44.
+const IPC_K: f64 = 0.13220
+const COPPER_MIL: f64 = 1.378
+const MIL: f64 = 0.0254
+
+/// The width in mm for a current in A.
+fn width_for(current: f64) -> f64 {
+    let area = std.f64.exp(std.f64.ln(current / IPC_K) / 0.725)
+    let mm = area / COPPER_MIL * MIL
+    std.f64.max(0.16, std.f64.ceil(mm * 20.0 - 0.000001) / 20.0)
+}
+
+/// The current in A that a width carries with 10 K rise.
+fn current_for(width: f64) -> f64 {
+    let area = width / MIL * COPPER_MIL
+    IPC_K * std.f64.exp(0.725 * std.f64.ln(area))
+}
+
+fn builtin_type(name: str, current: f64, note: str) -> TrackType {
+    TrackType { name: name.clone(), width: width_for(current), current: current, note: note.clone() }
+}
+
+/// The predefined types. None is for mains voltage.
+fn builtin_types() -> Vec<TrackType> {
+    let out = Vec.new<TrackType>()
+    out.push(builtin_type("signal", 0.75, "logic and sensor signals"))
+    out.push(builtin_type("fine", 0.2, "fine pitch parts"))
+    out.push(builtin_type("power", 1.5, "supply rails"))
+    out.push(builtin_type("high_current", 5.0, "motors, heaters, main supply"))
+    out.push(builtin_type("ground", 2.0, "ground return"))
+    out.push(builtin_type("relay_contact", 3.0, "low voltage relay contacts, not mains"))
+    out
+}
+
+fn own_type(f: BoardFile, name: str) -> Option<TrackType> {
+    for t in f.track_types {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// The type of a name: own first, then predefined. A missing width comes
+/// from the current.
+fn find_type(f: BoardFile, name: str) -> Option<TrackType> {
+    let found = own_type(f, name)
+    if found is .None {
+        for t in builtin_types() {
+            if t.name == name {
+                found = .Some(t.clone())
+            }
+        }
+    }
+    let .Some(t) = found else {
+        return .None
+    }
+    let out = t.clone()
+    if out.width <= 0.0 && out.current > 0.0 {
+        out.width = width_for(out.current)
+    }
+    .Some(out)
+}
+
+/// The type that a net uses: its own, else an own type `default`.
+fn type_used(f: BoardFile, n: Net) -> Option<TrackType> {
+    find_type(f, if n.track.is_empty() { "default" } else { n.track })
+}
+
+/// The current of the track type of a net, for a neck. Ground: 1 A. None:
+/// the net has no type.
+fn neck_current(f: BoardFile, n: Net, width: f64) -> Option<f64> {
+    // A GND that follows the supply width still enters a small pad.
+    if n.track.is_empty() && n.width <= 0.0 && ground_follows(f, n) > 0.0 {
+        return .Some(1.0)
+    }
+    let name = if n.track.is_empty() { "default" } else { n.track.clone() }
+    let .Some(t) = find_type(f, name) else {
+        return .None
+    }
+    .Some(if name == "ground" { 1.0 } else if t.current > 0.0 { t.current } else { current_for(width) })
+}
+
+/// The least width of a neck of a net at a narrow pad: what the current of its
+/// track type needs with 20 K rise (IPC-2221), and not under 0.16 mm (above
+/// each factory minimum). None: no type, or no neck is narrower.
+fn neck_width(f: BoardFile, n: Net, width: f64) -> Option<f64> {
+    let .Some(current) = neck_current(f, n, width) else {
+        return .None
+    }
+    // 0.048 * 20^0.44 = 0.1793.
+    let area = std.f64.exp(std.f64.ln(current / 0.1793) / 0.725)
+    let least = std.f64.max(0.16, std.f64.ceil(area / COPPER_MIL * MIL * 100.0 - 0.000001) / 100.0)
+    if least < width { .Some(least) } else { .None }
+}
+
+/// What to say about necks, as (net, text): first the necks of the routing that
+/// are under the width for the current, then the pads that are too narrow for
+/// any neck on a net that stays open.
+fn neck_notes(f: BoardFile, b: board.Board) -> (Vec<(str, str)>, Vec<(str, str)>) {
+    let short = Vec.new<(str, str)>()
+    let open = Vec.new<(str, str)>()
+    for n in f.nets {
+        let width = board.net_width(b, n.name)
+        let .Some(least) = neck_width(f, n, width) else {
+            continue
+        }
+        let amps = num(std.f64.round((neck_current(f, n, width) ?? 0.0) * 100.0) / 100.0)
+        for r in b.routes {
+            if r.net != n.name || r.kind != "neck" || r.width >= least - 0.001 || r.pieces.is_empty() {
+                continue
+            }
+            let from = board.piece_start(r.pieces[0])
+            let to = board.piece_end(r.pieces[0])
+            for p in b.pads {
+                if p.net == n.name && std.f64.abs(p.x - from.x) < 0.01 && std.f64.abs(p.y - from.y) < 0.01 {
+                    let long = geom.dist(from, to)
+                    let ux = std.f64.max(0.001, std.f64.abs(to.x - from.x) / long)
+                    let uy = std.f64.max(0.001, std.f64.abs(to.y - from.y) / long)
+                    let outside = long - std.f64.min(p.w / 2.0 / ux, p.h / 2.0 / uy)
+                    short.push((n.name.clone(), "net ${n.name}: a neck at pad ${p.id}: ${amps} A needs ${num(least)} mm, the neck is ${num(r.width)} mm wide and ${num(std.f64.round(outside * 100.0) / 100.0)} mm long outside the pad"))
+                }
+            }
+        }
+        // The connectivity of a net is costly: ask only when a pad is too narrow.
+        let too_narrow = router.SHORT_NECK_SHARE * least - 0.001
+        let narrow = false
+        for p in b.pads {
+            if p.net == n.name && std.f64.min(p.w, p.h) < too_narrow {
+                narrow = true
+            }
+        }
+        if !narrow || router.net_missing(b, n.name) == 0 {
+            continue
+        }
+        for p in b.pads {
+            let wide = std.f64.min(p.w, p.h)
+            if p.net == n.name && wide < too_narrow {
+                open.push((n.name.clone(), "net ${n.name}: pad ${p.id} is ${num(wide)} mm wide, but ${amps} A needs ${num(least)} mm and a neck needs at least 60 % of that: use a part with wider pads or more pins"))
+            }
+        }
+    }
+    (short, open)
+}
+
+/// The track width of a net in mm (0: that of the board).
+pub fn net_width_of(f: BoardFile, n: Net) -> f64 {
+    if n.width > 0.0 {
+        return n.width
+    }
+    let follows = ground_follows(f, n)
+    if n.track.is_empty() && follows > 0.0 {
+        return follows
+    }
+    match type_used(f, n) {
+        .Some(t) => t.width,
+        .None => 0.0,
+    }
+}
+
+/// A supply net by what the board file says: its name or its track type.
+fn feeds(n: Net) -> bool {
+    !is_ground(n.name) && (is_supply(n.name) || n.name.starts_with("VB") || n.name.starts_with("BAT") || n.track == "power" || n.track == "high_current")
+}
+
+/// The written width of a net, or that of the board.
+fn written_width(f: BoardFile, n: Net) -> f64 {
+    let own = if n.width > 0.0 { n.width } else { match type_used(f, n) { .Some(t) => t.width, .None => 0.0 } }
+    if own > 0.0 { own } else if f.track_width > 0.0 { f.track_width } else { 0.3 }
+}
+
+/// The widest supply net of the board: (name, width).
+fn widest_supply(f: BoardFile) -> (str, f64) {
+    let name = ""
+    let wide = 0.0
+    for n in f.nets {
+        if feeds(n) && written_width(f, n) > wide {
+            name = n.name.clone()
+            wide = written_width(f, n)
+        }
+    }
+    (name, wide)
+}
+
+/// GND tracks carry the return current of the supplies: without a width or a
+/// type of its own a GND net is as wide as the widest supply net. 0: it keeps
+/// the usual width (also with a GND area, which carries the current itself).
+fn ground_follows(f: BoardFile, n: Net) -> f64 {
+    if !is_ground(n.name) || f.ground_plane == "yes" || f.ground_plane == "auto" {
+        return 0.0
+    }
+    let usual = match type_used(f, n) { .Some(t) => t.width, .None => 0.0 }
+    let base = if usual > 0.0 { usual } else if f.track_width > 0.0 { f.track_width } else { 0.3 }
+    let supply = widest_supply(f).1
+    if supply > base { supply } else { 0.0 }
+}
+
+/// The clearance of a net in mm (0: that of the board).
+fn net_clearance_of(f: BoardFile, n: Net) -> f64 {
+    match type_used(f, n) {
+        .Some(t) => t.clearance,
+        .None => 0.0,
+    }
+}
+
+fn type_names(f: BoardFile) -> Vec<str> {
+    let out = ["default"].to_vec()
+    for t in builtin_types() {
+        out.push(t.name.clone())
+    }
+    for t in f.track_types {
+        if !has_ref(out, t.name) {
+            out.push(t.name.clone())
+        }
+    }
+    out
+}
+
+fn unknown_type(f: BoardFile, name: str) -> str {
+    let best = ""
+    let score: u64 = 1000
+    for known in type_names(f) {
+        let d = distance(name, known)
+        if d < score {
+            score = d
+            best = known.clone()
+        }
+    }
+    "there is no track type '${name}'; did you mean ${best}?"
+}
+
+fn mains_net(n: Net) -> bool {
+    let words = fold_case("${n.name} ${n.track}")
+    words.contains("mains") || words.contains("230v") || words.contains("ac230")
+}
+
+/// Errors and warnings of the track types.
+fn check_track_types(f: BoardFile, mut errors: Vec<Problem>, mut warnings: Vec<str>) {
+    for t in f.track_types {
+        if t.width < 0.0 || t.current < 0.0 || t.clearance < 0.0 {
+            errors.push(Problem { location: "track type ${t.name}", reason: "a value is below 0", hint: "Give values above 0, or remove them." })
+        } else if t.width == 0.0 && t.current == 0.0 && t.name != "default" {
+            errors.push(Problem { location: "track type ${t.name}", reason: "it has no width and no current", hint: "Give width (mm) or current (A) with track_type_set." })
+        } else if t.width > 0.0 && t.width < 0.16 || t.clearance > 0.0 && t.clearance < 0.16 {
+            errors.push(Problem { location: "track type ${t.name}", reason: "the width or clearance is below 0.16 mm, under the factory rules", hint: "Give at least 0.16 mm." })
+        }
+        if t.name == "default" && t.width > 0.0 && f.track_width > 0.0 && t.width != f.track_width {
+            warnings.push("board: track_width is ${num(f.track_width)} mm and the track type default has ${num(t.width)} mm; the type wins")
+        }
+    }
+    for n in f.nets {
+        if !n.track.is_empty() && n.track != "default" && find_type(f, n.track) is .None {
+            errors.push(Problem { location: "net ${n.name}", reason: unknown_type(f, n.track), hint: "List the types with track_types." })
+        }
+        let supply = widest_supply(f)
+        if is_ground(n.name) && f.ground_plane != "yes" && f.ground_plane != "auto" && net_width_of(f, n) > 0.0 && net_width_of(f, n) < supply.1 - 0.001 {
+            warnings.push("net ${n.name}: its tracks are ${num(net_width_of(f, n))} mm, but the supply net ${supply.0} has ${num(supply.1)} mm and its current returns through ${n.name}; give ${n.name} at least that width with net_set")
+        }
+        if mains_net(n) {
+            warnings.push("net ${n.name}: it looks like mains voltage; this program does not check safety distances")
+        }
+    }
+}
+
+/// "[pump 1.5 mm]" for a net with a type or own width, else "".
+fn track_label(f: BoardFile, n: Net) -> str {
+    if n.width > 0.0 {
+        return " [width ${num(n.width)} mm]"
+    }
+    if n.track.is_empty() {
+        return ""
+    }
+    " [${n.track} ${num(net_width_of(f, n))} mm]"
+}
+
+fn type_line(f: BoardFile, t: TrackType, used: u64, origin: str) -> str {
+    let width = if t.width > 0.0 { t.width } else if f.track_width > 0.0 { f.track_width } else { 0.3 }
+    let clearance = if t.clearance > 0.0 { t.clearance } else { CLEARANCE }
+    let note = if t.note.is_empty() { "" } else { ", ${t.note}" }
+    let amps = std.f64.round(current_for(width) * 100.0) / 100.0
+    "${t.name}: width ${num(width)} mm, clearance ${num(clearance)} mm, up to ${num(amps)} A, ${used} nets (${origin})${note}"
+}
+
+/// The types with width, allowed current and the number of nets of each.
+pub fn track_types(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
+    if arg_path(args).is_empty() {
+        let lines = builtin_types().map(|t: TrackType| "${t.name}: ${num(t.width)} mm, ${t.note}")
+        return ToolOut { text: std.text.join(lines, "\n"), is_error: false, image: "" }
+    }
+    let f = try {
+        load(arg_path(args))?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let lines = Vec.new<str>()
+    for name in type_names(f) {
+        let used: u64 = 0
+        for n in f.nets {
+            if n.width == 0.0 && (n.track == name || n.track.is_empty() && name == "default") {
+                used += 1
+            }
+        }
+        let origin = if own_type(f, name) is .Some { "own" } else { "predefined" }
+        let t = find_type(f, name) ?? TrackType { name: "default" }
+        lines.push(type_line(f, t, used, origin))
+    }
+    lines.push("Widths from current: IPC-2221, outer layer, 35 um copper, 10 K rise. No type is for mains voltage.")
+    ToolOut { text: std.text.join(lines, "\n"), is_error: false, image: "" }
+}
+
+/// Make or change an own type of the board.
+pub fn track_type_set(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    let name = arg_text(args, "name") ?? ""
+    if path.is_empty() || name.is_empty() {
+        return tool_error("give file and name, and width (mm) or current (A)")
+    }
+    if args.get_view("via") is .Some {
+        return tool_error(NO_VIA.clone())
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let replaced = ""
+    if own_type(f, name) is .None {
+        for b in builtin_types() {
+            if b.name == name {
+                replaced = "this changes the predefined type ${name} for this board; before it was ${num(b.width)} mm"
+            }
+        }
+    }
+    let t = own_type(f, name) ?? TrackType { name: name.clone() }
+    if arg_num(args, "current") is .Some(v) {
+        t.current = v
+        t.width = 0.0
+    }
+    t.width = arg_num(args, "width") ?? t.width
+    t.clearance = arg_num(args, "clearance") ?? t.clearance
+    t.note = arg_text(args, "note") ?? t.note
+    if t.width < 0.0 || t.current < 0.0 || t.clearance < 0.0 || t.width == 0.0 && t.current == 0.0 && name != "default" {
+        return tool_error("give width (mm) or current (A), above 0")
+    }
+    let found = false
+    for i in 0..f.track_types.len() {
+        if f.track_types[i].name == name {
+            f.track_types[i] = t.clone()
+            found = true
+        }
+    }
+    if !found {
+        f.track_types.push(t.clone())
+    }
+    let done = write_and_check(path, f)
+    if replaced.is_empty() || done.is_error || !done.text.starts_with("{") {
+        return done
+    }
+    ToolOut { text: "{\"changed\": ${std.json.encode(replaced)}, ${done.text[1..done.text.len()]}", is_error: false, image: done.image.clone() }
+}
+
+const NO_VIA: str = "a track type has no via size yet: the board has one via size for all nets"
+
+/// The field "track_types": {"pump": {"width": 1.5}}.
+fn types_of(root: std.json.Value) -> Vec<TrackType> {
+    let out = Vec.new<TrackType>()
+    let .Some(all) = root.get_view("track_types") else {
+        return out
+    }
+    let owned = all.to_owned()
+    if owned is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values[i].clone()
+            out.push(TrackType { name: keys[i].clone(), width: num_or(v, "width", 0.0), current: num_or(v, "current", 0.0), clearance: num_or(v, "clearance", 0.0), note: text_or(v, "note", "") })
+        }
+    }
+    out
+}
+
+/// True when a type of the file asks for a via size.
+fn type_with_via(root: std.json.Value) -> bool {
+    let .Some(all) = root.get_view("track_types") else {
+        return false
+    }
+    let owned = all.to_owned()
+    if owned is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].get_view("via") is .Some {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn types_text(types: Vec<TrackType>) -> str {
+    let rows = Vec.new<str>()
+    for t in types {
+        let fields = Vec.new<str>()
+        if t.width != 0.0 { fields.push("\"width\": ${num(t.width)}") }
+        if t.current != 0.0 { fields.push("\"current\": ${num(t.current)}") }
+        if t.clearance != 0.0 { fields.push("\"clearance\": ${num(t.clearance)}") }
+        if !t.note.is_empty() { fields.push("\"note\": ${std.json.encode(t.note)}") }
+        rows.push("    ${std.json.encode(t.name)}: {${std.text.join(fields, ", ")}}")
+    }
+    "{\n${std.text.join(rows, ",\n")}\n  }"
+}
+
+/// "pump 2 nets, default 12 nets" when the board has own types, else "".
+pub fn types_in_use(f: BoardFile) -> str {
+    if f.track_types.is_empty() {
+        return ""
+    }
+    let rows = Vec.new<str>()
+    for name in type_names(f) {
+        let used: u64 = 0
+        for n in f.nets {
+            if n.width == 0.0 && (n.track == name || n.track.is_empty() && name == "default") {
+                used += 1
+            }
+        }
+        if used > 0 {
+            rows.push("${name} ${used} nets")
+        }
+    }
+    std.text.join(rows, ", ")
+}

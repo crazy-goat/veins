@@ -1,0 +1,285 @@
+namespace mcp
+
+// Hints: advice that is neither an error nor a warning. A hint never stops a
+// stage. The most useful hint comes first, each with a number and an action.
+
+const HINT_MAX: u64 = 5
+/// Below this share of the board under part bodies the board has room left.
+const USE_LOW: f64 = 0.40
+/// A side strip without parts and tracks from this width on, in mm.
+const FREE_STRIP: f64 = 10.0
+/// Edge distance that stays when a strip is cut off, in mm.
+const STRIP_REST: f64 = 2.0
+/// A net with more vias than this is named.
+const VIAS_PER_NET: u64 = 2
+/// A net is long: above this ratio to the straight tree and above this length.
+const LONG_RATIO: f64 = 2.5
+const LONG_MM: f64 = 30.0
+/// A decoupling capacitor farther than this from the supply pin, in mm.
+const DECOUPLING_MM: f64 = 10.0
+/// A connector farther than this from every edge, in mm.
+const CONNECTOR_MM: f64 = 5.0
+/// Two drill sizes closer than this could be one, in mm.
+const DRILL_NEAR: f64 = 0.1
+
+/// One hint: the place in the board file, the text and the rule.
+@derive(std.Json) pub struct Hint {
+    location: str
+    text: str
+    rule: str
+}
+
+fn whole(v: f64) -> str {
+    num(std.f64.floor(v + 0.5))
+}
+
+fn add_hint(mut out: Vec<Hint>, location: str, rule: str, text: str) {
+    if out.len() < HINT_MAX {
+        out.push(Hint { location: location.clone(), text: text.clone(), rule: rule.clone() })
+    }
+}
+
+/// The size for parts that take `w` x `h` mm, when the board is much larger:
+/// a margin around them and, with mounting holes, room for these, in steps of
+/// 5 mm. None for a board whose size a box gives.
+fn smaller_size(f: BoardFile, w: f64, h: f64) -> Option<(f64, f64)> {
+    let words = fold_case(f.about)
+    for mark in ["case", "box", "enclosure", "outline", "obudow"] {
+        if words.contains(mark) {
+            return .None
+        }
+    }
+    let margin: f64 = 4.0
+    for p in f.parts {
+        if type_of(p) is .Some(t) && t.pads.is_empty() {
+            margin = 12.0
+        }
+    }
+    let wide = std.f64.min(std.f64.floor((w + margin + 4.9) / 5.0) * 5.0, f.width)
+    let high = std.f64.min(std.f64.floor((h + margin + 4.9) / 5.0) * 5.0, f.height)
+    // Only a size that was tried.
+    if wide * high <= 0.7 * f.width * f.height && holds(f, wide, high) { .Some((wide, high)) } else { .None }
+}
+
+/// The line about a board much larger than its parts, or "".
+pub fn size_line(f: BoardFile) -> str {
+    let found = Vec.new<Hint>()
+    room_hints(resolved(f), .None, mut found)
+    for h in found {
+        if h.rule == "smaller-board" {
+            return h.text.clone()
+        }
+    }
+    ""
+}
+
+/// Board use and a strip that could be cut off. Mounting holes move with a
+/// corner, so they do not count.
+fn room_hints(f: BoardFile, routed: Option<board.Board>, mut out: Vec<Hint>) {
+    let area = 0.0
+    let x0 = 1e30
+    let y0 = 1e30
+    let x1 = -1e30
+    let y1 = -1e30
+    for p in f.parts {
+        if type_of(p) is .Some(t) && t.pads.is_empty() {
+            continue
+        }
+        if !p.placed {
+            return
+        }
+        if body_box(p) is .Some(b) {
+            area += (b.1.x - b.0.x) * (b.1.y - b.0.y)
+            x0 = std.f64.min(x0, b.0.x)
+            y0 = std.f64.min(y0, b.0.y)
+            x1 = std.f64.max(x1, b.1.x)
+            y1 = std.f64.max(y1, b.1.y)
+        }
+    }
+    if routed is .Some(r) {
+        for route in r.routes {
+            for piece in route.pieces {
+                for q in [board.piece_start(piece), board.piece_end(piece)] {
+                    x0 = std.f64.min(x0, q.x)
+                    y0 = std.f64.min(y0, q.y)
+                    x1 = std.f64.max(x1, q.x)
+                    y1 = std.f64.max(y1, q.y)
+                }
+            }
+        }
+    }
+    if x1 < x0 {
+        return
+    }
+    let used = area / (f.width * f.height)
+    // A size that the person gave stays.
+    if used < USE_LOW && f.auto_w > 0.0 {
+        add_hint(mut out, "board", "board-use", "the part bodies use ${whole(used * 100.0)} % of the ${num(f.width)} x ${num(f.height)} mm board; it could be smaller: keep the size if the person gave it")
+    }
+    if f.shape == "round" {
+        // The free ring between the outer part and the round edge.
+        let cx = f.width / 2.0
+        let cy = f.height / 2.0
+        let dx = std.f64.max(cx - x0, x1 - cx)
+        let dy = std.f64.max(cy - y0, y1 - cy)
+        let ring = std.f64.min(cx - dx, cy - dy)
+        let reach = 0.0
+        for p in f.parts {
+            if type_of(p) is .Some(t) && t.pads.is_empty() {
+                continue
+            }
+            if body_box(p) is .Some(b) {
+                let ux = std.f64.max(std.f64.abs(b.0.x - cx), std.f64.abs(b.1.x - cx))
+                let uy = std.f64.max(std.f64.abs(b.0.y - cy), std.f64.abs(b.1.y - cy))
+                reach = std.f64.max(reach, std.f64.sqrt(ux * ux + uy * uy))
+            }
+        }
+        ring = std.f64.min(ring, cx - reach)
+        if ring >= FREE_STRIP {
+            add_hint(mut out, "board", "free-side", "a ring of ${whole(ring)} mm at the round edge has no parts; the diameter could be ${whole(2.0 * (ring - STRIP_REST))} mm smaller")
+        }
+        return
+    }
+    // An own outline has its size from the person.
+    if !f.outline.is_empty() { return }
+    let right = f.width - x1
+    let bottom = f.height - y1
+    if smaller_size(f, x1 - x0, y1 - y0) is .Some(size) {
+        add_hint(mut out, "board", "smaller-board", "the parts would fit on about ${whole(size.0)} x ${whole(size.1)} mm; smaller boards cost less; to take it: board_place size ${whole(size.0)}x${whole(size.1)} (keep the size if a box needs it)")
+        return
+    }
+    let best = std.f64.max(std.f64.max(x0, right), std.f64.max(y0, bottom))
+    let side: str = if best == x0 { "left" } else if best == right { "right" } else if best == y0 { "top" } else { "bottom" }
+    if best >= FREE_STRIP {
+        let along = side == "left" || side == "right"
+        add_hint(mut out, "board", "free-side", "the ${side} side has ${whole(best)} mm without parts; the board could be ${whole(best - STRIP_REST)} mm ${if along { "narrower" } else { "lower" }} (move the mounting holes with it)")
+    }
+}
+
+
+/// Decoupling capacitors far from their chip, connectors inside the board.
+fn place_hints(f: BoardFile, mut out: Vec<Hint>) {
+    let pads = placed_pads(f)
+    for p in f.parts {
+        if !p.placed || !p.kind.starts_with("C-") || !p.near.is_empty() {
+            continue
+        }
+        let a = net_of(f, "${p.ref}.1")
+        let b = net_of(f, "${p.ref}.2")
+        let supply = if b == "GND" && is_supply(a) { a } else if a == "GND" && is_supply(b) { b } else { "" }
+        if supply.is_empty() {
+            continue
+        }
+        let best = 1e30
+        let pin = ""
+        for q in pads {
+            if net_of(f, q.pin) != supply {
+                continue
+            }
+            let chip = false
+            for other in f.parts {
+                if other.ref == q.part && other.kind.starts_with("DIP-") {
+                    chip = true
+                }
+            }
+            if !chip {
+                continue
+            }
+            for own in pads {
+                if own.part == p.ref && geom.dist(own.at, q.at) < best {
+                    best = geom.dist(own.at, q.at)
+                    pin = q.pin.clone()
+                }
+            }
+        }
+        if best < 1e29 && best > DECOUPLING_MM {
+            add_hint(mut out, "part ${p.ref}", "decoupling-far", "capacitor ${p.ref} is ${whole(best)} mm from supply pin ${pin}: part_set ref ${p.ref} near {\"pin\": \"${pin}\", \"max\": 5}, then board_place")
+        }
+    }
+    for p in f.parts {
+        // A screw terminal with a cable side has its own warning.
+        if !p.placed || !is_connector(p.kind) || p.kind.starts_with("Terminal") || jumper(f, p) {
+            continue
+        }
+        if body_box(p) is .Some(b) {
+            let gap = std.f64.min(std.f64.min(b.0.x, b.0.y), std.f64.min(f.width - b.1.x, f.height - b.1.y))
+            let grouped = false
+            for g in f.groups {
+                grouped = grouped || has_ref(g.parts, p.ref)
+            }
+            if gap > CONNECTOR_MM && !grouped {
+                add_hint(mut out, "part ${p.ref}", "connector-inside", "connector ${p.ref} is ${whole(gap)} mm from the nearest edge: move it to the edge, unless a module plugs in there")
+            }
+        }
+    }
+}
+
+fn drill_hints(f: BoardFile, mut out: Vec<Hint>) {
+    let sizes = Vec.new<(f64, u64, str)>()
+    for q in placed_pads(f) {
+        if !(q.drill > 0.0) {
+            continue
+        }
+        let found = false
+        for i in 0..sizes.len() {
+            if std.f64.abs(sizes[i].0 - q.drill) < 1e-6 {
+                sizes[i] = (sizes[i].0, sizes[i].1 + 1, sizes[i].2.clone())
+                found = true
+            }
+        }
+        if !found {
+            sizes.push((q.drill, 1, q.part.clone()))
+        }
+    }
+    for s in sizes {
+        if s.1 != 1 {
+            continue
+        }
+        for other in sizes {
+            let d = std.f64.abs(other.0 - s.0)
+            if d > 1e-6 && d <= DRILL_NEAR + 1e-6 {
+                add_hint(mut out, "part ${s.2}", "drill-size", "one hole of ${num(s.0)} mm (${s.2}) and ${other.1} of ${num(other.0)} mm: use one drill size in the footprint")
+                return
+            }
+        }
+    }
+}
+
+/// The hints of a board; `routed` is the routing that fits it. Empty before
+/// the board has a size and placed parts.
+pub fn hints_of(source: BoardFile, routed: Option<board.Board>) -> Vec<Hint> {
+    let f = resolved(source)
+    let out = Vec.new<Hint>()
+    if !has_size(f) || f.nets.is_empty() {
+        return out
+    }
+    for p in f.parts {
+        if !p.placed {
+            return out
+        }
+    }
+    if routed is .Some(r) {
+        let notes = neck_notes(f, r)
+        for x in notes.1 {
+            add_hint(mut out, "net ${x.0}", "neck-open", x.1.clone())
+        }
+        for x in notes.0 {
+            add_hint(mut out, "net ${x.0}", "neck", x.1.clone())
+        }
+    }
+    room_hints(f, routed, mut out)
+    if routed is .Some(r) {
+    }
+    place_hints(f, mut out)
+    drill_hints(f, mut out)
+    follow_hints(f, mut out)
+    out
+}
+
+test "parts in one corner of a large board give a smaller size, a box does not" {
+    let f = new_file("t", 90.0, 60.0)
+    assert smaller_size(f, 80.0, 30.0) is .Some(size) && size.0 == 85.0 && size.1 == 35.0
+    assert smaller_size(f, 80.0, 50.0) is .None
+    f.about = "goes into a box of 90 x 60"
+    assert smaller_size(f, 30.0, 30.0) is .None
+}

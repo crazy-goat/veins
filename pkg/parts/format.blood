@@ -1,0 +1,305 @@
+namespace parts
+
+// The component file: simple JSON that a person reads. One line for each pad,
+// pin and 3D shape. Millimetres. Default values are left out. The drawing of
+// the symbol is made from the pins. See docs/component.md.
+
+fn q(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn n(v: f64) -> str {
+    let r = std.f64.floor(v * 10000.0 + 0.5) / 10000.0
+    let s = "${r}"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+fn numbers(list: Vec<f64>) -> str {
+    let out = Vec.new<str>()
+    for v in list {
+        out.push(n(v))
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
+fn lines(mut out: Vec<str>, key: str, items: Vec<str>) {
+    if !items.is_empty() {
+        out.push("  ${q(key)}: [\n    ${std.text.join(items, ",\n    ")}\n  ]")
+    }
+}
+
+fn text_line(mut out: Vec<str>, key: str, value: str) {
+    if !value.is_empty() {
+        out.push("  ${q(key)}: ${q(value)}")
+    }
+}
+
+fn box_line(mut out: Vec<str>, key: str, b: Box) {
+    if b.x1 > b.x0 && b.y1 > b.y0 {
+        out.push("  ${q(key)}: ${numbers([b.x0, b.y0, b.x1, b.y1].to_vec())}")
+    }
+}
+
+fn default_pad_side(drill: f64) -> str {
+    if drill > 0.0 { "both" } else { "front" }
+}
+
+fn pad_line(p: CPad) -> str {
+    let s = "{\"number\": ${q(p.number)}, \"x\": ${n(p.x)}, \"y\": ${n(p.y)}, \"w\": ${n(p.w)}, \"h\": ${n(p.h)}"
+    if p.drill > 0.0 {
+        s.push(", \"drill\": ${n(p.drill)}")
+    }
+    if p.slot > 0.0 {
+        s.push(", \"slot\": ${n(p.slot)}")
+    }
+    if p.shape != "round" {
+        s.push(", \"shape\": ${q(p.shape)}")
+    }
+    if p.side != default_pad_side(p.drill) {
+        s.push(", \"side\": ${q(p.side)}")
+    }
+    "${s}}"
+}
+
+fn solid_line(m: Solid) -> str {
+    let s = "{\"shape\": ${q(m.shape)}, \"x\": ${n(m.x)}, \"y\": ${n(m.y)}, \"z\": ${n(m.z)}, \"size\": ${numbers(m.size)}"
+    if m.rotation != 0.0 {
+        s.push(", \"rotation\": ${n(m.rotation)}")
+    }
+    if m.rotation_x != 0.0 {
+        s.push(", \"rotation_x\": ${n(m.rotation_x)}")
+    }
+    "${s}, \"colour\": ${q(m.colour)}}"
+}
+
+/// The pins of all units, with the unit number.
+pub fn pins_of(s: Symbol) -> Vec<(u64, SymPin)> {
+    let out = Vec.new<(u64, SymPin)>()
+    for u in s.units {
+        for p in u.pins {
+            out.push((u.unit, p.clone()))
+        }
+    }
+    out
+}
+
+/// The file text of a component.
+pub fn encode(c: Component) -> str {
+    let out = Vec.new<str>()
+    out.push("  \"name\": ${q(c.name)}")
+    text_line(mut out, "description", c.description)
+    text_line(mut out, "keywords", c.keywords)
+    text_line(mut out, "datasheet", c.datasheet)
+    text_line(mut out, "lcsc", c.lcsc)
+    if !c.params.is_empty() {
+        let items = Vec.new<str>()
+        for p in c.params {
+            items.push("${q(p.name)}: ${q(p.value)}")
+        }
+        out.push("  \"params\": {${std.text.join(items, ", ")}}")
+    }
+    text_line(mut out, "params_source", c.params_source)
+    let pads = Vec.new<str>()
+    for p in c.footprint.pads {
+        pads.push(pad_line(p))
+    }
+    lines(mut out, "pads", pads)
+    let holes = Vec.new<str>()
+    for h in c.footprint.holes {
+        let oval = if h.w > 0.0 { ", \"w\": ${n(h.w)}, \"h\": ${n(h.h)}" } else { "" }
+        holes.push("{\"x\": ${n(h.x)}, \"y\": ${n(h.y)}, \"drill\": ${n(h.drill)}${oval}}")
+    }
+    lines(mut out, "holes", holes)
+    let pins = Vec.new<str>()
+    for (unit, p) in pins_of(c.symbol) {
+        let s = "{\"number\": ${q(p.number)}, \"name\": ${q(p.name)}"
+        if p.electrical != "passive" && !p.electrical.is_empty() {
+            s.push(", \"type\": ${q(p.electrical)}")
+        }
+        if unit > 1 {
+            s.push(", \"unit\": ${unit}")
+        }
+        pins.push("${s}}")
+    }
+    lines(mut out, "pins", pins)
+    text_line(mut out, "polarity", c.polarity)
+    box_line(mut out, "body", c.footprint.body)
+    if !(c.footprint.body.x1 > c.footprint.body.x0) {
+        box_line(mut out, "courtyard", c.footprint.courtyard)
+    }
+    let notes = Vec.new<str>()
+    for t in c.footprint.notes {
+        notes.push(q(t))
+    }
+    lines(mut out, "notes", notes)
+    if !c.footprints.is_empty() {
+        let names = Vec.new<str>()
+        for t in c.footprints {
+            names.push(q(t))
+        }
+        out.push("  \"footprints\": [${std.text.join(names, ", ")}]")
+    }
+    box_line(mut out, "antenna", c.footprint.keepout)
+    if c.footprint.converter > 0 {
+        out.push("  \"converter\": ${c.footprint.converter}")
+    }
+    if c.footprint.height > 0.0 {
+        out.push("  \"height\": ${n(c.footprint.height)}")
+    }
+    if c.height_estimated {
+        out.push("  \"height_estimated\": true")
+    }
+    if c.footprint.under > 0.0 {
+        out.push("  \"under\": ${n(c.footprint.under)}")
+    }
+    let model = Vec.new<str>()
+    for m in c.model {
+        model.push(solid_line(m))
+    }
+    lines(mut out, "model", model)
+    if !c.stl.file.is_empty() {
+        out.push("  \"stl\": ${std.json.encode(c.stl)}")
+    }
+    text_line(mut out, "source", c.source)
+    text_line(mut out, "confidence", c.confidence)
+    out.push("  \"origin\": ${std.json.encode(c.origin)}")
+    "{\n${std.text.join(out, ",\n")}\n}\n"
+}
+
+fn str_of(v: std.json.Value, key: str, dflt: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? dflt,
+        .None => dflt,
+    }
+}
+
+fn num_of(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) {
+                out.push(item.to_owned())
+            }
+        }
+    }
+    out
+}
+
+fn box_from(v: std.json.Value, key: str) -> Box {
+    let c = Vec.new<f64>()
+    for x in items(v, key) {
+        c.push(x.as_f64() ?? 0.0)
+    }
+    if c.len() != 4 {
+        return Box { }
+    }
+    Box { x0: c[0], y0: c[1], x1: c[2], y1: c[3] }
+}
+
+fn typed<T: std.Json>(v: std.json.Value, key: str) -> Option<T> {
+    let .Some(f) = v.get_view(key) else {
+        return .None
+    }
+    let text = std.json.encode(f.to_owned())
+    let got: Option<T> = try { .Some(std.json.decode<T>(text)?) } catch { _ => .None }
+    got
+}
+
+/// The component of a file text, or None when the text is not a component.
+pub fn decode(text: str) -> Option<Component> {
+    let root: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { _ => .None }
+    let .Some(v) = root else {
+        return .None
+    }
+    let name = str_of(v, "name", "")
+    if name.is_empty() {
+        return .None
+    }
+    let f = Footprint { body: box_from(v, "body"), courtyard: box_from(v, "courtyard"), keepout: box_from(v, "antenna"), height: num_of(v, "height"), under: num_of(v, "under"), converter: num_of(v, "converter").to_u64() }
+    for p in items(v, "pads") {
+        let drill = num_of(p, "drill")
+        f.pads.push(CPad { number: str_of(p, "number", ""), x: num_of(p, "x"), y: num_of(p, "y"), w: num_of(p, "w"), h: num_of(p, "h"), drill: drill, shape: str_of(p, "shape", "round"), side: str_of(p, "side", default_pad_side(drill)), slot: num_of(p, "slot") })
+    }
+    for t in items(v, "notes") {
+        f.notes.push(t.as_str() ?? "")
+    }
+    for h in items(v, "holes") {
+        f.holes.push(CHole { x: num_of(h, "x"), y: num_of(h, "y"), drill: num_of(h, "drill"), w: num_of(h, "w"), h: num_of(h, "h") })
+    }
+    let numbers = Vec.new<u64>()
+    let pins = Vec.new<SymPin>()
+    for p in items(v, "pins") {
+        let unit = num_of(p, "unit").to_u64()
+        numbers.push(if unit == 0 { 1 } else { unit })
+        pins.push(SymPin { number: str_of(p, "number", ""), name: str_of(p, "name", ""), electrical: str_of(p, "type", "passive") })
+    }
+    let polarity = str_of(v, "polarity", "")
+    let symbol = Symbol { }
+    let done = Vec.new<u64>()
+    for unit in numbers {
+        if done.contains(unit) {
+            continue
+        }
+        done.push(unit)
+        let own = Vec.new<SymPin>()
+        for i in 0..pins.len() {
+            if numbers[i] == unit {
+                own.push(pins[i].clone())
+            }
+        }
+        let drawn = symbol_from(own, polarity)
+        let one = drawn.units[0].clone()
+        one.unit = unit
+        symbol.units.push(one)
+    }
+    let c = Component { name: name, description: str_of(v, "description", ""), footprint: f, symbol: symbol }
+    c.keywords = str_of(v, "keywords", "")
+    c.datasheet = str_of(v, "datasheet", "")
+    c.lcsc = str_of(v, "lcsc", "")
+    c.params_source = str_of(v, "params_source", "")
+    c.polarity = polarity
+    c.source = str_of(v, "source", "")
+    c.confidence = str_of(v, "confidence", "")
+    c.height_estimated = match v.get_view("height_estimated") {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+    if v.get_view("params") is .Some(_) {
+        c.params = params_of(v)
+    }
+    for t in items(v, "footprints") {
+        c.footprints.push(t.as_str() ?? "")
+    }
+    for m in items(v, "model") {
+        let size = Vec.new<f64>()
+        for x in items(m, "size") {
+            size.push(x.as_f64() ?? 0.0)
+        }
+        c.model.push(Solid { shape: str_of(m, "shape", "box"), x: num_of(m, "x"), y: num_of(m, "y"), z: num_of(m, "z"), size: size, rotation: num_of(m, "rotation"), rotation_x: num_of(m, "rotation_x"), colour: str_of(m, "colour", "#404040") })
+    }
+    if typed<Stl>(v, "stl") is .Some(s) {
+        c.stl = s.clone()
+    }
+    if typed<Origin>(v, "origin") is .Some(o) {
+        c.origin = o.clone()
+    }
+    .Some(c)
+}
+
+/// The key params of an object: name -> value text.
+pub fn params_of(v: std.json.Value) -> Vec<Param> {
+    let out = Vec.new<Param>()
+    if typed<Map<str, str>>(v, "params") is .Some(table) {
+        for k in table.keys_view() {
+            out.push(Param { name: k.clone(), value: table.lookup(k) ?? "" })
+        }
+    }
+    out
+}

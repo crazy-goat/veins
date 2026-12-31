@@ -1,0 +1,130 @@
+namespace live
+
+test "page_html contains viewer ids, classes, palettes and safe JS" {
+    let p = page_html()
+    assert p.starts_with("<!doctype html>")
+    assert p.contains("id=\"board\"")
+    assert p.contains("<canvas")
+    assert p.contains("id=\"hud-routed\"")
+    assert p.contains("id=\"hud-copper\"")
+    assert p.contains("id=\"hud-trials\"")
+    assert p.contains("id=\"hud-elapsed\"")
+    assert p.contains("id=\"net-list\"")
+    assert p.contains("id=\"status-overlay\"")
+    assert p.contains("id=\"final-link\"")
+    assert p.contains("id=\"toggle\"")
+    assert p.contains("net-row")
+    assert p.contains("status-overlay")
+    assert p.contains("netleg")
+    assert p.contains("EventSource")
+    assert p.contains("/events")
+    assert p.contains("/final.html")
+    assert p.contains("attempt_fail")
+    assert p.contains("ripup")
+    assert p.contains("rollback")
+    assert p.contains("trial_end")
+    assert p.contains("net_start")
+    assert p.contains("flood")
+    assert p.contains("vein")
+    assert p.contains("bezier")
+    assert p.contains("arc")
+    assert p.contains("textContent")
+    assert !p.contains("innerHTML")
+    assert p.contains("#4a0515")
+    assert p.contains("#a3142f")
+    assert p.contains("#ff3355")
+    assert p.contains("#c77dff")
+    assert p.contains("#ffb347")
+    assert p.contains("prefers-reduced-motion")
+    assert p.ends_with("</html>\n")
+}
+
+test "split_jsonl keeps a partial trailing line across chunks" {
+    let (a, rest) = split_jsonl("", "{\"event\":\"start\"}\n{\"event\":\"fl")
+    assert a.len() == 1
+    assert a[0] == "{\"event\":\"start\"}"
+    assert rest == "{\"event\":\"fl"
+    let (b, rest2) = split_jsonl(rest, "ood\"}\n\n{\"event\":\"done\"}\n")
+    assert b.len() == 2
+    assert b[0] == "{\"event\":\"flood\"}"
+    assert b[1] == "{\"event\":\"done\"}"
+    assert rest2 == ""
+}
+
+test "parse_jsonl drops an incomplete trailing line" {
+    let lines = parse_jsonl("{\"a\":1}\n{\"b\":2}")
+    assert lines.len() == 1
+    assert lines[0] == "{\"a\":1}"
+    let none = parse_jsonl("{\"a\":1}")
+    assert none.is_empty()
+}
+
+test "event_type accepts canonical key, aliases and field inference" {
+    assert event_type("{\"event\":\"vein\",\"net\":\"A\"}") == "vein"
+    assert event_type("{\"type\":\"trial\",\"idx\":0,\"kind\":\"natural\"}") == "trial"
+    assert event_type("{\"e\":\"ripup\",\"net\":\"A\",\"drop\":[]}") == "ripup"
+    assert event_type("{\"op\":\"flood\",\"net\":\"A\",\"cells\":[]}") == "flood"
+    assert event_type("{\"pads\":[],\"nets\":[]}") == "start"
+    assert event_type("{\"net\":\"A\"}") == "net_start"
+    assert event_type("{\"idx\":1,\"kind\":\"mst\"}") == "trial"
+    assert event_type("{\"idx\":1,\"routed\":2}") == "trial_end"
+    assert event_type("{\"trial\":2}") == "final"
+    assert event_type("{\"metrics\":{}}") == "done"
+    assert event_type("{}") == ""
+    assert event_type("not json") == ""
+}
+
+test "line_is_done detects done events only" {
+    assert line_is_done("{\"event\":\"done\",\"metrics\":{}}")
+    assert line_is_done("{\"type\":\"done\"}")
+    assert !line_is_done("{\"event\":\"trial_end\",\"idx\":0}")
+    assert !line_is_done("{\"event\":\"vein\",\"net\":\"done\"}")
+    assert !line_is_done("not json")
+}
+
+test "find_newline and event_line_text handle partial byte buffers" {
+    let bytes = std.bytes.of_str("{\"a\":1}\r\n{\"b\":2}")
+    let nl = find_newline(bytes, 0)
+    assert nl is .Some(8)
+    assert event_line_text(bytes, 0, nl.unwrap_or(0)) == "{\"a\":1}"
+    assert find_newline(bytes, 9) is .None
+    let tail = find_newline(bytes, 9)
+    assert tail is .None
+}
+
+test "request_path and http_ok build safe responses" {
+    assert request_path("GET / HTTP/1.1\r\nHost: x\r\n\r\n") == "/"
+    assert request_path("GET /events HTTP/1.1\r\nHost: x\r\n\r\n") == "/events"
+    assert request_path("GET /events?x=1 HTTP/1.1\r\n\r\n") == "/events"
+    assert request_path("") == "/"
+    let r = http_ok("text/html; charset=utf-8", "<p>hi</p>")
+    assert r.starts_with("HTTP/1.1 200 OK")
+    assert r.contains("Content-Type: text/html; charset=utf-8")
+    assert r.contains("Content-Length: 9")
+    assert r.ends_with("<p>hi</p>")
+}
+
+test "final_path_for maps events file to static html" {
+    assert final_path_for("out/demo.events.jsonl") == "out/demo.html"
+    assert final_path_for("/a/b/demo.events.jsonl") == "/a/b/demo.html"
+    let leaf = final_path_for("demo.events.jsonl")
+    assert leaf.ends_with("demo.html")
+}
+
+test "page_html scales flood cells by the grid of the event" {
+    let p = page_html()
+    assert p.contains("Number(ev.cell)")
+    assert p.contains("Number(ev.ox)")
+    assert p.contains("Number(ev.oy)")
+    assert p.contains("x: ox + (gx + 0.5) * cell")
+}
+
+test "page_html colours copper by side and draws vias" {
+    let p = page_html()
+    assert p.contains("p.layer) || seed.layer")
+    assert p.contains("function drawVias")
+    assert p.contains("front copper")
+    assert p.contains("back copper")
+    assert p.contains("missing links")
+    assert !p.contains("drawFloods(c, now);\n  for")
+}

@@ -1,0 +1,322 @@
+namespace mcp
+
+// The fields "outline" and "cutouts": a board of any shape. A path is a closed
+// list of points [x, y] (a straight line to it) and {"arc": [x, y], "r": mm}
+// (an arc to it: r above 0 turns clockwise on the screen, below 0 the other
+// way; the short way round).
+
+/// One point of a path, with the radius of the arc to it (0: a straight line).
+pub struct Corner {
+    x: f64
+    y: f64
+    r: f64 = 0.0
+}
+
+/// A chord of an arc is at most this far from it (mm).
+/// Cutout `index` belongs to part `of`: `local` is its path from pin 1 of the
+/// part at rotation 0; the path in "cutouts" is computed from it (follow).
+pub struct OwnedCut {
+    index: u64
+    of: str
+    local: Vec<Corner>
+}
+
+/// The text of cutout i, as the file has it.
+fn cut_text(f: BoardFile, i: u64) -> str {
+    for c in f.owned_cuts {
+        if c.index == i {
+            return "{\"of\": ${std.json.encode(c.of)}, \"path\": ${path_text(c.local.view_of())}}"
+        }
+    }
+    path_text(f.cutouts[i].view_of())
+}
+
+const ARC_TOL: f64 = 0.02
+/// The smallest width and height of a board (mm).
+const MIN_SIDE: f64 = 5.0
+const MAX_CORNERS: u64 = 400
+
+fn path_of(v: std.json.Value, what: str, mut faults: Vec<str>) -> Vec<Corner> {
+    let out = Vec.new<Corner>()
+    if v.len() > MAX_CORNERS {
+        faults.push("${what} has more than ${MAX_CORNERS} points")
+        return out
+    }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let at: Option<Corner> = if item.get_view("arc") is .Some(a) {
+            let r = num_or(item.clone(), "r", 0.0)
+            if a.len() == 2 && r != 0.0 { pair(a.to_owned(), r) } else { .None }
+        } else {
+            if item.len() == 2 { pair(item.clone(), 0.0) } else { .None }
+        }
+        match at {
+            .Some(c) => out.push(c),
+            .None => faults.push("${what}: point ${i + 1} is not [x, y] or {\"arc\": [x, y], \"r\": radius}"),
+        }
+    }
+    if out.len() < 2 {
+        faults.push("${what} is not a closed path: give a list of at least 3 points")
+    }
+    out
+}
+
+fn pair(v: std.json.Value, r: f64) -> Option<Corner> {
+    let x = v.at_view(0)?.as_f64()?
+    let y = v.at_view(1)?.as_f64()?
+    .Some(Corner { x: x, y: y, r: r })
+}
+
+/// The path as a closed polygon (the closing point is not repeated).
+fn flatten(path: [Corner], what: str, mut faults: Vec<str>) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    let n = path.len()
+    for i in 0..n {
+        let from = path[(i + n - 1) % n]
+        let to = path[i]
+        let a = geom.Pt { x: from.x, y: from.y }
+        let b = geom.Pt { x: to.x, y: to.y }
+        let chord = geom.dist(a, b)
+        let r = std.f64.abs(to.r)
+        if to.r != 0.0 && chord > 1e-6 {
+            if r < chord / 2.0 - 1e-6 {
+                faults.push("${what}: the arc to [${num(to.x)}, ${num(to.y)}] has r ${num(r)}, but it needs at least ${num(std.f64.ceil(chord * 50.0) / 100.0)} (half of the distance)")
+            } else {
+                let turn = if to.r > 0.0 { 1.0 } else { -1.0 }
+                let high = std.f64.sqrt(std.f64.max(0.0, r * r - chord * chord / 4.0))
+                // With y down, (-dy, dx) is the right of the way: the centre of a clockwise turn.
+                let cx = (a.x + b.x) / 2.0 - turn * (b.y - a.y) / chord * high
+                let cy = (a.y + b.y) / 2.0 + turn * (b.x - a.x) / chord * high
+                let a0 = std.f64.atan2(a.y - cy, a.x - cx)
+                let sweep = 2.0 * std.f64.atan2(chord / 2.0, high) * turn
+                let step = 2.0 * std.f64.sqrt(2.0 * ARC_TOL / r)
+                let parts = std.f64.ceil(std.f64.max(4.0, std.f64.abs(sweep) / step)).to_u64()
+                for k in 1..parts {
+                    let t = a0 + sweep * k.to_f64() / parts.to_f64()
+                    out.push(geom.Pt { x: cx + r * std.f64.cos(t), y: cy + r * std.f64.sin(t) })
+                }
+            }
+        }
+        // A last point that repeats the first adds nothing.
+        if chord > 1e-6 || n < 2 { out.push(b) }
+    }
+    out
+}
+
+/// The area of a polygon, with the sign of its turn.
+pub fn area_of(poly: [geom.Pt]) -> f64 {
+    let sum = 0.0
+    let n = poly.len()
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum / 2.0
+}
+
+fn crosses_itself(poly: [geom.Pt]) -> bool {
+    let n = poly.len()
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            if geom.seg_seg_dist(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]) < 1e-6 { return true }
+        }
+    }
+    false
+}
+
+/// True when the two loops touch or cross.
+fn loops_meet(a: [geom.Pt], b: [geom.Pt]) -> bool {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if geom.seg_seg_dist(a[i], a[(i + 1) % a.len()], b[j], b[(j + 1) % b.len()]) < 1e-6 { return true }
+        }
+    }
+    false
+}
+
+/// One loop, checked. Empty when it cannot be used.
+fn ring_of(path: [Corner], what: str, mut faults: Vec<str>) -> Vec<geom.Pt> {
+    let before = faults.len()
+    let poly = flatten(path, what, mut faults)
+    if faults.len() > before { return Vec.new() }
+    if poly.len() > 3 && crosses_itself(poly.view_of()) {
+        faults.push("${what} crosses or touches itself: give the points in order, once around")
+        return Vec.new()
+    }
+    if poly.len() < 3 || std.f64.abs(area_of(poly.view_of())) < 0.01 {
+        faults.push("${what} is not a closed path with an area: give at least 3 points that are not on one line")
+        return Vec.new()
+    }
+    poly
+}
+
+/// Read "outline" and "cutouts", and take width and height from the outline.
+fn file_outline(mut f: BoardFile, text: str) {
+    if !text.contains("\"outline\"") && !text.contains("\"cutouts\"") { return }
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => return,
+    }
+    apply_outline(mut f, root)
+}
+
+/// Take "outline" and "cutouts" of a JSON object into the file.
+pub fn apply_outline(mut f: BoardFile, root: std.json.Value) {
+
+    let faults = Vec.new<str>()
+    if root.get_view("outline") is .Some(v) {
+        // The size is that of the new outline. An empty list takes it away.
+        f.outline = if no_points(v.to_owned()) { Vec.new() } else { path_of(v.to_owned(), "the outline", mut faults) }
+    }
+    if root.get_view("cutouts") is .Some(list) {
+        for i in 0..list.len() {
+            if i >= 50 { break }
+            let .Some(c) = list.at_view(i) else { continue }
+            if c.get_view("path") is .Some(path) {
+                // Checked when the part has a place (follow).
+                let local = path_of(path.to_owned(), "cutout ${i + 1}", mut faults)
+                f.owned_cuts.push(OwnedCut { index: f.cutouts.len(), of: text_or(c.to_owned(), "of", ""), local: local })
+                f.cutouts.push(Vec.new())
+                continue
+            }
+            f.cutouts.push(path_of(c, "cutout ${i + 1}", mut faults))
+        }
+    }
+    if !f.outline.is_empty() && faults.is_empty() {
+        let poly = ring_of(f.outline.view_of(), "the outline", mut faults)
+        if !poly.is_empty() {
+            let lo = poly[0]
+            let hi = poly[0]
+            for p in poly {
+                lo = geom.Pt { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+                hi = geom.Pt { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+            }
+            let w = std.f64.round(hi.x * 1000.0) / 1000.0
+            let h = std.f64.round(hi.y * 1000.0) / 1000.0
+            if std.f64.abs(lo.x) > 0.001 || std.f64.abs(lo.y) > 0.001 {
+                faults.push("the outline must reach x 0 and y 0 and not go below: its smallest x is ${num(lo.x)}, its smallest y is ${num(lo.y)}")
+            }
+            if f.width > 0.0 && std.f64.abs(f.width - w) > 0.001 || f.height > 0.0 && std.f64.abs(f.height - h) > 0.001 {
+                faults.push("width and height (${num(f.width)} x ${num(f.height)}) do not fit the outline (${num(w)} x ${num(h)}): leave them out")
+            }
+            f.width = w
+            f.height = h
+            f.auto_w = 0.0
+            f.auto_h = 0.0
+        }
+        if !f.shape.is_empty() || f.corner_radius > 0.0 {
+            faults.push("give \"outline\" or \"shape\" / \"corner_radius\", not both")
+        }
+    }
+    f.outline_faults = faults
+    if has_size(f) && (f.width < MIN_SIDE || f.height < MIN_SIDE) && (!f.outline.is_empty() || !f.cutouts.is_empty()) {
+        f.outline_faults.push("the board is too small: ${num(f.width)} x ${num(f.height)} mm, at least ${num(MIN_SIDE)} mm each way")
+    }
+    let found = Vec.new<str>()
+    let _ = loops_of(f, mut found)
+    for m in found {
+        if !f.outline_faults.contains(m) { f.outline_faults.push(m.clone()) }
+    }
+}
+
+/// The outline and then the cutouts as polygons, leaving out what is wrong.
+fn loops_of(f: BoardFile, mut faults: Vec<str>) -> Vec<Vec<geom.Pt>> {
+    let out = Vec.new<Vec<geom.Pt>>()
+    if f.outline.is_empty() && f.cutouts.is_empty() || !has_size(f) { return out }
+    let outline = if f.outline.is_empty() {
+        board.outline_points(f.width, f.height, board.corner_radii(f.shape, f.width, f.height, f.corner_radius))
+    } else {
+        ring_of(f.outline.view_of(), "the outline", mut faults)
+    }
+    if outline.is_empty() { return out }
+    out.push(outline)
+    for i in 0..f.cutouts.len() {
+        let what = "cutout ${i + 1}"
+        // A cutout of a part without a place is nowhere yet.
+        if f.cutouts[i].is_empty() { continue }
+        let poly = ring_of(f.cutouts[i].view_of(), what, mut faults)
+        if poly.is_empty() { continue }
+        if loops_meet(poly.view_of(), out[0].view_of()) || !board.point_in_poly(poly[0], out[0]) {
+            faults.push("${what} is not wholly inside the board: it must not touch the outline")
+            continue
+        }
+        let clash = false
+        for k in 1..out.len() {
+            clash = clash || loops_meet(poly.view_of(), out[k].view_of()) || board.point_in_poly(poly[0], out[k]) || board.point_in_poly(out[k][0], poly)
+        }
+        if clash {
+            faults.push("${what} touches another cutout: join them into one")
+            continue
+        }
+        out.push(poly)
+    }
+    out
+}
+
+/// The loops of a board of any shape; empty for a rectangle or a round board.
+pub fn edges_of(f: BoardFile) -> Vec<Vec<geom.Pt>> {
+    let faults = Vec.new<str>()
+    loops_of(f, mut faults)
+}
+
+fn path_text(path: [Corner]) -> str {
+    let out = Vec.new<str>()
+    for c in path {
+        out.push(if c.r == 0.0 { "[${num(c.x)}, ${num(c.y)}]" } else { "{\"arc\": [${num(c.x)}, ${num(c.y)}], \"r\": ${num(c.r)}}" })
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// Cell of the blocks that keep parts off a cut (mm).
+const CELL: f64 = 1.0
+
+/// What a board of any shape lacks of its rectangle, as rows of rectangles
+/// for the placement.
+fn cut_blocks(f: BoardFile) -> Vec<place.Rect> {
+    let out = Vec.new<place.Rect>()
+    // A cutout of a part moves with it: it is in the shape of the part.
+    let fixed = f.clone()
+    for c in f.owned_cuts {
+        if c.index < fixed.cutouts.len() {
+            fixed.cutouts[c.index] = Vec.new()
+        }
+    }
+    let edges = edges_of(fixed)
+    if edges.is_empty() { return out }
+    let nx = std.f64.ceil(f.width / CELL).to_u64()
+    let ny = std.f64.ceil(f.height / CELL).to_u64()
+    let radii = radii_of(f)
+    for j in 0..ny {
+        let y0 = j.to_f64() * CELL
+        let y1 = std.f64.min(f.height, y0 + CELL)
+        let from: Option<f64> = .None
+        for i in 0..nx + 1 {
+            let x0 = i.to_f64() * CELL
+            let off = i < nx && !board.box_inside(f.width, f.height, radii, edges.view_of(), geom.Pt { x: x0, y: y0 }, geom.Pt { x: std.f64.min(f.width, x0 + CELL), y: y1 }, 0.0)
+            if off && from.is_none() {
+                from = .Some(x0)
+            }
+            if !off && from is .Some(a) {
+                // Parts keep the edge clearance from a cut, as from a side.
+                let x1 = std.f64.min(f.width, x0)
+                out.push(place.Rect { x0: grown(a, -EDGE_CLEARANCE, f.width), y0: grown(y0, -EDGE_CLEARANCE, f.height), x1: grown(x1, EDGE_CLEARANCE, f.width), y1: grown(y1, EDGE_CLEARANCE, f.height) })
+                from = .None
+            }
+        }
+    }
+    out
+}
+
+/// A side of a block moved by `by`; a side of the board box stays.
+fn grown(v: f64, by: f64, size: f64) -> f64 {
+    if v <= 0.0 || v >= size { v } else { v + by }
+}
+
+/// True for [] (and {}, an empty Lua table).
+pub fn no_points(v: std.json.Value) -> bool {
+    let text = std.json.encode(v)
+    text == "[]" || text == "{}"
+}

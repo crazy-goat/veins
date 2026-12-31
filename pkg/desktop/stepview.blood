@@ -1,0 +1,194 @@
+namespace desktop
+
+// One soldering step: the board with the parts of the step, Back and Next
+// step, and the text. The tab Manual uses it; the Booklet will use it too.
+
+/// The height that the picture of a step may take.
+pub fn step_picture_h(ch: f64) -> f64 {
+    std.f64.max(ch - 270.0, 440.0)
+}
+
+pub fn draw_step_view(mut v: ui.View<Msg>, o: mcp.ManualOutline, at: u64, k: Colors, width: f64, ch: f64) {
+    if o.steps.is_empty() {
+        return
+    }
+    let here = if at < o.steps.len() { at } else { o.steps.len() - 1 }
+    let step_refs = o.steps[here].refs.clone()
+    let title = v.style(ui.Style.plain().with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let title_plain = v.style(ui.Style.plain().with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let text = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let button = v.style(ui.Style.plain().with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, 8.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    v.row("turn", ui.Box { gap: 8.0 }) { mut v =>
+        v.button_box("back", "Back", ui.Sizing.fixed(110.0), ui.Sizing.Hug, button, Msg.Step { at: if here == 0 { 0u64 } else { here - 1 } })
+        v.button_box("next", "Next step", ui.Sizing.fixed(110.0), ui.Sizing.Hug, button, Msg.Step { at: if here + 1 < o.steps.len() { here + 1 } else { here } })
+    }
+    let head = lines_of(mut v, "Step ${here + 1} of ${o.steps.len()}: ${o.steps[here].title}", 15.0, ui.FACE_SEMIBOLD, width)
+    for i in 0..head.len() {
+        v.text("h${i}", head[i].clone(), title)
+    }
+    let todo = lines_of(mut v, o.steps[here].todo, 15.0, ui.FACE_REGULAR, width)
+    v.col("todo", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..todo.len() {
+            v.text("t${i}", todo[i].clone(), title_plain)
+        }
+    }
+    let done = Vec.new<str>()
+    for i in 0..here {
+        for r in o.steps[i].refs {
+            done.push(r.clone())
+        }
+    }
+    draw_step_board(mut v, o, step_refs, done, here, k, width, step_picture_h(ch))
+    let n: u64 = 0
+    for line in o.steps[here].lines {
+        let parts = lines_of(mut v, line, 13.0, ui.FACE_REGULAR, width)
+        v.col("p${n}", ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..parts.len() {
+                v.text("l${i}", parts[i].clone(), text)
+            }
+        }
+        n += 1
+    }
+}
+
+/// The board in small: the parts of this step in the colour of the person, the
+/// soldered ones filled grey.
+priv fn draw_step_board(mut v: ui.View<Msg>, o: mcp.ManualOutline, now: Vec<str>, done: Vec<str>, step: u64, k: Colors, width: f64, high: f64) {
+    if o.width <= 0.0 || o.height <= 0.0 {
+        return
+    }
+    let scale = std.f64.min(width / o.width, high / o.height)
+    let size = ui.Size { w: (o.width * scale).to_f32(), h: (o.height * scale).to_f32() }
+    let boxes = Vec.new<(f64, f64, f64, f64, u8)>()
+    for b in o.boxes {
+        let state: u8 = if now.contains(b.ref) { 2 } else if done.contains(b.ref) { 1 } else { 0 }
+        boxes.push((b.x0 * scale, b.y0 * scale, b.x1 * scale, b.y1 * scale, state))
+    }
+    let w = o.width * scale
+    let h = o.height * scale
+    let card = k.card
+    let line = k.muted
+    let soldered = k.line
+    let you = k.you
+    let marks = Vec.new<(f64, f64)>()
+    let pads = Vec.new<(f64, f64, f64, f64)>()
+    let parts = Vec.new<(f64, f64, f64, f64)>()
+    let wanted = Vec.new<(u64, f64, f64)>()
+    let said = Vec.new<str>()
+    let bold = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    for b in o.boxes {
+        if now.contains(b.ref) {
+            if !b.mark.is_empty() {
+                marks.push((b.mx * scale, b.my * scale))
+            }
+            for pad in b.pads {
+                pads.push((pad.x * scale, pad.y * scale, std.f64.max(pad.size * scale, 5.0), std.f64.max(pad.hole * scale, 2.0)))
+            }
+            let mark: str = if b.mark.is_empty() { "" } else if b.mark == "1" { ", pin 1" } else { " ${b.mark}" }
+            let name = "${b.ref}${mark}"
+            wanted.push((parts.len(), v.measure_text(name, bold).to_f64() + 6.0, 17.0))
+            said.push(name)
+        }
+        // The legs belong to the part: a name never covers them.
+        let box: (f64, f64, f64, f64) = (b.x0 * scale, b.y0 * scale, b.x1 * scale, b.y1 * scale)
+        if now.contains(b.ref) {
+            for pad in b.pads {
+                let r = std.f64.max(pad.size * scale, 5.0) / 2.0
+                box = (std.f64.min(box.0, pad.x * scale - r), std.f64.min(box.1, pad.y * scale - r), std.f64.max(box.2, pad.x * scale + r), std.f64.max(box.3, pad.y * scale + r))
+            }
+        }
+        parts.push(box)
+    }
+    let spots = mcp.place_names(parts, wanted, w, h)
+    let names = Vec.new<(f64, f64, str)>()
+    let lines = Vec.new<(f64, f64, f64, f64)>()
+    for i in 0..spots.len() {
+        let spot = spots[i].clone()
+        let own = parts[wanted[i].0]
+        names.push((std.f64.max(0.0, spot.x - wanted[i].1 / 2.0), std.f64.max(0.0, spot.y - 8.5), said[i].clone()))
+        if spot.line {
+            // From the part to the edge of the name, not through the letters.
+            let px = std.f64.max(own.0, std.f64.min(own.2, spot.x))
+            let py = std.f64.max(own.1, std.f64.min(own.3, spot.y))
+            let half = wanted[i].1 / 2.0
+            lines.push((px, py, std.f64.max(spot.x - half, std.f64.min(spot.x + half, px)), std.f64.max(spot.y - 8.5, std.f64.min(spot.y + 8.5, py))))
+        }
+    }
+    let tag = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.back, 1.0)).with_pad_xy(3.0, 1.0).with_radius(4.0).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let red = k.problem
+    let ink = k.text
+    let pad_rgb = k.muted
+    v.stack("pic", ui.Box { w: ui.Sizing.fixed(size.w), h: ui.Sizing.fixed(size.h) }) { mut v =>
+    v.canvas_static("step-${step}-${boxes.len()}-${w}-${card}", size, { ctx =>
+        if !o.edges.is_empty() {
+            for ring in o.edges {
+                for i in 0..ring.len() {
+                    let a = ring[i]
+                    let b = ring[(i + 1) % ring.len()]
+                    let from = ui.canvas.Pt.new((a.x * scale).to_f32(), (a.y * scale).to_f32())
+                    let to = ui.canvas.Pt.new((b.x * scale).to_f32(), (b.y * scale).to_f32())
+                    ctx.line(from, to, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(line, 1.0), dash_period: 0.0, dash_duty: 0.55, caps: 0u32 })
+                }
+            }
+        } else if o.rx > 0.0 {
+            let pts = board.outline_points(o.width, o.height, (o.rx, o.ry))
+            let middle = ui.canvas.Pt.new((w / 2.0).to_f32(), (h / 2.0).to_f32())
+            for i in 0..pts.len() {
+                let a = pts[i]
+                let b = pts[(i + 1) % pts.len()]
+                let from = ui.canvas.Pt.new((a.x * scale).to_f32(), (a.y * scale).to_f32())
+                let to = ui.canvas.Pt.new((b.x * scale).to_f32(), (b.y * scale).to_f32())
+                ctx.tri_solid(middle, from, to, ui.Color.from_rgb(card, 1.0), 0)
+                ctx.line(from, to, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(line, 1.0), dash_period: 0.0, dash_duty: 0.55, caps: 0u32 })
+            }
+        } else {
+            fill_box(mut ctx, 0.0, 0.0, w, h, card)
+            frame_box(mut ctx, 0.0, 0.0, w, h, line)
+        }
+        for b in boxes {
+            if b.4 == 2 {
+                fill_box(mut ctx, b.0, b.1, b.2, b.3, you)
+            } else if b.4 == 1 {
+                fill_box(mut ctx, b.0, b.1, b.2, b.3, soldered)
+            }
+            frame_box(mut ctx, b.0, b.1, b.2, b.3, line)
+        }
+        for p in pads {
+            fill_box(mut ctx, p.0 - p.2 / 2.0, p.1 - p.2 / 2.0, p.0 + p.2 / 2.0, p.1 + p.2 / 2.0, pad_rgb)
+            fill_box(mut ctx, p.0 - p.3 / 2.0, p.1 - p.3 / 2.0, p.0 + p.3 / 2.0, p.1 + p.3 / 2.0, card)
+        }
+        for l in lines {
+            let pen = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(ink, 1.0), dash_period: 0.0, dash_duty: 0.55, caps: 0u32 }
+            ctx.line(ui.canvas.Pt.new(l.0.to_f32(), l.1.to_f32()), ui.canvas.Pt.new(l.2.to_f32(), l.3.to_f32()), pen)
+        }
+        for m in marks {
+            fill_box(mut ctx, m.0 - 3.5, m.1 - 3.5, m.0 + 3.5, m.1 + 3.5, red)
+        }
+    })
+    for i in 0..names.len() {
+        let n = names[i].clone()
+        v.col("n${i}", ui.Box { h: ui.Sizing.fixed(size.h), pad: ui.Insets { left: n.0.to_f32(), top: n.1.to_f32() } }) { mut v => v.text("t", n.2.clone(), tag) }
+    }
+    }
+}
+
+fn fill_box(mut ctx: ui.canvas.Ctx, x0: f64, y0: f64, x1: f64, y1: f64, rgb: u32) {
+    let a = ui.canvas.Pt.new(x0.to_f32(), y0.to_f32())
+    let b = ui.canvas.Pt.new(x1.to_f32(), y0.to_f32())
+    let c = ui.canvas.Pt.new(x1.to_f32(), y1.to_f32())
+    let d = ui.canvas.Pt.new(x0.to_f32(), y1.to_f32())
+    ctx.tri_solid(a, b, c, ui.Color.from_rgb(rgb, 1.0), 0)
+    ctx.tri_solid(a, c, d, ui.Color.from_rgb(rgb, 1.0), 0)
+}
+
+fn frame_box(mut ctx: ui.canvas.Ctx, x0: f64, y0: f64, x1: f64, y1: f64, rgb: u32) {
+    let pen = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(rgb, 1.0), dash_period: 0.0, dash_duty: 0.55, caps: 0u32 }
+    let a = ui.canvas.Pt.new(x0.to_f32(), y0.to_f32())
+    let b = ui.canvas.Pt.new(x1.to_f32(), y0.to_f32())
+    let c = ui.canvas.Pt.new(x1.to_f32(), y1.to_f32())
+    let d = ui.canvas.Pt.new(x0.to_f32(), y1.to_f32())
+    ctx.line(a, b, pen)
+    ctx.line(b, c, pen)
+    ctx.line(c, d, pen)
+    ctx.line(d, a, pen)
+}

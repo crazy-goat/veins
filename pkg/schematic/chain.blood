@@ -1,0 +1,409 @@
+namespace schematic
+
+// A board without a chip on which plugs feed one another (switch 1, code 1,
+// switch 2, ...): read from left to right. The supply first, then the chain in
+// one row with straight wires, then what the end of the chain drives.
+
+/// The place of pin k of net-partner lookups: (part, pin index).
+fn holder(items: Vec<Item>, pin: str) -> Option<(u64, u64)> {
+    for i in 0..items.len() {
+        for k in 0..items[i].pins.len() {
+            if pin == "${items[i].ref}.${items[i].pins[k]}" {
+                return .Some((i, k))
+            }
+        }
+    }
+    .None
+}
+
+/// The plugs that feed one another, in order: 4 or more, each joined to its
+/// neighbours only. Empty on a board with a chip.
+fn plug_chain(items: Vec<Item>, nets: Vec<Wiring>) -> Vec<u64> {
+    for it in items {
+        if !connector(it.kind) && it.pins.len() > 3 {
+            return Vec.new<u64>()
+        }
+    }
+    let near = Vec.new<Vec<u64>>()
+    for i in 0..items.len() {
+        let list = Vec.new<u64>()
+        for j in 0..items.len() {
+            if i != j && connector(items[i].kind) && connector(items[j].kind) && linked(items, nets, i, j) {
+                list.push(j)
+            }
+        }
+        near.push(list)
+    }
+    for start in 0..items.len() {
+        if near[start].len() != 1 {
+            continue
+        }
+        let path = [start].to_vec()
+        let more = true
+        while more {
+            more = false
+            let last = path[path.len() - 1]
+            if near[last].len() <= 2 {
+                for n in near[last] {
+                    if !more && !in_list(path, n) {
+                        path.push(n)
+                        more = true
+                    }
+                }
+            }
+        }
+        if path.len() >= 4 {
+            return path
+        }
+    }
+    Vec.new<u64>()
+}
+
+/// The chain in one row. A pin to the plug before is at the left side, a pin
+/// to the next one at the right, so each wire is one straight line.
+fn chain_row(mut sh: Sheet, path: Vec<u64>) -> Drawing {
+    let d = Drawing {}
+    let step: f64 = 92.0
+    for c in 0..path.len() {
+        let i = path[c]
+        let it = sh.items[i].clone()
+        sh.done[i] = true
+        let x = step * c.to_f64()
+        let bottom = PITCH * (it.pins.len() - 1).to_f64() + 15.0
+        spot(mut d, it.ref, x, -15.0, x + 16.0, bottom)
+        fill_rect(mut d, x, -15.0, x + 16.0, bottom, FILL)
+        frame(mut d, x, -15.0, x + 16.0, bottom)
+        text(mut d, x + 8.0, -20.0, it.ref, 1, TEXT)
+        text(mut d, x + 8.0, bottom + 11.0, it.value, 1, TEXT)
+        for k in 0..it.pins.len() {
+            let pin = pin_of(sh, i, k)
+            let y = PITCH * k.to_f64()
+            // The other pin of a wire to a neighbour.
+            let other = -1i64
+            let at = 0u64
+            let name = ""
+            if net_at(sh.nets, pin) is .Some(n) {
+                if sh.nets[n].pins.len() == 2 && !is_power(sh.nets[n]) {
+                    for p in sh.nets[n].pins {
+                        if p != pin {
+                            if holder(sh.items, p) is .Some(h) {
+                                if c > 0 && h.0 == path[c - 1] {
+                                    other = (c - 1).to_i64()
+                                    at = h.1
+                                    name = sh.nets[n].name.clone()
+                                }
+                                if c + 1 < path.len() && h.0 == path[c + 1] {
+                                    other = (c + 1).to_i64()
+                                    at = h.1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let dir: f64 = if other < 0 { if c == 0 { -1.0 } else { 1.0 } } else if other < c.to_i64() { -1.0 } else { 1.0 }
+            let edge = if dir < 0.0 { x } else { x + 16.0 }
+            let end = edge + dir * STUB
+            line(mut d, edge, y, end, y, INK)
+            end_of(mut d, pin, end, y)
+            text(mut d, edge + dir * 6.0, y - 2.0, it.pins[k], 1, TEXT)
+            let mark = if dir < 0.0 { x } else { x + 9.0 }
+            fill_rect(mut d, mark, y - 1.5, mark + 7.0, y + 1.5, INK)
+            if other < 0 {
+                pin_end(mut d, sh.nets, sh.nc, pin, end, y, dir)
+            } else if other < c.to_i64() {
+                // The wire from the plug before, drawn once.
+                let from = step * (c - 1).to_f64() + 16.0 + STUB
+                let low = PITCH * at.to_f64()
+                let mid = (from + end) / 2.0
+                line(mut d, from, low, mid, low, INK)
+                line(mut d, mid, low, mid, y, INK)
+                line(mut d, mid, y, end, y, INK)
+                text(mut d, mid, std.f64.min(low, y) - 3.0, name, 1, NAME)
+            }
+        }
+    }
+    d
+}
+
+/// Draw what hangs on net n, apart from part `from`, to the right of (x, y):
+/// one row for each part. Returns the height that it takes.
+fn fan(mut d: Drawing, mut sh: Sheet, n: u64, from: u64, x: f64, y: f64) -> f64 {
+    let list = Vec.new<(u64, u64)>()
+    // Plugs first, then transistors, then the parts that end at a supply.
+    for rank in 0..3u64 {
+        for p in sh.nets[n].pins {
+            if holder(sh.items, p) is .Some(h) {
+                if h.0 != from && !sh.done[h.0] && !in_part(list, h.0) && (!is_transistor(sh.items[h.0]) || h.1 == terminals(sh.items[h.0]).0) && rank_of(sh, h.0, h.1) == rank {
+                    list.push(h)
+                }
+            }
+        }
+    }
+    if list.is_empty() {
+        return 0.0
+    }
+    let bus = x + 20.0
+    let row = y
+    let last = y
+    line(mut d, x, y, bus, y, INK)
+    for m in list {
+        if sh.done[m.0] {
+            continue
+        }
+        sh.done[m.0] = true
+        line(mut d, bus, row, bus + 30.0, row, INK)
+        if row > y {
+            dot(mut d, bus, last)
+        }
+        last = row
+        row += branch(mut d, mut sh, m.0, m.1, bus + 30.0, row)
+    }
+    if last > y {
+        line(mut d, bus, y, bus, last, INK)
+    }
+    row - y
+}
+
+fn in_part(list: Vec<(u64, u64)>, i: u64) -> bool {
+    for m in list {
+        if m.0 == i {
+            return true
+        }
+    }
+    false
+}
+
+fn rank_of(sh: Sheet, i: u64, k: u64) -> u64 {
+    if connector(sh.items[i].kind) {
+        return 0
+    }
+    if is_transistor(sh.items[i]) {
+        return 1
+    }
+    if two_pin(sh.items[i]) {
+        if net_at(sh.nets, pin_of(sh, i, 1 - k)) is .Some(n) {
+            if sh.nets[n].name != "GND" {
+                return 0
+            }
+        }
+    }
+    2
+}
+
+/// Part i, entered at its pin k at (x, y).
+fn branch(mut d: Drawing, mut sh: Sheet, i: u64, k: u64, x: f64, y: f64) -> f64 {
+    let it = sh.items[i].clone()
+    if connector(it.kind) {
+        let rows = Vec.new<(u64, f64)>()
+        rows.push((k, 0.0))
+        for j in 0..it.pins.len() {
+            if j != k {
+                rows.push((j, PITCH * rows.len().to_f64()))
+            }
+        }
+        let flat = Drawing {}
+        plug(mut flat, it, rows, -1.0)
+        put(mut d, flat, x + STUB, y)
+        for r in rows {
+            if r.0 != k {
+                pin_end(mut d, sh.nets, sh.nc, pin_of(sh, i, r.0), x, y + r.1, -1.0)
+            }
+        }
+        return PITCH * it.pins.len().to_f64() + 24.0
+    }
+    if is_transistor(it) && k == terminals(it).0 {
+        let (_, up, low) = terminals(it)
+        transistor(mut d, it, x, y)
+        line(mut d, x + 34.0, y + 16.0, x + 46.0, y + 16.0, INK)
+        pin_end(mut d, sh.nets, sh.nc, pin_of(sh, i, low), x + 46.0, y + 16.0, 1.0)
+        let pin = pin_of(sh, i, up)
+        let used = 0.0
+        if net_at(sh.nets, pin) is .Some(n) {
+            if !is_power(sh.nets[n]) {
+                line(mut d, x + 34.0, y - 16.0, x + 100.0, y - 16.0, INK)
+                text(mut d, x + 80.0, y - 19.0, sh.nets[n].name, 1, NAME)
+                used = fan(mut d, mut sh, n, i, x + 100.0, y - 16.0)
+            }
+        }
+        if used == 0.0 {
+            line(mut d, x + 34.0, y - 16.0, x + 46.0, y - 16.0, INK)
+            pin_end(mut d, sh.nets, sh.nc, pin, x + 46.0, y - 16.0, 1.0)
+        }
+        return std.f64.max(used, 48.0) + 8.0
+    }
+    if two_pin(it) {
+        symbol(mut d, it, k, x, y, 1.0)
+        let end = x + BODY
+        let far = pin_of(sh, i, 1 - k)
+        if net_at(sh.nets, far) is .Some(n) {
+            if !is_power(sh.nets[n]) && sh.nets[n].name != "GND" {
+                let next = false
+                for p in sh.nets[n].pins {
+                    if holder(sh.items, p) is .Some(h) {
+                        next = next || h.0 != i && !sh.done[h.0]
+                    }
+                }
+                if next {
+                    line(mut d, end, y, end + 30.0, y, INK)
+                    text(mut d, end + 26.0, y - 3.0, sh.nets[n].name, 1, NAME)
+                    return std.f64.max(fan(mut d, mut sh, n, i, end + 30.0, y), 30.0)
+                }
+            }
+        }
+        line(mut d, end, y, end + 10.0, y, INK)
+        pin_end(mut d, sh.nets, sh.nc, far, end + 10.0, y, 1.0)
+        return 34.0
+    }
+    // Not expected: its pin names the net.
+    pin_end(mut d, sh.nets, sh.nc, pin_of(sh, i, k), x, y, 1.0)
+    30.0
+}
+
+/// True when the value of a part of the list holds the word.
+fn named_so(items: Vec<Item>, list: Vec<u64>, word: str) -> bool {
+    for i in list {
+        if items[i].value.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// The plugs that feed the start of the chain: those that share a net with
+/// its first plug, and those that share a net with them; ground does not count.
+fn input_plugs(sh: Sheet, path: Vec<u64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let from = [path[0]].to_vec()
+    let next = 0u64
+    while next < from.len() {
+        let a = from[next]
+        next += 1
+        for j in 0..sh.items.len() {
+            if sh.done[j] || !connector(sh.items[j].kind) || in_list(path, j) || in_list(out, j) {
+                continue
+            }
+            let shares = false
+            for n in sh.nets {
+                if n.name != "GND" {
+                    shares = shares || on_net(sh.items[a], n) && on_net(sh.items[j], n)
+                }
+            }
+            if shares {
+                out.push(j)
+                from.push(j)
+            }
+        }
+    }
+    out
+}
+
+fn on_net(it: Item, n: Wiring) -> bool {
+    for p in it.pins {
+        if has(n.pins, "${it.ref}.$p") {
+            return true
+        }
+    }
+    false
+}
+
+/// The whole page of such a board: the framed blocks from left to right.
+fn chain_page(mut sh: Sheet, path: Vec<u64>, mut named: Vec<str>) -> Vec<Drawing> {
+    let frames = Vec.new<Drawing>()
+    let chain = chain_row(mut sh, path)
+    // The supply: the plugs outside the chain that are on a supply.
+    let feed = Drawing {}
+    let fed = Vec.new<u64>()
+    let y: f64 = 0.0
+    let inputs = Vec.new<u64>()
+    for ground in [true, false] {
+        for i in input_plugs(sh, path) {
+            let on = false
+            for n in sh.nets {
+                on = on || n.name == "GND" && on_net(sh.items[i], n)
+            }
+            if on == ground {
+                inputs.push(i)
+            }
+        }
+    }
+    for i in inputs {
+        let it = sh.items[i].clone()
+        sh.done[i] = true
+        fed.push(i)
+        let rows = Vec.new<(u64, f64)>()
+        for k in 0..it.pins.len() {
+            rows.push((k, PITCH * k.to_f64()))
+        }
+        let flat = Drawing {}
+        plug(mut flat, it, rows, 1.0)
+        for r in rows {
+            pin_end(mut flat, sh.nets, sh.nc, pin_of(sh, i, r.0), 14.0 + STUB, r.1, 1.0)
+        }
+        put(mut feed, flat, 0.0, y)
+        y += PITCH * it.pins.len().to_f64() + 40.0
+    }
+    if !fed.is_empty() {
+        let title = if named_so(sh.items, fed, "button") { "Supply and button" } else { "Supply" }
+        frames.push(framed(title, feed))
+    }
+    let title = if named_so(sh.items, path, "switch") && named_so(sh.items, path, "code") { "Switches and codes" } else { "Plugs in a chain" }
+    frames.push(framed(title, chain))
+    // What the chain drives: the signal nets of its pins with other parts.
+    let out = Drawing {}
+    let low: f64 = 0.0
+    let shown = Vec.new<u64>()
+    for n in 0..sh.nets.len() {
+        if is_power(sh.nets[n]) || sh.nets[n].pins.len() < 3 {
+            continue
+        }
+        let from_chain = false
+        let supplied = false
+        for p in sh.nets[n].pins {
+            if holder(sh.items, p) is .Some(h) {
+                from_chain = from_chain || in_list(path, h.0)
+                supplied = supplied || in_list(fed, h.0)
+            }
+        }
+        if !from_chain || supplied {
+            continue
+        }
+        let flat = Drawing {}
+        line(mut flat, 0.0, 0.0, 16.0, 0.0, INK)
+        label(mut flat, sh.nets[n].name, 0.0, 0.0, -1.0, -4.0, 3.0, 2)
+        let before = sh.done.clone()
+        let used = fan(mut flat, mut sh, n, sh.items.len(), 16.0, 0.0)
+        for i in 0..sh.items.len() {
+            if sh.done[i] && !before[i] {
+                shown.push(i)
+            }
+        }
+        let b = bounds(flat)
+        put(mut out, flat, 0.0, low - b.1)
+        low += std.f64.max(used, b.3 - b.1) + 20.0
+    }
+    if !shown.is_empty() {
+        let buzz = false
+        for i in shown {
+            buzz = buzz || symbol_kind(sh.items[i]) == "buzzer"
+        }
+        let lit = named_so(sh.items, shown, "light")
+        let title = if lit && buzz { "Lights and buzzer" } else if lit { "Lights" } else { "Outputs" }
+        frames.push(framed(title, out))
+        // A wire from the first block to the last goes around the chain.
+        for n in sh.nets {
+            let first = false
+            let last = false
+            for i in fed {
+                first = first || on_net(sh.items[i], n)
+            }
+            for i in shown {
+                last = last || on_net(sh.items[i], n)
+            }
+            if first && last && n.name != "GND" {
+                named.push(n.name.clone())
+            }
+        }
+    }
+    frames
+}

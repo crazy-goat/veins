@@ -1,0 +1,150 @@
+namespace shape
+
+fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> board.Piece {
+    board.Piece { kind: "line", x0: x0, y0: y0, x1: x1, y1: y1 }
+}
+
+fn arc(cx: f64, cy: f64, r: f64, a0: f64, sweep: f64) -> board.Piece {
+    board.Piece { kind: "arc", cx: cx, cy: cy, r: r, a0: a0, sweep: sweep }
+}
+
+fn route_of(move ps: Vec<board.Piece>) -> board.Route {
+    board.Route { net: "A", pieces: ps }
+}
+
+test "right angle gives one sharp joint of 90 degrees" {
+    let ps = Vec.new<board.Piece>()
+    ps.push(line(0.0, 0.0, 10.0, 0.0))
+    ps.push(line(10.0, 0.0, 10.0, 10.0))
+    let s = add_route(move new_stats("A"), route_of(move ps))
+    assert s.joints == 1
+    assert s.sharp == 1
+    assert std.f64.abs(s.max_turn - 90.0) < 1e-6
+    assert std.f64.abs(s.max_at.x - 10.0) < 1e-6
+    assert std.f64.abs(s.max_at.y - 0.0) < 1e-6
+    assert std.f64.abs(s.copper - 20.0) < 1e-6
+    assert s.curve == 0.0
+    assert s.stairs == 0
+    // Straight distance of the ends is sqrt(200).
+    assert std.f64.abs(s.copper / s.span - 1.41421356) < 1e-6
+}
+
+test "tangent arc gives no sharp joint and radius 5" {
+    // Line to (10,0), quarter circle of r=5 centred (10,5), line down from (15,5).
+    let ps = Vec.new<board.Piece>()
+    ps.push(line(0.0, 0.0, 10.0, 0.0))
+    ps.push(arc(10.0, 5.0, 5.0, -90.0, 90.0))
+    ps.push(line(15.0, 5.0, 15.0, 10.0))
+    let s = add_route(move new_stats("A"), route_of(move ps))
+    assert s.joints == 2
+    assert s.sharp == 0
+    assert std.f64.abs(s.max_turn) < 1e-6
+    assert s.radii.len() == 1
+    assert std.f64.abs(s.radii[0] - 5.0) < 1e-9
+    // Arc length 5 * pi / 2.
+    assert std.f64.abs(s.curve - 7.853981634) < 1e-6
+    assert std.f64.abs(s.copper - 22.853981634) < 1e-6
+}
+
+test "stair step: short piece between opposite 45 degree turns" {
+    // Direction (1,0) -> (1,1): +45. Then (1,1) -> (1,0): -45.
+    // The middle piece is 0.707 mm long, under 1 mm.
+    let ps = Vec.new<board.Piece>()
+    ps.push(line(0.0, 0.0, 5.0, 0.0))
+    ps.push(line(5.0, 0.0, 5.5, 0.5))
+    ps.push(line(5.5, 0.5, 10.5, 0.5))
+    let s = add_route(move new_stats("A"), route_of(move ps))
+    assert s.sharp == 2
+    assert std.f64.abs(s.max_turn - 45.0) < 1e-6
+    assert s.stairs == 1
+}
+
+test "same-sign short steps are not stairs" {
+    // Direction (1,0) -> (1,1): +45. Then (1,1) -> (0,1): +45 again.
+    let ps = Vec.new<board.Piece>()
+    ps.push(line(0.0, 0.0, 5.0, 0.0))
+    ps.push(line(5.0, 0.0, 5.5, 0.5))
+    ps.push(line(5.5, 0.5, 5.5, 10.5))
+    let s = add_route(move new_stats("A"), route_of(move ps))
+    assert s.sharp == 2
+    assert s.stairs == 0
+}
+
+test "quarter circle as a cubic Bezier has radius close to 10" {
+    // Standard cubic approximation of a quarter circle, r = 10.
+    let ps = Vec.new<board.Piece>()
+    ps.push(board.Piece { kind: "bezier", x0: 10.0, y0: 0.0, p1x: 10.0, p1y: 5.5228, p2x: 5.5228, p2y: 10.0, x1: 0.0, y1: 10.0 })
+    let s = add_route(move new_stats("A"), route_of(move ps))
+    assert s.radii.len() == 1
+    assert std.f64.abs(s.radii[0] - 10.0) < 0.2
+    assert std.f64.abs(s.curve - s.copper) < 1e-9
+    assert s.joints == 0
+}
+
+test "straight route has detour 1 and no curves" {
+    let ps = Vec.new<board.Piece>()
+    ps.push(line(0.0, 0.0, 3.0, 4.0))
+    let s = add_route(move new_stats("A"), route_of(move ps))
+    assert s.joints == 0
+    assert s.radii.len() == 0
+    assert std.f64.abs(s.copper / s.span - 1.0) < 1e-9
+}
+
+test "empty board reports null for missing values" {
+    let j = r#"{
+        "name":"test","width":20,"height":20,"track_width":0.3,"clearance":0.2,
+        "nets":[],"pads":[],"routes":[]
+    }"#
+    let text = analyse(board.parse(j)?)
+    assert text.contains("\"max_turn_deg\":null")
+    assert text.contains("\"curve_pct\":null")
+    assert text.contains("\"nets\":[]")
+}
+
+test "worst list breaks ties by the lowest curve share" {
+    // Both nets have no sharp joint. Net C is straight, net D has an arc.
+    let j = r#"{
+        "name":"test","width":20,"height":20,"track_width":0.3,"clearance":0.2,
+        "nets":["C","D"],"pads":[],
+        "routes":[
+            {"net":"D","width":0.3,"pieces":[
+                {"kind":"line","x0":0,"y0":0,"x1":10,"y1":0,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0},
+                {"kind":"arc","x0":0,"y0":0,"x1":0,"y1":0,"cx":10,"cy":5,"r":5,"a0":-90,"sweep":90,"p1x":0,"p1y":0,"p2x":0,"p2y":0},
+                {"kind":"line","x0":15,"y0":5,"x1":15,"y1":10,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0}
+            ]},
+            {"net":"C","width":0.3,"pieces":[
+                {"kind":"line","x0":0,"y0":5,"x1":10,"y1":5,"cx":0,"cy":0,"r":0,"a0":0,"sweep":0,"p1x":0,"p1y":0,"p2x":0,"p2y":0}
+            ]}
+        ]
+    }"#
+    let text = analyse(board.parse(j)?)
+    assert text.contains("\"worst\":[{\"name\":\"C\"")
+}
+
+test "a sharp corner and a tiny fillet are tight turns, a large arc is not" {
+    let corner = Vec.new<board.Piece>()
+    corner.push(line(0.0, 0.0, 10.0, 0.0))
+    corner.push(line(10.0, 0.0, 10.0, 10.0))
+    assert tight_turns(corner.view_of()).len() == 1
+    // Quarter circle of r = 0.1: no sharp joint, but the eye sees a corner.
+    let small = Vec.new<board.Piece>()
+    small.push(line(0.0, 0.0, 9.9, 0.0))
+    small.push(arc(9.9, 0.1, 0.1, -90.0, 90.0))
+    small.push(line(10.0, 0.1, 10.0, 10.0))
+    assert tight_turns(small.view_of()).len() == 1
+    let wide = Vec.new<board.Piece>()
+    wide.push(line(0.0, 0.0, 5.0, 0.0))
+    wide.push(arc(5.0, 5.0, 5.0, -90.0, 90.0))
+    wide.push(line(10.0, 5.0, 10.0, 10.0))
+    assert tight_turns(wide.view_of()).len() == 0
+}
+
+test "one arc has no wave change, an S has one" {
+    let one = Vec.new<board.Piece>()
+    one.push(arc(0.0, 5.0, 5.0, -90.0, 90.0))
+    assert wave_changes(one.view_of()) == 0
+    let s = Vec.new<board.Piece>()
+    s.push(arc(0.0, 5.0, 5.0, -90.0, 90.0))
+    s.push(arc(10.0, 5.0, 5.0, 180.0, -90.0))
+    assert wave_changes(s.view_of()) == 1
+}

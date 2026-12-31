@@ -1,0 +1,139 @@
+namespace veins
+
+/// The options after each "veins <command>" in a text, as (command, option).
+fn named_options(text: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for line in text.split("\n") {
+        let command = ""
+        let before = ""
+        for raw in line.split(" ") {
+            let word = raw.clone()
+            for mark in ["`", "[", "]", "(", ")", ":", ",", ";", ".", "\""] {
+                word = std.text.replace(word, mark, "")
+            }
+            if before.ends_with("veins") {
+                command = if NAMES.to_vec().contains(word) { word.clone() } else { "" }
+            } else if !command.is_empty() {
+                for one in word.split("|") {
+                    let name = one.split("=")[0].clone()
+                    if name.starts_with("--") && name.len() > 2 { out.push((command.clone(), name)) }
+                }
+            }
+            before = word
+        }
+    }
+    out
+}
+
+test "each option that help, the skill and the documents name is one the command takes" {
+    provide { std.sys.Host } {
+        let bad = Vec.new<str>()
+        for file in ["pkg/mcp/help_json.blood", "pkg/mcp/help_lua.blood", "pkg/mcp/howto.blood", "pkg/mcp/run.blood", "skills/veins/SKILL.md", "README.md", "docs/reference.md"] {
+            for found in named_options(std.sys.Fs.read_text(file)?) {
+                if !options_of(found.0).contains(found.1) { bad.push("${file}: veins ${found.0} ${found.1}") }
+            }
+        }
+        for name in NAMES {
+            for option in options_of(name) {
+                // check and build read their own arguments.
+                let own: str = if name == "check" { CHECK_USAGE.clone() } else if name == "build" { BUILD_USAGE.clone() } else if name == "component" { COMPONENT_USAGE.clone() } else { "" }
+                if !own.is_empty() {
+                    if option != "--json" && !own.contains(option) { bad.push("veins ${name} does not read ${option}") }
+                    continue
+                }
+                let value: str = if option == "--lang" { "en" } else if option == "--percent" || option == "--minutes" { "5" } else { "x" }
+                let takes_value = ["--lang", "--out", "--view", "--rules", "--moves", "--goal", "--percent", "--minutes", "--size", "--back"].to_vec().contains(option)
+                let args: Vec<str> = if takes_value { [option.clone(), value].to_vec() } else { [option.clone()].to_vec() }
+                if given(args) is .None { bad.push("veins ${name} does not take ${option}") }
+            }
+        }
+        if !bad.is_empty() { std.sys.Stdio.eprintln(std.text.join(bad, "; ")) }
+        assert bad.is_empty()
+        assert given(split_equals(["--moves=vias"].to_vec())) is .Some(_)
+        assert bad_option(["--moves", "vias", "--percent", "0"].to_vec()) == "--percent needs a whole number above 0"
+    }
+}
+
+test "each command and option of the task instructions exists" {
+    provide { std.sys.Host } {
+        let bad = Vec.new<str>()
+        let seen: u64 = 0
+        for topic in ["repair", "own-part", "change"] {
+            for line in (mcp.howto(topic) ?? "").split("\n") {
+                let first = true
+                for part in line.split("veins ") {
+                    if first {
+                        first = false
+                        continue
+                    }
+                    let call: str = part.split("`")[0].split("  ")[0].clone()
+                    let name: str = call.split(" ")[0].split(":")[0].split(")")[0].clone()
+                    if name == "check" || NAMES.to_vec().contains(name) {
+                        seen += 1
+                        for word in call.split(" ") {
+                            if word.starts_with("--") && !HELP.contains(word.split(".")[0].split(",")[0]) {
+                                bad.push("${topic}: ${name} ${word}")
+                            }
+                        }
+                    } else {
+                        bad.push("${topic}: no command ${name}")
+                    }
+                }
+            }
+        }
+        for b in bad {
+            std.sys.Stdio.eprintln("HELP ${b}")
+        }
+        assert seen > 15 && bad.is_empty()
+    }
+}
+
+test "the own part command of the instruction makes the component and its picture" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/own-part-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let text = mcp.howto("own-part") ?? ""
+        let body: str = text.split("<<'END'\n")[1].split("\nEND")[0].clone()
+        let json = "${dir}/r.json"
+        try {
+            std.sys.Fs.write(json, mcp.bytes_of(body))?
+        } catch {
+            _ => (),
+        }
+        let board = "${dir}/led.board.json"
+        assert command("new", [board.clone()].to_vec()) == 0
+        assert command("component", [json.clone(), "--board", board.clone()].to_vec()) == 0
+        assert std.sys.Fs.exists("${dir}/parts/R-AX10.part.json") ?? false
+        assert command("component", [json.clone(), "--board", board.clone()].to_vec()) == 1
+        assert command("component", [json.clone()].to_vec()) == 2
+    }
+    }
+}
+
+test "a Lua script lays a locked track that stays" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/lua-lock-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let lua = "${dir}/l.lua"
+        try {
+            std.sys.Fs.write(lua, mcp.bytes_of("board{name=\"l\", width=40, height=30}\npart(\"R1\", \"R-7.62\", {x=5, y=8})\npart(\"R2\", \"R-7.62\", {x=25, y=8})\nnet(\"A\", {\"R1.2\",\"R2.1\"})\nnc({\"R1.1\",\"R2.2\"})\ntrack{net=\"A\", side=\"back\", width=0.5, points={{12.62,8},{20,3},{25,8}}}\n"))?
+        } catch {
+            _ => (),
+        }
+        let board = "${dir}/l.board.json"
+        assert command("build", [lua.clone(), "--out", board.clone()].to_vec()) == 0
+        let text = std.sys.Fs.read_text(board) catch { _ => "" }
+        assert text.contains("\"locked\"") && text.contains("\"side\": \"back\"")
+    }
+}
+    }
+
+test "history and clear answer in plain lines" {
+    let list = history_words("{\"changes\": [{\"id\": 2, \"time\": 3720, \"who\": \"person\", \"text\": \"Cleared the tracks\"}]}")
+    assert list == "2  1:02 UTC  person  Cleared the tracks"
+    assert cleared_words("{\"cleared\": true, \"back\": 2, \"message\": \"x\"}", "a").contains("veins history a --back 2")
+}

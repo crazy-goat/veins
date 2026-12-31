@@ -1,0 +1,1085 @@
+namespace drops
+
+// Teardrops: extra copper where a track meets a pad or a via, or where a branch
+// joins a track of its net. No present track changes. Each side of a drop is one
+// extra route of kind "drop": a chain of thin curves that fills a small concave
+// triangle. A side is added only when pkg/verify accepts its copper.
+
+/// Width of an extra curve (mm).
+const CURVE_W: f64 = 0.2
+/// Largest distance between two neighbour curves; 0.2 mm wide curves then overlap.
+const STEP: f64 = 0.14
+/// Spacing of the points along a track (mm).
+const DS: f64 = 0.02
+/// Angle of the end of a drop on a pad, from the track direction (degrees).
+const ANGLE: f64 = 50.0
+
+@derive(Copy) pub struct Counts {
+    pads: u64
+    joins: u64
+    full: u64
+    smaller: u64
+    none: u64
+    wide: u64
+    fillets: u64
+    mm: f64
+}
+
+/// Control points of one cubic Bezier.
+@derive(Copy) struct Cubic {
+    p0: geom.Pt
+    p1: geom.Pt
+    p2: geom.Pt
+    p3: geom.Pt
+}
+
+/// A route as points DS apart.
+struct Track {
+    net: str
+    layer: str
+    width: f64
+    pts: Vec<geom.Pt>
+}
+
+fn pt(x: f64, y: f64) -> geom.Pt {
+    geom.Pt { x: x, y: y }
+}
+
+/// a + b * k
+fn add(a: geom.Pt, b: geom.Pt, k: f64) -> geom.Pt {
+    pt(a.x + b.x * k, a.y + b.y * k)
+}
+
+fn sub(a: geom.Pt, b: geom.Pt) -> geom.Pt {
+    pt(a.x - b.x, a.y - b.y)
+}
+
+fn dot(a: geom.Pt, b: geom.Pt) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+fn unit(a: geom.Pt) -> geom.Pt {
+    let l = std.f64.hypot(a.x, a.y)
+    if l < 1e-12 { pt(1.0, 0.0) } else { pt(a.x / l, a.y / l) }
+}
+
+fn perp(a: geom.Pt) -> geom.Pt {
+    pt(-a.y, a.x)
+}
+
+fn track_of(b: board.Board, r: board.Route) -> Track {
+    let raw = Vec.new<geom.Pt>()
+    for p in r.pieces {
+        if p.kind == "bezier" {
+            for i in 0..=64u64 {
+                raw.push(geom.bez_pt(pt(p.x0, p.y0), pt(p.p1x, p.p1y), pt(p.p2x, p.p2y), pt(p.x1, p.y1), i.to_f64() / 64.0))
+            }
+        } else if p.kind == "arc" {
+            for i in 0..=64u64 {
+                raw.push(geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * i.to_f64() / 64.0))
+            }
+        } else {
+            raw.push(board.piece_start(p))
+            raw.push(board.piece_end(p))
+        }
+    }
+    let pts = Vec.new<geom.Pt>()
+    if !raw.is_empty() {
+        pts.push(raw[0])
+        let last = raw[0]
+        let left = DS
+        for i in 1..raw.len() {
+            let q = raw[i]
+            let d = geom.dist(last, q)
+            while d >= left && d > 1e-12 {
+                last = add(last, unit(sub(q, last)), left)
+                pts.push(last)
+                d = geom.dist(last, q)
+                left = DS
+            }
+            left = left - d
+            last = q
+        }
+        pts.push(last)
+    }
+    Track { net: r.net.clone(), layer: board.route_layer(b, r.clone()), width: r.width, pts: pts }
+}
+
+/// The index len mm from i in direction dir, or None past the end.
+fn step_to(n: u64, i: u64, dir: i64, len: f64) -> Option<u64> {
+    let j = i.to_i64() + dir * (len / DS).round().to_i64()
+    if j < 0 || j >= n.to_i64() { .None } else { .Some(j.to_u64()) }
+}
+
+/// Direction of the track at point i, towards dir.
+fn tangent(pts: [geom.Pt], i: u64, dir: i64) -> geom.Pt {
+    let lo = if i >= 3 { i - 3 } else { 0 }
+    let hi = if i + 3 < pts.len() { i + 3 } else { pts.len() - 1 }
+    let t = unit(sub(pts[hi], pts[lo]))
+    if dir > 0 { t } else { pt(-t.x, -t.y) }
+}
+
+fn nearest(pts: [geom.Pt], p: geom.Pt) -> u64 {
+    let best: u64 = 0
+    let d = 1.0e30
+    for i in 0..pts.len() {
+        let e = geom.dist(pts[i], p)
+        if e < d {
+            d = e
+            best = i
+        }
+    }
+    best
+}
+
+/// A concave curve from a to b. ta points from a into the curve and tb points
+/// on past b. The control points pull towards the crossing of the two tangents.
+fn concave(a: geom.Pt, ta: geom.Pt, b: geom.Pt, tb: geom.Pt) -> Cubic {
+    let den = ta.x * tb.y - ta.y * tb.x
+    let d = sub(b, a)
+    if std.f64.abs(den) > 1e-3 {
+        let u = (d.x * tb.y - d.y * tb.x) / den
+        let v = (ta.x * d.y - ta.y * d.x) / den
+        if u > 0.0 && v > 0.0 {
+            let x = add(a, ta, u)
+            return Cubic { p0: a, p1: add(a, sub(x, a), 0.65), p2: add(b, sub(x, b), 0.65), p3: b }
+        }
+    }
+    let h = geom.dist(a, b) / 3.0
+    Cubic { p0: a, p1: add(a, ta, h), p2: add(b, tb, -h), p3: b }
+}
+
+fn mix(a: Cubic, b: Cubic, k: f64) -> Cubic {
+    Cubic { p0: add(a.p0, sub(b.p0, a.p0), k), p1: add(a.p1, sub(b.p1, a.p1), k), p2: add(a.p2, sub(b.p2, a.p2), k), p3: add(a.p3, sub(b.p3, a.p3), k) }
+}
+
+fn bez(c: Cubic) -> board.Piece {
+    board.Piece { kind: "bezier", x0: c.p0.x, y0: c.p0.y, p1x: c.p1.x, p1y: c.p1.y, p2x: c.p2.x, p2y: c.p2.y, x1: c.p3.x, y1: c.p3.y }
+}
+
+fn line(a: geom.Pt, b: geom.Pt) -> board.Piece {
+    board.Piece { kind: "line", x0: a.x, y0: a.y, x1: b.x, y1: b.y }
+}
+
+/// One side of a drop on a square pad with its pin hole: it starts at the
+/// corner of the pad that is farthest to this side as seen from the track, so
+/// no corner stands out beside the track. None when the track is too short or
+/// covers that corner already.
+fn corner_side(t: Track, c: geom.Pt, hw: f64, hh: f64, e: u64, dir: i64, side: f64, len: f64) -> Option<Vec<board.Piece>> {
+    let pts = t.pts.view_of()
+    let far = step_to(pts.len(), e, dir, len)?
+    let cw = std.f64.min(CURVE_W, t.width)
+    let off = (t.width - cw) / 2.0
+    let out = tangent(pts, e, dir)
+    let n = pt(perp(out).x * side, perp(out).y * side)
+    let x = hw - cw / 2.0
+    let y = hh - cw / 2.0
+    let b = c
+    let best = -1.0e30
+    for k in [pt(x, y), pt(-x, y), pt(x, -y), pt(-x, -y)] {
+        // Far to the side and towards the track: the corners that the track sees.
+        let far_out = dot(k, n) + 0.5 * dot(k, out)
+        if far_out > best {
+            best = far_out
+            b = add(c, k, 1.0)
+        }
+    }
+    if dot(sub(b, pts[e]), n) < t.width / 2.0 + 0.05 { return .None }
+    let q = Vec.new<geom.Pt>()
+    let m = if far > e { far - e } else { e - far }
+    for k in 0..4u64 {
+        let back = m * k / 3
+        let i = if far > e { far - back } else { far + back }
+        let d = tangent(pts, i, dir)
+        q.push(add(pts[i], perp(d), side * off))
+    }
+    let ta = tangent(pts, far, dir)
+    let outer = concave(q[0], pt(-ta.x, -ta.y), b, pt(-out.x, -out.y))
+    let p1 = pt((-5.0 * q[0].x + 18.0 * q[1].x - 9.0 * q[2].x + 2.0 * q[3].x) / 6.0, (-5.0 * q[0].y + 18.0 * q[1].y - 9.0 * q[2].y + 2.0 * q[3].y) / 6.0)
+    let p2 = pt((2.0 * q[0].x - 9.0 * q[1].x + 18.0 * q[2].x - 5.0 * q[3].x) / 6.0, (2.0 * q[0].y - 9.0 * q[1].y + 18.0 * q[2].y - 5.0 * q[3].y) / 6.0)
+    .Some(fill(outer, Cubic { p0: q[0], p1: p1, p2: p2, p3: q[3] }))
+}
+
+/// The curves between the outer curve and the inner one, as one chain: forth on
+/// one curve and back on the next.
+fn fill(outer: Cubic, inner: Cubic) -> Vec<board.Piece> {
+    let sep = 0.0
+    for i in 0..=16u64 {
+        let t = i.to_f64() / 16.0
+        sep = std.f64.max(sep, geom.dist(geom.bez_pt(outer.p0, outer.p1, outer.p2, outer.p3, t), geom.bez_pt(inner.p0, inner.p1, inner.p2, inner.p3, t)))
+    }
+    let n = std.f64.max(1.0, std.f64.ceil(sep / STEP)).to_u64()
+    let out = Vec.new<board.Piece>()
+    let at = outer.p0
+    for k in 0..=n {
+        let c = mix(outer, inner, k.to_f64() / n.to_f64())
+        let back = k % 2 == 1
+        let from = if back { c.p3 } else { c.p0 }
+        if geom.dist(at, from) > 1e-9 { out.push(line(at, from)) }
+        if back {
+            out.push(bez(Cubic { p0: c.p3, p1: c.p2, p2: c.p1, p3: c.p0 }))
+            at = c.p0
+        } else {
+            out.push(bez(c))
+            at = c.p3
+        }
+    }
+    out
+}
+
+/// One side of a drop on a round pad: centre c, radius rad. The track leaves it
+/// at point e in direction dir. None when the track is too short.
+fn pad_side(t: Track, c: geom.Pt, rad: f64, e: u64, dir: i64, side: f64, len: f64) -> Option<Vec<board.Piece>> {
+    let pts = t.pts.view_of()
+    let far = step_to(pts.len(), e, dir, len)?
+    let cw = std.f64.min(CURVE_W, t.width)
+    let off = (t.width - cw) / 2.0
+    let out = tangent(pts, e, dir)
+    let n = pt(perp(out).x * side, perp(out).y * side)
+    // Lateral place of the track beside the pad centre, towards this side.
+    let beside = dot(sub(pts[e], c), n)
+    let r = rad - cw / 2.0
+    let edge = std.f64.asin(std.f64.min(0.98, std.f64.max(-0.98, (beside + t.width / 2.0) / r)))
+    let ang = std.f64.max(geom.rad(ANGLE), std.f64.min(geom.rad(80.0), edge + geom.rad(20.0)))
+    let b = add(add(c, out, r * std.f64.cos(ang)), n, r * std.f64.sin(ang))
+    let tb = add(pt(-out.x * std.f64.sin(ang), -out.y * std.f64.sin(ang)), n, std.f64.cos(ang))
+    // Four points of the track edge, from the far end back to the pad.
+    let q = Vec.new<geom.Pt>()
+    let m = if far > e { far - e } else { e - far }
+    for k in 0..4u64 {
+        let back = m * k / 3
+        let i = if far > e { far - back } else { far + back }
+        let d = tangent(pts, i, dir)
+        q.push(add(pts[i], perp(d), side * off))
+    }
+    let ta = tangent(pts, far, dir)
+    let outer = concave(q[0], pt(-ta.x, -ta.y), b, tb)
+    // The cubic through the four points.
+    let p1 = pt((-5.0 * q[0].x + 18.0 * q[1].x - 9.0 * q[2].x + 2.0 * q[3].x) / 6.0, (-5.0 * q[0].y + 18.0 * q[1].y - 9.0 * q[2].y + 2.0 * q[3].y) / 6.0)
+    let p2 = pt((2.0 * q[0].x - 9.0 * q[1].x + 18.0 * q[2].x - 5.0 * q[3].x) / 6.0, (2.0 * q[0].y - 9.0 * q[1].y + 18.0 * q[2].y - 5.0 * q[3].y) / 6.0)
+    .Some(fill(outer, Cubic { p0: q[0], p1: p1, p2: p2, p3: q[3] }))
+}
+
+/// One side of a drop where the branch t leaves the track main at point e.
+fn join_side(t: Track, main: Track, e: u64, dir: i64, side: f64, len: f64) -> Option<Vec<board.Piece>> {
+    let pts = t.pts.view_of()
+    let mp = main.pts.view_of()
+    let far = step_to(pts.len(), e, dir, len)?
+    let cw = std.f64.min(CURVE_W, t.width)
+    let out = tangent(pts, e, dir)
+    let n = pt(perp(out).x * side, perp(out).y * side)
+    let q = nearest(mp, pts[e])
+    let along: i64 = if dot(tangent(mp, q, 1), n) >= 0.0 { 1 } else { -1 }
+    let mq = step_to(mp.len(), q, along, len)?
+    let mt = tangent(mp, mq, along)
+    // Normal of the main track towards the branch.
+    let mn = if dot(perp(mt), out) >= 0.0 { perp(mt) } else { pt(-perp(mt).x, -perp(mt).y) }
+    let b = add(mp[mq], mn, (main.width - std.f64.min(cw, main.width)) / 2.0)
+    let ta = tangent(pts, far, dir)
+    let a = add(pts[far], perp(ta), side * (t.width - cw) / 2.0)
+    let outer = concave(a, pt(-ta.x, -ta.y), b, mt)
+    .Some(fill(outer, Cubic { p0: a, p1: mp[q], p2: mp[q], p3: b }))
+}
+
+fn drop_route(t: Track, pieces: Vec<board.Piece>) -> board.Route {
+    board.Route { net: t.net.clone(), width: std.f64.min(CURVE_W, t.width), pieces: pieces.clone(), layer: t.layer.clone(), kind: "drop" }
+}
+
+struct Run {
+    b: board.Board
+    check: verify.Checker
+    added: Vec<board.Route>
+    counts: Counts
+}
+
+/// Try the lengths len, 0.66 len and 0.33 len on each side and keep what fits.
+/// main < 0 is a pad or via drop.
+fn place(mut run: Run, tracks: [Track], ti: u64, main: i64, c: geom.Pt, rad: f64, square: Option<(f64, f64)>, e: u64, dir: i64, len: f64, sides: [f64]) {
+    let got: u64 = 0
+    let whole: u64 = 0
+    for side in sides {
+        // A square pad takes its corner first; when that does not fit, the
+        // side of a round pad is tried.
+        let cornered = false
+        if square is .Some(half) {
+            for f in [1.5f64, 1.0, 0.66] {
+                let .Some(pieces) = corner_side(tracks[ti], c, half.0, half.1, e, dir, side, len * f) else { continue }
+                let r = drop_route(tracks[ti], pieces)
+                if verify.fits(run.b, run.check, r) {
+                    run.counts.mm = run.counts.mm + board.route_len(r)
+                    run.added.push(r)
+                    got += 1
+                    if f >= 1.0 { whole += 1 }
+                    cornered = true
+                    break
+                }
+            }
+        }
+        if cornered { continue }
+        for f in [1.0f64, 0.66, 0.33] {
+            let made = if main < 0 {
+                pad_side(tracks[ti], c, rad, e, dir, side, len * f)
+            } else {
+                join_side(tracks[ti], tracks[main.to_u64()], e, dir, side, len * f)
+            }
+            let .Some(pieces) = made else { continue }
+            let r = drop_route(tracks[ti], pieces)
+            if verify.fits(run.b, run.check, r) {
+                run.counts.mm = run.counts.mm + board.route_len(r)
+                run.added.push(r)
+                got += 1
+                if f == 1.0 { whole += 1 }
+                break
+            }
+        }
+    }
+    if got == 0 {
+        run.counts.none += 1
+    } else if whole == sides.len() {
+        run.counts.full += 1
+    } else {
+        run.counts.smaller += 1
+    }
+}
+
+/// True when a place with this point and direction is new.
+fn fresh(mut seen: Vec<(geom.Pt, geom.Pt, str)>, p: geom.Pt, d: geom.Pt, layer: str) -> bool {
+    for s in seen {
+        if s.2 == layer && geom.dist(s.0, p) < 0.3 && dot(s.1, d) > 0.94 { return false }
+    }
+    seen.push((p, d, layer.clone()))
+    true
+}
+
+/// Show the drops made so far to who watches, not more than 8 times a second.
+/// The record holds all of them, so a record that nobody reads loses nothing.
+fn tell(run: Run, done: u64, total: u64, last: u64) -> u64 needs { route.Timer } {
+    if !route.Timer.watching() { return last }
+    let now = route.Timer.now_ms()
+    if now < last + 120 { return last }
+    route.Timer.change("{\"text\":\"Drops: ${done} of ${total} pads\",\"kept\":true,\"done\":${done},\"total\":${total},\"routes\":${std.json.encode(run.added)}}")
+    now
+}
+
+/// Drops at the pads and vias.
+fn pad_drops(mut run: Run, tracks: [Track]) -> u64 needs { route.Timer } {
+    let discs = Vec.new<(geom.Pt, f64, str, str, Option<(f64, f64)>)>()
+    for p in run.b.pads {
+        // Only a square pad of a pin in a hole: it marks pin 1.
+        let square: Option<(f64, f64)> = if p.shape == "rect" && p.side == "through" { .Some((p.w / 2.0, p.h / 2.0)) } else { .None }
+        discs.push((pt(p.x, p.y), std.f64.min(p.w, p.h) / 2.0, p.net.clone(), p.side.clone(), square))
+    }
+    for v in run.b.vias {
+        discs.push((pt(v.x, v.y), v.d / 2.0, v.net.clone(), "through", .None))
+    }
+    let shown: u64 = 0
+    let done: u64 = 0
+    for disc in discs {
+        shown = tell(run, done, discs.len(), shown)
+        done += 1
+        let c = disc.0
+        let rad = disc.1
+        let seen = Vec.new<(geom.Pt, geom.Pt, str)>()
+        for ti in 0..tracks.len() {
+            if tracks[ti].net != disc.2 || !board.pad_on(disc.3, tracks[ti].layer) { continue }
+            let pts = tracks[ti].pts.view_of()
+            let n = pts.len()
+            let touch = rad + tracks[ti].width / 2.0 - 0.02
+            let i: u64 = 0
+            while i < n {
+                if geom.dist(pts[i], c) >= touch {
+                    i += 1
+                    continue
+                }
+                // One run of points whose copper touches the pad.
+                let first = i
+                let close = i
+                while i < n && geom.dist(pts[i], c) < touch {
+                    if geom.dist(pts[i], c) < geom.dist(pts[close], c) { close = i }
+                    i += 1
+                }
+                let last = i - 1
+                // Where the centre line leaves the pad, or the closest point.
+                let lo = close
+                let hi = close
+                if geom.dist(pts[close], c) < rad {
+                    while lo > first && geom.dist(pts[lo - 1], c) < rad { lo -= 1 }
+                    while hi < last && geom.dist(pts[hi + 1], c) < rad { hi += 1 }
+                }
+                for go in [(lo, -1i64, first > 0), (hi, 1i64, last + 1 < n)] {
+                    if !go.2 { continue }
+                    let out = tangent(pts, go.0, go.1)
+                    if !fresh(mut seen, pts[go.0], out, tracks[ti].layer) { continue }
+                    if tracks[ti].width >= 2.0 * rad - 0.05 {
+                        run.counts.wide += 1
+                        continue
+                    }
+                    let sides = Vec.new<f64>()
+                    let nv = perp(out)
+                    for side in [1.0f64, -1.0] {
+                        // The side that has pad copper beyond the track edge.
+                        if rad * std.f64.sin(geom.rad(75.0)) - side * dot(sub(pts[go.0], c), nv) > tracks[ti].width / 2.0 + 0.05 {
+                            sides.push(side)
+                        }
+                    }
+                    if sides.is_empty() { continue }
+                    run.counts.pads += 1
+                    place(mut run, tracks, ti, -1, c, rad, disc.4, go.0, go.1, 1.5 * rad, sides.view_of())
+                }
+            }
+        }
+    }
+    discs.len()
+}
+
+/// True when p is at a pad or a via of the net: that drop is a pad drop.
+fn at_pad(b: board.Board, net: str, layer: str, p: geom.Pt) -> bool {
+    for q in b.pads {
+        if q.net == net && board.pad_on(q.side, layer) && geom.dist(p, pt(q.x, q.y)) < std.f64.max(q.w, q.h) / 2.0 + 0.3 { return true }
+    }
+    for v in b.vias {
+        if v.net == net && geom.dist(p, pt(v.x, v.y)) < v.d / 2.0 + 0.3 { return true }
+    }
+    false
+}
+
+/// Drops where a track end lies on another track of its net.
+fn join_drops(mut run: Run, tracks: [Track]) {
+    let seen = Vec.new<(geom.Pt, geom.Pt, str)>()
+    for ti in 0..tracks.len() {
+        let pts = tracks[ti].pts.view_of()
+        let n = pts.len()
+        if n < 2 { continue }
+        for go in [(0u64, 1i64), (n - 1, -1i64)] {
+            for mi in 0..tracks.len() {
+                if mi == ti || tracks[mi].net != tracks[ti].net || tracks[mi].layer != tracks[ti].layer || tracks[mi].pts.len() < 2 { continue }
+                let mp = tracks[mi].pts.view_of()
+                let near = tracks[mi].width / 2.0
+                let i = go.0
+                if geom.dist(mp[nearest(mp, pts[i])], pts[i]) > near { continue }
+                // Walk out of the copper of the main track.
+                let left = false
+                loop {
+                    if geom.dist(mp[nearest(mp, pts[i])], pts[i]) >= near {
+                        left = true
+                        break
+                    }
+                    let .Some(j) = step_to(n, i, go.1, DS) else { break }
+                    i = j
+                }
+                if !left { continue }
+                let q = nearest(mp, pts[i])
+                let out = tangent(pts, i, go.1)
+                // A track that goes on in the same direction is not a junction.
+                if std.f64.abs(dot(out, tangent(mp, q, 1))) > 0.94 { continue }
+                if at_pad(run.b, tracks[ti].net, tracks[ti].layer, mp[q]) { continue }
+                // The main track goes on to both sides, or this is only a corner.
+                if step_to(mp.len(), q, 1, 0.2).is_none() || step_to(mp.len(), q, -1, 0.2).is_none() { continue }
+                if !fresh(mut seen, mp[q], out, tracks[ti].layer) { continue }
+                run.counts.joins += 1
+                place(mut run, tracks, ti, mi.to_i64(), mp[q], 0.0, .None, i, go.1, 2.0 * tracks[ti].width, [1.0f64, -1.0])
+            }
+        }
+    }
+}
+
+/// One piece of the copper of a net: a segment with radius r (a == b is a disc),
+/// or a box with half sizes b. track is -1 for pads and vias.
+@derive(Copy) struct Shape {
+    a: geom.Pt
+    b: geom.Pt
+    r: f64
+    boxed: bool
+    track: i64
+}
+
+/// The nearest point of the edge of s to p, and the signed distance.
+fn contact(s: Shape, p: geom.Pt) -> (geom.Pt, f64) {
+    if s.boxed {
+        let q = pt(std.f64.min(s.a.x + s.b.x, std.f64.max(s.a.x - s.b.x, p.x)), std.f64.min(s.a.y + s.b.y, std.f64.max(s.a.y - s.b.y, p.y)))
+        let d = geom.dist(p, q)
+        return (q, if d > 0.0 { d } else { -1.0 })
+    }
+    let v = sub(s.b, s.a)
+    let l = dot(v, v)
+    let t = if l > 0.0 { std.f64.min(1.0, std.f64.max(0.0, dot(sub(p, s.a), v) / l)) } else { 0.0 }
+    let q = add(s.a, v, t)
+    let d = geom.dist(p, q)
+    (add(q, unit(sub(p, q)), s.r), d - s.r)
+}
+
+/// The nearest copper to p. Shapes farther than `reach` are not exact.
+fn nearest_copper(shapes: [Shape], p: geom.Pt, reach: f64) -> (geom.Pt, f64, i64) {
+    let best = (p, reach, -1i64)
+    for s in shapes {
+        if !s.boxed && (std.f64.abs(s.a.x - p.x) > reach + 2.0 || std.f64.abs(s.a.y - p.y) > reach + 2.0) { continue }
+        let c = contact(s, p)
+        if c.1 < best.1 { best = (c.0, c.1, s.track) }
+    }
+    best
+}
+
+/// A circular arc of less than 90 degrees round c, from direction u to w.
+fn arc_cubic(c: geom.Pt, r: f64, u: geom.Pt, w: geom.Pt) -> Cubic {
+    let half = std.f64.acos(std.f64.min(1.0, std.f64.max(-1.0, dot(u, w)))) / 2.0
+    let h = if half > 1e-6 { r * 4.0 / 3.0 * (1.0 - std.f64.cos(half)) / std.f64.sin(half) } else { 0.0 }
+    let a = add(c, u, r)
+    let b = add(c, w, r)
+    let tu = unit(add(w, u, -dot(u, w)))
+    let tw = unit(add(u, w, -dot(u, w)))
+    Cubic { p0: a, p1: add(a, tu, h), p2: add(b, tw, h), p3: b }
+}
+
+/// A fillet that may be made: the ball at c, its contact directions, the point
+/// where its edges meet, and the area it fills.
+struct Corner {
+    c: geom.Pt
+    rad: f64
+    cw: f64
+    u: geom.Pt
+    w: geom.Pt
+    tip: geom.Pt
+    depth: f64
+    pieces: Vec<board.Piece>
+    area: Vec<geom.Pt>
+}
+
+/// Direction u turned towards side by part k of n of the angle.
+fn turned(u: geom.Pt, side: geom.Pt, angle: f64, k: u64, n: u64) -> geom.Pt {
+    let q = angle * k.to_f64() / n.to_f64()
+    add(pt(u.x * std.f64.cos(q), u.y * std.f64.cos(q)), side, std.f64.sin(q))
+}
+
+/// How far from c the copper starts in direction d, or None within 8 mm.
+fn ray(shapes: [Shape], c: geom.Pt, d: geom.Pt, rad: f64) -> Option<f64> {
+    let t = rad
+    while t < rad + 8.0 {
+        let left = nearest_copper(shapes, add(c, d, t), 0.5).1
+        if left <= 0.0 { return .Some(t) }
+        t += std.f64.max(left, 0.01)
+    }
+    .None
+}
+
+/// The fill between the ball and the copper: its arc, then rays from the arc to
+/// the tracks, so close that no hole stays.
+fn corner(shapes: [Shape], cw: f64, c: geom.Pt, rad: f64, a: geom.Pt, b: geom.Pt) -> Option<Corner> {
+    let u = unit(sub(a, c))
+    let w = unit(sub(b, c))
+    if geom.dist(pt(0.0, 0.0), add(u, w, 1.0)) < 0.02 { return .None }
+    let mid = unit(add(u, w, 1.0))
+    let go = ray(shapes, c, mid, rad)?
+    let angle = std.f64.acos(std.f64.min(1.0, std.f64.max(-1.0, dot(u, w))))
+    let side = unit(add(w, u, -dot(u, w)))
+    let far = go
+    for k in 0..=16u64 {
+        far = std.f64.max(far, ray(shapes, c, turned(u, side, angle, k, 16), rad)?)
+    }
+    let n = std.f64.ceil(angle * (far + cw) / STEP).to_u64() + 1
+    let r = rad + cw / 2.0
+    let pieces: Vec<board.Piece> = [bez(arc_cubic(c, r, u, mid)), bez(arc_cubic(c, r, mid, w))]
+    let area = Vec.new<geom.Pt>()
+    for k in 0..=16u64 {
+        area.push(add(c, turned(u, side, angle, k, 16), rad))
+    }
+    let hits = Vec.new<geom.Pt>()
+    for i in 0..=n {
+        let k = n - i
+        let d = turned(u, side, angle, k, n)
+        let t = ray(shapes, c, d, rad)?
+        let hit = add(c, d, std.f64.max(t + cw / 2.0, r))
+        let rim = add(c, d, r)
+        let back = i % 2 == 1
+        let from = if back { hit } else { rim }
+        let to = if back { rim } else { hit }
+        let at = board.piece_end(pieces[pieces.len() - 1])
+        if geom.dist(at, from) > 1e-9 { pieces.push(line(at, from)) }
+        if geom.dist(from, to) > 1e-9 { pieces.push(line(from, to)) }
+        hits.push(add(c, d, t))
+    }
+    for h in hits { area.push(h) }
+    .Some(Corner { c: c, rad: rad, cw: cw, u: u, w: w, tip: add(c, mid, go), depth: far - rad, pieces: pieces, area: area })
+}
+
+/// One fillet for each corner, the largest that verify accepts. Corners that
+/// lie on each other: the most compact one wins.
+fn choose(mut run: Run, net: str, layer: str, cands: [Corner]) {
+    let used = Vec.filled<bool>(cands.len(), false)
+    let picks = Vec.new<u64>()
+    loop {
+        let best = cands.len()
+        for i in 0..cands.len() {
+            if !used[i] && (best == cands.len() || cands[i].rad > cands[best].rad) { best = i }
+        }
+        if best == cands.len() { break }
+        used[best] = true
+        let taken = false
+        for p in picks {
+            if geom.dist(cands[p].tip, cands[best].tip) < 0.5 { taken = true }
+        }
+        if taken { continue }
+        if verify.fits(run.b, run.check, corner_route(net, layer, cands[best])) { picks.push(best) }
+    }
+    let done = Vec.new<u64>()
+    let seen = Vec.filled<bool>(picks.len(), false)
+    for _ in 0..picks.len() {
+        let best = picks.len()
+        for i in 0..picks.len() {
+            if !seen[i] && (best == picks.len() || cands[picks[i]].depth < cands[picks[best]].depth) { best = i }
+        }
+        seen[best] = true
+        let k = picks[best]
+        let over = false
+        for d in done {
+            if board.point_in_poly(cands[k].c, cands[d].area.clone()) || board.point_in_poly(cands[d].c, cands[k].area.clone()) { over = true }
+        }
+        if over { continue }
+        done.push(k)
+        let route = corner_route(net, layer, cands[k])
+        run.counts.fillets += 1
+        run.counts.mm = run.counts.mm + board.route_len(route)
+        run.added.push(route)
+    }
+}
+
+fn corner_route(net: str, layer: str, c: Corner) -> board.Route {
+    board.Route { net: net.clone(), width: c.cw, pieces: c.pieces.clone(), layer: layer.clone(), kind: "drop" }
+}
+
+/// Fillets in every corner under 130 degrees: between two tracks of a net, or in
+/// a sharp corner of one track. A ball rolls along each track edge; where it
+/// meets other copper of the net, it rests in a corner.
+fn fillets(mut run: Run, tracks: [Track]) {
+    for ti in 0..tracks.len() {
+        let net = tracks[ti].net.clone()
+        let layer = tracks[ti].layer.clone()
+        let first = true
+        for j in 0..ti {
+            if tracks[j].net == net && tracks[j].layer == layer { first = false }
+        }
+        if !first { continue }
+        let shapes = Vec.new<Shape>()
+        for k in ti..tracks.len() {
+            if tracks[k].net != net || tracks[k].layer != layer { continue }
+            let pts = tracks[k].pts.view_of()
+            let i: u64 = 0
+            while i + 1 < pts.len() {
+                let j = if i + 5 < pts.len() { i + 5 } else { pts.len() - 1 }
+                shapes.push(Shape { a: pts[i], b: pts[j], r: tracks[k].width / 2.0, boxed: false, track: k.to_i64() })
+                i = j
+            }
+        }
+        for p in run.b.pads {
+            if p.net != net || !board.pad_on(p.side, layer) { continue }
+            let c = pt(p.x, p.y)
+            if p.shape == "rect" {
+                shapes.push(Shape { a: c, b: pt(p.w / 2.0, p.h / 2.0), r: 0.0, boxed: true, track: -1 })
+            } else {
+                shapes.push(Shape { a: c, b: c, r: std.f64.min(p.w, p.h) / 2.0, boxed: false, track: -1 })
+            }
+        }
+        for v in run.b.vias {
+            if v.net == net { shapes.push(Shape { a: pt(v.x, v.y), b: pt(v.x, v.y), r: v.d / 2.0, boxed: false, track: -1 }) }
+        }
+        let cands = Vec.new<Corner>()
+        for f in [1.0f64, 0.66, 0.5, 0.33, 0.22, 0.15, 0.1, 0.06] {
+            for s in shapes {
+                if s.track < 0 { continue }
+                let width = 2.0 * s.r
+                let rad = f * std.f64.min(2.5, 3.0 * width)
+                let cw = std.f64.min(CURVE_W, width)
+                let n = unit(perp(sub(s.b, s.a)))
+                for side in [1.0f64, -1.0] {
+                    let n2 = pt(n.x * side, n.y * side)
+                    let c0 = add(s.a, n2, s.r + rad)
+                    let c1 = add(s.b, n2, s.r + rad)
+                    let free0 = nearest_copper(shapes.view_of(), c0, rad + 0.1).1 >= rad - 0.004
+                    let free1 = nearest_copper(shapes.view_of(), c1, rad + 0.1).1 >= rad - 0.004
+                    if free0 == free1 { continue }
+                    let good = if free0 { c0 } else { c1 }
+                    let bad = if free0 { c1 } else { c0 }
+                    for _ in 0..8 {
+                        let m = add(good, sub(bad, good), 0.5)
+                        if nearest_copper(shapes.view_of(), m, rad + 0.1).1 >= rad - 0.004 { good = m } else { bad = m }
+                    }
+                    let hit = nearest_copper(shapes.view_of(), bad, rad + 0.1)
+                    let a = add(good, n2, -rad)
+                    // The angle of the corner is 180 degrees minus the angle
+                    // between the contacts: 130 degrees means cos 50 degrees.
+                    let turn = dot(unit(sub(a, good)), unit(sub(hit.0, good)))
+                    if hit.2 < 0 || turn >= 0.643 { continue }
+                    // Under 45 degrees the fill is at most 3 track widths long.
+                    let narrow = std.f64.acos(std.f64.max(-1.0, turn))
+                    let open = std.f64.PI - narrow
+                    if open < geom.rad(45.0) && rad > 3.0 * width * std.f64.tan(open / 2.0) + 1e-6 { continue }
+                    let again = false
+                    for q in cands {
+                        if geom.dist(q.c, good) < 0.05 { again = true }
+                    }
+                    if again { continue }
+                    if corner(shapes.view_of(), cw, good, rad, a, hit.0) is .Some(found) { cands.push(found) }
+                }
+            }
+        }
+        choose(mut run, net, layer, cands.view_of())
+    }
+}
+
+/// The bare places between two pieces of copper of one net, narrower than the
+/// clearance. For each: the middle of the gap, the gap, and the sample of the
+/// first track, so that neighbours make one run.
+struct Gap {
+    mid: geom.Pt
+    gap: f64
+    track: u64
+    at: u64
+}
+
+/// Samples of the track each 0.1 mm, with the end.
+fn coarse(t: Track) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    let i: u64 = 0
+    while i < t.pts.len() {
+        out.push(t.pts[i])
+        i += 5
+    }
+    if !t.pts.is_empty() { out.push(t.pts[t.pts.len() - 1]) }
+    out
+}
+
+fn bare_gaps(b: board.Board, tracks: [Track]) -> Vec<Gap> {
+    let lines = Vec.new<Vec<geom.Pt>>()
+    let boxes = Vec.new<(f64, f64, f64, f64)>()
+    for t in tracks {
+        let line = coarse(t)
+        let box: (f64, f64, f64, f64) = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+        for q in line {
+            box = (std.f64.min(box.0, q.x), std.f64.min(box.1, q.y), std.f64.max(box.2, q.x), std.f64.max(box.3, q.y))
+        }
+        lines.push(line)
+        boxes.push(box)
+    }
+    let out = Vec.new<Gap>()
+    for i in 0..tracks.len() {
+        let limit = board.net_clearance(b, tracks[i].net) + 0.05
+        // The tracks that can share a gap with this one.
+        let near = Vec.new<u64>()
+        for j in 0..tracks.len() {
+            if j == i || tracks[j].net != tracks[i].net || tracks[j].layer != tracks[i].layer { continue }
+            let reach = (tracks[i].width + tracks[j].width) / 2.0 + std.f64.max(limit, 0.75 * tracks[i].width)
+            if boxes[i].0 > boxes[j].2 + reach || boxes[j].0 > boxes[i].2 + reach || boxes[i].1 > boxes[j].3 + reach || boxes[j].1 > boxes[i].3 + reach { continue }
+            near.push(j)
+        }
+        if near.is_empty() { continue }
+        for k in 0..lines[i].len() {
+            let p = lines[i][k]
+            for j in near {
+                // One side is enough: the pair is looked at from the lower number.
+                if j < i { continue }
+                let reach = (tracks[i].width + tracks[j].width) / 2.0 + std.f64.max(limit, 0.75 * tracks[i].width)
+                if p.x < boxes[j].0 - reach || p.x > boxes[j].2 + reach || p.y < boxes[j].1 - reach || p.y > boxes[j].3 + reach { continue }
+                let q = lines[j][nearest(lines[j].view_of(), p)]
+                let d = geom.dist(p, q)
+                let gap = d - (tracks[i].width + tracks[j].width) / 2.0
+                let narrow = std.f64.max(limit, 0.75 * std.f64.min(tracks[i].width, tracks[j].width))
+                if gap <= 0.01 || gap >= narrow { continue }
+                let mid = add(p, unit(sub(q, p)), tracks[i].width / 2.0 + gap / 2.0)
+                // Copper of the net may lie there: the track itself, another one or a pad.
+                let covered = geom.dist(lines[i][nearest(lines[i].view_of(), mid)], mid) <= tracks[i].width / 2.0
+                for pad in b.pads {
+                    if covered { break }
+                    if pad.net == tracks[i].net && std.f64.abs(mid.x - pad.x) <= pad.w / 2.0 && std.f64.abs(mid.y - pad.y) <= pad.h / 2.0 { covered = true }
+                }
+                for n in near {
+                    if covered { break }
+                    if geom.dist(lines[n][nearest(lines[n].view_of(), mid)], mid) <= tracks[n].width / 2.0 {
+                        covered = true
+                        break
+                    }
+                }
+                if !covered {
+                    out.push(Gap { mid: mid, gap: gap, track: i, at: k })
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The number of slits of the board: gaps and wedges in the copper of one net
+/// that are narrower than the clearance.
+pub fn slits(b: board.Board) -> u64 {
+    let tracks = Vec.new<Track>()
+    for r in b.routes {
+        tracks.push(track_of(b, r))
+    }
+    let gaps = bare_gaps(b, tracks.view_of())
+    let group = Vec.new<u64>()
+    for i in 0..gaps.len() {
+        group.push(i)
+        for j in 0..i {
+            if group[j] != i && geom.dist(gaps[i].mid, gaps[j].mid) < 0.5 {
+                let old = group[j]
+                for k in 0..group.len() {
+                    if group[k] == old { group[k] = i }
+                }
+            }
+        }
+    }
+    let n: u64 = 0
+    for i in 0..group.len() {
+        let first = true
+        for j in 0..i {
+            if group[j] == group[i] {
+                first = false
+                break
+            }
+        }
+        let size: u64 = 0
+        for g in group {
+            if g == group[i] { size += 1 }
+        }
+        // A shorter one is the last tip of a corner: nobody sees it.
+        if first && size >= 3 { n += 1 }
+    }
+    n
+}
+
+/// Fill each slit with a short wide stroke in its middle. The stroke stays
+/// between the outer edges of the two tracks, so it comes no nearer to others.
+fn close_slits(mut run: Run) {
+    let tracks = Vec.new<Track>()
+    for r in run.b.routes {
+        tracks.push(track_of(run.b, r))
+    }
+    for r in run.added {
+        tracks.push(track_of(run.b, r))
+    }
+    let gaps = bare_gaps(run.b, tracks.view_of())
+    let from: u64 = 0
+    while from < gaps.len() {
+        let to = from + 1
+        let widest = gaps[from].gap
+        while to < gaps.len() && gaps[to].track == gaps[from].track && gaps[to].at <= gaps[to - 1].at + 2 && geom.dist(gaps[to].mid, gaps[to - 1].mid) < 0.4 {
+            widest = std.f64.max(widest, gaps[to].gap)
+            to += 1
+        }
+        let t = tracks[gaps[from].track]
+        let pieces = Vec.new<board.Piece>()
+        for i in from..to - 1 {
+            pieces.push(line(gaps[i].mid, gaps[i + 1].mid))
+        }
+        if pieces.is_empty() {
+            pieces.push(line(gaps[from].mid, add(gaps[from].mid, pt(1.0, 0.0), 0.02)))
+        }
+        let r = board.Route { net: t.net.clone(), width: widest + 0.16, pieces: pieces, layer: t.layer.clone(), kind: "drop" }
+        if verify.fits(run.b, run.check, r.clone()) { run.added.push(r) }
+        from = to
+    }
+}
+
+/// Cell of the picture of the copper that fill_crumbs looks at (mm).
+const CRUMB_CELL: f64 = 0.08
+/// A hole in the copper of one net that is smaller than this is a crumb (mm2).
+const CRUMB_MM2: f64 = 1.0
+/// No net, or two: the hole stays.
+const NOBODY: u64 = 0
+
+fn cell_of(v: f64) -> u64 {
+    if v <= 0.0 { 0u64 } else { std.f64.floor(v / CRUMB_CELL).to_u64() }
+}
+
+/// 1 + the index of the net, or one past the last for a name that is no net.
+fn net_id(names: [str], n: str) -> u64 {
+    for i in 0..names.len() {
+        if names[i] == n { return i + 1 }
+    }
+    names.len() + 1
+}
+
+/// Mark the cells within `r` of the segment a-c as copper of `net`.
+fn paint(mut grid: Vec<u64>, nx: u64, ny: u64, a: geom.Pt, c: geom.Pt, r: f64, net: u64) {
+    let cell = CRUMB_CELL
+    for j in cell_of(std.f64.min(a.y, c.y) - r)..std.num.min(ny, cell_of(std.f64.max(a.y, c.y) + r) + 1) {
+        for i in cell_of(std.f64.min(a.x, c.x) - r)..std.num.min(nx, cell_of(std.f64.max(a.x, c.x) + r) + 1) {
+            let q = pt((i.to_f64() + 0.5) * cell, (j.to_f64() + 0.5) * cell)
+            if geom.pt_seg_dist(q, a, c) <= r { grid[j * nx + i] = net }
+        }
+    }
+}
+
+/// Fill the small holes that the strokes leave inside a joint of one net: a
+/// hole of bare board with copper of one net all around.
+fn fill_crumbs(mut run: Run) {
+    let cell = CRUMB_CELL
+    let nx = std.f64.ceil(run.b.width / cell).to_u64()
+    let ny = std.f64.ceil(run.b.height / cell).to_u64()
+    let most = std.f64.floor(CRUMB_MM2 / (cell * cell)).to_u64()
+    let names = Vec.new<str>()
+    for n in run.b.nets {
+        names.push(n.clone())
+    }
+    for layer in ["top", "bottom"] {
+        let grid = Vec.filled<u64>(nx * ny, NOBODY)
+        for list in [run.b.routes.clone(), run.added.clone()] {
+            for r in list {
+                if board.route_layer(run.b, r) != layer { continue }
+                let net = net_id(names.view_of(), r.net)
+                for p in r.pieces {
+                    let line = verify.piece_points(p)
+                    for k in 1..line.len() {
+                        paint(mut grid, nx, ny, line[k - 1], line[k], r.width / 2.0, net)
+                    }
+                }
+            }
+        }
+        for p in run.b.pads {
+            if !board.pad_on(p.side, layer) { continue }
+            let h = if p.shape == "round" { p.w / 2.0 } else { p.h / 2.0 }
+            let net = net_id(names.view_of(), p.net)
+            if p.w >= h * 2.0 {
+                paint(mut grid, nx, ny, pt(p.x - p.w / 2.0 + h, p.y), pt(p.x + p.w / 2.0 - h, p.y), h, net)
+            } else {
+                paint(mut grid, nx, ny, pt(p.x, p.y - std.f64.max(0.0, h - p.w / 2.0)), pt(p.x, p.y + std.f64.max(0.0, h - p.w / 2.0)), p.w / 2.0, net)
+            }
+        }
+        for v in run.b.vias {
+            paint(mut grid, nx, ny, pt(v.x, v.y), pt(v.x, v.y), v.d / 2.0, net_id(names.view_of(), v.net))
+        }
+        let seen = Vec.filled<bool>(nx * ny, false)
+        for start in 0..nx * ny {
+            if seen[start] || grid[start] != NOBODY { continue }
+            seen[start] = true
+            let hole = Vec.new<u64>()
+            hole.push(start)
+            let owner = NOBODY
+            let open = false
+            let k: u64 = 0
+            while k < hole.len() {
+                let c = hole[k]
+                k += 1
+                let i = c % nx
+                let j = c / nx
+                if i == 0 || j == 0 || i + 1 == nx || j + 1 == ny {
+                    open = true
+                    continue
+                }
+                for d in [c - 1, c + 1, c - nx, c + nx] {
+                    if grid[d] != NOBODY {
+                        if owner == NOBODY { owner = grid[d] } else if owner != grid[d] { open = true }
+                    } else if !seen[d] {
+                        seen[d] = true
+                        hole.push(d)
+                    }
+                }
+            }
+            if open || hole.len() > most || owner == NOBODY || owner > names.len() { continue }
+            // One short stroke per cell row, from the first cell to the last.
+            std.slice.sort_u64(mut hole)
+            let from: u64 = 0
+            while from < hole.len() {
+                let to = from
+                while to + 1 < hole.len() && hole[to + 1] == hole[to] + 1 { to += 1 }
+                let y = ((hole[from] / nx).to_f64() + 0.5) * cell
+                let a = pt(((hole[from] % nx).to_f64() + 0.5) * cell, y)
+                let c = pt(((hole[to] % nx).to_f64() + 0.5) * cell + 0.01, y)
+                let r = board.Route { net: names[owner - 1].clone(), width: cell * 2.5, pieces: [line(a, c)].to_vec(), layer: layer.clone(), kind: "drop" }
+                if verify.fits(run.b, run.check, r.clone()) { run.added.push(r) }
+                from = to + 1
+            }
+        }
+    }
+}
+
+/// Add the drops to the board. Old drops are removed first.
+pub fn add_drops(mut b: board.Board) -> Counts {
+    provide { route.Timer.Null } {
+        add_drops_watched(mut b)
+    }
+}
+
+/// add_drops that shows the drops to the watcher while it makes them.
+pub fn add_drops_watched(mut b: board.Board) -> Counts needs { route.Timer } {
+    let kept = Vec.new<board.Route>()
+    for r in b.routes {
+        if r.kind != "drop" { kept.push(r.clone()) }
+    }
+    b.routes = kept
+    let tracks = Vec.new<Track>()
+    for r in b.routes {
+        tracks.push(track_of(b, r))
+    }
+    let run = Run { b: b.clone(), check: verify.checker(b), added: Vec.new<board.Route>(), counts: Counts { pads: 0, joins: 0, full: 0, smaller: 0, none: 0, wide: 0, fillets: 0, mm: 0.0 } }
+    let pads = pad_drops(mut run, tracks.view_of())
+    // Each step ends with a record of its own, so that its drops show as a group.
+    let shown = tell(run, pads, pads, 0)
+    join_drops(mut run, tracks.view_of())
+    shown = tell(run, pads, pads, shown)
+    fillets(mut run, tracks.view_of())
+    let _ = tell(run, pads, pads, shown)
+    close_slits(mut run)
+    // A filled wedge can leave a new one at its mouth.
+    close_slits(mut run)
+    fill_crumbs(mut run)
+    for r in run.added {
+        b.routes.push(r.clone())
+    }
+    neck_steps(mut b)
+    run.counts
+}
+
+/// Where a neck meets the wide track, the width grows in two short steps: each
+/// is a wider piece over the end of the neck, kept when no rule breaks.
+fn neck_steps(mut b: board.Board) {
+    let necks = Vec.new<board.Route>()
+    for r in b.routes {
+        if r.kind == "neck" && !r.pieces.is_empty() { necks.push(r.clone()) }
+    }
+    for r in necks {
+        let wide = board.net_width(b, r.net)
+        let from = board.piece_start(r.pieces[0])
+        let end = board.piece_end(r.pieces[0])
+        let step = std.f64.min(0.25, geom.dist(from, end) / 4.0)
+        let back = unit(sub(from, end))
+        for k: u64 in 0..2 {
+            let width = r.width + (wide - r.width) * (2.0 - k.to_f64()) / 3.0
+            let a = add(end, back, step * k.to_f64())
+            let z = add(end, back, step * (k.to_f64() + 1.0))
+            let clean = board.drc(b).len()
+            b.routes.push(board.Route { net: r.net.clone(), width: width, pieces: [line(a, z)].to_vec(), layer: r.layer.clone(), kind: "drop" })
+            if board.drc(b).len() > clean {
+                let kept = Vec.new<board.Route>()
+                for i in 0..b.routes.len() - 1 {
+                    kept.push(b.routes[i].clone())
+                }
+                b.routes = kept
+            }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: drops <routed.json> <out.json>")
+            fail std.Malformed { at: 0 }
+        }
+        let b = board.parse(std.sys.Fs.read_text(args[0])?)?
+        let before = slits(b)
+        let c = add_drops(mut b)
+        std.sys.Stdio.write_out("slits: ${before} before, ${slits(b)} after\n")?
+        std.sys.write_text(args[1], "${std.json.encode_pretty(b)}\n")?
+        let all = Vec.new<Track>()
+        for r in b.routes {
+            all.push(track_of(b, r))
+        }
+        let dots = ""
+        for g in bare_gaps(b, all.view_of()) {
+            dots.push("${g.mid.x} ${g.mid.y} ${g.gap} ${g.track}\n")
+        }
+        std.sys.write_text("${args[1]}.gaps", dots)?
+        std.sys.Stdio.write_out("drops: places=${c.pads + c.joins} pads=${c.pads} joins=${c.joins} full=${c.full} smaller=${c.smaller} none=${c.none} wide_skipped=${c.wide} fillets=${c.fillets} extra_mm=${(c.mm * 10.0).round() / 10.0}\n")?
+    }
+}

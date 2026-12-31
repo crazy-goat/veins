@@ -1,0 +1,273 @@
+namespace desktop
+
+// The cards of the left column: a part, a net, a step, the problems and the keys.
+
+/// The styles of a card.
+priv struct Ink {
+    title: ui.StyleId
+    head: ui.StyleId
+    text: ui.StyleId
+    quiet: ui.StyleId
+    button: ui.StyleId
+    close: ui.StyleId
+    row: ui.StyleId
+}
+
+priv fn inks(mut v: ui.View<Msg>, k: Colors) -> Ink {
+    let row = ui.Style.plain().with_pad_xy(4.0, 5.0).with_radius(7.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0))
+    Ink {
+        title: v.style(ui.Style.plain().with_font(ui.Font.sized(20.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0))),
+        head: v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_BOLD)).with_color(ui.Color.from_rgb(k.text, 1.0))),
+        text: v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0))),
+        quiet: v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0))),
+        button: v.style(ui.Style.plain().with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, 9.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0))),
+        close: v.style(row.with_font(ui.Font.sized(15.0, ui.FACE_REGULAR))),
+        row: v.style(row.with_font(ui.Font.sized(13.0, ui.FACE_REGULAR))),
+    }
+}
+
+/// The card that the panel asks for; "" shows none, but a problem has its list.
+pub fn card_of(s: Viewer) -> str {
+    if !s.panel.is_empty() {
+        s.panel.clone()
+    } else if status_of(s).kind == WHO_PROBLEM {
+        "errors"
+    } else {
+        ""
+    }
+}
+
+priv fn lines(mut v: ui.View<Msg>, key: str, text: str, look: ui.StyleId, width: f64) {
+    let parts = lines_of(mut v, text, 13.0, ui.FACE_REGULAR, width)
+    v.col(key, ui.Box { gap: 1.0 }) { mut v =>
+        for i in 0..parts.len() {
+            v.text("l${i}", parts[i].clone(), look)
+        }
+    }
+}
+
+priv fn wide_button(mut v: ui.View<Msg>, key: str, label: str, l: Ink, width: f64, move msg: Msg) {
+    v.button_box(key, label, ui.Sizing.fixed(width.to_f32()), ui.Sizing.Hug, l.button, move msg)
+}
+
+priv fn heading(mut v: ui.View<Msg>, l: Ink, title: str) {
+    v.row("hd", ui.Box { h: ui.Sizing.fixed(28.0), gap: 8.0 }) { mut v =>
+        v.text("t", title, l.title)
+        v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+        v.button_styled("close", "✕", l.close, Msg.Panel { what: "" })
+    }
+}
+
+/// The refs of the other parts on a net, or their number when many.
+priv fn others(m: Model, net: str, ref: str) -> str {
+    let refs = Vec.new<str>()
+    for n in m.nets {
+        if n.name == net {
+            for pin in n.pins {
+                let other: str = std.text.split(pin, ".")[0].clone()
+                if other != ref && !refs.contains(other) {
+                    refs.push(other)
+                }
+            }
+        }
+    }
+    if refs.len() > 3 { "${refs.len()} parts" } else { std.text.join(refs, ", ") }
+}
+
+priv fn part_card(mut v: ui.View<Msg>, m: Model, ref: str, l: Ink, width: f64) {
+    heading(mut v, l, ref)
+    let value = ""
+    for p in m.info {
+        if p.r#ref == ref {
+            value = p.value.clone()
+        }
+    }
+    let what = part_words(ref)
+    lines(mut v, "what", if value.is_empty() { "${what}." } else { "${value}. ${what}." }, l.quiet, width)
+    for g in m.groups {
+        if g.1.contains(ref) {
+            lines(mut v, "block", "In the block ${g.0}.", l.text, width)
+        }
+    }
+    wide_button(mut v, "sch", "Show in the schematic", l, width, Msg.Tab { schematic: true })
+    v.text("pins", "Pins", l.head)
+    // The pins in the order of their numbers.
+    let found = Vec.new<(u64, str, str)>()
+    for n in m.nets {
+        for pin in n.pins {
+            if pin.starts_with("${ref}.") {
+                let number: str = pin[ref.len() + 1..].clone()
+                let order = (std.num.parse_f64(number) ?? 0.0).to_u64()
+                found.push((order, number, n.name.clone()))
+            }
+        }
+    }
+    let last: u64 = 0
+    for at in 0..found.len() {
+        let best: u64 = 1000000
+        for f in found {
+            if f.0 > last && f.0 < best {
+                best = f.0
+            }
+        }
+        last = best
+        for f in found {
+            if f.0 == best {
+                let net = f.2.clone()
+                let number = f.1.clone()
+                let rest = others(m, net, ref)
+                v.row("pin${at}", ui.Box { gap: 8.0 }) { mut v =>
+                    v.col("n", ui.Box { w: ui.Sizing.fixed(56.0), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", "pin ${number}", l.quiet) }
+                    v.button_styled("net", net.clone(), l.row, Msg.Panel { what: "net:${net}" })
+                    v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+                    v.col("o", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", rest, l.quiet) }
+                }
+            }
+        }
+    }
+    if !sheet_link(m, ref).is_empty() {
+        wide_button(mut v, "sheet", "Open the data sheet", l, width, Msg.DataSheet)
+    }
+    wide_button(mut v, "move", "Move this part", l, width, Msg.AskMove { part: ref.clone() })
+}
+
+/// "On both sides, 0.5 mm wide, 63 mm long."
+priv fn track_words(b: board.Board, net: str) -> str {
+    let width = 0.0
+    let top = false
+    let bottom = false
+    for r in b.routes {
+        if r.net == net && r.kind != "drop" {
+            width = std.f64.max(width, r.width)
+            top = top || r.layer == "top"
+            bottom = bottom || r.layer == "bottom"
+        }
+    }
+    let side: str = if top && bottom { "both sides" } else if top { "the front" } else if bottom { "the back" } else { "the board" }
+    "On ${side}, ${tenth(width)} mm wide, ${std.f64.round(net_copper(b, net)).to_i64()} mm long."
+}
+
+priv fn net_card(mut v: ui.View<Msg>, m: Model, name: str, l: Ink, width: f64) {
+    heading(mut v, l, name)
+    let pins = Vec.new<str>()
+    for n in m.nets {
+        if n.name == name {
+            pins = n.pins.clone()
+        }
+    }
+    lines(mut v, "what", net_words(name, pins.len()), l.quiet, width)
+    if m.routed {
+        v.text("th", "Track", l.head)
+        lines(mut v, "track", track_words(m.board, name), l.text, width)
+        let held = false
+        let drawn = false
+        for r in m.board.routes {
+            if r.net == name {
+                drawn = true
+                held = held || r.kind == "lock"
+            }
+        }
+        if held {
+            lines(mut v, "held", "Locked: no tool moves or changes these tracks.", l.text, width)
+        }
+        if drawn {
+            wide_button(mut v, "lock", if held { "Unlock" } else { "Lock" }, l, width, Msg.LockNet { net: name.clone(), off: held })
+        }
+    }
+    v.text("ch", "It connects", l.head)
+    let groups = by_part(pins)
+    for i in 0..groups.len() {
+        let ref: str = groups[i].0.clone()
+        let numbers: str = if groups[i].1.len() > 3 { "${groups[i].1.len()} pins" } else { "pin ${std.text.join(groups[i].1, ", ")}" }
+        v.row("p${i}", ui.Box { gap: 8.0 }) { mut v =>
+            v.button_box("ref", ref.clone(), ui.Sizing.fixed(56.0), ui.Sizing.Hug, l.row, Msg.Panel { what: "part:${ref}" })
+            v.col("k", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", std.text.split(part_words(ref), ",")[0].clone(), l.text) }
+            v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+            v.col("n", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", numbers, l.quiet) }
+        }
+    }
+}
+
+priv fn step_words(s: Viewer, at: u64, done: bool) -> str {
+    let parts: str = match s.good {
+        .Some(m) => "${m.parts} parts",
+        .None => "the parts",
+    }
+    if at == 0 {
+        if s.open > 0 { "${s.open} pins are open." } else if s.good is .Some(m) { "${m.parts} parts and ${m.nets.len()} connections." } else { "" }
+    } else if at == 1 {
+        if done { "You approved the schematic at ${s.sign.at}. A change of the schematic needs a new approval." } else { "You approve the schematic one time. After that the program continues alone." }
+    } else if at == 2 {
+        if done { if s.good is .Some(m) { "The program put ${parts} on a board of ${std.f64.round(m.board.width).to_i64()} x ${std.f64.round(m.board.height).to_i64()} mm." } else { "" } } else { "The program puts the parts on the board." }
+    } else if at == 3 {
+        if done { "All connections have a track. ${s.run.summary}" } else { "The program draws the tracks." }
+    } else if done {
+        "The factory files are beside the board."
+    } else {
+        "The factory makes the board from these files."
+    }
+}
+
+priv fn step_card(mut v: ui.View<Msg>, s: Viewer, at: u64, l: Ink, width: f64) {
+    let done = done_of(s)
+    heading(mut v, l, FOUR[at].clone())
+    lines(mut v, "what", step_words(s, at, done[at]), l.quiet, width)
+    if at == 0 {
+        wide_button(mut v, "look", "Look at the schematic", l, width, Msg.Tab { schematic: true })
+    }
+    if at == 1 {
+        wide_button(mut v, "place", "Place the parts again", l, width, Msg.Clicked { button: .Place })
+    }
+    if at == 2 {
+        wide_button(mut v, "route", "Draw the tracks again", l, width, Msg.Clicked { button: .Route })
+        wide_button(mut v, "bend", "Make the tracks rounder", l, width, Msg.Clicked { button: .Bend })
+    }
+}
+
+priv fn errors_card(mut v: ui.View<Msg>, s: Viewer, l: Ink, width: f64) {
+    heading(mut v, l, "What it means")
+    let notes = all_notes(s)
+    if notes.is_empty() {
+        let open = if s.good is .Some(m) && m.routed { open_wires(m) } else { 0u64 }
+        let words: str = if open > 0 { "Some connections have no track yet. Draw the tracks again." } else { "There are no problems." }
+        lines(mut v, "none", words, l.quiet, width)
+    }
+    for i in 0..notes.len() {
+        let parts = lines_of(mut v, notes[i].0, 13.0, ui.FACE_REGULAR, width - 8.0)
+        // A button draws one line: one button for each line of the note.
+        for j in 0..parts.len() {
+            v.button_box("n${i}-${j}", parts[j].clone(), ui.Sizing.fixed(width.to_f32()), ui.Sizing.Hug, l.row, Msg.GoNote { at: i })
+        }
+    }
+}
+
+priv fn keys_card(mut v: ui.View<Msg>, l: Ink, width: f64) {
+    heading(mut v, l, "Keys")
+    let keys = ["1 2 3 4 5: Code, Schematic, Board, 3D, Manual", "F B: only front, only back", "L: labels", "G: GND copper", "0: show all", "Enter: the yellow button", "Esc: close the card", "/ or Cmd F: find a part", "Cmd S, Cmd R: save, load the file"]
+    for i in 0..keys.len() {
+        lines(mut v, "k${i}", keys[i].clone(), l.text, width)
+    }
+}
+
+/// Draw the card of the column.
+pub fn draw_card(mut v: ui.View<Msg>, s: Viewer, k: Colors, card: str, width: f64, h: f64) {
+    let l = inks(mut v, k)
+    v.scroll("card", ui.Box { h: ui.Sizing.fixed(h.to_f32()), gap: 8.0 }) { mut v =>
+        if card == "errors" {
+            errors_card(mut v, s, l, width)
+        } else if card == "keys" {
+            keys_card(mut v, l, width)
+        } else if card.starts_with("step:") {
+            let at = (std.num.parse_f64(card[5..]) ?? 0.0).to_u64()
+            if at < FOUR.len() {
+                step_card(mut v, s, at, l, width)
+            }
+        } else if s.good is .Some(m) {
+            if card.starts_with("net:") {
+                net_card(mut v, m, card[4..].clone(), l, width)
+            } else if card.starts_with("part:") {
+                part_card(mut v, m, card[5..].clone(), l, width)
+            }
+        }
+    }
+}

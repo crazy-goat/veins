@@ -1,0 +1,272 @@
+namespace desktop
+
+// Work that takes long runs in a second process of this program, so the window
+// stays usable: the GND fill with the checks of the copper (about 5 s for the
+// watering board) and the factory files. The result of the first is kept in
+// ~/Library/Caches/veins/<id>-<name>.window-cache-<fill> with the hash of the routed file, so a redraw or a
+// change back costs nothing. A sign over the board says what runs.
+
+/// The first arguments of the second processes.
+pub const CHECK_ARG: str = "check-worker"
+pub const GERBER_ARG: str = "gerber-worker"
+
+/// What the cache holds for one routed file and one fill.
+pub struct Copper {
+    connected: bool
+    clean: bool
+    factory: bool
+    /// The board with the fill; None when there is no fill.
+    filled: Option<board.Board>
+}
+
+/// The work of the window and what the sign says about it.
+pub struct Work {
+    /// The process that fills and checks, 0 when there is none.
+    check: u64 = 0
+    /// The cache file and the key that it must give.
+    cache: str = ""
+    key: str = ""
+    /// A key whose process ended without a result: not started again.
+    failed: str = ""
+    /// The routed file of the last result of the check, and the result.
+    seen: str = ""
+    facts: Vec<bool> = []
+    /// The process that writes the factory files.
+    gerber: u64 = 0
+    /// The process that makes the assembly manual.
+    manual: u64 = 0
+    /// What runs, "" when nothing does, and since when (ns).
+    what: str = ""
+    since: u64 = 0
+    ticks: u64 = 0
+    /// The line of the sign, "" when there is no sign.
+    sign: str = ""
+    /// "... ready (6 s)" stays until this time.
+    ready_until: u64 = 0
+    /// An error stays until a click.
+    error: str = ""
+}
+
+/// The key of a routed file and a fill choice (FNV-1a).
+pub fn copper_key(routed: str, fill: str) -> str {
+    let h: u64 = 14695981039346656037
+    for i in 0..routed.len() {
+        h = std.u64.wrapping_mul(h ^ routed.byte(i).to_u64(), 1099511628211)
+    }
+    "k${h}-${fill}"
+}
+
+/// The key without the fill.
+pub fn routed_part(key: str) -> str {
+    std.text.split(key, "-")[0].clone()
+}
+
+/// The cache file of a board in `dir`; with no `dir`, beside the board.
+pub fn cache_path(dir: str, path: str, fill: str) -> str {
+    let base = run_base(path)
+    if dir.is_empty() {
+        return "${base}.window-cache-${fill}"
+    }
+    let names = std.text.split(base, "/")
+    "${dir}/${routed_part(copper_key(path, ""))}-${names[names.len() - 1]}.window-cache-${fill}"
+}
+
+/// ~/Library/Caches/veins, made if it is not there; "" when it cannot be.
+pub fn cache_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root: str = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? ""
+    if root.is_empty() {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        if home.is_empty() {
+            return ""
+        }
+        root = "${home}/Library/Caches"
+    }
+    let dir = "${root}/veins"
+    let _ = try std.sys.Fs.create_dir(root)
+    let _ = try std.sys.Fs.create_dir(dir)
+    match try std.sys.Fs.exists(dir) {
+        .Ok(there) => if there { dir } else { "" },
+        .Err(_) => "",
+    }
+}
+
+/// Remove the caches that an older window left beside the board.
+pub fn drop_old_cache(dir: str, path: str) needs { std.sys.Fs } {
+    if !dir.is_empty() {
+        for fill in ["off", "patches", "small", "full"] {
+            let _ = try std.sys.Fs.remove(cache_path("", path, fill))
+        }
+    }
+}
+
+/// The cache text: "key connected clean factory", then the board with its fill.
+pub fn read_copper(text: str, key: str) -> Option<Copper> {
+    let cut = std.text.split(text, "\n")
+    let head = std.text.split(cut[0], " ")
+    if head.len() != 4 || head[0] != key {
+        return .None
+    }
+    let filled: Option<board.Board> = .None
+    if cut.len() > 1 {
+        let rest: str = text[cut[0].len() + 1..].clone()
+        if !rest.is_empty() {
+            filled = try { Option<board.Board>.Some(board.parse(rest)?) } catch { _ => return .None }
+        }
+    }
+    .Some(Copper { connected: head[1] == "1", clean: head[2] == "1", factory: head[3] == "1", filled: filled })
+}
+
+priv fn flag(on: bool) -> str {
+    if on { "1" } else { "0" }
+}
+
+/// The work of the second process: fill, check, write the cache.
+pub fn run_checker(path: str, fill: str, cache: str) -> u8 needs { std.sys.Fs, std.sys.Process } {
+    let text = text_of_file(routed_path(path)) ?? ""
+    let b = try {
+        board.parse(text)?
+    } catch {
+        _ => return 1,
+    }
+    b.fills = []
+    let size = fill_size(fill)
+    if size > 0.0 {
+        fill_board(mut b, size)
+    }
+    let facts = Facts {}
+    check_copper(mut facts, b)
+    let out = "${copper_key(text, fill)} ${flag(facts.connected)} ${flag(facts.clean)} ${flag(facts.factory)}\n"
+    if size > 0.0 {
+        out = "${out}${std.json.encode(b)}"
+    }
+    let done = try std.sys.Fs.write_atomic(cache, std.bytes.of_str(out).view_of())
+    if done.is_ok() { 0u8 } else { 1u8 }
+}
+
+priv fn fill_board(mut b: board.Board, size: f64) {
+    fill.apply(mut b, ["top", "bottom"], fill.Options { size: size })
+}
+
+/// The work of the process that writes the factory files.
+pub fn run_gerber(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let said = write_gerber(path)
+    let done = try std.sys.Fs.write_atomic("${run_base(path)}.gerber-result", std.bytes.of_str(said).view_of())
+    if done.is_ok() { 0u8 } else { 1u8 }
+}
+
+pub const MANUAL_ARG: str = "manual-worker"
+
+/// The work of the process that makes the manual and opens it in the browser.
+/// The result file is empty when all went well.
+pub fn run_manual(path: str, show: bool, lang: str) -> u8 needs { std.sys.Fs, std.sys.Process } {
+    let out = mcp.board_manual(manual_args(path, lang))
+    let said: str = if out.is_error { out.text.clone() } else { "" }
+    let done = try std.sys.Fs.write_atomic("${run_base(path)}.manual-result", std.bytes.of_str(said).view_of())
+    if show && !out.is_error {
+        open_link("${run_base(path)}.manual.html")
+    }
+    if done.is_ok() { 0u8 } else { 1u8 }
+}
+
+priv fn manual_args(path: str, lang: str) -> std.json.Value {
+    let text = "{\"file\": ${std.json.encode(path)}, \"lang\": ${std.json.encode(lang)}}"
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+pub fn open_link(at: str) needs { std.sys.Process } {
+    if at.is_empty() {
+        return
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, at)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// Start this program again for one piece of work. Returns its pid, or 0.
+pub fn start_self(args: [str]) -> u64 needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        for a in args {
+            std.sys.arg(mut cmd, a)
+        }
+        let options = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        }
+        let child = std.sys.spawn_io(cmd, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid.to_u64(),
+            .Err(std.sys.IoDetachError { child: left, .. }) => {
+                std.sys.IoChild.abort(move left)
+                0
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+pub fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    let there = try std.sys.Process.kill(pid, 0)
+    there.is_ok()
+}
+
+/// Stop a second process.
+pub fn end_process(pid: u64) needs { std.sys.Process } {
+    if pid != 0 {
+        let _ = try std.sys.Process.kill(pid, 9)
+    }
+}
+
+/// The name of the work of the check.
+pub fn check_name(fill: str) -> str {
+    if fill == "off" { "Checking the copper" } else { "Calculating GND fill" }
+}
+
+/// The name of a fill choice, as the button shows it.
+pub fn fill_name(fill: str) -> str {
+    if fill == "patches" || fill == "small" { "fill small" } else if fill == "full" { "fill full" } else { "lines" }
+}
+
+/// What the header says after a change of the choice.
+pub fn fill_said(fill: str) -> str {
+    if fill == "patches" {
+        "GND copper fill, about 3 mm around the tracks"
+    } else if fill == "full" {
+        "GND copper fill on all free area"
+    } else {
+        "GND as tracks"
+    }
+}
+
+const SPIN: [str; 4] = ["◐", "◓", "◑", "◒"]
+/// Time for which the sign says that the work is ready.
+const READY_NS: u64 = 3000000000
+
+/// Make the line of the sign. `what` is the work that runs now, "" for none.
+pub fn show_work(mut w: Work, what: str, now: u64) {
+    if what != w.what {
+        if what.is_empty() {
+            let done = if w.what.ends_with("GND fill") { "GND fill" } else { w.what.clone() }
+            w.sign = "${done} ready (${(now - w.since) / 1000000000} s)"
+            w.ready_until = now + READY_NS
+        } else {
+            w.since = now
+        }
+        w.what = what.clone()
+    }
+    if !what.is_empty() {
+        w.ticks += 1
+        w.sign = "${SPIN[w.ticks % 4]} ${what}... ${(now - w.since) / 1000000000} s"
+    } else if now >= w.ready_until {
+        w.sign = ""
+    }
+}
