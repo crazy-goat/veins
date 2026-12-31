@@ -78,6 +78,8 @@ pub struct BuyList {
     pub rows: Vec<BuyRow> = []
     /// Parts that the factory solders: not to buy.
     pub factory: Vec<str> = []
+    /// "en" or "pl": the language of the words for a person.
+    pub lang: str = "en"
 }
 
 /// Rows of the board that have no "why".
@@ -542,8 +544,9 @@ fn clean_details(text: str) -> str {
 fn buy_params(lang: str, x: Item, params: Vec<(str, str)>) -> Vec<(str, str)> {
     let kind = x.p.kind.clone()
     let value: str = if x.kind == "C" || x.kind == "CP" { cap_value(lang, x) } else { shown_value(lang, x) }
+    let en = lang == "en"
     let out = Vec.new<(str, str)>()
-    let mount: str = if !x.smd { "with wire legs, not SMD" } else if x.kind == "USB" || x.kind == "CONN" { "SMD" } else { "SMD, ${kind}" }
+    let mount: str = if !x.smd { if en { LEGS } else { LEGS_PL } } else if x.kind == "USB" || x.kind == "CONN" { "SMD" } else { "SMD, ${kind}" }
     if x.kind == "R" {
         out.push(("resistance", value))
         let small = !x.smd && !(kind.contains("Power") || kind.contains("DIN0") && !kind.contains("DIN0204") && !kind.contains("DIN0207"))
@@ -553,10 +556,10 @@ fn buy_params(lang: str, x: Item, params: Vec<(str, str)>) -> Vec<(str, str)> {
         out.push(("capacitance", value))
         out.push(("voltage", volts_in(x.p.value)))
         out.push(("type", cap_word(lang, cap_sort(x.p.kind, x.p.value).0).lower().split(" ")[0].clone()))
-        let size: str = if x.smd { kind.clone() } else if x.kind == "C" { "legs ${mm(lang, leg_gap(x))} apart" } else { "${mm(lang, std.f64.min(x.t.x1 - x.t.x0, x.t.y1 - x.t.y0))} wide, legs ${mm(lang, leg_gap(x))} apart" }
+        let size: str = if x.smd { kind.clone() } else if x.kind == "C" { if en { "legs ${mm(lang, leg_gap(x))} apart" } else { "nóżki co ${mm(lang, leg_gap(x))}" } } else if en { "${mm(lang, std.f64.min(x.t.x1 - x.t.x0, x.t.y1 - x.t.y0))} wide, legs ${mm(lang, leg_gap(x))} apart" } else { "szerokość ${mm(lang, std.f64.min(x.t.x1 - x.t.x0, x.t.y1 - x.t.y0))}, nóżki co ${mm(lang, leg_gap(x))}" }
         out.push(("size", size))
     } else if x.kind == "LED" {
-        out.push(("colour", x.p.value.clone()))
+        out.push(("colour", if en { x.p.value.clone() } else { colour_pl(x.p.value) }))
         out.push(("size", if kind.contains("3mm") { "3 mm" } else if kind.contains("5mm") { "5 mm" } else { "" }))
         out.push(("mount", mount))
     } else if x.kind == "SW" {
@@ -568,9 +571,9 @@ fn buy_params(lang: str, x: Item, params: Vec<(str, str)>) -> Vec<(str, str)> {
     } else if is_plug(x) {
         out.push(("pins", "${pins_of(x.p).len()}"))
         out.push(("pitch", mm(lang, leg_gap(x))))
-        out.push(("kind", if x.kind == "TERM" { "screw terminal" } else if x.kind == "HDR" { "male pins" } else { "female socket" }))
+        out.push(("kind", if x.kind == "TERM" { if en { "screw terminal" } else { "złącze śrubowe" } } else if x.kind == "HDR" { if en { "male pins" } else { "kołki" } } else if en { "female socket" } else { "gniazdo" }))
         if x.kind == "HDR" || x.kind == "SOCK" {
-            out.push(("angle", if kind.contains("Horizontal") || kind.contains("Angled") { "angled pins" } else { "straight pins" }))
+            out.push(("angle", if kind.contains("Horizontal") || kind.contains("Angled") { if en { "angled pins" } else { "kołki zagięte" } } else if en { "straight pins" } else { "kołki proste" }))
         }
     } else {
         if x.kind == "BUZ" && leg_gap(x) > 0.0 {
@@ -602,6 +605,16 @@ fn buy_params(lang: str, x: Item, params: Vec<(str, str)>) -> Vec<(str, str)> {
         }
     }
     out
+}
+
+/// The colour of a LED as a Polish shop says it.
+fn colour_pl(value: str) -> str {
+    for (word, said) in [("red", "czerwona"), ("green", "zielona"), ("blue", "niebieska"), ("yellow", "żółta"), ("white", "biała"), ("orange", "pomarańczowa"), ("infrared", "podczerwona")] {
+        if value.lower() == word {
+            return said.clone()
+        }
+    }
+    value.clone()
 }
 
 /// The capacitance alone: "100u 16V" is "100 µF".
@@ -715,6 +728,12 @@ fn buy_name(lang: str, x: Item) -> str {
         let case = case_of(x)
         return if case.is_empty() { "${sort} ${number}" } else { "${sort} ${number} (${case})" }
     }
+    // "MF-RG300 3A" after "... MF-RG300": only "3A" is new.
+    let fresh = Vec.new<str>()
+    for w in extra.split(" ") {
+        if !head.split(" ").contains(w) { fresh.push(w.clone()) }
+    }
+    extra = std.text.join(fresh, " ")
     if extra.is_empty() || head.contains(extra) { head } else { "${head} (${extra})" }
 }
 
@@ -976,6 +995,26 @@ pub fn is_screws(text: str) -> bool {
     false
 }
 
+/// The largest current that the design names for these parts: in the value or
+/// the label, or as the current of the track type of one of their nets.
+fn named_amps(f: BoardFile, refs: Vec<str>) -> f64 {
+    let most: f64 = 0.0
+    for p in f.parts {
+        if refs.contains(p.ref) {
+            most = std.f64.max(most, first_rating("${p.value} ${p.label}", "a") ?? 0.0)
+        }
+    }
+    for n in f.nets {
+        if n.track.is_empty() || !n.pins.any(|pin| refs.contains(pin.split(".")[0])) {
+            continue
+        }
+        if find_type(f, n.track) is .Some(t) {
+            most = std.f64.max(most, t.current)
+        }
+    }
+    most
+}
+
 /// The shopping list of a board.
 pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
     let f = resolved(source)
@@ -990,6 +1029,14 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
     for i in 0..rows.len() {
         let r = rows[i].clone()
         r.have = std.num.min(parts_have(f, r.refs), r.qty)
+        for x in items {
+            if x.p.ref == r.refs[0] && to_buy(r) > 0 {
+                let mark = marked_words(lang, "${x.p.origin} ${x.p.kind}", x.t.description, named_amps(f, r.refs))
+                if !mark.is_empty() {
+                    r.take_care = "${capital(mark)}. ${r.take_care}".trim().clone()
+                }
+            }
+        }
         rows[i] = r
     }
     let kinds = Vec.new<str>()
@@ -1095,7 +1142,7 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
             }
         }
         if !found {
-            also.push(BuyRow { id: id, section: "also", qty: 1, name: name.clone(), what: if lang == "en" { "The chip plugs into it" } else { "Układ wkłada się w nią" }, why: "the chip goes into it, so no heat from soldering reaches the chip", refs: [x.p.ref.clone()].to_vec(), line: with_refs(name, [x.p.ref.clone()].to_vec()) })
+            also.push(BuyRow { id: id, section: "also", qty: 1, name: name.clone(), what: if lang == "en" { "The chip plugs into it" } else { "Układ wkłada się w nią" }, why: if lang == "en" { "the chip goes into it, so no heat from soldering reaches the chip" } else { "układ wkłada się w nią, więc ciepło lutowania go nie dosięga" }, refs: [x.p.ref.clone()].to_vec(), line: with_refs(name, [x.p.ref.clone()].to_vec()) })
         }
     }
     if !holes.is_empty() {
@@ -1139,10 +1186,10 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
         }
         rows[i] = r
     }
-    BuyList { rows: rows, factory: factory }
+    BuyList { rows: rows, factory: factory, lang: lang.clone() }
 }
 
-const SECTIONS: [(str, str); 3] = [("solder", "Solder on the board"), ("connect", "Connect to the board"), ("also", "Also needed")]
+const SECTIONS: [(str, str, str); 3] = [("solder", "Solder on the board", "Przylutuj na płytce"), ("connect", "Connect to the board", "Podłącz do płytki"), ("also", "Also needed", "Potrzebne też")]
 
 /// The refs of a row on the board, "" for a thing that is not on it.
 fn row_refs(r: BuyRow) -> str {
@@ -1151,19 +1198,21 @@ fn row_refs(r: BuyRow) -> str {
 
 /// The parameters as a person says them: the value alone where it is clear,
 /// the name only where something is not given.
-fn param_words(with: Vec<(str, str)>) -> str {
+fn param_words(lang: str, with: Vec<(str, str)>) -> str {
+    let en = lang == "en"
     let out = Vec.new<str>()
     for (name, value) in with {
         if value.is_empty() {
             continue
         }
-        let said: str = if name == "pins" { "${value} pins" } else if name == "pitch" { "${value} between pins" } else if name == "case" { "${value} case" } else if name == "board size" { "for a board of ${value}" } else if name == "length" { "${value} long" } else { value.clone() }
+        let said: str = if name == "pins" { if en { "${value} pins" } else { "liczba nóżek: ${value}" } } else if name == "pitch" { if en { "${value} between pins" } else { "${value} między nóżkami" } } else if name == "case" { if en { "${value} case" } else { "obudowa ${value}" } } else if name == "board size" { if en { "for a board of ${value}" } else { "dla płytki ${value}" } } else if name == "length" { if en { "${value} long" } else { "długość ${value}" } } else { value.clone() }
         out.push(said)
     }
     std.text.join(out, "; ")
 }
 
 const LEGS: str = "with wire legs, not SMD"
+const LEGS_PL: str = "z drutowymi nóżkami, nie SMD"
 
 /// Upper and lower case and spaces do not make a new fact.
 fn squeezed(text: str) -> str {
@@ -1172,22 +1221,27 @@ fn squeezed(text: str) -> str {
 
 /// The one line under the name: only what the name does not say, each fact
 /// once. `legs`: the heading does not say already that all have wire legs.
-fn short_facts(r: BuyRow, legs: bool) -> str {
+fn short_facts(lang: str, r: BuyRow, legs: bool) -> str {
     let out = Vec.new<str>()
     let name = squeezed(r.name)
     for (key, value) in r.buy_with {
-        if value.is_empty() || value == LEGS && !legs || name.contains(squeezed(value)) {
+        // "MF-RG300 3A" under "... MF-RG300 (3A)" says the name again.
+        let named = std.text.replace(std.text.replace(r.name.lower(), "(", " "), ")", " ").split(" ")
+        if key == "value" && value.lower().split(" ").all(|w| named.contains(w)) {
             continue
         }
-        let said: str = param_words([(key.clone(), value.clone())].to_vec())
+        if value.is_empty() || (value == LEGS || value == LEGS_PL) && !legs || name.contains(squeezed(value)) {
+            continue
+        }
+        let said: str = param_words(lang, [(key.clone(), value.clone())].to_vec())
         out.push(said)
     }
     if r.exact_type {
-        out.push("buy exactly this type")
+        out.push(if lang == "en" { "buy exactly this type" } else { "kup dokładnie ten typ" })
     }
     let facts = std.text.join(out, "; ")
     // The type says it already.
-    let care: str = if r.exact_type && r.take_care.starts_with("Other types") { "" } else { r.take_care.clone() }
+    let care: str = if r.exact_type && (r.take_care.starts_with("Other types") || r.take_care.starts_with("Inne typy")) { "" } else { r.take_care.clone() }
     if care.is_empty() {
         return facts
     }
@@ -1198,7 +1252,9 @@ fn short_facts(r: BuyRow, legs: bool) -> str {
 /// `next` is the last line (empty: none).
 pub fn buy_table(list: BuyList, next: str, all: bool) -> str {
     let out = Vec.new<str>()
-    for (section, title) in SECTIONS {
+    let en = list.lang == "en"
+    for (section, english, polish) in SECTIONS {
+        let title: str = if en { english.clone() } else { polish.clone() }
         let here = Vec.new<BuyRow>()
         for r in list.rows {
             if r.section == section {
@@ -1212,34 +1268,35 @@ pub fn buy_table(list: BuyList, next: str, all: bool) -> str {
         for r in here {
             wired = wired && !r.smd
         }
-        let head: str = if wired && !all { "${title} (all with wire legs; types without legs, SMD, do not fit)" } else { title.clone() }
+        let head: str = if wired && !all { if en { "${title} (all with wire legs; types without legs, SMD, do not fit)" } else { "${title} (wszystko z drutowymi nóżkami; typy bez nóżek, SMD, nie pasują)" } } else { title.clone() }
         out.push("${if out.is_empty() { "" } else { "\n" }}${head}")
-        out.push("  Qty  Name")
+        out.push(if en { "  Qty  Name" } else { "  Ile  Nazwa" })
         for r in here {
             let qty = "${to_buy(r)}"
             let refs = row_refs(r)
-            out.push("  ${if qty.len() < 2 { "  " } else { " " }}${qty}  ${r.name}${if refs.is_empty() { "" } else { "  [${refs}]" }}${if r.have == 0 { "" } else { "  - ${have_words("en", r)}" }}")
+            out.push("  ${if qty.len() < 2 { "  " } else { " " }}${qty}  ${r.name}${if refs.is_empty() { "" } else { "  [${refs}]" }}${if r.have == 0 { "" } else { "  - ${have_words(list.lang, r)}" }}")
             if !all {
                 // Nothing to choose in a shop for a thing that the person has.
                 if to_buy(r) == 0 { continue }
-                let facts = short_facts(r, !wired)
+                let facts = short_facts(list.lang, r, !wired)
                 if !facts.is_empty() { out.push("         ${facts}") }
                 continue
             }
-            if !r.what.is_empty() { out.push("         what: ${r.what}") }
-            let with = param_words(r.buy_with)
-            if !with.is_empty() { out.push("         buy with: ${with}") }
-            if !r.why.is_empty() { out.push("         why: ${r.why}") }
-            if !r.take_care.is_empty() { out.push("         take care: ${r.take_care}") }
-            if r.exact_type { out.push("         buy exactly this type") }
-            if !r.details.is_empty() { out.push("         details: ${r.details}") }
+            if !r.what.is_empty() { out.push("         ${if en { "what" } else { "co to jest" }}: ${r.what}") }
+            let with = param_words(list.lang, r.buy_with)
+            if !with.is_empty() { out.push("         ${if en { "buy with" } else { "parametry" }}: ${with}") }
+            if !r.why.is_empty() { out.push("         ${if en { "why" } else { "po co" }}: ${r.why}") }
+            if !r.take_care.is_empty() { out.push("         ${if en { "take care" } else { "uwaga" }}: ${r.take_care}") }
+            if r.exact_type { out.push("         ${if en { "buy exactly this type" } else { "kup dokładnie ten typ" }}") }
+            // The details are the words of the library, in English.
+            if en && !r.details.is_empty() { out.push("         details: ${r.details}") }
         }
     }
     if out.is_empty() {
-        out.push("Nothing to buy yet.")
+        out.push(if en { "Nothing to buy yet." } else { "Nie ma jeszcze nic do kupienia." })
     }
     if !list.factory.is_empty() {
-        out.push("\nThe factory solders these, do not buy them: ${std.text.join(list.factory, ", ")}")
+        out.push("\n${if en { "The factory solders these, do not buy them" } else { "Te części lutuje fabryka, nie kupuj ich" }}: ${std.text.join(list.factory, ", ")}")
     }
     if !next.is_empty() {
         out.push("\n${next}")
@@ -1282,16 +1339,53 @@ pub fn buy_csv(list: BuyList) -> str {
         has_code = has_code || !r.lcsc.is_empty()
         has_sheet = has_sheet || !r.datasheet.is_empty()
     }
-    let out = "ref,value,footprint,quantity${if has_code { ",lcsc" } else { "" }}${if has_sheet { ",datasheet" } else { "" }},what_to_buy,section,what_it_is,why,take_care,details\n"
+    // The names of the first columns are for shops and programs; the others
+    // are for a person.
+    let en = list.lang == "en"
+    let words: str = if en { "what_to_buy,section,what_it_is,why,take_care,details" } else { "co_kupić,dział,co_to_jest,po_co,uwaga,szczegóły" }
+    let out = "ref,value,footprint,quantity${if has_code { ",lcsc" } else { "" }}${if has_sheet { ",datasheet" } else { "" }},${words}\n"
     for r in list.rows {
         let on = r.section == "solder"
         let code: str = if has_code { ",${csv_cell(r.lcsc)}" } else { "" }
         let sheet: str = if has_sheet { ",${csv_cell(r.datasheet)}" } else { "" }
         let refs: str = if on { csv_cell(std.text.join(r.refs, " ")) } else { "" }
-        let footprint: str = if on { csv_cell(r.footprint) } else { "not on the board" }
-        out.push("${refs},${csv_cell(r.value)},${footprint},${to_buy(r)}${code}${sheet},${csv_cell(if r.have == 0 { r.line } else { "${r.line} - ${have_words("en", r)}" })},${r.section},${csv_cell(r.what)},${csv_cell(r.why)},${csv_cell(r.take_care)},${csv_cell(r.details)}\n")
+        let footprint: str = if on { csv_cell(r.footprint) } else if en { "not on the board" } else { "nie na płytce" }
+        let value: str = if en || r.kind != "LED" { r.value.clone() } else { colour_pl(r.value) }
+        let section: str = if en { r.section.clone() } else if on { "lutowanie" } else if r.section == "connect" { "podłączenie" } else { "dodatkowo" }
+        // In another language only the shop words of the notes: the rest of
+        // the details is the text of the library.
+        let details = Vec.new<str>()
+        for (name, said) in r.buy_with {
+            if name == "shop" { details.push(said.clone()) }
+        }
+        let about: str = if en { r.details.clone() } else { std.text.join(details, "; ") }
+        out.push("${refs},${csv_cell(value)},${footprint},${to_buy(r)}${code}${sheet},${csv_cell(if r.have == 0 { r.line } else { "${r.line} - ${have_words(list.lang, r)}" })},${section},${csv_cell(r.what)},${csv_cell(r.why)},${csv_cell(r.take_care)},${csv_cell(about)}\n")
     }
     out
+}
+
+/// The CSV has no column for the name: in another language than English the
+/// line starts with the name of the manual.
+fn named_lines(list: BuyList) -> BuyList {
+    let rows = Vec.new<BuyRow>()
+    for row in list.rows {
+        let r = row.clone()
+        let line: str = if r.line.starts_with(", ") { r.line[2..r.line.len()].clone() } else { r.line.clone() }
+        if !line.starts_with(r.name.split(" ")[0]) {
+            r.line = if r.name.contains(line) { r.name.clone() } else { "${r.name}; ${line}" }
+        }
+        // A line that only says the name again ("G2RL-2 12VDC", the
+        // footprint "Fuse_Bourns_MF-RG300") goes.
+        if r.line.starts_with("${r.name};") {
+            let more = std.text.replace(std.text.replace(r.line[r.name.len() + 1..r.line.len()].lower(), "_", " "), ",", " ")
+            let name = r.name.lower()
+            if more.split(" ").all(|w| w == "fuse" || name.contains(w)) {
+                r.line = r.name.clone()
+            }
+        }
+        rows.push(r)
+    }
+    BuyList { rows: rows, factory: list.factory.clone(), lang: list.lang.clone() }
 }
 
 /// The "why" of all rows that lack it, as the entries of one call.
@@ -1310,9 +1404,10 @@ pub fn why_next(path: str, list: BuyList, shell: bool) -> str {
     if missing.is_empty() {
         return ""
     }
-    let head = "${missing.len()} rows have no \"why\" (what the part does here, in words for a beginner). Write all in one call."
+    let en = list.lang == "en"
+    let head: str = if en { "${missing.len()} rows have no \"why\" (what the part does here, in words for a beginner). Write all in one call." } else { "Wiersze bez opisu (pole why: co część tu robi, prostymi słowami): ${missing.len()}. Wpisz wszystkie jednym poleceniem." }
     if shell {
-        return "${head}\nnext: veins note ${path} '${why_entries(missing)}'"
+        return "${head}\n${if en { "next" } else { "dalej" }}: veins note ${path} '${why_entries(missing)}'"
     }
     "${head}\nnext: part_set {\"file\":${std.json.encode(path)},\"parts\":${why_entries(missing)}}"
 }
@@ -1322,6 +1417,9 @@ pub fn why_person(project: str, list: BuyList) -> str {
     let n = without_why(list).len()
     if n == 0 {
         return ""
+    }
+    if list.lang == "pl" {
+        return "Części bez opisu: ${n}. Poproś swojego agenta: wpisz why dla części projektu ${project}."
     }
     let head: str = if n == 1 { "1 part has no description." } else { "${n} parts have no description." }
     "${head} Ask your agent: write why for the parts of ${project}."
@@ -1356,13 +1454,17 @@ pub fn parts_buy(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
     } catch {
         FileError { message } => return tool_error(message),
     }
-    let list = buy_list(f, "en")
+    let lang = arg_text(args, "lang") ?? "en"
+    if lang != "en" && lang != "pl" {
+        return tool_error("lang is en or pl")
+    }
+    let list = buy_list(f, lang)
     // Set by the shell command: "person" is the name the person typed at a
     // terminal; "shell" says that the next step is a command.
     let person: str = arg_text(args, "person") ?? ""
     let shell: bool = flag(args, "shell")
     let text: str = if format == "csv" {
-        buy_csv(list)
+        buy_csv(if lang == "en" { list } else { named_lines(list) })
     } else if format == "json" {
         buy_json(list, why_next(path, list, shell))
     } else {

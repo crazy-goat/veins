@@ -62,8 +62,58 @@ test "the missing size is made by board_place; a relay and a fuse have Polish na
         try std.sys.Fs.write(path, bytes_of("{\"name\":\"p\",\"parts\":[{\"ref\":\"K1\",\"from\":\"lib:G2RL-2\"},{\"ref\":\"F1\",\"from\":\"kicad:Fuse:Fuse_Bourns_MF-RG300\"}],\"nets\":[]}"))
         robot_call(path, "board_check", "{\"file\":${std.json.encode(path)}}")
         let said = buy_table(buy_list(load(path) catch { _ => f.clone() }, "pl"), "", false)
+        let csv = buy_csv(named_lines(buy_list(load(path) catch { _ => f.clone() }, "pl")))
+        assert csv.contains("Przekaźnik") && csv.contains("Bezpiecznik")
         let _ = try std.sys.Fs.remove_tree(dir)
         assert said.contains("Przekaźnik G2RL-2") && said.contains("Bezpiecznik Bourns")
     }
 }
     }
+
+test "currents and powers are those of the data sheets" {
+    assert part_amps("lib:PN2222A", "1A Ic") == .Some(0.6)
+    assert part_amps("Terminal-3.5-1x2", "") == .Some(7.0)
+    assert part_amps("lib:USB_A", "2A") == .None
+    assert part_watts("kicad:Resistor_THT:R_Axial_DIN0411_L9.9mm", "1W") == .None
+    assert part_watts("kicad:Resistor_THT:R_Axial_DIN0414_L11.9mm", "2W") == .Some(1.0)
+}
+
+test "the voltage of a need agrees with the coil and the output" {
+    assert output_volts("Positive 1.5A 35V Linear Regulator, Fixed Output 12V, TO-220") == .Some(12.0)
+    assert output_volts("800mA Low-Dropout Linear Regulator, 3.3V fixed output") == .Some(3.3)
+    assert relay_coil("relay 3.3V") == .Some(("3V", "SRD-03VDC-SL-C"))
+    assert wide_capacitor("capacitor 100uF 63V", "100u") && !wide_capacitor("capacitor 100uF 16V", "100u")
+    provide { std.sys.Host } {
+        if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
+        assert find_parts("relay 12V")[0].value == "12V"
+        assert find_parts("regulator 12V")[0].from == "lib:L7812"
+        assert find_parts("transistor 1A")[0].from == "lib:TIP120"
+    }
+}
+
+test "a footprint with stronger parts: between the two numbers the part fits" {
+    assert marked_words("en", "lib:Barrel_Jack", "", 2.0) == "buy one that is marked for 2 A or more"
+    assert marked_words("en", "Relay-SRD", "", 10.0) == "buy one that is marked for 10 A or more"
+    assert marked_words("en", "Terminal-3.5-1x2", "", 16.0) == "buy one that is marked for 16 A or more"
+    assert marked_words("en", "Relay-SRD", "", 7.0).is_empty() && marked_words("en", "Relay-SRD", "", 16.0).is_empty()
+    provide { std.sys.Host } {
+        if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
+        let jack = find_parts("barrel jack 12V 2A")[0].clone()
+        assert jack.from == "lib:Barrel_Jack" && !jack.why.contains("DIFFERENT") && jack.why.contains("marked for 2 A or more")
+        let big = find_parts("barrel jack 12V 12A")
+        assert big[0].from.starts_with("Terminal-3.5") && big[1].why.contains("DIFFERENT")
+        for h in find_parts("diode 1N4148 1A") {
+            assert h.value != "1N4148" || h.why.contains("DIFFERENT")
+        }
+    }
+}
+
+test "words for bought things have an answer" {
+    provide { std.sys.Host } {
+        if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
+        for need in ["microphone electret", "RCA socket", "keypad 4x4", "czujnik światła"] {
+            assert !find_parts(need).is_empty()
+        }
+        assert find_parts("keypad 4x4")[0].why.contains("connect the keypad with wires")
+    }
+}
