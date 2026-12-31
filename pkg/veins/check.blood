@@ -136,7 +136,7 @@ fn from_answer(mut r: Report, a: std.json.Value) {
         let parts = why.starts_with("incomplete part") || why.starts_with("unknown type") || why.contains("element") || why.starts_with("footprint")
         let wiring = at.starts_with("net ") || at.starts_with("nc ")
         let stage: u64 = if parts { 0 } else if wiring { 1 } else { 2 }
-        let rule = if parts { "parts" } else if wiring { "wiring" } else { "placement" }
+        let rule = if why == mcp.unnamed_problem("").reason { "printed-name" } else if parts { "parts" } else if wiring { "wiring" } else { "placement" }
         add(mut r, line_of(r, at), "error", rule, said(at, why), text(e, "hint"), stage)
     }
     for e in electrical {
@@ -410,7 +410,6 @@ fn names_printed(mut r: Report, rules: str) needs { std.sys.Fs, std.sys.Process 
         let unnamed = Vec.new<str>()
         // What the manual gives all the same: the person loses nothing.
         let told = Vec.new<str>()
-        let unplaced = Vec.new<str>()
         for line in front {
             let ref: str = line.split(":")[0].clone()
             if line.contains("' of pin ") {
@@ -425,18 +424,15 @@ fn names_printed(mut r: Report, rules: str) needs { std.sys.Fs, std.sys.Process 
                 }
             } else if ref == "GND mark" {
                 told.push(line.clone())
-            } else if line.contains(": no place for its name on the board") {
-                if !unplaced.contains(ref) {
-                    unplaced.push(ref)
-                }
+            } else if !mcp.unnamed_parts([line.clone()].to_vec()).is_empty() {
+                // Also told by board_check; `add` takes it once.
+                let p = mcp.unnamed_problem(ref)
+                add(mut r, line_of(r, p.location), "error", "printed-name", said(p.location, p.reason), p.hint, 2)
             } else if ref.contains(" ") || ref == "panel" {
                 other.push(line.clone())
             } else if !refs.contains(ref) {
                 refs.push(ref)
             }
-        }
-        if !unplaced.is_empty() {
-            told.push("the print cannot hold the names of ${std.text.join(unplaced, ", ")}; the manual shows where each part goes")
         }
         if !unnamed.is_empty() {
             told.push("no room beside the pins for the names of ${std.text.join(unnamed, ", ")}; the Connect page of the manual gives them")
