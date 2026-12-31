@@ -124,6 +124,29 @@ fn checked(args: std.json.Value) -> (str, Option<(str, board.Board, verify.Facto
     ("", .Some((path, b.clone(), report.clone())))
 }
 
+/// What the print of the factory files cannot hold: the same letter heights and
+/// the same board as export. rules "": the factory of the board.
+pub fn print_words(path: str, rules: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { FileError } {
+    let name: str = if rules.is_empty() { factory_of(path) } else { rules.clone() }
+    let text = rules_text(name) ?? ""
+    let source = load(path)?
+    let f = load(path)?
+    fit_slots(mut f, text)
+    let b = to_board(f)
+    if routing_of(path, f).routed is .Some(routed) {
+        b = routed.clone()
+        add_fill(f, path, mut b)
+    }
+    let limits: (f64, f64) = silk_limits(text)
+    let lost = silkscreen(source, b, limits.0, limits.1).1
+    if back_silkscreen(source, b, limits.0, limits.1) is .Some(under) {
+        for line in under.1 {
+            lost.push(line.clone())
+        }
+    }
+    lost
+}
+
 /// Check the routed board against the limits of a factory.
 pub fn board_factory(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
     let (why, found) = checked(args)
@@ -169,6 +192,11 @@ pub fn export_now(args: std.json.Value) -> ToolOut needs { std.sys.Env, std.sys.
     }
     let b = got.1.clone()
     let r = got.2.clone()
+    // The extra file for a second program: it is written as the board is, also
+    // with errors, so that the program can show them.
+    if flag(args, "kicad") {
+        return kicad_export(args, got.0, b)
+    }
     let open = missing_total(b)
     // An open net is not a clearance error: name it with its pins.
     let drc: u64 = 0
@@ -237,6 +265,11 @@ pub fn export_now(args: std.json.Value) -> ToolOut needs { std.sys.Env, std.sys.
     }
     try {
         std.sys.Fs.make_dir_all(dir)?
+        // Until the last file is there, nothing says that the set is finished:
+        // no upload file, no stamp of an earlier export.
+        for old in ["-upload-to-factory.zip", ".made.stamp", ".exported.stamp"] {
+            let _ = try std.sys.Fs.remove("${run_base(got.0)}${old}")
+        }
         // Files of an earlier export must not stay: only our own names.
         for end in ["F_Cu.gtl", "B_Cu.gbl", "F_Mask.gts", "B_Mask.gbs", "F_Paste.gtp", "B_Paste.gbp", "F_Silkscreen.gto", "B_Silkscreen.gbo", "Edge_Cuts.gm1", "PTH.drl", "NPTH.drl", "parts.csv", "positions.csv", "order.txt"] {
             let gone = try std.sys.Fs.remove("${dir}/${b.name}-${end}")

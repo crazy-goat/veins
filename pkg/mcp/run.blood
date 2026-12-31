@@ -227,8 +227,18 @@ fn remove_file(path: str) -> bool needs { std.sys.Fs } {
     done.is_ok()
 }
 
+/// The file that try_lock_path makes for a path: ".<name>.lock" beside it.
+fn lock_file_of(path: str) -> str {
+    let parts_of = path.split("/")
+    let name = parts_of[parts_of.len() - 1].clone()
+    "${path[0..path.len() - name.len()]}.${name}.lock"
+}
+
 /// True when a worker holds the lock of this board.
 fn run_active(base: str) -> bool needs { std.sys.Fs } {
+    // Only a question: without the lock file no worker holds it, and none is
+    // made beside the board.
+    if !file_there(lock_file_of("${base}.route")) { return false }
     try {
         match std.sys.Fs.try_lock_path("${base}.route")? {
             .Some(lock) => {
@@ -1550,6 +1560,7 @@ pub fn route_stop(args: std.json.Value) -> ToolOut needs { std.sys.Env, std.sys.
     }
     stop_trials(base)
     sweep_run(base, s.pid)
+    sweep_dead(base)
     // The killed worker cannot remove them itself.
     let _ = remove_file("${base}.live.json")
     let _ = remove_file("${base}.live.try.json")

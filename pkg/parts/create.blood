@@ -235,9 +235,9 @@ pub fn package_height(name: str) -> Option<f64> {
     .None
 }
 
-/// A footprint of two pads whose name says what it is gets its symbol, so it
-/// is a complete component. Polarity is that of the KiCad footprints: pin 1
-/// is the cathode of a diode or LED and plus of CP_ and a battery holder.
+/// A footprint whose name says what its pads are (two pads, DIP switch) gets
+/// its symbol, so it is a complete component. Polarity is that of the KiCad footprints: pin 1
+/// is the cathode of a diode or LED and plus of CP_, a battery and its holder.
 pub fn with_two_pins(c: Component) -> Component {
     let out = c.clone()
     let numbers = Vec.new<str>()
@@ -249,6 +249,20 @@ pub fn with_two_pins(c: Component) -> Component {
     // A small slide switch: the pin names are the pad numbers.
     if out.symbol.units.is_empty() && out.name.starts_with("SW_Slide_SPDT") {
         out.symbol = symbol_from([SymPin { number: "1", name: "1" }, SymPin { number: "2", name: "2" }, SymPin { number: "3", name: "3" }].to_vec(), "")
+        return out
+    }
+    // A DIP switch of N switches has pads 1 to 2N: the pin names are the pad
+    // numbers (switch k joins pin k and the pin opposite).
+    if out.symbol.units.is_empty() && out.name.starts_with("SW_DIP_SPSTx") {
+        let tail: str = out.name[12..out.name.len()].clone()
+        let n = std.num.parse_u64(tail.split("_")[0].clone()) ?? 0
+        let own = Vec.new<SymPin>()
+        for i: u64 in 1..(2 * n + 1) {
+            if numbers.contains("$i") { own.push(SymPin { number: "$i", name: "$i" }) }
+        }
+        if n > 0 && own.len() == 2 * n && numbers.len() == own.len() {
+            out.symbol = symbol_from(own, "")
+        }
         return out
     }
     // A potentiometer with a shaft: the pin names are the pad numbers.
@@ -266,7 +280,7 @@ pub fn with_two_pins(c: Component) -> Component {
         ("K", "A", "diode")
     } else if name.starts_with("CP_") {
         ("+", "-", "capacitor")
-    } else if name.starts_with("BatteryHolder_") {
+    } else if name.starts_with("BatteryHolder_") || name.starts_with("Battery_") {
         ("+", "-", "")
     } else if name.starts_with("SW_PUSH") || name.starts_with("R_") || name.starts_with("C_") || name.starts_with("L_") || name.starts_with("Fuse_") {
         ("1", "2", "")

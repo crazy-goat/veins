@@ -40,6 +40,9 @@ pub struct Card {
     done: bool = false
     /// The stamp that a second process was started for: not twice.
     tried: str = ""
+    /// Tries of that stamp; `plain` after the last one failed.
+    tries: u64 = 0
+    plain: bool = false
     lines: Vec<ThumbLine> = []
 }
 
@@ -226,6 +229,9 @@ priv fn read_thumb(mut c: Card, text: str) {
     c.lines = lines
 }
 
+/// A picture that failed is tried once more.
+const THUMB_TRIES: u64 = 2
+
 /// The work of the second process that makes one picture: a large board takes
 /// long, the window does not wait for it.
 pub fn run_thumb(board: str, to: str, stamp: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -263,18 +269,24 @@ pub fn card_tick(mut p: Page, count: u64) needs { std.sys.Env, std.sys.Fs, std.s
             if kept.starts_with("$stamp\n") {
                 read_thumb(mut c, kept)
                 c.stamp = stamp
-            } else if !busy && c.tried != stamp && (!works || c.width < 0.0) {
+                c.plain = false
+            } else if !busy && (c.tried != stamp || c.tries < THUMB_TRIES) && (!works || c.width < 0.0) {
                 busy = true
+                c.tries = if c.tried == stamp { c.tries + 1 } else { 1 }
                 c.tried = stamp.clone()
                 let _ = try std.sys.Fs.make_dir_all("${mcp.state_dir()}/thumbs")
                 p.worker = start_thumb(project.board, thumb_file(project.id), stamp)
+            } else if !busy && c.tried == stamp && c.tries >= THUMB_TRIES && c.width < 0.0 {
+                // The picture failed twice: the plain card.
+                c.width = 0.0
+                c.plain = true
             }
         }
         c.words = used_words(project.used)
         if works {
             c.state = CARD_WORKS
             c.words = "agent works"
-        } else if c.width == 0.0 {
+        } else if c.width == 0.0 && !c.plain {
             // No part yet.
             c.state = CARD_WAITING
         } else if c.done {

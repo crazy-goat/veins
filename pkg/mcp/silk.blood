@@ -522,6 +522,45 @@ fn big_signs(mut s: Silk) {
     }
 }
 
+/// A second "+" for the pin at `at`, when the first one, in the box `first`,
+/// lies on a part: outside all parts, its own pin clearly the nearest, as
+/// near as it can be. No room: nothing.
+fn seen_plus(mut s: Silk, at: geom.Pt, first: Keep, pads: Vec<board.Pad>) {
+    let under = false
+    for b in s.bodies {
+        under = under || meets(first, b.1)
+    }
+    if !under {
+        return
+    }
+    let best: Option<(f64, f64)> = .None
+    let least = 8.0
+    for i in 0..65u64 {
+        for j in 0..65u64 {
+            let x = at.x + i.to_f64() * 0.25 - 8.0
+            let y = at.y + j.to_f64() * 0.25 - 8.0
+            let far = std.f64.hypot(x - at.x, y - at.y)
+            if far >= least {
+                continue
+            }
+            let box = Keep { x0: x - 0.5, y0: y - 0.5, x1: x + 0.5, y1: y + 0.5 }
+            let free = free_box(s, box) && nearest_is(pads, box, at)
+            for b in s.bodies {
+                free = free && !meets(box, b.1)
+            }
+            if free {
+                best = .Some((x, y))
+                least = far
+            }
+        }
+    }
+    if best is .Some(p) {
+        stroke(mut s, p.0 - 0.45, p.1, p.0 + 0.45, p.1)
+        stroke(mut s, p.0, p.1 - 0.45, p.0, p.1 + 0.45)
+        s.texts.push(Keep { x0: p.0 - 0.5, y0: p.1 - 0.5, x1: p.0 + 0.5, y1: p.1 + 0.5 })
+    }
+}
+
 /// The ground symbol: its long line at (mx, my), the shorter ones further in
 /// the direction d.
 fn ground_symbol(mut s: Silk, mx: f64, my: f64, d: (f64, f64)) {
@@ -1211,6 +1250,8 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
     let h = std.f64.max(1.0, min_height)
     let s = Silk { radii: board.corner_radii(b.shape, b.width, b.height, b.corner_radius), keep: keep, texts: Vec.new<Keep>(), width: b.width, height: b.height, edges: b.edges.clone(), line: line, board_h: b.height, turn: turn }
     let printed = Vec.new<(Part, Keep)>()
+    // The pin and the box of each "+" of a polar part.
+    let pluses = Vec.new<(geom.Pt, Keep)>()
     for p in f.parts {
         if !p.placed || p.side == "back" {
             continue
@@ -1273,6 +1314,7 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
                 stroke(mut s, w.x - 0.45, w.y, w.x + 0.45, w.y)
                 stroke(mut s, w.x, w.y - 0.45, w.x, w.y + 0.45)
                 s.texts.push(Keep { x0: w.x - 0.5, y0: w.y - 0.5, x1: w.x + 0.5, y1: w.y + 0.5 })
+                pluses.push((at, s.texts[s.texts.len() - 1]))
             }
         }
         printed.push((p.clone(), body))
@@ -1390,6 +1432,10 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
         if !late_label(mut s, f, l, sizes, flat) {
             none.push("${l.part.ref}: no place for the name '${l.words[l.words.len() - 1]}' of pin ${l.pin}")
         }
+    }
+    // A "+" under a body is hidden after soldering: a second one outside.
+    for x in pluses {
+        seen_plus(mut s, x.0, x.1, flat)
     }
     // The last look: a name in the outline of another part is a wrong print.
     for n in s.names {

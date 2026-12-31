@@ -32,6 +32,7 @@ design to a project: write the JSON into that path, then veins check <id>.
   optimize <board> [--moves vias,length,parts] [--goal shorter|fewer_vias|both] [--percent 20] [--minutes 2] [--json]
                                       make a finished board better
   export <board> [--out dir] [--rules jlcpcb] [--json]   factory files
+  export <board> --kicad [--out dir]   extra: a KiCad board file, to check the board in KiCad
   manual <board> [--lang en|pl] [--out file] [--open]   assembly manual (HTML)
   note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy, first_power, program; a page: title, text, parts, after. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
   lock <board> <net> | <pin> <pin>    keep these tracks: no command moves or changes them [--json]
@@ -230,6 +231,7 @@ struct Given {
     restore: bool
     smallest: bool
     size: str
+    kicad: bool
     /// The options of optimize, as JSON fields for the tool.
     tune: str
     /// open: the window does not come to the front.
@@ -237,7 +239,7 @@ struct Given {
 }
 
 fn given(args: Vec<str>) -> Option<Given> {
-    let g = Given { words: [], json: false, all: false, fast: false, out: "", view: "board", rules: "", lang: "en", open: false, restore: false, smallest: false, size: "", tune: "", no_focus: false }
+    let g = Given { words: [], json: false, all: false, fast: false, out: "", view: "board", rules: "", lang: "en", open: false, restore: false, smallest: false, kicad: false, size: "", tune: "", no_focus: false }
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -257,6 +259,8 @@ fn given(args: Vec<str>) -> Option<Given> {
             // update reads them from the arguments.
         } else if a == "--csv" {
             // parts buy reads it from the arguments.
+        } else if a == "--kicad" {
+            g.kicad = true
         } else if a == "--restore" {
             g.restore = true
         } else if a == "--smallest" {
@@ -535,8 +539,22 @@ fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8
     }
 }
 
+/// The answer of export --kicad as one sentence for a person.
+fn kicad_words(answer: str) -> str {
+    "The KiCad board is ${field_words(answer, "file")}. Open it in KiCad to check the board; the factory does not need it."
+}
+
 fn export(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let rules = if g.rules.is_empty() { "" } else { ",\"rules\":${std.json.encode(g.rules)}" }
+    if g.kicad {
+        let out = if g.out.is_empty() { "" } else { ",\"out\":${std.json.encode(g.out)}" }
+        let answer = tool("board_export", "\"file\":${std.json.encode(path)}${rules}${out},\"kicad\":true")
+        if answer.1 {
+            return refused(path, answer.0)
+        }
+        say(if g.json { answer.0.clone() } else { kicad_words(answer.0) })
+        return 0
+    }
     let found = try std.sys.Fs.list("${mcp.run_base(path)}-gerber")
     let had = found.is_ok()
     let answer = tool("board_export", "\"file\":${std.json.encode(path)}${rules}")
@@ -870,7 +888,7 @@ fn bad_option(args: Vec<str>) -> str {
             if i + 1 >= args.len() {
                 return "${a} needs a value"
             }
-        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" {
+        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" && a != "--kicad" {
             return "unknown option ${a}"
         }
     }
@@ -1484,7 +1502,14 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
             if answer.1 {
                 return refused(path, answer.0)
             }
-            say(answer.0)
+            // A notice must not spoil the JSON.
+            let words = answer.0.clone()
+            let notice = "${parts.LIBRARY_GET}\n"
+            if words.starts_with(notice) {
+                std.sys.Stdio.eprintln(parts.LIBRARY_GET)
+                words = words[notice.len()..words.len()].clone()
+            }
+            say(if g.json { "{\"text\": ${std.json.encode(words)}}" } else { words })
             return 0
         }
         if name == "manual" {
@@ -1525,6 +1550,20 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
     misuse("unknown command '${name}'; did you mean '${nearest(name)}'? See veins help.")
 }
 
+/// The commands that only read a board get the library parts for their time
+/// only: nothing new stays beside the board.
+fn borrowed_parts(args: Vec<str>) -> Vec<mcp.Borrowed> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out = Vec.new<mcp.Borrowed>()
+    let reads = ["check", "review", "show", "test", "probe", "history"].to_vec().contains(args[0]) || args[0] == "parts" && args.len() > 1 && args[1] == "buy"
+    if !reads || args.contains("--back") { return out }
+    for i in 1..args.len() {
+        if args[i].starts_with("-") { continue }
+        let path = mcp.resolve_board(args[i])
+        if path.ends_with(".json") && mcp.file_there(path) { out.push(mcp.borrow_elements(path)) }
+    }
+    out
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
@@ -1535,7 +1574,12 @@ pub fn main() -> u8 {
                 say(HELP)
                 2
             } else {
-                command(args[0], args.slice(1, args.len()))
+                let borrowed = borrowed_parts(args)
+                let code = command(args[0], args.slice(1, args.len()))
+                for b in borrowed {
+                    mcp.return_elements(b.clone())
+                }
+                code
             }
         }
     }

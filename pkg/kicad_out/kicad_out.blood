@@ -16,8 +16,8 @@ pub struct Export {
     vias: u64 = 0
 }
 
-priv struct Tracks {
-    out: str = ""
+pub struct Tracks {
+    pub out: str = ""
     segments: u64 = 0
     arcs: u64 = 0
     flattened: u64 = 0
@@ -90,7 +90,7 @@ priv fn strip_tracks(text: str) -> Stripped {
 
 /// Format a coordinate with up to 6 decimals (KiCad keeps nanometres). The
 /// 4 decimals of kicad.fmt_num move copper by up to 0.00005 mm.
-priv fn fmt6(v: f64) -> str {
+pub fn fmt6(v: f64) -> str {
     let n = (v * 1000000.0).round().to_i64()
     let neg = n < 0
     let a = if neg { -n } else { n }
@@ -147,16 +147,21 @@ priv fn net_number(root: kicad.Node, name: str) -> u64 fails { std.Malformed } {
     fail std.Malformed { at: 0 }
 }
 
-/// Replace all tracks and vias of the original board with the routed pieces.
-/// Fails when a route names a net that the net table does not have.
-pub fn export_board(original: str, routed: board.Board) -> Export fails { std.Malformed } {
-    let root = kicad.parse(original)?
-    let (_, stats) = kicad.extract(root, routed.name, routed.track_width, routed.clearance)?
-    let ox = stats.origin_x
-    let oy = stats.origin_y
+priv fn code_of(codes: Vec<(str, u64)>, name: str) -> u64 fails { std.Malformed } {
+    for c in codes {
+        if c.0 == name {
+            return c.1
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// The segment, arc and via forms of a routed board, one to a line, moved by
+/// (ox, oy). `codes` has the number of each net of the board.
+pub fn track_forms(routed: board.Board, codes: Vec<(str, u64)>, ox: f64, oy: f64) -> Tracks fails { std.Malformed } {
     let t = Tracks { }
     for route in routed.routes {
-        let net = net_number(root, route.net)?
+        let net = code_of(codes, route.net)?
         let w = route.width
         let layer = if board.route_layer(routed, route) == "top" { "F.Cu" } else { "B.Cu" }
         for p in route.pieces {
@@ -183,11 +188,29 @@ pub fn export_board(original: str, routed: board.Board) -> Export fails { std.Ma
         }
     }
     for v in routed.vias {
-        let net = net_number(root, v.net)?
+        let net = code_of(codes, v.net)?
         let at = point("at", geom.Pt { x: v.x, y: v.y }, ox, oy)
         t.out.push("\t(via ${at} (size ${kicad.fmt_num(v.d)}) (drill ${kicad.fmt_num(v.drill)}) (layers \"F.Cu\" \"B.Cu\") (net ${net}))\n")
         t.vias += 1
     }
+    t
+}
+
+/// Replace all tracks and vias of the original board with the routed pieces.
+/// Fails when a route names a net that the net table does not have.
+pub fn export_board(original: str, routed: board.Board) -> Export fails { std.Malformed } {
+    let root = kicad.parse(original)?
+    let (_, stats) = kicad.extract(root, routed.name, routed.track_width, routed.clearance)?
+    let ox = stats.origin_x
+    let oy = stats.origin_y
+    let codes = Vec.new<(str, u64)>()
+    for route in routed.routes {
+        codes.push((route.net.clone(), net_number(root, route.net)?))
+    }
+    for v in routed.vias {
+        codes.push((v.net.clone(), net_number(root, v.net)?))
+    }
+    let t = track_forms(routed, codes, ox, oy)?
     let stripped = strip_tracks(original)
     let close: u64 = stripped.text.len()
     while close > 0 && stripped.text.byte(close - 1) != ')' {

@@ -1,0 +1,50 @@
+namespace mcp
+
+test "the files of a dead run go, by their exact names only" {
+    provide { std.sys.Host } {
+        let dir = test_dir("sweep-dead")
+        let base = "$dir/x"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        for name in ["x-try0.board.json", ".x-try0.route.lock", ".x-try0.live.json.tmp-7.blood-tmp-7-1", "x-try0.notes.txt", "x-try1.board.json", "x.route.trials"] {
+            let _ = write_whole("$dir/$name", "0\n")
+        }
+        sweep_dead(base)
+        assert !file_there("$dir/x-try0.board.json") && !file_there("$dir/.x-try0.route.lock")
+        assert !file_there("$dir/.x-try0.live.json.tmp-7.blood-tmp-7-1") && !file_there("$dir/x.route.trials")
+        assert file_there("$dir/x-try0.notes.txt")
+        assert file_there("$dir/x-try1.board.json")
+    }
+}
+
+// Usual Polish shop words.
+const SHOP_WORDS: [(str, str); 32] = [("transoptor", "lib:PC817"), ("goldpin", "PinHeader"), ("gniazdo goldpin", "PinSocket"), ("gniazdo zasilania DC", "lib:Barrel_Jack"), ("gniazdo DC", "lib:Barrel_Jack"), ("dioda świecąca", "LED-5mm"), ("krańcówka", "Terminal-3.5-1x3"), ("dławik", "lib:L_Radial"), ("cewka", "lib:L_Radial"), ("optotriak", "lib:MOC3021M"), ("triak", "lib:BT136"), ("tyrystor", "lib:BT169"), ("mostek prostowniczy", "lib:W0"), ("wzmacniacz operacyjny", "lib:LM358"), ("komparator", "lib:LM393"), ("termistor", "lib:Thermistor_NTC"), ("rejestr przesuwny", "lib:74HC595"), ("wentylator", "Terminal-"), ("pompka", "Terminal-"), ("elektrozawór", "Terminal-"), ("kostka zaciskowa", "Terminal-"), ("guzik", "Button-12mm"), ("pokrętło", "kicad:Potentiometer_THT"), ("kontaktron", "Terminal-"), ("otwór montażowy", "M3"), ("ładowarka", "lib:USB_"), ("mikrokontroler", "lib:ATmega328P"), ("taśma LED", "Terminal-"), ("nadajnik podczerwieni", "LED-5mm"), ("kołki", "PinHeader"), ("wyświetlacz siedmiosegmentowy", "lib:D1"), ("hallotron", "PinHeader-1x3")]
+
+test "usual Polish shop words find the asked kind" {
+    provide { std.sys.Host } {
+        if !parts.library_missing(parts.default_dir()) {
+            let wrong = Vec.new<str>()
+            for (need, from) in SHOP_WORDS {
+                let hits = find_parts(need)
+                if hits.is_empty() || !hits[0].from.starts_with(from) { wrong.push("${need}=${if hits.is_empty() { "" } else { hits[0].from.clone() }}") }
+            }
+            assert std.text.join(wrong, ", ") == ""
+        }
+    }
+}
+
+test "a command that only reads leaves no parts folder" {
+    provide { std.sys.Host } {
+        if !parts.library_missing(parts.default_dir()) {
+            let home = std.sys.Env.var_non_empty("HOME") ?? "."
+            let dir = "$home/tmp/veins-tests/borrow-${std.sys.Process.pid()}"
+            let _ = try std.sys.Fs.remove_tree(dir)
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            let path = "$dir/x.board.json"
+            let _ = write_whole(path, "{\"name\":\"x\",\"parts\":[{\"ref\":\"Q1\",\"from\":\"lib:BC547\"}]}")
+            let got = borrow_elements(path)
+            assert file_there("$dir/parts/lib.BC547.part.json")
+            return_elements(got)
+            assert !(std.sys.Fs.exists("$dir/parts") catch { _ => true })
+        }
+    }
+}

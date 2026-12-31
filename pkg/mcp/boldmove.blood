@@ -83,6 +83,84 @@ fn stop_trial(pid: u64) needs { std.sys.Process } {
     }
 }
 
+/// Ends the process `child` soon after the process `parent` is gone, also after
+/// kill -9: a small shell watches both and ends with the child. A zombie
+/// parent counts as gone.
+pub fn end_with(parent: u64, child: u64) needs { std.sys.Process } {
+    if parent == 0 || child == 0 { return }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, r#"(while kill -0 "$1" 2>/dev/null; do case "$(ps -o stat= -p "$0")" in ""|Z*) kill -9 "$1"; break;; esac; sleep 2; done) </dev/null >/dev/null 2>&1 &"#)
+    std.sys.arg(mut cmd, "$parent")
+    std.sys.arg(mut cmd, "$child")
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// The ends of the file names of one candidate, after "<name>-try<N>".
+const TRIAL_ENDS: [str; 9] = [".board.json", ".routed.json", ".straight.routed.json", ".route-status.json", ".route.log", ".progress", ".route", ".live.json", ".live.try.json"]
+
+const NO_NUMBER: u64 = 0xFFFFFFFFFFFF
+
+/// The file that an unfinished write was for. The program writes
+/// "<name>.tmp-<pid>", and std writes that through ".<that>.blood-tmp-...".
+/// Another name is returned as it is.
+fn written_name(file: str) -> str {
+    let under = file.split(".blood-tmp-")
+    let name: str = if under.len() == 2 && file.starts_with(".") { under[0][1..under[0].len()].clone() } else { file.clone() }
+    let cut = name.split(".tmp-")
+    if cut.len() == 2 && (std.num.parse_u64(cut[1].clone()) ?? NO_NUMBER) != NO_NUMBER { cut[0].clone() } else { name }
+}
+
+/// Removes what a dead run left: the files of the candidates that it noted in
+/// <name>.route.trials, by their exact names. Nothing of a living run, and no
+/// file when there is no such note.
+pub fn sweep_dead(base: str) needs { std.sys.Fs } {
+    let note = "${base}.route.trials"
+    if !file_there(note) || run_active(base) { return }
+    let .Some(text) = read_maybe(note) else { return }
+    let names = Vec.new<str>()
+    let alive = false
+    for line in text.split("\n") {
+        let k = std.num.parse_u64(line.clone()) ?? NO_NUMBER
+        if k == NO_NUMBER { continue }
+        let trial = "${base}-try$k"
+        if run_active(trial) {
+            alive = true
+            continue
+        }
+        for end in TRIAL_ENDS {
+            names.push("${trial}${end}")
+        }
+        names.push(lock_file_of("${trial}.route"))
+    }
+    if !alive {
+        for end in [".live.board.json", ".live.json", ".live.try.json"] {
+            names.push("${base}${end}")
+        }
+    }
+    let part = base.split("/")
+    let at: str = if part.len() < 2 { "." } else { base[0..base.len() - part[part.len() - 1].len() - 1].clone() }
+    let entries = try {
+        std.sys.Fs.list(at)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        let found = written_name(e.name)
+        let whole: str = if part.len() < 2 { found } else { "$at/$found" }
+        if names.contains(whole) {
+            let _ = remove_file(if part.len() < 2 { e.name.clone() } else { "$at/${e.name}" })
+        }
+    }
+    if !alive {
+        let _ = remove_file(note)
+    }
+}
+
 /// The candidates of a stopped Optimize: their workers run on without it.
 fn stop_trials(base: str) needs { std.sys.Fs, std.sys.Process } {
     let dir = base.split("/")
@@ -127,6 +205,15 @@ fn sweep_run(base: str, pid: u64) needs { std.sys.Fs } {
     }
 }
 
+/// The note of the candidates of a run, written before their files.
+fn note_trials(base: str, count: u64) needs { std.sys.Fs, std.sys.Process } {
+    let lines = Vec.new<str>()
+    for k in 0..count {
+        lines.push("$k")
+    }
+    let _ = write_whole("${base}.route.trials", std.text.join(lines, "\n"))
+}
+
 /// Route the candidates side by side, `width` at a time. For each: its routed
 /// board, or .None when its run did not end well.
 fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> Vec<Option<board.Board>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
@@ -137,6 +224,7 @@ fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> 
         std.sys.IoError { .. } => return out,
     }
     let base = run_base(path)
+    note_trials(base, files.len())
     let began = now_ms()
     let started: u64 = 0
     let done = Vec.filled<bool>(files.len(), false)
@@ -164,6 +252,7 @@ fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> 
             }
             let pid = if ok { spawn_worker(program, "${trial}.board.json", "trial") } else { 0u64 }
             if pid != 0 {
+                end_with(std.sys.Process.pid().to_u64(), pid)
                 pids[started] = pid
                 running += 1
             } else {
@@ -222,6 +311,7 @@ fn route_trials(path: str, files: Vec<BoardFile>, width: u64, until_ms: u64) -> 
         remove_trial("${base}-try$k")
     }
     sweep_run(base, 0)
+    let _ = remove_file("${base}.route.trials")
     out
 }
 

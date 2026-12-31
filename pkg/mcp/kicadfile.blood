@@ -1,0 +1,374 @@
+namespace mcp
+
+// board_export with "kicad": one KiCad board file (format of KiCad 8, from
+// dev-docs.kicad.org) and the project file with the limits of the factory, so
+// that a second program can check the board. It is an extra: the factory gets
+// the files of factory.blood. The print is the strokes of the factory files.
+
+/// The text of a .kicad_pcb file in the making; each item gets its own uuid.
+struct Pcb {
+    out: str = ""
+    n: u64 = 0
+}
+
+fn uuid(mut p: Pcb) -> str {
+    p.n += 1
+    let digits = "${p.n}"
+    let s = "(uuid \"00000000-0000-4000-8000-"
+    for _ in digits.len()..12 {
+        s.push("0")
+    }
+    s.push(digits)
+    s.push("\")")
+    s
+}
+
+/// The space between the page corner and the board, mm.
+const PAGE_AT: f64 = 30.0
+
+fn kq(s: str) -> str {
+    "\"${std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\"")}\""
+}
+
+fn kn(v: f64) -> str {
+    kicad_out.fmt6(v)
+}
+
+/// A point of the board on the page.
+fn kxy(name: str, x: f64, y: f64) -> str {
+    "(${name} ${kn(x + PAGE_AT)} ${kn(y + PAGE_AT)})"
+}
+
+fn kpts(ring: Vec<geom.Pt>) -> str {
+    let out = "(pts"
+    for q in ring {
+        out.push(" ${kxy("xy", q.x, q.y)}")
+    }
+    "${out})"
+}
+
+fn graphic(mut p: Pcb, a: geom.Pt, b: geom.Pt, width: f64, layer: str) {
+    if geom.dist(a, b) < 1e-6 {
+        return
+    }
+    let id = uuid(mut p)
+    p.out.push("  (gr_line ${kxy("start", a.x, a.y)} ${kxy("end", b.x, b.y)} (stroke (width ${kn(width)}) (type default)) (layer \"${layer}\") ${id})\n")
+}
+
+fn code_in(nets: Vec<str>, name: str) -> u64 {
+    for i in 0..nets.len() {
+        if nets[i] == name {
+            return i + 1
+        }
+    }
+    0
+}
+
+fn property(mut p: Pcb, name: str, value: str, layer: str, y: f64, hide: bool) {
+    let mirror = if layer.starts_with("B.") { " (justify mirror)" } else { "" }
+    let hidden = if hide { " (hide yes)" } else { "" }
+    let id = uuid(mut p)
+    p.out.push("    (property ${kq(name)} ${kq(value)} (at 0 ${kn(y)} 0) (layer \"${layer}\")${hidden} ${id} (effects (font (size 1 1) (thickness 0.15))${mirror}))\n")
+}
+
+/// A hole without copper, at (dx, dy) from the footprint; a slot when the sides differ.
+fn bare_pad(mut p: Pcb, dx: f64, dy: f64, w: f64, h: f64) {
+    let round = std.f64.abs(w - h) < 1e-6
+    let drill = if round { kn(w) } else { "oval ${kn(w)} ${kn(h)}" }
+    let id = uuid(mut p)
+    p.out.push("    (pad \"\" np_thru_hole ${if round { "circle" } else { "oval" }} (at ${kn(dx)} ${kn(dy)}) (size ${kn(w)} ${kn(h)}) (drill ${drill}) (layers \"F&B.Cu\" \"*.Mask\") ${id})\n")
+}
+
+fn copper_pad(mut p: Pcb, number: str, q: board.Pad, at: geom.Pt, nets: Vec<str>) {
+    let shape = if q.shape == "rect" { "rect" } else if std.f64.abs(q.w - q.h) < 1e-6 { "circle" } else { "oval" }
+    let (kind, layers) = if q.hole > 0.0 {
+        ("thru_hole", "\"*.Cu\" \"*.Mask\"")
+    } else if q.side == "bottom" {
+        ("smd", "\"B.Cu\" \"B.Paste\" \"B.Mask\"")
+    } else {
+        ("smd", "\"F.Cu\" \"F.Paste\" \"F.Mask\"")
+    }
+    let drill = ""
+    if q.hole > 0.0 {
+        let long = q.slot ?? 0.0
+        drill = if long > q.hole {
+            if q.w >= q.h { " (drill oval ${kn(long)} ${kn(q.hole)})" } else { " (drill oval ${kn(q.hole)} ${kn(long)})" }
+        } else {
+            " (drill ${kn(q.hole)})"
+        }
+    }
+    let code = code_in(nets, q.net)
+    let net = if code == 0 { "" } else { " (net ${code} ${kq(q.net)})" }
+    let id = uuid(mut p)
+    p.out.push("    (pad ${kq(number)} ${kind} ${shape} (at ${kn(q.x - at.x)} ${kn(q.y - at.y)}) (size ${kn(q.w)} ${kn(q.h)})${drill} (layers ${layers})${net} ${id})\n")
+}
+
+fn footprint(mut p: Pcb, f: BoardFile, part: Part, t: PartType, pads: Vec<board.Pad>, placed: Vec<PlacedPad>, nets: Vec<str>) {
+    let back = part.side == "back"
+    let side = if back { "B" } else { "F" }
+    let at = geom.Pt { x: part.x, y: part.y }
+    let lib = if t.drill > 0.0 { "MountingHole:MountingHole" } else { "veins:${part.kind}" }
+    let id = uuid(mut p)
+    p.out.push("  (footprint ${kq(lib)} (layer \"${side}.Cu\") ${id} ${kxy("at", at.x, at.y)}\n")
+    property(mut p, "Reference", part.ref, "${side}.Fab", 0.0, false)
+    property(mut p, "Value", shown_words(f, part), "${side}.Fab", 1.5, true)
+    if t.drill > 0.0 {
+        bare_pad(mut p, 0.0, 0.0, t.drill, t.drill)
+        if t.keepout > 0.0 {
+            let cid = uuid(mut p)
+            p.out.push("    (fp_circle (center 0 0) (end ${kn(t.keepout)} 0) (stroke (width 0.05) (type default)) (fill none) (layer \"${side}.CrtYd\") ${cid})\n")
+        }
+    } else if !t.pads.is_empty() {
+        let k = body_of(part, t)
+        let rid = uuid(mut p)
+        p.out.push("    (fp_rect (start ${kn(k.x0 - at.x)} ${kn(k.y0 - at.y)}) (end ${kn(k.x1 - at.x)} ${kn(k.y1 - at.y)}) (stroke (width 0.1) (type default)) (fill none) (layer \"${side}.Fab\") ${rid})\n")
+    }
+    let turned = (quarter(part.rotation) ?? 0) % 2 == 1
+    for h in t.holes {
+        let c = place(part, h.x, h.y)
+        let w = if h.w > 0.0 { h.w } else { h.drill }
+        let height = if h.h > 0.0 { h.h } else { h.drill }
+        bare_pad(mut p, c.x - at.x, c.y - at.y, if turned { height } else { w }, if turned { w } else { height })
+    }
+    for q in placed {
+        if q.part != part.ref {
+            continue
+        }
+        // The pad of the routed board: the finish steps may have changed it.
+        for pad in pads {
+            if pad.id == q.id {
+                copper_pad(mut p, q.pin[part.ref.len() + 1..q.pin.len()].clone(), pad, at, nets)
+                break
+            }
+        }
+    }
+    p.out.push("  )\n")
+}
+
+/// The print of one side: the strokes of the silkscreen file of the factory.
+fn print_lines(mut p: Pcb, gerber_text: str, height: f64, layer: str) {
+    let width = 0.15
+    let from = geom.Pt { x: 0.0, y: 0.0 }
+    for line in std.text.split(gerber_text, "\n") {
+        if line.starts_with("%ADD10C,") {
+            width = std.num.parse_f64(line[8..line.len() - 2]) ?? width
+        }
+        if !line.starts_with("X") {
+            continue
+        }
+        let xy = std.text.split(line[1..line.len() - 4].clone(), "Y")
+        if xy.len() != 2 {
+            continue
+        }
+        let x = (std.num.parse_f64(xy[0]) ?? 0.0) / 1000000.0
+        let y = height - (std.num.parse_f64(xy[1]) ?? 0.0) / 1000000.0
+        let to = geom.Pt { x: x, y: y }
+        if line.ends_with("D01*") {
+            graphic(mut p, from, to, width, layer)
+        }
+        from = to
+    }
+}
+
+/// The signed area: the sign says in which direction the ring runs.
+fn ring_turn(ring: Vec<geom.Pt>) -> f64 {
+    let sum = 0.0
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum
+}
+
+/// A polygon with holes as one ring, as KiCad keeps filled copper: each hole
+/// is joined to the ring by a cut of no width to its left.
+fn one_ring(outline: Vec<geom.Pt>, holes: Vec<Vec<geom.Pt>>) -> Vec<geom.Pt> {
+    let ring = outline.clone()
+    let lefts = Vec.new<(f64, u64, u64)>()
+    for h in 0..holes.len() {
+        if holes[h].len() < 3 {
+            continue
+        }
+        let at: u64 = 0
+        for i in 1..holes[h].len() {
+            if holes[h][i].x < holes[h][at].x {
+                at = i
+            }
+        }
+        lefts.push((holes[h][at].x, h, at))
+    }
+    // From left to right: the cut of a hole meets only copper that is joined.
+    lefts.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+    for l in lefts {
+        let hole = holes[l.1].clone()
+        let m = hole[l.2]
+        let best = ring.len()
+        let best_x = -1.0e9
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            if (a.y > m.y) == (b.y > m.y) {
+                continue
+            }
+            let x = a.x + (b.x - a.x) * (m.y - a.y) / (b.y - a.y)
+            if x <= m.x + 1e-9 && x > best_x {
+                best = i
+                best_x = x
+            }
+        }
+        if best == ring.len() {
+            continue
+        }
+        let same = (ring_turn(hole) > 0.0) == (ring_turn(outline) > 0.0)
+        let joined = Vec.new<geom.Pt>()
+        for i in 0..best + 1 {
+            joined.push(ring[i])
+        }
+        let cut = geom.Pt { x: best_x, y: m.y }
+        joined.push(cut)
+        for k in 0..hole.len() + 1 {
+            let step = if same { hole.len() - k % hole.len() } else { k }
+            joined.push(hole[(l.2 + step) % hole.len()])
+        }
+        joined.push(cut)
+        for i in best + 1..ring.len() {
+            joined.push(ring[i])
+        }
+        ring = joined
+    }
+    ring
+}
+
+fn keepout_zone(mut p: Pcb, ring: Vec<geom.Pt>) {
+    if ring.len() < 3 {
+        return
+    }
+    let id = uuid(mut p)
+    p.out.push("  (zone (net 0) (net_name \"\") (layers \"F&B.Cu\") ${id} (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.2) (filled_areas_thickness no)\n    (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))\n    (fill (thermal_gap 0.3) (thermal_bridge_width 0.3))\n    (polygon ${kpts(ring)}))\n")
+}
+
+/// The ground area: one zone for each side, with the copper as the factory gets it.
+fn fill_zones(mut p: Pcb, b: board.Board, nets: Vec<str>, clearance: f64) {
+    for (side, layer) in [("top", "F.Cu"), ("bottom", "B.Cu")] {
+        for name in nets {
+            let filled = ""
+            for x in b.fills {
+                if x.side == side && x.net == name && x.outline.len() >= 3 {
+                    filled.push("    (filled_polygon (layer \"${layer}\") ${kpts(one_ring(x.outline, x.holes))})\n")
+                }
+            }
+            if filled.is_empty() {
+                continue
+            }
+            let area = [geom.Pt { x: 0.0, y: 0.0 }, geom.Pt { x: b.width, y: 0.0 }, geom.Pt { x: b.width, y: b.height }, geom.Pt { x: 0.0, y: b.height }].to_vec()
+            let id = uuid(mut p)
+            p.out.push("  (zone (net ${code_in(nets, name)}) (net_name ${kq(name)}) (layer \"${layer}\") ${id} (hatch edge 0.5)\n    (connect_pads (clearance ${kn(clearance)})) (min_thickness 0.2) (filled_areas_thickness no)\n    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))\n    (polygon ${kpts(area)})\n${filled}  )\n")
+        }
+    }
+}
+
+fn outline_lines(mut p: Pcb, b: board.Board) {
+    let rings = b.edges.clone()
+    if rings.is_empty() {
+        rings.push(board.outline_points(b.width, b.height, board.corner_radii(b.shape, b.width, b.height, b.corner_radius)))
+    }
+    for ring in rings {
+        for i in 0..ring.len() {
+            graphic(mut p, ring[i], ring[(i + 1) % ring.len()], 0.05, "Edge.Cuts")
+        }
+    }
+}
+
+const KICAD_LAYERS: str = "  (layers\n    (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)\n    (32 \"B.Adhes\" user \"B.Adhesive\") (33 \"F.Adhes\" user \"F.Adhesive\")\n    (34 \"B.Paste\" user) (35 \"F.Paste\" user)\n    (36 \"B.SilkS\" user \"B.Silkscreen\") (37 \"F.SilkS\" user \"F.Silkscreen\")\n    (38 \"B.Mask\" user) (39 \"F.Mask\" user)\n    (44 \"Edge.Cuts\" user) (45 \"Margin\" user)\n    (46 \"B.CrtYd\" user \"B.Courtyard\") (47 \"F.CrtYd\" user \"F.Courtyard\")\n    (48 \"B.Fab\" user) (49 \"F.Fab\" user)\n  )\n"
+
+/// The .kicad_pcb text of a routed board. `source` gives the parts and the print.
+pub fn kicad_text(source: BoardFile, b: board.Board, rules: str, clearance: f64) -> str fails { std.Malformed } {
+    let f = resolved(source)
+    let p = Pcb { }
+    p.out.push("(kicad_pcb (version 20240108) (generator \"veins\") (generator_version \"8.0\")\n  (general (thickness 1.6))\n  (paper \"A4\")\n")
+    p.out.push(KICAD_LAYERS)
+    p.out.push("  (setup (pad_to_mask_clearance 0.05))\n  (net 0 \"\")\n")
+    let nets = b.nets.clone()
+    for i in 0..nets.len() {
+        p.out.push("  (net ${i + 1} ${kq(nets[i])})\n")
+    }
+    let pads = b.pads.clone()
+    for q in b.nonet_pads {
+        pads.push(q.clone())
+    }
+    let placed = placed_pads(source)
+    for part in f.parts {
+        if part.placed && type_of(part) is .Some(t) {
+            footprint(mut p, f, part, t, pads, placed, nets)
+        }
+    }
+    outline_lines(mut p, b)
+    for z in f.zones {
+        keepout_zone(mut p, z.points)
+    }
+    for part in f.parts {
+        if part.placed && type_of(part) is .Some(t) && t.free.len() == 4 {
+            keepout_zone(mut p, [place(part, t.free[0], t.free[1]), place(part, t.free[2], t.free[1]), place(part, t.free[2], t.free[3]), place(part, t.free[0], t.free[3])].to_vec())
+        }
+    }
+    let limits = silk_limits(rules)
+    print_lines(mut p, silkscreen(source, b, limits.0, limits.1).0, b.height, "F.SilkS")
+    if back_silkscreen(source, b, limits.0, limits.1) is .Some(under) {
+        print_lines(mut p, under.0, b.height, "B.SilkS")
+    }
+    let codes = Vec.new<(str, u64)>()
+    for i in 0..nets.len() {
+        codes.push((nets[i].clone(), i + 1))
+    }
+    let tracks = kicad_out.track_forms(b, codes, PAGE_AT, PAGE_AT)?
+    for line in std.text.split(tracks.out, "\n") {
+        if line.ends_with(")") {
+            let id = uuid(mut p)
+            p.out.push("  ${line[1..line.len() - 1]} ${id})\n")
+        }
+    }
+    fill_zones(mut p, b, nets, clearance)
+    p.out.push(")\n")
+    p.out.clone()
+}
+
+/// The project file beside the board: KiCad reads the limits of its check
+/// from here, not from the board file.
+fn kicad_project(name: str, r: verify.FactoryRules, track: f64, b: board.Board) -> str {
+    let ring = r.via_ring.min
+    "{\n  \"board\": {\n    \"design_settings\": {\n      \"rules\": {\n        \"min_clearance\": ${kn(r.copper_spacing.min)},\n        \"min_copper_edge_clearance\": ${kn(r.copper_to_edge.min)},\n        \"min_hole_clearance\": ${kn(r.npth_to_copper.min)},\n        \"min_hole_to_hole\": ${kn(r.via_to_via_hole.min)},\n        \"min_through_hole_diameter\": ${kn(std.f64.min(r.via_drill.min, r.pad_drill.min))},\n        \"min_track_width\": ${kn(r.track_width.min)},\n        \"min_via_annular_width\": ${kn(ring)},\n        \"min_via_diameter\": ${kn(r.via_drill.min + 2.0 * ring)}\n      }\n    }\n  },\n  \"meta\": {\"filename\": ${std.json.encode("${name}.kicad_pro")}, \"version\": 1},\n  \"net_settings\": {\n    \"classes\": [{\"name\": \"Default\", \"clearance\": ${kn(r.copper_spacing.min)}, \"track_width\": ${kn(track)}, \"via_diameter\": ${kn(b.via_d)}, \"via_drill\": ${kn(b.via_drill)}}],\n    \"meta\": {\"version\": 3}\n  }\n}\n"
+}
+
+/// Write <name>.kicad_pcb and <name>.kicad_pro into <name>-kicad beside the
+/// board file, or into "out".
+fn kicad_export(args: std.json.Value, path: str, b: board.Board) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+    let profile = arg_text(args, "rules") ?? factory_of(path)
+    let text = rules_text(profile) ?? ""
+    let rules = try {
+        verify.parse_rules(text)?
+    } catch {
+        std.json.Bad { .. } => return tool_error("cannot read the rules file ${profile}"),
+    }
+    let source = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let names = std.text.split(run_base(path), "/")
+    let name = names[names.len() - 1].clone()
+    let dir: str = arg_text(args, "out") ?? "${run_base(path)}-kicad"
+    let pcb = try {
+        kicad_text(source, b, text, rules.copper_spacing.min)?
+    } catch {
+        std.Malformed { .. } => return tool_error("cannot make the KiCad file of this board"),
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("${dir}/${name}.kicad_pcb", std.bytes.of_str(pcb).view_of())?
+        std.sys.Fs.write_atomic("${dir}/${name}.kicad_pro", std.bytes.of_str(kicad_project(name, rules, b.track_width, b)).view_of())?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot write to ${dir}"),
+    }
+    ToolOut { text: "{\"ok\": true, \"file\": ${std.json.encode("${dir}/${name}.kicad_pcb")}, \"note\": \"An extra file to check the board in KiCad. The factory does not need it.\"}", is_error: false, image: "" }
+}

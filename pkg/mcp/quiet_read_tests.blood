@@ -1,0 +1,20 @@
+namespace mcp
+
+test "a command that only reads leaves no lock and no activity file" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("quiet-read"), "")
+        let base = run_base(path)
+        for name in ["board_check", "board_measure", "board_test"] {
+            let _ = lock_call(name, "\"file\":${std.json.encode(path)}")
+        }
+        let _ = lock_call("board_probe", "\"file\":${std.json.encode(path)},\"from\":\"R1.2\",\"to\":\"R2.1\"")
+        assert !file_there("${base}.activity.json")
+        assert !file_there(lock_file_of("${base}.route"))
+        // A file that is there is kept up to date: the window follows it.
+        let _ = lock_call("part_set", "\"file\":${std.json.encode(path)},\"ref\":\"R1\",\"value\":\"2k\"")
+        let _ = lock_call("board_check", "\"file\":${std.json.encode(path)}")
+        assert activity(path) is .Some(a) && a.text == "checks the board"
+    }
+    }
+}

@@ -218,6 +218,8 @@ veins export led.board.json
 
 This writes Gerber files, drill files, a parts list and `led-order.txt` to `led-gerber/`, and `led-upload-to-factory.zip` beside it. Upload this one file to the factory. `led-order.txt` gives size, thickness, layers and colours for the order form. `--out dir` writes the files to `dir`; a `led-gerber/` folder of an earlier export stays as it was. Look at the files in a second Gerber viewer before you order.
 
+You do not need it, but `veins export led.board.json --kicad` also writes a KiCad board file (into `led-kicad/`), for people who want to check the board in KiCad.
+
 If `export` refuses, it gives the reason, for example "First place the parts". Do this:
 
 1. Run `veins check led.board.json`.
