@@ -4,6 +4,11 @@ fn probed(path: str, from: str, to: str, more: str) -> str needs { std.tasks.Tas
     lock_call("board_probe", "\"file\":${std.json.encode(path)},\"from\":${std.json.encode(from)},\"to\":${std.json.encode(to)}${more}")
 }
 
+fn probe_text(path: str, from: str, to: str) -> str needs { std.sys.Fs } {
+    let f = load(path) catch { _ => new_file("", 0.0, 0.0) }
+    probe_said(f, copper_now(f, path), from, to, 0.0)
+}
+
 test "two probes: connected with its resistance, open, another net, and what cannot be calculated" {
     provide { std.tasks.PoolTasks } {
     provide { std.sys.Host } {
@@ -21,6 +26,13 @@ test "two probes: connected with its resistance, open, another net, and what can
         assert probed(path, "R1.2", "R9.1", "").contains("there is no part R9")
         assert probed(path, "R1.2", "R1.2", "").contains("same pad")
         assert probed(path, "R1.2", "", "").contains("give from and to")
+        // GND by tracks, then with the fill that the factory files get.
+        let lines = num_or(json_value(probe_text(path, "R3.2", "R4.1")), "milliohm", 0.0)
+        assert write_whole(fill_file(path), "full")
+        let filled = json_value(probe_text(path, "R3.2", "R4.1"))
+        assert lines > 1.0 && num_or(filled, "milliohm", 9999.0) < lines / 2.0 && num_or(filled, "milliohm", 0.0) > 0.1
+        assert text_or(filled, "text", "").contains("tracks, vias and ground area")
+        assert probed(path, "net A", "net GND", "").contains("NOT CONNECTED") && probed(path, "R1.2", "R2.1", "").contains("21.35 mOhm")
         // One track less: open, although the net says that they belong together.
         let base = run_base(path)
         let .Some(r) = read_routed("${base}.routed.json") else { assert false; return }

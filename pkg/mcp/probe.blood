@@ -1,7 +1,7 @@
 namespace mcp
 
 // Two probes on the copper of the board, as with a multimeter: connected or
-// not, the resistance of the tracks and vias, and the voltage that they lose.
+// not, the resistance of the copper, and the voltage that it loses.
 
 /// One end of a measurement: a pad of the board, or a whole net.
 struct ProbeEnd {
@@ -44,13 +44,16 @@ fn cannot(pair: str, why: str) -> str {
     probe_answer("not_calculated", "${pair}  NOT CALCULATED: ${why}", "")
 }
 
-/// The board with its present tracks, or why there are none to measure.
+/// The board with its present tracks and the ground area that the factory files
+/// get, or why there is nothing to measure.
 fn copper_now(f: BoardFile, path: str) -> Result<board.Board, str> needs { std.sys.Fs } {
     let base = run_base(path)
     if run_active(base) { return .Err("a run draws the tracks now. Wait for its end: route_status") }
     let .Some(r) = read_routed("${base}.routed.json") else { return .Err("there are no tracks yet. First: board_route") }
     if r.1 != input_hash(f) { return .Err("the tracks are old, the board changed after them. First: board_route") }
-    .Ok(with_copper(f, r.0))
+    let b = with_copper(f, r.0)
+    add_fill(f, path, mut b)
+    .Ok(b)
 }
 
 /// The answer as JSON. Its field "text" is the answer in words.
@@ -88,10 +91,10 @@ fn probe_said(f: BoardFile, copper: Result<board.Board, str>, from: str, to: str
         return probe_answer("open", "${head}  net ${a.net}  OPEN: no copper path\ndo: board_route", net)
     }
     let .Some(ohms) = p.ohms else {
-        return probe_answer("connected", "${head}  net ${a.net}  connected\nresistance  NOT CALCULATED: the only way goes through the ground area", net)
+        return probe_answer("connected", "${head}  net ${a.net}  connected\nresistance  NOT CALCULATED: the calculation found no value", net)
     }
     let milli = ohms * 1000.0
-    let text = "${head}  net ${a.net}  connected\nresistance  ${two(milli)} mOhm (tracks and vias only, copper 35 um assumed; a multimeter shows about 0)"
+    let text = "${head}  net ${a.net}  connected\nresistance  ${two(milli)} mOhm (${if p.area { "tracks, vias and ground area" } else { "tracks and vias" }}, copper 35 um assumed; a multimeter shows about 0)"
     let more = "${net}, \"milliohm\": ${two(milli)}"
     if amps > 0.0 {
         text.push("\ndrop        ${two(milli * amps)} mV at ${num(amps)} A")
@@ -102,11 +105,7 @@ fn probe_said(f: BoardFile, copper: Result<board.Board, str>, from: str, to: str
         text.push("\nmost of it  ${two(w.ohms * 1000.0)} mOhm in ${if w.width == 0.0 { "the via at (${tenth(w.x0)}, ${tenth(w.y0)})" } else { "the track from (${tenth(w.x0)}, ${tenth(w.y0)}) to (${tenth(w.x1)}, ${tenth(w.y1)}), width ${num(w.width)} mm, ${side}" }}")
         more.push(", \"most\": {\"milliohm\": ${two(w.ohms * 1000.0)}, \"from\": [${tenth(w.x0)}, ${tenth(w.y0)}], \"to\": [${tenth(w.x1)}, ${tenth(w.y1)}], \"width\": ${num(w.width)}, \"kind\": \"${if w.width == 0.0 { "via" } else { "track" }}\"}")
     }
-    // The factory files get the GND fill later (board_export).
-    if p.area || a.net == "GND" {
-        text.push("\nupper limit: the ground area is not counted, it makes the value lower")
-        more.push(", \"upper_limit\": true")
-    }
+    if p.area { more.push(", \"ground_area\": true") }
     probe_answer("connected", text, more)
 }
 
