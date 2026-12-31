@@ -43,11 +43,26 @@ A downloaded build updates itself with `veins update` (`veins update --check` on
 cd veins && git pull && bin/install.sh
 ```
 
+### On Linux
+
+The [download](#download) has the commands only. To get the window too, build it from the source. This was tested on Ubuntu with GNOME.
+
+1. Install the packages (Ubuntu, Debian). Clang must be 19 or newer:
+
+   ```sh
+   sudo apt install clang pkg-config libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev librsvg2-bin
+   ```
+
+2. Unpack `wgpu-linux-x86_64-release.zip` of [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) into `~/.local/wgpu-native` (it has `include/` and `lib/`). For another directory set `WGPU_NATIVE`.
+3. Do the same steps as on a Mac. `bin/install.sh` also puts Veins into the menu of the desktop.
+
+If something is missing, `bin/install.sh` names it and builds only the commands.
+
 ### What you need
 
-- macOS on Apple silicon (tested). Linux x86_64 can build the commands, but it is not fully tested. There is no window on Linux.
+- macOS on Apple silicon (tested). Linux x86_64 works too, but it is not fully tested; the window needs more, see [On Linux](#on-linux).
 - The [Blood](https://github.com/anomalyco/blood) compiler 0.0.25 (the first line above installs it).
-- `rsvg-convert` for PNG pictures (`brew install librsvg`). Without it you get SVG only.
+- `rsvg-convert` for PNG pictures (`brew install librsvg`, `apt install librsvg2-bin`). Without it you get SVG only.
 - `curl` for the part search.
 
 For work on the source, `bin/veins` builds and runs the program from the checkout.
@@ -259,8 +274,8 @@ Exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file.
 | Our own independent reader checks the factory files. No real order and no KiCad check proved them yet. | Look at the Gerber files in a second viewer. Order a small quantity first. |
 | Two copper layers only. | Make the board larger if the tracks do not fit. |
 | The program does not check safety distances. | Do not use it for mains voltage. |
-| The window has tests without a mouse only. It does not build on Linux. | On Linux, use the commands. |
-| The tests and the install steps were not run on Linux. Windows was not tested. | Use macOS on Apple silicon. |
+| The window has tests without a mouse only. On Linux it was used on GNOME only. | Tell us what does not work. |
+| Linux was tested on Ubuntu only. Windows was not tested. | Use macOS on Apple silicon or Ubuntu. |
 
 Parts from the KiCad libraries have the licence CC-BY-SA 4.0 with the KiCad library exception.
 
