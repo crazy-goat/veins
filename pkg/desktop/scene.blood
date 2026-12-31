@@ -14,6 +14,8 @@ pub struct Prim {
     dash: bool
     /// Edge flags of a triangle (EDGE_*). Only for triangles.
     edges: u32
+    /// A pad, a hole or a via: no track lies over it.
+    cap: bool = false
 }
 
 /// Canvas flags that make one triangle edge hard: no soft border, so two
@@ -405,6 +407,7 @@ pub fn build(b: board.Board) -> Vec<Prim> {
         }
     }
 
+    let first_cap = out.len()
     let all = b.pads.clone()
     for p in b.nonet_pads {
         all.push(p.clone())
@@ -441,6 +444,42 @@ pub fn build(b: board.Board) -> Vec<Prim> {
         add_fill(mut out, circle_pts(v.x, v.y, v.d / 2.0), VIA_RGB)
         add_fill(mut out, circle_pts(v.x, v.y, v.drill / 2.0), BG_RGB)
     }
+    for i in first_cap..out.len() {
+        out[i].cap = true
+    }
+    out
+}
+
+/// `ps` with `tracks` put under its pads and holes: before the last run of
+/// them. The airwires among the tracks stay on top.
+pub fn under_caps(ps: Vec<Prim>, tracks: Vec<Prim>) -> Vec<Prim> {
+    let at = ps.len()
+    while at > 0 && !ps[at - 1].cap {
+        at -= 1
+    }
+    if at == 0 {
+        at = ps.len()
+    }
+    while at > 0 && ps[at - 1].cap {
+        at -= 1
+    }
+    let out = Vec.new<Prim>()
+    for i in 0..at {
+        out.push(ps[i].clone())
+    }
+    for p in tracks {
+        if !p.dash {
+            out.push(p.clone())
+        }
+    }
+    for i in at..ps.len() {
+        out.push(ps[i].clone())
+    }
+    for p in tracks {
+        if p.dash {
+            out.push(p.clone())
+        }
+    }
     out
 }
 
@@ -452,10 +491,11 @@ pub fn page_starts(ps: Vec<Prim>) -> Vec<u64> {
     let strokes: u64 = 0
     let veiled = false
     for i in 0..ps.len() {
-        // Over a veil the order counts: a canvas draws its lines over its
-        // triangles, so pads after tracks need a canvas of their own.
+        // A canvas draws all its lines over all its triangles: a triangle that
+        // must cover a line needs a canvas of its own. That is each pad and
+        // hole, and over a veil each triangle.
         veiled = veiled || ps[i].rgb & VEIL != 0
-        let over = veiled && i > 0 && ps[i].tri && !ps[i - 1].tri
+        let over = ps[i].tri && (ps[i].cap && strokes > 0 || veiled && i > 0 && !ps[i - 1].tri)
         let is_tri: u64 = if ps[i].tri { 1 } else { 0 }
         let is_stroke: u64 = 1 - is_tri
         // A veil covers what is under it, lines too: it starts a canvas.
