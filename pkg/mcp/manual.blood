@@ -1886,6 +1886,32 @@ fn with_dropped(move out: ToolOut, dropped: Vec<str>) -> ToolOut {
     ToolOut { text: "${out.text[..out.text.len() - 1]}, \"dropped\": ${std.json.encode(words)}}", is_error: false, image: "" }
 }
 
+/// A value of the wrong kind would take a text away or add an empty line.
+fn note_fault(args: std.json.Value) -> Option<str> {
+    for key in ["text", "buy", "why", "take_care", "title", "after", "first_power", "program"] {
+        if args.get_view(key) is .Some(v) && v.as_str() is .None {
+            return .Some("\"${key}\" must be a text in quotes; nothing is changed (an empty text \"\" takes it away)")
+        }
+    }
+    if args.get_view("own_page") is .Some(v) && v.as_bool() is .None {
+        return .Some("\"own_page\" must be true or false, without quotes")
+    }
+    if args.get_view("also_buy") is .Some(list) {
+        let form = "\"also_buy\" is a list of things, for example [\"USB charger 5 V\"] or [{\"text\": \"wire\", \"qty\": 2}]"
+        if !std.json.encode(list.to_owned()).starts_with("[") { return .Some(form) }
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            let one = item.to_owned()
+            let words: str = one.as_str() ?? text_or(one, "text", "")
+            if words.trim().is_empty() { return .Some("${form}; an entry has no text") }
+        }
+    }
+    if args.get_view("title") is .Some(_) && args.get_view("parts") is .Some(parts) && texts(args, "parts").len() != parts.len() {
+        return .Some("with \"title\", \"parts\" is a list of part names, for example [\"R1\", \"D1\"]")
+    }
+    .None
+}
+
 /// MCP tool manual_note: keep a text of the owner in overrides.manual.
 pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
     let path = arg_path(args)
@@ -1907,6 +1933,7 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     if !written && args.get_view("title") is .None {
         return tool_error("not done: the note has no text, so there is nothing to write. Add the text, for example {\"ref\": \"J1\", \"text\": \"Connect the battery here.\"}")
     }
+    if note_fault(args) is .Some(why) { return tool_error("not done: ${why}") }
     // Many notes in one call: each one as its own call, the first fault stops.
     if args.get_view("notes") is .Some(list) && !path.is_empty() {
         let last = tool_error("notes is empty")
@@ -2060,6 +2087,11 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     }
     if refs.is_empty() && !title.is_empty() {
         let parts = texts(args, "parts")
+        for name in parts {
+            let known = false
+            for p in f.parts { known = known || p.ref == name }
+            if !known { return tool_error("the board has no part ${name}") }
+        }
         let keep = Vec.new<ManualPage>()
         for m in f.manual_pages {
             if m.title != title {

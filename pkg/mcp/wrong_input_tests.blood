@@ -1,0 +1,38 @@
+namespace mcp
+
+test "a note of a wrong kind is refused and takes no text away" {
+    for body in ["{\"ref\":\"J1\",\"text\":5}", "{\"ref\":\"J1\",\"text\":null}", "{\"also_buy\":\"wire\"}", "{\"also_buy\":[5]}", "{\"also_buy\":[{\"text\":\"\"}]}", "{\"ref\":\"J1\",\"own_page\":\"yes\"}"] {
+        let args = std.json.Value.parse(body) catch { _ => std.json.Value.Null }
+        assert note_fault(args) is .Some(_)
+    }
+    let good = std.json.Value.parse("{\"ref\":\"J1\",\"text\":\"\",\"also_buy\":[\"wire\",{\"text\":\"glue\",\"remove\":true}]}") catch { _ => std.json.Value.Null }
+    assert note_fault(good) is .None
+}
+
+test "a number and its unit that stand apart are one value in the part search" {
+    assert joined_units("capacitor 100 uF 16V") == "capacitor 100uF 16V"
+    assert joined_units("resistor 2,2 k") == "resistor 2,2k"
+    assert joined_units("resistor 220 ohm") == "resistor 220"
+    assert joined_units("capacitor 100 µF") == "capacitor 100uF"
+    assert joined_units("screw terminal 3") == "screw terminal 3"
+}
+
+test "a value as a number and a library part without its name say what to do" {
+    let said = try {
+        let _ = parse("{\"name\":\"a\",\"parts\":[{\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\": 2200}]}")?
+        ""
+    } catch {
+        FileError { message } => message,
+    }
+    assert said.contains("\"value\": \"2200\"")
+    let reasons = Vec.new<str>()
+    try {
+        let f = parse("{\"name\":\"a\",\"parts\":[{\"ref\":\"Q1\",\"type\":\"lib:NOPE\"}]}")?
+        for p in check(f) { reasons.push(p.reason.clone()) }
+    } catch {
+        FileError { message } => reasons.push(message),
+    }
+    let all = std.text.join(reasons, "\n")
+    assert all.contains("the library is not on this computer")
+    assert !all.contains("did you mean")
+}
