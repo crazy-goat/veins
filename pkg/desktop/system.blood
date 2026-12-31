@@ -45,3 +45,40 @@ pub fn gnome_dark() -> Option<bool> needs { std.sys.Process } {
         .Err(_) => .None,
     }
 }
+
+/// The fontconfig file of the window: the system one, and before "sans-serif"
+/// the narrower families that a desktop may have. DejaVu Sans is wide: row texts
+/// are cut with it.
+pub const FONTS_CONF: str = r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+  <match target="pattern">
+    <test name="family"><string>sans-serif</string></test>
+    <edit name="family" mode="prepend" binding="strong">
+      <string>Inter</string><string>Cantarell</string><string>Ubuntu</string><string>Noto Sans</string><string>Liberation Sans</string><string>DejaVu Sans</string>
+    </edit>
+  </match>
+</fontconfig>
+"#
+
+/// Call this before the window opens. A person who set FONTCONFIG_FILE keeps it.
+pub fn prefer_narrow_font() needs { EnvSet, std.sys.Env, std.sys.Fs } {
+    if !std.os.linux() || !(std.sys.Env.var("FONTCONFIG_FILE") ?? "").is_empty() {
+        return
+    }
+    let dir = cache_dir()
+    if dir.is_empty() {
+        return
+    }
+    let at = "${dir}/fonts.conf"
+    let wrote = try std.sys.Fs.write_atomic(at, std.bytes.of_str(FONTS_CONF).view_of())
+    if wrote.is_ok() {
+        provide { std.mem.Arena } {
+            let path: Option<std.ffi.CStr> = try { .Some(std.ffi.CStr.from_str(at)?) } catch { std.Malformed { .. } => .None }
+            if path is .Some(p) {
+                let _ = EnvSet.set(c"FONTCONFIG_FILE", p, 1)
+            }
+        }
+    }
+}
