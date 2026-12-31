@@ -21,7 +21,7 @@ test "one row for one product, a thing shows once, holes are screws" {
     for r in list.rows {
         all = "${all}${r.section} ${r.qty} ${r.name} [${std.text.join(r.refs, " ")}]; "
     }
-    assert all == "solder 2 Resistor 100 Ω [R1 R2]; solder 3 Screw terminal, 2 pins [J1 J2 J3]; connect 2 12 V water pump, under 1 A [J2 J3]; connect 1 12 V DC power adapter, wires to terminal J1 [J1]; also 2 M3 screws and standoffs [H1 H2]; also 3 Thin wire []; "
+    assert all == "solder 2 Resistor 100 Ω [R1 R2]; solder 3 Screw terminal, 2 pins [J1 J2 J3]; connect 2 12 V water pump [J2 J3]; connect 1 12 V DC power adapter [J1]; also 2 M3 screws and standoffs [H1 H2]; also 3 Thin wire []; "
 }
 
 test "missing data is empty and never guessed, and one next call is named" {
@@ -29,9 +29,13 @@ test "missing data is empty and never guessed, and one next call is named" {
     assert list.rows[0].why == "limits the current"
     assert list.rows[1].why.is_empty() && list.rows[1].lcsc.is_empty() && list.rows[1].mpn.is_empty()
     assert without_why(list).len() == 1
-    let next = why_next("b.board.json", list)
+    let next = why_next("b.board.json", list, false)
     assert next.contains("part_set") && next.contains("\"ref\":\"J1\"")
-    assert buy_table(list, next).contains("why: not given")
+    assert !buy_table(list, next, true).contains("not given")
+    assert next.contains("\"parts\":[{") && !next.contains("veins note")
+    let shell = why_next("b.board.json", list, true)
+    assert shell.contains("veins note") && !shell.contains("part_set")
+    assert why_person("lamp", list) == "1 part has no description. Ask your agent: write why for the parts of lamp."
 }
 
 test "the JSON has the rows, the CSV the same ones" {
@@ -57,5 +61,62 @@ test "library words become plain words; numbers only from the text" {
     assert volts_said("1A Step-Down Regulator").is_empty()
     assert clean_details("113004U 1130A6S 11300DR 1130A8G Potentiometer, vertical, Alps RK09K Single, https://a.b/c.pdf") == "Potentiometer, vertical, Alps RK09K Single"
     assert clean_details("32-bit microcontroller module") == "32-bit microcontroller module"
-    assert param_words([("mount", "with wire legs, not SMD"), ("case", "TO-220"), ("voltage", "")].to_vec()) == "with wire legs, not SMD; TO-220 case; voltage not given"
+    assert param_words([("mount", "with wire legs, not SMD"), ("case", "TO-220"), ("voltage", "")].to_vec()) == "with wire legs, not SMD; TO-220 case"
+}
+
+test "a holder in other words is one thing; volts come from the file" {
+    assert same_thing("2xAA battery holder with wires", "2xAA holder with two wires (3 V)")
+    assert !same_thing("9 V battery", "12 V water pump")
+    assert volts_of_text("(3 V)") == 3.0 && volts_of_text("active, 3-5 V") == 5.0 && volts_of_text("+12V") == 12.0 && volts_of_text("2xAA") == 0.0
+    assert volts_care("en", 3.0).contains("50 V") && volts_care("en", 0.0).contains("ask") && volts_care("en", 230.0).contains("ask")
+}
+
+test "a note with why alone keeps the texts of the manual" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/why-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let f = shop_board()
+        try save(path, f)
+        let done = manual_note(std.json.Value.parse("{\"file\":${std.json.encode(path)},\"ref\":\"J2\",\"why\":\"feeds the pump\"}") catch { _ => std.json.Value.Null })
+        assert !done.is_error
+        let back = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert back.parts[5].why == "feeds the pump" && buy_note(back, "J2").contains("pump")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
+
+test "each kind has its fixed sentence; an unknown kind has none" {
+    assert kind_what("en", "TERM", false) == "Its screws hold bare wires"
+    assert kind_what("pl", "R", false) == "Zmniejsza prąd"
+    assert kind_what("en", "OTHER", false) == ""
+}
+
+test "a diode that is not exact names its sort; else exactly this type" {
+    let facts = diode_facts("en", "40V 3A Schottky Barrier Rectifier Diode, DO-201AD")
+    assert facts.len() == 3 && facts[0].1 == "Schottky diode" && facts[1].1 == "at least 40 V" && facts[2].1 == "at least 3 A"
+    assert diode_facts("en", "Diode 40V 3A").is_empty() && diode_facts("en", "5.1V 1A Zener diode").is_empty()
+    assert diode_facts("en", "Schottky diode").is_empty()
+}
+
+test "names of things are short, connectors say their use, missing values are counted" {
+    let list = buy_list(shop_board(), "en")
+    assert list.rows[1].kind == "TERM" && list.rows[1].pitch > 3.0 && list.rows[1].uses.len() == 3
+    assert list.rows[1].uses[0].1 == "12V in"
+    assert list.rows[2].name == "12 V water pump" && list.rows[2].buy_with[0].1 == "under 1 A"
+    assert name_and_rest("box (a, b), black").0 == "box (a, b)"
+    let v = std.json.Value.parse(buy_json(list, "")) catch { _ => std.json.Value.Null }
+    assert v.get_view("missing_values") is .Some(_)
+}
+
+test "the short list says each fact once and the legs at the heading" {
+    let text = buy_table(buy_list(shop_board(), "en"), "", false)
+    assert text.contains("Solder on the board (all with wire legs")
+    assert !text.contains("not SMD") && !text.contains("what:") && !text.contains("330")
+    assert text.contains("Resistor 100 Ω  [R1, R2]\n         1/4 W\n")
+    assert text.contains("3.5 mm between pins. Terminals with another distance do not fit.")
+    assert buy_table(buy_list(shop_board(), "en"), "", true).contains("what:")
 }

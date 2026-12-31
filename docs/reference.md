@@ -45,7 +45,7 @@ bin/veins find BC337                    # a table; --json for machines
 bin/veins parts list                    # a table; --json for machines
 ```
 
-`veins parts buy <project or board> [--json] [--csv]` is the shopping list: one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given".
+`veins parts buy <project or board> [--all] [--json] [--csv]` is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
 
 `place`, `route`, `bend` and `export` need no approval. Incomplete parts, open pins and electrical errors stop them. You can check the schematic in the window; the commands that write refuse when an agent holds the file.
 
@@ -358,3 +358,7 @@ The stages open in order. The window and the tools use one rule set (`gates` in 
 | Outputs | | `board_factory`, `board_export`, `board_manual`, `board_show` with `view: "3d"` |
 
 A later change locks the later stages again. No file is deleted.
+
+## veins update
+
+`veins update` puts the newest published build of the same channel (dev or stable) in place of the program files, after a sha256 check. `--check` only looks. `--back` brings the old version back. It runs only when you ask, and sends nothing about you or your project. A build from source says how to update with `git pull` and `bin/install.sh`.

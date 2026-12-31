@@ -14,6 +14,13 @@ pub struct BuyRow {
     pub name: str
     /// The kind of the product in plain words.
     pub what: str = ""
+    /// "R", "CP", "TERM"; "" for a thing that is not soldered.
+    pub kind: str = ""
+    pub smd: bool = false
+    /// Distance of the legs in mm; 0: none.
+    pub pitch: f64 = 0.0
+    /// What each connector of the row is for: (ref, text).
+    pub uses: Vec<(str, str)> = []
     /// The words of the library, in the language of data sheets.
     pub details: str = ""
     /// What it does here (field "why" of a part).
@@ -106,6 +113,10 @@ fn thing_words(text: str) -> Vec<str> {
         flat = std.text.replace(flat, mark, " ")
     }
     let out = Vec.new<str>()
+    // "2xAA battery holder" is the "2xAA holder".
+    if flat.contains("holder") {
+        flat = std.text.replace(flat, "battery ", " ")
+    }
     for w in flat.split(" ") {
         let one: str = w.clone()
         while one.ends_with(".") {
@@ -293,9 +304,121 @@ fn volts_said(text: str) -> str {
     if into.is_empty() || out.is_empty() { "" } else { "${into} V in, ${out} V out" }
 }
 
+/// True when the pads stand in one line.
+fn in_a_row(x: Item) -> bool {
+    let pads = x.t.pads
+    let across = true
+    let down = true
+    for pad in pads {
+        across = across && std.f64.abs(pad.y - pads[0].y) < 0.1
+        down = down && std.f64.abs(pad.x - pads[0].x) < 0.1
+    }
+    across || down
+}
+
+fn is_slide(x: Item) -> bool {
+    x.kind == "SW" && "${x.t.description} ${x.t.name}".lower().contains("slide")
+}
+
+fn switch_words(lang: str, x: Item) -> str {
+    let en = lang == "en"
+    let n = pins_of(x.p).len()
+    let head: str = if is_slide(x) { if en { "Slide switch" } else { "Przełącznik suwakowy" } } else { if en { "Switch" } else { "Przełącznik" } }
+    let row: str = if in_a_row(x) { if en { ", ${n} pins in a row" } else { ", ${n} nóżki w rzędzie" } } else { if en { ", ${n} pins" } else { ", ${n} nóżki" } }
+    let two: str = if n == 3 { if en { ", one of two positions" } else { ", jedna z dwóch pozycji" } } else { "" }
+    "${head}${row}${two}"
+}
+
+/// One fixed sentence for a kind with no better words; "" for an unknown kind.
+fn kind_what(lang: str, kind: str, jack: bool) -> str {
+    let said: (str, str) = match kind {
+        "R" => ("It makes a current smaller", "Zmniejsza prąd"),
+        "C" => ("It stores a little energy", "Magazynuje trochę energii"),
+        "CP" => ("It stores more energy", "Magazynuje więcej energii"),
+        "L" => ("It keeps a current steady", "Utrzymuje stały prąd"),
+        "D" => ("The current goes through it in one direction only", "Prąd płynie przez nią tylko w jedną stronę"),
+        "LED" => ("It gives light", "Świeci"),
+        "Q" => ("It switches a current on and off", "Włącza i wyłącza prąd"),
+        "IC" => ("A chip", "Układ scalony"),
+        "REL" => ("A switch that a signal moves", "Łącznik sterowany sygnałem"),
+        "HDR" => ("A plug with wires goes on it", "Nakładasz na nie wtyczkę z przewodami"),
+        "SOCK" => ("Something plugs into it", "Coś się w nie wkłada"),
+        "TERM" => ("Its screws hold bare wires", "Śruby trzymają gołe końce przewodów"),
+        "CONN" => if jack { ("The plug of an adapter goes in it", "Wkładasz w nie wtyczkę zasilacza") } else { ("A plug goes in it", "Wkładasz w nie wtyczkę") },
+        "USB" => ("A USB cable goes in it", "Wkładasz w nie kabel USB"),
+        "BTN" => ("You press it", "Wciskasz go"),
+        "SW" => ("It turns something on or off", "Włącza lub wyłącza"),
+        "POT" => ("You turn it with a screwdriver", "Kręcisz nim śrubokrętem"),
+        "KNOB" => ("You turn it by hand", "Kręcisz nim ręką"),
+        "BUZ" => ("It makes a sound", "Wydaje dźwięk"),
+        "XTAL" => ("It gives a steady beat", "Daje równy rytm"),
+        "LDR" => ("It measures light", "Mierzy światło"),
+        "FUSE" => ("It stops a current that is too high", "Przerywa za duży prąd"),
+        "HOLDER" => ("It holds a battery", "Trzyma baterię"),
+        _ => ("", ""),
+    }
+    if lang == "en" { said.0.clone() } else { said.1.clone() }
+}
+
+/// What a shop needs to sell a diode that does the same: its sort and the
+/// least volts and amperes of the library text. Empty when one of them is not
+/// known: then only exactly this type will do.
+fn diode_facts(lang: str, text: str) -> Vec<(str, str)> {
+    let low = text.lower()
+    let en = lang == "en"
+    // For a Zener or a protection diode, the volts are not a least value.
+    if low.contains("zener") || low.contains("tvs") {
+        return Vec.new<(str, str)>()
+    }
+    let sort: str = if low.contains("schottky") { if en { "Schottky diode" } else { "dioda Schottky'ego" } } else if low.contains("rectifier") { if en { "rectifier diode" } else { "dioda prostownicza" } } else if low.contains("switching") || low.contains("signal") { if en { "small signal diode" } else { "dioda sygnałowa" } } else { "" }
+    let volts = ""
+    let amps = ""
+    for w in std.text.replace(std.text.replace(text.clone(), ",", " "), ";", " ").split(" ") {
+        if w.len() < 2 || value_size(w[0..w.len() - 1].clone()) <= 0.0 {
+            continue
+        }
+        if w.ends_with("V") && volts.is_empty() { volts = w[0..w.len() - 1].clone() }
+        if w.ends_with("A") && amps.is_empty() { amps = w[0..w.len() - 1].clone() }
+    }
+    if sort.is_empty() || volts.is_empty() || amps.is_empty() {
+        return Vec.new<(str, str)>()
+    }
+    let least: str = if en { "at least" } else { "co najmniej" }
+    [("kind", sort), ("voltage", "${least} ${volts} V"), ("current", "${least} ${amps} A")].to_vec()
+}
+
+/// "12 V adapter, 2 A, (5.5, 2.1)" as the name and the rest; only a comma
+/// outside brackets divides.
+fn name_and_rest(text: str) -> (str, str) {
+    let deep: i64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '(' { deep += 1 }
+        if c == ')' { deep -= 1 }
+        if c == ',' && deep == 0 && i + 1 < text.len() && text.byte(i + 1) == ' ' {
+            return (text[0..i].clone(), text[i + 2..text.len()].trim().clone())
+        }
+    }
+    (text.clone(), "")
+}
+
+/// The number of values that the buyer needs and that the list does not have.
+fn missing_values(list: BuyList) -> u64 {
+    let n: u64 = 0
+    for r in list.rows {
+        for (_, value) in r.buy_with {
+            if !r.exact_type && value.is_empty() {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
 /// What kind of thing it is, for a person without electronics knowledge.
 fn plain_kind(lang: str, x: Item) -> str {
     let en = lang == "en"
+    if x.kind == "SW" { return switch_words(lang, x) }
     if x.kind == "MOD" { return if en { "Ready module: a small board with its own parts" } else { "Gotowy moduł: mała płytka z własnymi częściami" } }
     if x.kind == "Q" { return if en { "Transistor, switches a load" } else { "Tranzystor, włącza i wyłącza odbiornik" } }
     if x.kind == "D" { return if en { "Diode, lets the current through in one direction" } else { "Dioda, przepuszcza prąd w jedną stronę" } }
@@ -384,6 +507,9 @@ fn buy_params(lang: str, x: Item, params: Vec<(str, str)>) -> Vec<(str, str)> {
         out.push(("colour", x.p.value.clone()))
         out.push(("size", if kind.contains("3mm") { "3 mm" } else if kind.contains("5mm") { "5 mm" } else { "" }))
         out.push(("mount", mount))
+    } else if x.kind == "SW" {
+        out.push(("pins", "${pins_of(x.p).len()}"))
+        out.push(("pitch", mm(lang, leg_gap(x))))
     } else if x.kind == "USB" || x.kind == "CONN" {
         out.push(("type", kind.replace("_", " ")))
         out.push(("mount", mount))
@@ -395,6 +521,9 @@ fn buy_params(lang: str, x: Item, params: Vec<(str, str)>) -> Vec<(str, str)> {
             out.push(("angle", if kind.contains("Horizontal") || kind.contains("Angled") { "angled pins" } else { "straight pins" }))
         }
     } else {
+        if x.kind == "BUZ" && leg_gap(x) > 0.0 {
+            out.push(("pitch", mm(lang, leg_gap(x))))
+        }
         let extra = own_value(x)
         if !extra.is_empty() && x.kind != "MOD" {
             out.push(("value", extra))
@@ -461,31 +590,111 @@ fn buy_name(lang: str, x: Item) -> str {
     if x.kind == "SOCK" {
         return if lang == "en" { "Pin socket, ${n} pins" } else { "Gniazdo na kołki, ${n} piny" }
     }
+    if x.kind == "SW" {
+        let en = lang == "en"
+        return if is_slide(x) { if en { "Slide switch" } else { "Przełącznik suwakowy" } } else { if en { "Switch" } else { "Przełącznik" } }
+    }
     if x.kind == "CONN" || x.kind == "USB" {
         return "${if lang == "en" { "Connector" } else { "Złącze" }} ${x.p.kind.replace("_", " ")}"
     }
     let named: str = if is_builtin(x.p.origin) { x.p.value.clone() } else { x.t.name.replace("_", " ") }
     let name: str = if named.is_empty() { x.p.kind.clone() } else { named }
-    let head: str = if x.kind == "D" { "${if lang == "en" { "Diode" } else { "Dioda" }} ${name}" } else { name }
+    let sort: str = if x.kind == "D" { if lang == "en" { "Diode" } else { "Dioda" } } else if x.kind == "Q" && !name.lower().contains("transistor") { if lang == "en" { "Transistor" } else { "Tranzystor" } } else { "" }
+    let head: str = if sort.is_empty() { name } else { "${sort} ${name}" }
     let extra = own_value(x)
+    // "ICM7555xP": the x stands for a package letter; no shop sells that.
+    if x.kind == "IC" && !is_builtin(x.p.origin) && (x.t.name.ends_with("xP") || x.t.name.ends_with("xN")) {
+        let en = lang == "en"
+        let number: str = x.t.name[0..x.t.name.len() - 2].clone()
+        let sort: str = if x.t.description.lower().contains("timer") { if en { "Timer chip" } else { "Układ czasowy" } } else { if en { "Chip" } else { "Układ" } }
+        let case = case_of(x)
+        return if case.is_empty() { "${sort} ${number}" } else { "${sort} ${number} (${case})" }
+    }
     if extra.is_empty() || head.contains(extra) { head } else { "${head} (${extra})" }
 }
 
 fn buy_care(lang: str, x: Item) -> str {
     let out = Vec.new<str>()
+    let en = lang == "en"
+    let gap = mm(lang, leg_gap(x))
     if x.kind == "CP" || x.kind == "LED" && !x.smd {
-        out.push(if lang == "en" { "long leg = +" } else { "długa nóżka = +" })
+        out.push(if en { "The long leg is plus (+)." } else { "Długa nóżka to plus (+)." })
+    }
+    if x.kind == "D" {
+        out.push(if en { "The ring on the part shows the direction." } else { "Pasek na części pokazuje kierunek." })
     }
     if x.kind == "Q" && !is_builtin(x.p.origin) {
-        out.push(if lang == "en" { "buy exactly this type; other types can have another order of the legs" } else { "kup dokładnie ten typ; inne typy mogą mieć inną kolejność nóżek" })
+        out.push(if en { "Other types can have another order of the legs." } else { "Inne typy mogą mieć inną kolejność nóżek." })
+    }
+    if x.kind == "IC" && case_of(x).starts_with("DIP") {
+        out.push(if en { "The notch on the chip shows where pin 1 is." } else { "Wcięcie na układzie pokazuje nóżkę 1." })
     }
     if x.kind == "TERM" {
-        out.push(if lang == "en" { "check the pitch: ${mm(lang, leg_gap(x))}" } else { "sprawdź raster: ${mm(lang, leg_gap(x))}" })
+        out.push(if en { "Terminals with another distance do not fit." } else { "Złącza o innym rastrze nie pasują." })
+    }
+    if x.kind == "CONN" && !x.p.kind.lower().contains("jack") {
+        out.push(if en { "Plugs of another type do not fit." } else { "Wtyczki innego typu nie pasują." })
+    }
+    if x.kind == "SW" {
+        out.push(if en { "Switches with another distance do not fit." } else { "Przełączniki o innym rastrze nie pasują." })
+    }
+    if x.kind == "BUZ" {
+        out.push(if en { "The supply voltage and active or passive must be the same; + and - matter." } else { "Napięcie i rodzaj (aktywny lub pasywny) muszą się zgadzać; ważne + i -." })
+    }
+    if x.kind == "POT" || x.kind == "KNOB" {
+        out.push(if en { "The value and the places of the pins must be the same." } else { "Wartość i miejsca nóżek muszą się zgadzać." })
     }
     if is_flat(x.p) {
         out.push(FLAT_EN.clone())
     }
-    std.text.join(out, "; ")
+    std.text.join(out, " ")
+}
+
+/// The volts that a text names: "3V", "(3 V)", "+12V", "3-5 V" is 5.
+fn volts_of_text(text: str) -> f64 {
+    let flat = text.clone()
+    for mark in [",", "(", ")", ";", ":", "+", "-", "_", "/"] {
+        flat = std.text.replace(flat, mark, " ")
+    }
+    let words = flat.split(" ")
+    let most: f64 = 0.0
+    for i in 0..words.len() {
+        let w: str = words[i].clone()
+        let number: str = if (w.ends_with("V") || w.ends_with("v")) && w.len() > 1 { w[0..w.len() - 1].clone() } else if (w == "V" || w == "v") && i > 0 { words[i - 1].clone() } else { "" }
+        if !number.is_empty() && number.byte(0) >= '0' && number.byte(0) <= '9' {
+            most = std.f64.max(most, value_size(number))
+        }
+    }
+    most
+}
+
+/// The highest supply that the file names, in volts; 0: not known. The
+/// ratings of capacitors are not a supply.
+fn supply_volts(f: BoardFile, items: Vec<Item>) -> f64 {
+    let most: f64 = 0.0
+    for n in f.nets {
+        most = std.f64.max(most, volts_of_text(n.name))
+    }
+    for x in items {
+        most = std.f64.max(most, x.p.vmax)
+        if x.kind != "C" && x.kind != "CP" && is_plug(x) {
+            most = std.f64.max(most, volts_of_text("${x.p.value} ${x.p.label} ${buy_note(f, x.p.ref)}"))
+        }
+    }
+    for entry in f.manual_buy {
+        most = std.f64.max(most, volts_of_text(entry.text))
+    }
+    most
+}
+
+/// The warning of a ceramic or film capacitor without a voltage.
+fn volts_care(lang: str, supply: f64) -> str {
+    // A shop capacitor is rarely under 50 V: half of it is far enough below.
+    if supply > 0.0 && supply <= 25.0 {
+        if lang == "en" { "any voltage from the shop is usually 50 V or more; enough for this board" } else { "kondensatory w sklepie mają zwykle 50 V lub więcej; to wystarczy dla tej płytki" }
+    } else {
+        if lang == "en" { "no voltage is given: ask for it; it must be well above the supply of the board" } else { "brak napięcia: zapytaj o nie; musi być dużo wyższe niż zasilanie płytki" }
+    }
 }
 
 /// The rows of the parts that a person solders.
@@ -500,6 +709,9 @@ fn board_rows(f: BoardFile, lang: str, items: Vec<Item>) -> Vec<BuyRow> {
         let footprint: str = if socket { "${x.p.kind} with DIP socket" } else { x.p.kind.clone() }
         let id: str = if is_plug(x) { "solder|${x.kind}|${footprint}" } else { "solder|${x.kind}|${x.p.value.lower()}|${footprint}" }
         let line = shop_line(f, lang, x)
+        if x.kind == "SW" {
+            line = "${switch_words(lang, x)}, ${mm(lang, leg_gap(x))} ${if lang == "en" { "between pins" } else { "między nóżkami" }}"
+        }
         if x.kind == "C" || x.kind == "CP" {
             let volts = volts_in(x.p.value)
             let rated: str = if volts.is_empty() { "" } else { " ${std.text.replace(volts, "V", " V").replace("  ", " ")}" }
@@ -514,10 +726,35 @@ fn board_rows(f: BoardFile, lang: str, items: Vec<Item>) -> Vec<BuyRow> {
         if !note.is_empty() {
             with.push(("note", note))
         }
-        let what = plain_kind(lang, x)
-        let details: str = if is_builtin(x.p.origin) { "" } else { clean_details(x.t.description) }
+        let plain = plain_kind(lang, x)
+        let what: str = if plain.is_empty() { kind_what(lang, x.kind, x.p.kind.lower().contains("jack")) } else { plain }
+        let library: str = if is_builtin(x.p.origin) { "" } else { clean_details(x.t.description) }
+        // A plain name leaves the maker's number for here.
+        let details: str = if x.kind == "SW" && !is_builtin(x.p.origin) { "${x.t.name.replace("SW_", "").replace("_", " ")}: ${library}" } else if x.kind == "IC" && !is_builtin(x.p.origin) && (x.t.name.ends_with("xP") || x.t.name.ends_with("xN")) { "${x.t.name}: ${library}" } else { library }
         let sheet: str = if x.p.datasheet.is_empty() { x.t.datasheet.clone() } else { x.p.datasheet.clone() }
         let care: str = if x.p.take_care.is_empty() { buy_care(lang, x) } else { x.p.take_care.clone() }
+        if x.kind == "C" && volts_in(x.p.value).is_empty() {
+            let supply = supply_volts(f, items)
+            // A shop capacitor is rarely under 50 V: far enough above 25 V.
+            if supply > 0.0 && supply <= 25.0 {
+                for k in 0..with.len() {
+                    if with[k].0 == "voltage" { with[k] = ("voltage", if lang == "en" { "50 V or more" } else { "50 V lub więcej" }) }
+                }
+            } else if x.p.take_care.is_empty() {
+                care = volts_care(lang, supply)
+            }
+        }
+        let exact: bool = ["MOD", "IC", "REG", "Q", "case", "REL", "OTHER"].to_vec().contains(x.kind) && !is_builtin(x.p.origin)
+        if x.kind == "D" {
+            let facts = diode_facts(lang, "${x.t.description} ${x.p.value}")
+            exact = facts.is_empty()
+            // The sort and the values come first in the line "Buy:".
+            let all = facts
+            for w in with {
+                all.push(w.clone())
+            }
+            with = all
+        }
         let found = false
         for i in 0..rows.len() {
             if rows[i].id != id {
@@ -543,7 +780,7 @@ fn board_rows(f: BoardFile, lang: str, items: Vec<Item>) -> Vec<BuyRow> {
         }
         if !found {
             order.push((buy_rank(x.kind), value_size(x.p.value)))
-            rows.push(BuyRow { id: id, section: "solder", qty: 1, name: buy_name(lang, x), what: what, details: details, why: x.p.why.clone(), buy_with: with, take_care: care, exact_type: !["R", "C", "CP", "LED"].to_vec().contains(x.kind) && !is_plug(x) && !is_builtin(x.p.origin), refs: [x.p.ref.clone()].to_vec(), value: x.p.value.clone(), footprint: footprint, datasheet: sheet, mpn: param_of(params, "mpn"), lcsc: x.p.lcsc.clone(), tme: param_of(params, "tme"), params: params, line: line })
+            rows.push(BuyRow { id: id, section: "solder", qty: 1, name: buy_name(lang, x), what: what, kind: x.kind.clone(), smd: x.smd, pitch: leg_gap(x), details: details, why: x.p.why.clone(), buy_with: with, take_care: care, exact_type: exact, refs: [x.p.ref.clone()].to_vec(), value: x.p.value.clone(), footprint: footprint, datasheet: sheet, mpn: param_of(params, "mpn"), lcsc: x.p.lcsc.clone(), tme: param_of(params, "tme"), params: params, line: line })
         }
     }
     // By kind, then by value; equal ones stay in the order of the file.
@@ -662,7 +899,7 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
             continue
         }
         let wanted = "${x.p.value} ${x.p.note}".contains("socket")
-        let name: str = if lang == "en" { "socket ${case} (${if wanted { "for the chip" } else { "recommended, optional" }})" } else { "podstawka ${case} (${if wanted { "pod układ" } else { "zalecana, nie jest konieczna" }})" }
+        let name: str = if lang == "en" { "Chip socket ${case} (${if wanted { "for the chip" } else { "recommended, optional" }})" } else { "Podstawka pod układ ${case} (${if wanted { "pod układ" } else { "zalecana, nie jest konieczna" }})" }
         let id = "also|socket|${case}|${if wanted { "yes" } else { "optional" }}"
         let found = false
         for i in 0..also.len() {
@@ -676,7 +913,7 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
             }
         }
         if !found {
-            also.push(BuyRow { id: id, section: "also", qty: 1, name: name.clone(), why: "the chip goes into it, so no heat from soldering reaches the chip", refs: [x.p.ref.clone()].to_vec(), line: with_refs(name, [x.p.ref.clone()].to_vec()) })
+            also.push(BuyRow { id: id, section: "also", qty: 1, name: name.clone(), what: if lang == "en" { "The chip plugs into it" } else { "Układ wkłada się w nią" }, why: "the chip goes into it, so no heat from soldering reaches the chip", refs: [x.p.ref.clone()].to_vec(), line: with_refs(name, [x.p.ref.clone()].to_vec()) })
         }
     }
     if !holes.is_empty() {
@@ -687,10 +924,31 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
         for h in holes {
             refs.push(h.ref.clone())
         }
-        rows.push(BuyRow { id: "also|screws", section: "also", qty: holes.len(), name: name.clone(), buy_with: [("thread", size), ("length", "")].to_vec(), refs: refs, line: name })
+        rows.push(BuyRow { id: "also|screws", section: "also", qty: holes.len(), name: name.clone(), what: if lang == "en" { "They hold the board" } else { "Trzymają płytkę" }, buy_with: [("thread", size.clone()), ("length", if size == "M3" || size == "M2.5" { "6 mm" } else { "" })].to_vec(), refs: refs, line: name })
     }
     for r in also {
         rows.push(r.clone())
+    }
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if r.section != "solder" && !r.id.starts_with("also|screws") && !r.id.starts_with("also|socket") {
+            let (name, rest) = name_and_rest(r.name)
+            if !rest.is_empty() {
+                r.name = name
+                r.buy_with.push(("also", rest))
+            }
+        }
+        for ref in r.refs {
+            for x in items {
+                if x.p.ref == ref && (is_plug(x) || x.kind == "CONN" || x.kind == "USB") {
+                    let said: str = if !x.p.label.is_empty() { x.p.label.clone() } else if is_builtin(x.p.origin) { x.p.value.clone() } else { "" }
+                    if !said.is_empty() {
+                        r.uses.push((ref.clone(), said))
+                    }
+                }
+            }
+        }
+        rows[i] = r
     }
     BuyList { rows: rows, factory: factory }
 }
@@ -707,14 +965,49 @@ fn row_refs(r: BuyRow) -> str {
 fn param_words(with: Vec<(str, str)>) -> str {
     let out = Vec.new<str>()
     for (name, value) in with {
-        let said: str = if value.is_empty() { "${name} not given" } else if name == "pins" { "${value} pins" } else if name == "pitch" { "${value} between pins" } else if name == "case" { "${value} case" } else if name == "board size" { "for a board of ${value}" } else { value.clone() }
+        if value.is_empty() {
+            continue
+        }
+        let said: str = if name == "pins" { "${value} pins" } else if name == "pitch" { "${value} between pins" } else if name == "case" { "${value} case" } else if name == "board size" { "for a board of ${value}" } else if name == "length" { "${value} long" } else { value.clone() }
         out.push(said)
     }
     std.text.join(out, "; ")
 }
 
-/// The readable list; `next` is the last line (empty: none).
-pub fn buy_table(list: BuyList, next: str) -> str {
+const LEGS: str = "with wire legs, not SMD"
+
+/// Upper and lower case and spaces do not make a new fact.
+fn squeezed(text: str) -> str {
+    std.text.replace(text.lower(), " ", "")
+}
+
+/// The one line under the name: only what the name does not say, each fact
+/// once. `legs`: the heading does not say already that all have wire legs.
+fn short_facts(r: BuyRow, legs: bool) -> str {
+    let out = Vec.new<str>()
+    let name = squeezed(r.name)
+    for (key, value) in r.buy_with {
+        if value.is_empty() || value == LEGS && !legs || name.contains(squeezed(value)) {
+            continue
+        }
+        let said: str = param_words([(key.clone(), value.clone())].to_vec())
+        out.push(said)
+    }
+    if r.exact_type {
+        out.push("buy exactly this type")
+    }
+    let facts = std.text.join(out, "; ")
+    // The type says it already.
+    let care: str = if r.exact_type && r.take_care.starts_with("Other types") { "" } else { r.take_care.clone() }
+    if care.is_empty() {
+        return facts
+    }
+    if facts.is_empty() { care } else { "${facts}. ${care}" }
+}
+
+/// The list for reading: one or two lines for a row, with `all` every field.
+/// `next` is the last line (empty: none).
+pub fn buy_table(list: BuyList, next: str, all: bool) -> str {
     let out = Vec.new<str>()
     for (section, title) in SECTIONS {
         let here = Vec.new<BuyRow>()
@@ -726,17 +1019,28 @@ pub fn buy_table(list: BuyList, next: str) -> str {
         if here.is_empty() {
             continue
         }
-        out.push("${if out.is_empty() { "" } else { "\n" }}${title}")
+        let wired = section == "solder"
+        for r in here {
+            wired = wired && !r.smd
+        }
+        let head: str = if wired && !all { "${title} (all with wire legs; types without legs, SMD, do not fit)" } else { title.clone() }
+        out.push("${if out.is_empty() { "" } else { "\n" }}${head}")
         out.push("  Qty  Name")
         for r in here {
             let qty = "${r.qty}"
             let refs = row_refs(r)
             out.push("  ${if qty.len() < 2 { "  " } else { " " }}${qty}  ${r.name}${if refs.is_empty() { "" } else { "  [${refs}]" }}")
+            if !all {
+                let facts = short_facts(r, !wired)
+                if !facts.is_empty() { out.push("         ${facts}") }
+                continue
+            }
             if !r.what.is_empty() { out.push("         what: ${r.what}") }
-            if !r.buy_with.is_empty() { out.push("         buy with: ${param_words(r.buy_with)}") }
-            if section == "solder" || !r.why.is_empty() { out.push("         why: ${if r.why.is_empty() { "not given" } else { r.why.clone() }}") }
+            let with = param_words(r.buy_with)
+            if !with.is_empty() { out.push("         buy with: ${with}") }
+            if !r.why.is_empty() { out.push("         why: ${r.why}") }
             if !r.take_care.is_empty() { out.push("         take care: ${r.take_care}") }
-            if r.exact_type && !r.take_care.contains("exactly this type") { out.push("         buy exactly this type") }
+            if r.exact_type { out.push("         buy exactly this type") }
             if !r.details.is_empty() { out.push("         details: ${r.details}") }
         }
     }
@@ -760,14 +1064,22 @@ fn pairs_json(pairs: Vec<(str, str)>) -> str {
     "[${std.text.join(out, ", ")}]"
 }
 
+fn uses_json(uses: Vec<(str, str)>) -> str {
+    let out = Vec.new<str>()
+    for (ref, text) in uses {
+        out.push("{\"ref\": ${std.json.encode(ref)}, \"text\": ${std.json.encode(text)}}")
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
 /// The rows as data; an empty text is "not given".
 pub fn buy_json(list: BuyList, next: str) -> str {
     let rows = Vec.new<str>()
     for r in list.rows {
-        rows.push("{\"id\": ${std.json.encode(r.id)}, \"section\": ${std.json.encode(r.section)}, \"qty\": ${r.qty}, \"name\": ${std.json.encode(r.name)}, \"what\": ${std.json.encode(r.what)}, \"details\": ${std.json.encode(r.details)}, \"why\": ${std.json.encode(r.why)}, \"buy_with\": ${pairs_json(r.buy_with)}, \"take_care\": ${std.json.encode(r.take_care)}, \"exact_type\": ${if r.exact_type { "true" } else { "false" }}, \"refs\": ${text_list(r.refs)}, \"datasheet\": ${std.json.encode(r.datasheet)}, \"mpn\": ${std.json.encode(r.mpn)}, \"lcsc\": ${std.json.encode(r.lcsc)}, \"tme\": ${std.json.encode(r.tme)}, \"params\": ${pairs_json(r.params)}}")
+        rows.push("{\"id\": ${std.json.encode(r.id)}, \"section\": ${std.json.encode(r.section)}, \"qty\": ${r.qty}, \"name\": ${std.json.encode(r.name)}, \"what\": ${std.json.encode(r.what)}, \"kind\": ${std.json.encode(r.kind)}, \"smd\": ${if r.smd { "true" } else { "false" }}, \"pitch\": ${if r.pitch > 0.0 { num(r.pitch) } else { "null" }}, \"uses\": ${uses_json(r.uses)}, \"details\": ${std.json.encode(r.details)}, \"why\": ${std.json.encode(r.why)}, \"buy_with\": ${pairs_json(r.buy_with)}, \"take_care\": ${std.json.encode(r.take_care)}, \"exact_type\": ${if r.exact_type { "true" } else { "false" }}, \"refs\": ${text_list(r.refs)}, \"datasheet\": ${std.json.encode(r.datasheet)}, \"mpn\": ${std.json.encode(r.mpn)}, \"lcsc\": ${std.json.encode(r.lcsc)}, \"tme\": ${std.json.encode(r.tme)}, \"params\": ${pairs_json(r.params)}}")
     }
     let more: str = if next.is_empty() { "" } else { ", \"next\": ${std.json.encode(next)}" }
-    "{\"rows\": [${std.text.join(rows, ", ")}], \"factory\": ${text_list(list.factory)}, \"missing_why\": ${without_why(list).len()}${more}}"
+    "{\"rows\": [${std.text.join(rows, ", ")}], \"factory\": ${text_list(list.factory)}, \"missing_why\": ${without_why(list).len()}, \"missing_values\": ${missing_values(list)}${more}}"
 }
 
 /// The list as CSV; also parts.csv of the factory files.
@@ -791,13 +1103,51 @@ pub fn buy_csv(list: BuyList) -> str {
     out
 }
 
-/// The one next call when a "why" is missing, or "".
-fn why_next(path: str, list: BuyList) -> str {
+/// The "why" of all rows that lack it, as the entries of one call.
+fn why_entries(missing: Vec<BuyRow>) -> str {
+    let out = Vec.new<str>()
+    for r in missing {
+        out.push("{\"ref\":${std.json.encode(r.refs[0])},\"why\":\"...\"}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The one next call when a "why" is missing, or "": the shell command for
+/// `shell`, else the tool call.
+fn why_next(path: str, list: BuyList, shell: bool) -> str {
     let missing = without_why(list)
     if missing.is_empty() {
         return ""
     }
-    "${missing.len()} rows have no \"why\". next: part_set {\"file\":${std.json.encode(path)},\"ref\":${std.json.encode(missing[0].refs[0])},\"why\":\"what it does here, in words for a beginner\"}"
+    let head = "${missing.len()} rows have no \"why\" (what the part does here, in words for a beginner). Write all in one call."
+    if shell {
+        return "${head}\nnext: veins note ${path} '${why_entries(missing)}'"
+    }
+    "${head}\nnext: part_set {\"file\":${std.json.encode(path)},\"parts\":${why_entries(missing)}}"
+}
+
+/// The last line for a person at a terminal: nothing to copy but a sentence.
+fn why_person(project: str, list: BuyList) -> str {
+    let n = without_why(list).len()
+    if n == 0 {
+        return ""
+    }
+    let head: str = if n == 1 { "1 part has no description." } else { "${n} parts have no description." }
+    "${head} Ask your agent: write why for the parts of ${project}."
+}
+
+/// The same for the guide of the agent, when the board is near its files.
+fn why_ask(path: str) -> str needs { std.sys.Fs } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return "",
+    }
+    let missing = without_why(buy_list(f, "en"))
+    if missing.is_empty() {
+        return ""
+    }
+    "also: ${missing.len()} rows of the shopping list have no \"why\"; write them in one call: part_set {\"file\":${std.json.encode(path)},\"parts\":${why_entries(missing)}}"
 }
 
 /// MCP tool parts_buy (veins parts buy): the shopping list of a board.
@@ -816,6 +1166,17 @@ pub fn parts_buy(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
         FileError { message } => return tool_error(message),
     }
     let list = buy_list(f, "en")
-    let text: str = if format == "csv" { buy_csv(list) } else if format == "json" { buy_json(list, why_next(path, list)) } else { buy_table(list, why_next(path, list)) }
+    // Set by the shell command: "person" is the name the person typed at a
+    // terminal; "shell" says that the next step is a command.
+    let person: str = arg_text(args, "person") ?? ""
+    let shell: bool = flag(args, "shell")
+    let text: str = if format == "csv" {
+        buy_csv(list)
+    } else if format == "json" {
+        buy_json(list, why_next(path, list, shell))
+    } else {
+        let last: str = if person.is_empty() { why_next(path, list, shell) } else { why_person(person, list) }
+        buy_table(list, last, flag(args, "all"))
+    }
     ToolOut { text: text, is_error: false, image: "" }
 }

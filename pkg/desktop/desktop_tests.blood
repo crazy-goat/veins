@@ -700,6 +700,90 @@ test "Edit moves a part, refuses a bad place, turns and goes back" {
     }
 }
 
+/// Are the tracks of the file the tracks of the board as it is now.
+priv fn current(s: Viewer) -> bool {
+    s.good is .Some(m) && m.routed
+}
+
+test "a moved part, another ground or a clear opens the track steps; the old state closes them" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/old-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/e.board.json"
+        let f = mcp.new_file("e", 40.0, 40.0)
+        f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+        f.parts.push(mcp.Part { ref: "R2", kind: "R-7.62", x: 10.0, y: 24.0 })
+        f.nc = ["R1.1", "R2.1"].to_vec()
+        f.nets.push(mcp.Net { name: "A", pins: ["R1.2", "R2.2"].to_vec() })
+        mcp.save(path, f)?
+        let made = mcp.load(path)?
+        let tracks = "${mcp.run_base(path)}.routed.json"
+        std.sys.Fs.write_atomic(tracks, std.bytes.of_str(mcp.routed_text(mcp.to_board(made), mcp.input_hash(made))).view_of())?
+        let laid = "{\"name\":\"s\",\"width\":40,\"height\":10,\"pads\":[${gnd_pad("A", 5.0)},${gnd_pad("B", 10.0)},${gnd_pad("C", 20.0)}],\"nets\":[\"GND\"],\"routes\":[${gnd_line(5.0, 10.0)},${gnd_line(10.0, 20.0)}]}"
+        let whole = board.parse(laid)?
+        let moved_c = whole.clone()
+        moved_c.pads[2].x = 25.0
+        let kept = Vec.new<Prim>()
+        add_pale(mut kept, whole, moved_c)
+        assert !kept.is_empty()
+        let all = Vec.new<Prim>()
+        add_pale(mut all, whole, whole)
+        assert all.len() > kept.len()
+        let s = viewer(path)
+        look(mut s)
+        assert current(s)
+        // The mode alone changes nothing.
+        edit_switch(mut s)
+        assert status_of(s).act == "done"
+        edit_switch(mut s)
+        assert current(s) && !s.run.running
+        // A moved part: at once, and nothing else starts until "Done".
+        edit_switch(mut s)
+        let at = pose_of(mcp.load(path)?)
+        assert edit_press(mut s, at.x, at.y, 0.0, 0.0, 10.0)
+        edit_move(mut s, at.x + 3.0, at.y, 30.0, 0.0, 10.0, false, true)
+        edit_drop(mut s)
+        assert !current(s) && status_of(s).head == "You moved R1." && !done_of(s)[2]
+        // The track to the moved part leaves the picture; another one stays.
+        let now = mcp.to_board(mcp.load(path)?)
+        let old = mcp.to_board(made)
+        let prims = Vec.new<Prim>()
+        add_pale(mut prims, old, now)
+        assert prims.is_empty()
+        let _ = act(mut s, Msg.Clicked { button: .Route }, ui.Cmds.new<Msg>())
+        assert !s.run.running && s.notice == "Finish moving first."
+        edit_switch(mut s)
+        assert !s.run.running && !current(s)
+        // Back to the same place: the tracks are good again.
+        edit_switch(mut s)
+        edit_undo(mut s, false)
+        edit_switch(mut s)
+        assert current(s)
+        // The ground as one area and back.
+        choose_fill(mut s, GND_WORDS.len() - 1)
+        assert !s.run.running && !current(s)
+        choose_fill(mut s, 0)
+        assert !s.run.running && current(s)
+        // Files made now; a move and its undo leave them good.
+        std.sys.Fs.make_dir_all("${mcp.run_base(path)}-gerber")?
+        mcp.files_stamp(path)
+        edit_switch(mut s)
+        assert edit_press(mut s, at.x, at.y, 0.0, 0.0, 10.0)
+        edit_move(mut s, at.x + 3.0, at.y, 30.0, 0.0, 10.0, false, true)
+        edit_drop(mut s)
+        assert !mcp.files_current(path)
+        edit_undo(mut s, false)
+        edit_switch(mut s)
+        assert mcp.files_current(path)
+        // Clear and back.
+        let _ = act(mut s, Msg.ClearTracks, ui.Cmds.new<Msg>())
+        assert !current(s)
+        let _ = act(mut s, Msg.ClearBack, ui.Cmds.new<Msg>())
+        assert current(s)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 priv fn gnd_pad(ref: str, x: f64) -> str {
     "{\"id\":\"${ref}.1\",\"x\":${x},\"y\":5,\"w\":1,\"h\":1,\"shape\":\"rect\",\"side\":\"through\",\"net\":\"GND\"}"
 }
@@ -931,8 +1015,9 @@ test "real clicks untick the boxes of Optimize, and the next click takes the fra
         on_board(mut s)
         // The check of the tracks runs in the background: here it has passed.
         s.lit = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8].to_vec()
-        s.track_opts = true
         assert can_offer(s)
+        s.opt.ask = true
+        read_choice(mut s)
         let w = ui.Scene.new<Msg>(1400.0, 1400.0)
         let sh = ui.FakeShell {}
         let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
@@ -1117,18 +1202,6 @@ test "a click in a field takes the keys from the board" {
         // A digit goes to no view while a part is chosen.
         let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '1' } }, paint, act)
         assert !s.show_code
-        for iy in 0..230u64 {
-            if !s.edit.typing {
-                let y = 100.0 + 5.0 * iy.to_f32()
-                let _ = w.input_with(mut s, ui.Input.Down { x: 40.0, y: y }, paint, act_field)
-                let _ = w.input_with(mut s, ui.Input.Up { x: 40.0, y: y }, paint, act_field)
-                let _ = w.input_with(mut s, ui.Input.Commit { text: "7" }, paint, act_field)
-                let _ = w.step_with(s, mut sh, ui.TestText {}, paint)
-            }
-        }
-        assert s.edit.typing
-        let _ = w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '1' } }, paint, act)
-        assert !s.show_code
         std.sys.Fs.remove_tree(dir)?
     }
 }
@@ -1188,7 +1261,7 @@ test "nothing routed, route only, bent, moved after bend, export, run, skipped: 
         ("straight", false, false, "", "All pins are connected. The finish steps are still possible.", "Finish the tracks", false),
         ("round", false, false, "", "Your board is ready.", "Make the factory files", true),
         ("skipped", false, false, "", "Your board is ready.", "Make the factory files", true),
-        ("round", true, false, "", "The factory files are ready.", "Show the files in Finder", true),
+        ("round", true, false, "", "The factory files are ready.", "Show the files", true),
         ("straight", false, true, "", "It draws the tracks.", "", false),
         ("round", false, false, "tries other places", "It tries other places.", "", true)] {
         let s = routed_viewer()

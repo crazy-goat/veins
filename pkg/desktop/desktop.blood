@@ -167,6 +167,8 @@ pub enum Msg {
     View { camera: Camera }
     /// Show the schematic or the board.
     Tab { schematic: bool }
+    /// A row of the left side opens its view: 0 parts to 3 tracks.
+    Row { at: u64 }
     Open { at: u64 }
     Check { gen: u64 }
     /// A wish to close the window or to quit (Cmd+Q).
@@ -254,6 +256,10 @@ pub struct Viewer {
     work: Work = Work {}
     /// True while the text of the file is shown.
     show_code: bool = false
+    /// The row Placement is open: bright parts, the tracks only a trace.
+    placing_view: bool = false
+    /// The row Parts is open: the list to buy.
+    parts_view: bool = false
     manual_tab: bool = false
     /// The language of the manual, and MANUAL_NONE, OLD or NEW.
     polish: bool = false
@@ -560,6 +566,7 @@ priv fn next_block(mut s: Viewer) {
 
 /// Show one of the five tabs and keep it as the last view.
 fn open_tab(mut s: Viewer, tab: str) needs { std.sys.Fs, std.sys.Env } {
+    s.parts_view = false
     s.show_code = tab == "code"
     s.manual_tab = tab == "manual"
     s.three.open = tab == "3d"
@@ -1061,6 +1068,9 @@ pub fn choose_fill(mut s: Viewer, at: u64) needs { std.sys.Env, std.sys.Fs, std.
             s.notice = why
             return
         }
+        if !plane {
+            silent_ground(s.file)
+        }
     }
     s.work.failed = ""
     s.work.what = ""
@@ -1071,12 +1081,23 @@ pub fn choose_fill(mut s: Viewer, at: u64) needs { std.sys.Env, std.sys.Fs, std.
         check(mut s)
         return
     }
-    // One look after the start: a second one would read the board twice.
-    if routed {
-        s.notice = press_button(.Route, s.file)
-    }
+    // Nothing draws by itself: the track steps are open until the person
+    // connects the pins again, and the old choice brings them back.
     s.seen_valid = false
     look(mut s)
+}
+
+/// A file that said nothing about the ground gets its silence back: then the
+/// tracks that were drawn from it are good again.
+priv fn silent_ground(path: str) needs { std.sys.Fs, std.sys.Process } {
+    let tracks = text_of_file(routed_path(path)) ?? ""
+    try {
+        let f = mcp.load(path)?
+        f.ground_plane = ""
+        if tracks.contains("\"${mcp.input_hash(f)}\"") { mcp.save(path, f)? }
+    } catch {
+        mcp.FileError { .. } => (),
+    }
 }
 
 /// The same change of the board file as board_set makes. "": done.
@@ -1212,6 +1233,10 @@ priv fn make_files(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
 /// The factory files exist and nothing changed after them.
 priv fn files_made(path: str) -> bool needs { std.sys.Fs } {
     if stamp_of("${run_base(path)}-gerber") is .Some(made) {
+        // The same board again (an undo): the files are good, whatever the clock says.
+        if mcp.files_current(path) {
+            return true
+        }
         for other in [path.clone(), routed_path(path), fill_path(path)] {
             if stamp_of(other) is .Some(st) && st.mtime_ns > made.mtime_ns {
                 return false
@@ -1625,6 +1650,11 @@ priv fn close(mut s: Viewer, mut cmds: ui.Cmds<Msg>) {
 
 /// A timer tick looks at the file again; the other messages edit or move.
 priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Nothing else starts while parts move.
+    if s.edit.on && starts_work(msg) {
+        s.notice = "Finish moving first."
+        return
+    }
     // The next click takes the frames of the moved parts away.
     if !(msg is .Tick || msg is .LiveTick || msg is .TurnTick || msg is .Drag || msg is .Release || msg is .Wheel || msg is .CloseExpired || msg is .Check) && !moved_parts(s).is_empty() {
         s.opt.unframed = s.opt.pid
@@ -1680,6 +1710,7 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         },
         Msg.OptStart => optimize_start(mut s),
         Msg.OptOpen => {
+            s.track_opts = false
             if can_offer(s) {
                 s.opt.ask = !s.opt.ask
                 s.opt.closed = s.opt.pid
@@ -2019,6 +2050,18 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
             s.camera = camera
             s.on_block = false
         },
+        Msg.Row { at } => {
+            s.placing_view = at == 2
+            s.parts_view = at == 0
+            s.panel = ""
+            if at == 0 {
+                s.show_code = false
+                s.manual_tab = false
+                s.three.open = false
+            } else {
+                on_msg(mut s, Msg.Tab { schematic: at == 1 }, mut cmds)
+            }
+        }
         Msg.Tab { schematic } => if may_go(mut s, if schematic { mcp.SCHEMATIC } else { mcp.PLACEMENT }) {
             s.shown_for_sign = false
             stay(mut s)
@@ -2130,5 +2173,27 @@ pub fn main() -> u8 {
                 if hand_over(target, front) { 0 } else { run_window(target, front) }
             }
         }
+    }
+}
+
+/// A message that draws tracks, writes files or changes the track settings.
+priv fn starts_work(msg: Msg) -> bool {
+    match msg {
+        .Clicked { button } => match button {
+            .Stop => false,
+            _ => true,
+        },
+        .Gerber => true,
+        .OptOpen => true,
+        .OptStart => true,
+        .Gnd { at } => at < GND_WORDS.len(),
+        .GndBack => true,
+        .TrackOptions => true,
+        .ClearTracks => true,
+        .ClearBack => true,
+        .Manual => true,
+        .ManualTab => true,
+        .DrawAgain => true,
+        _ => false,
     }
 }

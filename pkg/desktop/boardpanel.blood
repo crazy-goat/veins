@@ -1,91 +1,100 @@
 namespace desktop
 
-// The options of the Board view that change the board, in the left column:
-// edit, the tracks and the GND copper. The strip on the picture keeps only the
-// controls that change the view.
+// The box "Track options" at the gear (b-spec 9.1), and the tools of the
+// part that moves (10.4). The strip on the picture keeps only the controls
+// that change the view.
 
-/// What each GND choice makes, in the order of GND_NAMES.
-const GND_SAYS: [str; 4] = ["the normal way", "a little copper around", "more copper around", "if GND tracks do not fit"]
+const GND_TITLES: [str; 4] = ["Tracks", "Small areas", "Large areas", "Whole back"]
+const GND_SAYS: [str; 4] = ["The normal way", "A little copper around", "More copper around", "If the tracks do not fit"]
 
-/// Height of the two groups, for the list under them.
-pub const BOARD_PANEL_H: f64 = 540.0
+const OPTS_W: f64 = 318.0
+const OPTS_H: f64 = 430.0
 
 /// Why the options cannot be used now; "" when they can.
 pub fn panel_reason(s: Viewer, level: u64) -> str {
     if s.run.running { "Wait: the program works now." } else { locked(s, level) }
 }
 
-pub fn draw_board_panel(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64) {
-    if !board_view(s) {
+/// The box beside the left side, over the board. A press outside closes it.
+pub fn draw_options(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64, h: f64, column: f64) {
+    if !s.track_opts || s.edit.on || !board_view(s) {
         return
     }
-    let head = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
-    let why = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.warning, 1.0)))
-    let base = ui.Style.plain().with_pad_xy(10.0, 5.0).with_radius(7.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0))
-    let free = base.with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0))
-    let plain = v.style(free)
-    let on = v.style(free.with_font(ui.Font.sized(12.0, ui.FACE_BOLD)).with_bg(ui.Color.from_rgb(k.line, 1.0)))
-    let shut = v.style(base.with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.off_text, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)))
-    let wide = ui.Sizing.fixed(width.to_f32())
-    let parts_reason = panel_reason(s, mcp.PLACEMENT)
-    let tracks_reason = panel_reason(s, mcp.TRACKS)
-    let edit_free = parts_reason.is_empty()
-    let tracks_free = tracks_reason.is_empty()
-    v.col("board-panel", ui.Box { w: wide, gap: 4.0 }) { mut v =>
-        v.text("h1", "Board", head)
-        let edit_look = if !edit_free { shut } else if s.edit.on { on } else { plain }
-        v.button_box("edit", if s.edit.on { "✓ Edit: move the parts" } else { "Edit: move the parts" }, wide, ui.Sizing.Hug, edit_look, if edit_free { Msg.EditSwitch } else { Msg.Tick })
-        if s.edit.on {
-            v.text("how", "Press on a part, hold and drag.", head)
-            v.text("how2", "Grey parts with a lock have a set place.", head)
-            if !s.edit.sel.is_empty() && s.good is .Some(m) {
-                let held = set_place(m, s.edit.sel) is .Some(_)
-                block(mut v, "sel", place_words(m, s.edit.sel), 13.0, ui.FACE_SEMIBOLD, if held { k.warning } else { k.text }, width)
-                v.button_box("set-place", if held { "Unlock" } else { "Lock" }, wide, ui.Sizing.Hug, plain, Msg.SetPlace { fixed: !held })
-                v.button_box("flip", "Other side (F)", wide, ui.Sizing.Hug, plain, Msg.FlipPart)
-                if !held {
-                    let one = ui.Sizing.fixed(((width - 8.0) / 3.0).to_f32())
-                    v.row("at-head", ui.Box { w: wide, gap: 4.0 }) { mut v =>
-                        for t in [("hx", "X mm"), ("hy", "Y mm"), ("ha", "Angle")] {
-                            v.col("c${t.0}", ui.Box { w: one }) { mut v => v.text(t.0, t.1, head) }
-                        }
-                    }
-                    let input = v.style(ui.Style.plain().with_pad_xy(6.0, 4.0).with_radius(6.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
-                    let spec = ui.FieldSpec { w: one, h: ui.Sizing.fixed(28.0), style: input }
-                    v.row("at", ui.Box { w: wide, gap: 4.0 }) { mut v =>
-                        v.text_field("fx", "X in mm", s.edit.fx, spec, { move change => Msg.Field { at: 0, change: change } })
-                        v.text_field("fy", "Y in mm", s.edit.fy, spec, { move change => Msg.Field { at: 1, change: change } })
-                        v.text_field("fr", "Angle in degrees", s.edit.fr, spec, { move change => Msg.Field { at: 2, change: change } })
-                    }
-                    v.button_box("there", "Move there", wide, ui.Sizing.Hug, plain, Msg.PlaceAt)
-                }
+    let away = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 0.0)).with_hover_bg(ui.Color.from_rgb(k.back, 0.0)))
+    v.button_box("opts-away", "", ui.Sizing.fixed(w.to_f32()), ui.Sizing.fixed(h.to_f32()), away, Msg.TrackOptions)
+    let card = v.style(ui.Style.plain().with_radius(14.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)))
+    let title = v.style(ui.Style.plain().with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let few = v.style(ui.Style.plain().with_font(ui.Font.sized(12.5, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let base = ui.Style.plain().with_pad_xy(10.0, 8.0).with_radius(10.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR))
+    let free = v.style(base.with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let chosen = v.style(base.with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_border(1.5, ui.Color.from_rgb(k.text, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let shut = v.style(base.with_bg(ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.off_text, 1.0)))
+    let rule = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.line, 1.0)))
+    let inner = OPTS_W - 34.0
+    let wide = ui.Sizing.fixed(inner.to_f32())
+    let reason = panel_reason(s, mcp.TRACKS)
+    let open = reason.is_empty()
+    let top = std.f64.max(TOP_PAD, std.f64.min(245.0, h - OPTS_H - 10.0))
+    v.col("opts-at", ui.Box { h: ui.Sizing.Hug, pad: ui.Insets { left: (column + 10.0).to_f32(), top: top.to_f32() } }) { mut v =>
+        v.col("card", ui.Box { style: card, w: ui.Sizing.fixed(OPTS_W.to_f32()), gap: 4.0, pad: ui.Insets { left: 17.0, top: 15.0, right: 17.0, bottom: 15.0 } }) { mut v =>
+            v.text("h", "Ground", title)
+            v.text("s1", "All minus pins (GND) must be connected.", few)
+            v.text("s2", "Choose how.", few)
+            let at = gnd_at(s.fill)
+            for i in 0..4u64 {
+                let look = if !open { shut } else if i == at { chosen } else { free }
+                let msg: Msg = if open { Msg.Gnd { at: i } } else { Msg.Tick }
+                v.button_box("g$i", "${GND_TITLES[i]}${if i == at { "  ✓" } else { "" }} · ${GND_SAYS[i]}", wide, ui.Sizing.Hug, look, msg)
+            }
+            if s.gnd_says_auto {
+                v.text("auto", "The file says \"auto\": the program chooses.", few)
+            }
+            if !open {
+                v.text("why", reason.clone(), few)
+            }
+            v.rect("rule", ui.Box { style: rule, w: wide, h: ui.Sizing.fixed(1.0) })
+            let routed = s.good is .Some(m) && m.routed
+            v.text("o", "Optimize", title)
+            v.text("o1", "Try for shorter tracks and fewer vias.", few)
+            v.text("o2", "Your board stays complete.", few)
+            v.button_box("opt", "Optimize...", wide, ui.Sizing.Hug, if open && routed { free } else { shut }, if open && routed { Msg.OptOpen } else { Msg.Tick })
+            v.rect("rule2", ui.Box { style: rule, w: wide, h: ui.Sizing.fixed(1.0) })
+            // Until the tools at the top right are there.
+            v.button_box("clear", "Clear the tracks", wide, ui.Sizing.Hug, if open && routed { free } else { shut }, if open && routed { Msg.ClearTracks } else { Msg.Tick })
+            let back: Msg = if s.gnd_back != 0 { Msg.GndBack } else if s.cleared != 0 && !routed { Msg.ClearBack } else if s.edit.back != 0 { Msg.EditBack } else { Msg.Tick }
+            let can = open && (s.gnd_back != 0 || s.cleared != 0 && !routed || s.edit.back != 0)
+            v.button_box("back", "Back to the previous tracks", wide, ui.Sizing.Hug, if can { free } else { shut }, if can { back } else { Msg.Tick })
+        }
+    }
+}
+
+/// Name and the buttons of the part that is chosen while parts move.
+pub fn draw_part_tools(mut v: ui.View<Msg>, s: Viewer, m: Model, f: Fit, cw: f64, ch: f64, k: Colors) {
+    if !s.edit.on || s.edit.sel.is_empty() || s.edit.drag is .Some(_) {
+        return
+    }
+    for bx in m.outline.boxes {
+        if bx.ref != s.edit.sel { continue }
+        let held = set_place(m, s.edit.sel) is .Some(_)
+        let narrow = cw < 760.0
+        let wide = if narrow { 300.0 } else { 390.0 }
+        let sx = span_x(f, bx.x0, bx.x1)
+        let left = std.f64.max(8.0, std.f64.min(cw - wide - 8.0, (sx.0 + sx.1) / 2.0 - wide / 2.0))
+        let below = f.oy + bx.y1 * f.scale + 24.0
+        let top = if below + 48.0 < ch - 48.0 { below } else { std.f64.max(8.0, f.oy + bx.y0 * f.scale - 64.0) }
+        let card = v.style(ui.Style.plain().with_radius(12.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)))
+        let name = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+        let base = ui.Style.plain().with_pad_xy(10.0, 7.0).with_radius(8.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0))
+        let free = v.style(base.with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+        let shut = v.style(base.with_color(ui.Color.from_rgb(k.off_text, 1.0)))
+        v.col("part-tools", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), pad: ui.Insets { left: left.to_f32(), top: top.to_f32() } }) { mut v =>
+            v.row("card", ui.Box { style: card, w: ui.Sizing.hug(), h: ui.Sizing.fixed(40.0), gap: 4.0, pad: ui.Insets { left: 12.0, top: 5.0, right: 6.0 } }) { mut v =>
+                v.col("n", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 7.0, right: 8.0 } }) { mut v => v.text("t", s.edit.sel, name) }
+                v.button_box("turn", "Turn", ui.Sizing.Hug, ui.Sizing.fixed(30.0), if held { shut } else { free }, if held { Msg.Tick } else { Msg.EditTurn })
+                v.button_box("flip", "Other side", ui.Sizing.Hug, ui.Sizing.fixed(30.0), if held { shut } else { free }, if held { Msg.Tick } else { Msg.FlipPart })
+                v.button_box("lock", if held { "Unlock" } else { "Lock" }, ui.Sizing.Hug, ui.Sizing.fixed(30.0), free, Msg.SetPlace { fixed: !held })
             }
         }
-        if s.edit.back != 0 {
-            v.button_box("edit-back", "Back to the previous state", wide, ui.Sizing.Hug, if edit_free { plain } else { shut }, if edit_free { Msg.EditBack } else { Msg.Tick })
-        }
-        let routed = s.good is .Some(m) && m.routed
-        v.button_box("clear", "Clear tracks", wide, ui.Sizing.Hug, if tracks_free && routed { plain } else { shut }, if tracks_free && routed { Msg.ClearTracks } else { Msg.Tick })
-        // One way back: the tracks before the GND choice, or the cleared ones.
-        let back: Msg = if s.gnd_back != 0 { Msg.GndBack } else if s.cleared != 0 && !routed { Msg.ClearBack } else { Msg.Tick }
-        let can = tracks_free && (s.gnd_back != 0 || s.cleared != 0 && !routed)
-        v.button_box("back", "Back to the previous tracks", wide, ui.Sizing.Hug, if can { plain } else { shut }, if can { back } else { Msg.Tick })
-        v.spacer("air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(4.0))
-        v.text("h2", "GND copper", head)
-        let at = gnd_at(s.fill)
-        for i in 0..GND_NAMES.len() {
-            let look = if !tracks_free { shut } else if i == at { on } else { plain }
-            let msg: Msg = if tracks_free { Msg.Gnd { at: i } } else { Msg.Tick }
-            v.button_box("g$i", "${GND_NAMES[i]}: ${GND_SAYS[i]}", wide, ui.Sizing.Hug, look, msg)
-        }
-        if s.gnd_says_auto {
-            v.text("auto1", "The file says \"auto\": the program", head)
-            v.text("auto2", "chooses. Marked: what is active.", head)
-        }
-        if !tracks_free {
-            v.text("why", tracks_reason.clone(), why)
-        } else if !edit_free {
-            v.text("why", parts_reason.clone(), why)
-        }
+        return
     }
 }

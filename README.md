@@ -20,36 +20,37 @@ mkdir -p ~/.local/bin && cp veins_linux_amd64/bin/* ~/.local/bin/
 
 Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, so that `veins` works.
 
-Mac: there is no download; build it from the source (below).
+Mac: there is no download; build it from the source, see [On a Mac](#on-a-mac).
 
 ## Install
 
-You need:
+### On a Mac
+
+There is no download for a Mac: you build it. Copy this into Terminal. The build takes some minutes.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh | sh -s -- --version 0.0.25
+git clone https://github.com/crazy-goat/veins.git
+cd veins
+bin/install.sh
+```
+
+`bin/install.sh` puts `veins`, `veins-mcp` and the window into `~/.local/bin`. It uses no `sudo`. If it asks you to, add the line `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. An alias is not enough: your LLM agent runs commands without your aliases.
+
+A downloaded build updates itself with `veins update` (`veins update --check` only looks, `veins update --back` returns). A build from source updates like this:
+
+```sh
+cd veins && git pull && bin/install.sh
+```
+
+### What you need
 
 - macOS on Apple silicon (tested). Linux x86_64 can build the commands, but it is not fully tested. There is no window on Linux.
-- The [Blood](https://github.com/anomalyco/blood) compiler 0.0.25 at `~/.blood/bin/blood` (or set `BLOOD=/path/to/blood`). Install it with:
-
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh | sh -s -- --version 0.0.25
-  ```
-
+- The [Blood](https://github.com/anomalyco/blood) compiler 0.0.25 (the first line above installs it).
 - `rsvg-convert` for PNG pictures (`brew install librsvg`). Without it you get SVG only.
 - `curl` for the part search.
 
-Then:
-
-```sh
-git clone https://github.com/crazy-goat/veins.git
-cd veins
-bin/veins help       # the first run fetches the Blood packages and builds out/veins (needs the network)
-PATH="$HOME/.blood/bin:$PATH" blood build --release desktop.main -o out/veins-desktop   # the window
-```
-
-`bin/veins` works from any directory. To type only `veins`, add this line to your shell profile. An alias is not enough: your LLM agent runs commands without your aliases.
-
-```sh
-export PATH="/path/to/veins/bin:$PATH"
-```
+For work on the source, `bin/veins` builds and runs the program from the checkout.
 
 ## First board in 5 minutes
 

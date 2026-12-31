@@ -1739,6 +1739,35 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     }
     // One text for many parts: refs "M1-M60" or a list.
     let refs = ref_list(args)
+    // "why" and "take_care" are fields of the part: the texts of the manual stay.
+    let why = arg_text(args, "why")
+    let care = arg_text(args, "take_care")
+    if (why is .Some(_) || care is .Some(_)) && !path.is_empty() && !refs.is_empty() && args.get_view("text") is .None && args.get_view("buy") is .None {
+        let f = try {
+            load(path)?
+        } catch {
+            FileError { message } => return tool_error(message),
+        }
+        for name in refs {
+            let known = false
+            for i in 0..f.parts.len() {
+                if f.parts[i].ref == name {
+                    known = true
+                    if why is .Some(t) { f.parts[i].why = t.clone() }
+                    if care is .Some(t) { f.parts[i].take_care = t.clone() }
+                }
+            }
+            if !known {
+                return tool_error("the board has no part ${name}")
+            }
+        }
+        try {
+            save(path, f)?
+        } catch {
+            FileError { message } => return tool_error(message),
+        }
+        return ToolOut { text: "{\"written\": true}", is_error: false, image: "" }
+    }
     let ref: str = if refs.is_empty() { "" } else { refs[0].clone() }
     let title = arg_text(args, "title") ?? ""
     let text = arg_text(args, "text") ?? ""

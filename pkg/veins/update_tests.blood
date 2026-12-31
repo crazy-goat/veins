@@ -1,0 +1,53 @@
+namespace veins
+
+test "versions compare by number, dev and stable apart" {
+    assert newer(version_order("v0.1.0-dev.15", true), version_order("0.1.0-dev.12", true))
+    assert newer(version_order("v0.2.0-dev.1", true), version_order("0.1.0-dev.12", true)) == false
+    assert newer(version_order("v0.1.10", false), version_order("0.1.9", false))
+    assert version_order("v0.1.0-dev.3", false).is_empty() && version_order("nightly", true).is_empty()
+}
+
+fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+fn text_at(path: str) -> str needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    text
+}
+
+test "an update checks the sum, replaces the program and can go back; a local build is refused" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let root = "${home}/tmp/veins-tests/update-${std.sys.Process.pid()}"
+        try {
+            let dir = "${root}/installed"
+            let rel = "${root}/release"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.make_dir_all("${rel}/veins_linux_amd64/bin")?
+            put_file("${dir}/veins", "old")?
+            put_file("${rel}/veins_linux_amd64/bin/veins", "new")?
+            let _ = run_program(["tar", "-czf", "${rel}/veins_linux_amd64.tar.gz", "-C", rel.clone(), "veins_linux_amd64"].to_vec())?
+            let sum = hex(std.crypto.sha256(std.sys.Fs.read("${rel}/veins_linux_amd64.tar.gz")?.view_of()))
+            put_file("${rel}/checksums.txt", "${sum}  veins_linux_amd64.tar.gz\n")?
+            let list = "[{\"tag_name\":\"v0.1.0-dev.15\",\"assets\":[{\"name\":\"veins_linux_amd64.tar.gz\",\"browser_download_url\":\"file://${rel}/veins_linux_amd64.tar.gz\"},{\"name\":\"checksums.txt\",\"browser_download_url\":\"file://${rel}/checksums.txt\"}]}]"
+            put_file("${rel}/releases.json", list)?
+            let url = "file://${rel}/releases.json"
+            let looked = update_run("0.1.0-dev.12", dir, url, true)?
+            assert looked.contains("newest is v0.1.0-dev.15") && text_at("${dir}/veins") == "old"
+            assert update_run("0.1.0-dev.15", dir, url, false)?.contains("it is the newest")
+            let _ = update_run("0.1.0-dev.12", dir, url, false)?
+            assert text_at("${dir}/veins") == "new" && text_at("${dir}/veins.old") == "old"
+            let _ = go_back(dir)?
+            assert text_at("${dir}/veins") == "old"
+            put_file("${rel}/checksums.txt", "00  veins_linux_amd64.tar.gz\n")?
+            let refused: str = try { update_run("0.1.0-dev.12", dir, url, false)? } catch { Refused { message } => message }
+            assert refused.contains("checksum") && text_at("${dir}/veins") == "old"
+            let local: str = try { update_run("", dir, url, false)? } catch { Refused { message } => message }
+            assert local.contains("bin/install.sh")
+            std.sys.Fs.remove_tree(root)?
+        } catch {
+            _ => assert false,
+        }
+    }
+}

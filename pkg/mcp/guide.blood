@@ -64,6 +64,29 @@ fn stamp(path: str, kind: str, errors: u64) needs { std.sys.Fs, std.sys.Process 
     let _ = write_whole("${run_base(path)}.${kind}.stamp", "${files_hash(path, kind == "manual")} ${errors}")
 }
 
+/// What the factory files are made from: the places as they count (however
+/// they got into the file), the connections, the settings, tracks and fill.
+fn made_from(path: str) -> str needs { std.sys.Fs } {
+    let base = run_base(path)
+    let fill = read_maybe("${base}.fill") ?? ""
+    let tracks = read_maybe("${base}.routed.json") ?? ""
+    let board_hash: str = match try load(path) {
+        .Ok(f) => input_hash(f),
+        .Err(_) => "",
+    }
+    text_hash("${board_hash} ${text_hash(tracks)} ${fill}")
+}
+
+/// The factory files of the folder are those of the board as it is now.
+pub fn files_current(path: str) -> bool needs { std.sys.Fs } {
+    read_stamp(path, "made").0 == made_from(path)
+}
+
+/// Remember what the factory files were just made from.
+pub fn files_stamp(path: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = write_whole("${run_base(path)}.made.stamp", "${made_from(path)} 0")
+}
+
 /// (the hash, the errors) of a stamp; ("", 0) when there is none.
 fn read_stamp(path: str, kind: str) -> (str, u64) needs { std.sys.Fs } {
     let .Some(text) = read_maybe("${run_base(path)}.${kind}.stamp") else {
@@ -299,6 +322,12 @@ fn guide_block(path: str, tool: str, before: Option<Guide>, then: str) -> str ne
     }
     if g.tracks_ok && rounding(path) == "straight" {
         lines.push("tracks: connected (finish not done). Optional, when you are content: board_finish")
+    }
+    if g.stage == 5 {
+        let ask = why_ask(path)
+        if !ask.is_empty() {
+            lines.push(ask)
+        }
     }
     if g.complete {
         lines.push("stage: 5 of 5, factory files - COMPLETE")

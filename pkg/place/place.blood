@@ -105,6 +105,8 @@ pub struct Item {
     hand: bool = false
     /// True: the part must be at a board edge (hard rule).
     edge: bool = false
+    /// True: a group of parts in a row; how its legs lie says nothing.
+    row: bool = false
     /// True: the cable side of an edge part is known: down at turn 0, right at
     /// 1, up at 2, left at 3. It must look out of the board.
     cable: bool = false
@@ -212,7 +214,24 @@ fn edge_miss(p: Problem, it: Item, r: Rect) -> f64 {
         let gap = std.f64.max(0.0, face_gap(p, r, it.want - 1) - FACE)
         // The cable side looks out of that edge.
         let turned_wrong = it.cable && (it.turn + it.face0) % 4 != it.want - 1
-        return gap + if turned_wrong { 20.0 } else { 0.0 }
+        // A part without a known cable side lies along its edge, as its
+        // neighbours of the same kind do: a row of pins does not stand upright.
+        // The legs say how it lies: the box also holds the room for its words.
+        let x0 = 1.0e30
+        let x1 = -1.0e30
+        let y0 = 1.0e30
+        let y1 = -1.0e30
+        for l in it.shapes[it.turn].legs {
+            x0 = std.f64.min(x0, l.x0)
+            x1 = std.f64.max(x1, l.x1)
+            y0 = std.f64.min(y0, l.y0)
+            y1 = std.f64.max(y1, l.y1)
+        }
+        let across = (it.want - 1) % 2 == 0
+        let deep = if across { y1 - y0 } else { x1 - x0 }
+        let along = if across { x1 - x0 } else { y1 - y0 }
+        let upright = if it.cable || it.row || x1 < x0 { 0.0 } else { std.f64.max(0.0, deep - along) }
+        return gap + upright + if turned_wrong { 20.0 } else { 0.0 }
     }
     if it.cable {
         return std.f64.max(0.0, face_gap(p, r, (it.turn + it.face0) % 4) - FACE)

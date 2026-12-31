@@ -136,11 +136,10 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
         // The fields of a chosen part take digits: the first one must reach them.
         let numbers = s.edit.on && !s.edit.sel.is_empty()
         if !numbers {
-            v.key(.Char { ch: '1' }, ui.Mods {}, Msg.ToggleCode)
-            v.key(.Char { ch: '2' }, ui.Mods {}, Msg.Tab { schematic: true })
-            v.key(.Char { ch: '3' }, ui.Mods {}, Msg.Tab { schematic: false })
-            v.key(.Char { ch: '4' }, ui.Mods {}, Msg.ShowThree)
-            v.key(.Char { ch: '5' }, ui.Mods {}, Msg.ManualTab)
+            v.key(.Char { ch: '1' }, ui.Mods {}, Msg.Row { at: 0 })
+            v.key(.Char { ch: '2' }, ui.Mods {}, Msg.Row { at: 1 })
+            v.key(.Char { ch: '3' }, ui.Mods {}, Msg.Row { at: 2 })
+            v.key(.Char { ch: '4' }, ui.Mods {}, Msg.Row { at: 3 })
         }
         v.key(.Char { ch: '/' }, ui.Mods {}, Msg.FindStart)
         // F turns the chosen part over while Edit is on; else it picks the view.
@@ -162,7 +161,7 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
                 v.key(.Down, step.0, Msg.Nudge { dx: 0.0, dy: step.1 })
             }
         } else {
-            v.key(.Escape, ui.Mods {}, Msg.Panel { what: "" })
+            v.key(.Escape, ui.Mods {}, if s.track_opts { Msg.TrackOptions } else { Msg.Panel { what: "" } })
         }
         let st = status_of(s)
         if approving(s) {
@@ -206,7 +205,9 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
                         draw_views_row(mut v, s, k, cw - 2.0 * side + 24.0)
                     }
                     let ch = inner_h
-                if s.show_code {
+                if s.parts_view && !s.show_code && !s.manual_tab {
+                    draw_parts_list(mut v, s, k, cw, ch)
+                } else if s.show_code {
                     draw_code(mut v, s.code, s.editor, s.selecting, cw, ch, k, s.follow_state.mark_lines)
                 } else if s.manual_tab {
                     draw_manual(mut v, s, k, cw, ch)
@@ -232,6 +233,7 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
         }
     }
     draw_menu(mut v, s, k, w)
+    draw_options(mut v, s, k, w, h, if w >= 1100.0 { COLUMN_W } else { COLUMN_NARROW })
     }
 }
 
@@ -245,7 +247,8 @@ priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors
             v.stack("pages", ui.Box { h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
                 // In Edit mode the person must see what to move.
                 let bare = s.parts_off && !s.edit.on
-                let prims = sides_of(if bare { copper_only(m.prims) } else { m.prims }, s.front, s.back)
+                let shown = if (s.placing_view || s.edit.on) && m.routed { traced(m) } else { m.prims }
+                let prims = sides_of(if bare { copper_only(shown) } else { shown }, s.front, s.back)
                 // The router draws: its tracks and what is still open.
                 if s.live.on && optimizing(s) {
                     for p in s.live.prims {
@@ -296,7 +299,7 @@ priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors
                 for k in 0..pages.len() {
                     let from = pages[k]
                     let to = if k + 1 < pages.len() { pages[k + 1] } else { prims.len() }
-                    v.canvas_static("p${k}-${bare}-${light}-${s.front}-${s.back}-${s.picked}-${net}-${s.chosen}-${changed.len()}-${moved.len()}-${s.live.ghost}-${s.live.n}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => paint_page(mut ctx, prims, from, to, f, light) })
+                    v.canvas_static("p${k}-${s.placing_view}-${s.edit.on}-${bare}-${light}-${s.front}-${s.back}-${s.picked}-${net}-${s.chosen}-${changed.len()}-${moved.len()}-${s.live.ghost}-${s.live.n}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => paint_page(mut ctx, prims, from, to, f, light) })
                 }
                 if s.names {
                     draw_labels(mut v, m, f, cw, ch, k, s.picked, s.panel)
@@ -320,6 +323,7 @@ priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors
                         }
                     }
                 }
+                draw_part_tools(mut v, s, m, f, cw, ch, k)
                 // Its own canvas: the board under it is not drawn again.
                 if s.edit.drag is .Some(d) && d.moved {
                     let over = ghost(m.board, d)
@@ -435,4 +439,25 @@ priv fn edit_input(e: ui.InputEvent, f: Fit, dragging: bool) -> ui.Reply<Msg> {
 /// The Board view shows only the back side: it is mirrored.
 pub fn seen_from_back(s: Viewer) -> bool {
     s.back && !s.front
+}
+
+/// The parts to buy, one in a line: a plain list until the view Parts is there.
+priv fn draw_parts_list(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
+    let strong = v.style(ui.Style.plain().with_font(ui.Font.sized(17.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let name = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let few = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let back = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 1.0)))
+    v.scroll("parts", ui.Box { style: back, w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), gap: 6.0, pad: ui.Insets { left: 32.0, top: 20.0, right: 32.0, bottom: 20.0 } }) { mut v =>
+        if s.good is .Some(m) {
+            v.text("head", if m.info.len() == 0 { "No parts yet. Your agent chooses them first." } else { "Parts to buy" }, strong)
+            for i in 0..m.info.len() {
+                let p = m.info[i].clone()
+                v.row_ix(i, ui.Box { h: ui.Sizing.fixed(22.0), gap: 16.0 }) { mut v =>
+                    v.col("ref", ui.Box { w: ui.Sizing.fixed(72.0) }) { mut v => v.text("t", p.r#ref, name) }
+                    v.col("value", ui.Box { w: ui.Sizing.fixed(180.0) }) { mut v => v.text("t", p.value, few) }
+                    v.text("kind", p.kind, few)
+                }
+            }
+        }
+    }
 }

@@ -67,7 +67,16 @@ fn pad_shape(mut out: Vec<Prim>, p: board.Pad, grow: f64, rgb: u32) {
 /// pads of the part `ref`, with their outline.
 fn show_selection(b: board.Board, nets: Vec<str>, ref: str) -> Vec<Prim> {
     let out = Vec.new<Prim>()
-    add_fill(mut out, rect_pts(b.width / 2.0, b.height / 2.0, b.width, b.height), BOARD_RGB | VEIL)
+    // The veil has the shape of the board, and its edge stays clear.
+    let edges = if b.edges.is_empty() { [board.outline_points(b.width, b.height, board.corner_radii(b.shape, b.width, b.height, b.corner_radius))].to_vec() } else { b.edges.clone() }
+    let holes = Vec.new<Vec<geom.Pt>>()
+    for i in 1..edges.len() {
+        holes.push(edges[i].clone())
+    }
+    add_area(mut out, edges[0].clone(), holes, BOARD_RGB | VEIL)
+    for e in edges {
+        add_stroke(mut out, e, 0.0, 2.0, EDGE_RGB, true)
+    }
     for r in b.routes {
         if in_list(nets, r.net) {
             for p in r.pieces {
@@ -281,4 +290,83 @@ pub fn label_alpha(b: board.Board, picked: str, panel: str, ref: str) -> f32 {
         }
     }
     0.4
+}
+
+/// The old tracks of the nets whose pads stayed, pale. A net with a moved,
+/// new or lost pad goes; of a supply net only the piece to that part.
+pub fn add_pale(mut out: Vec<Prim>, old: board.Board, now: board.Board) {
+    let gone = Vec.new<(str, str)>()
+    for p in old.pads {
+        let same = false
+        for q in now.pads {
+            if q.id == p.id && q.net == p.net && geom.dist(geom.Pt { x: p.x, y: p.y }, geom.Pt { x: q.x, y: q.y }) < 0.01 { same = true }
+        }
+        if !same && !p.net.is_empty() { gone.push((p.net.clone(), pad_ref(p.id))) }
+    }
+    let lost = Vec.new<str>()
+    for q in now.pads {
+        if !q.net.is_empty() && !has_pad(old, q.id, q.net) && !supply_net(now, q.net) { lost.push(q.net.clone()) }
+    }
+    for g in gone {
+        if !supply_net(old, g.0) { lost.push(g.0.clone()) }
+    }
+    let left = old.clone()
+    let routes = Vec.new<board.Route>()
+    for r in old.routes {
+        if !in_list(lost, r.net) { routes.push(r.clone()) }
+    }
+    left.routes = routes
+    for g in gone {
+        if !supply_net(old, g.0) { continue }
+        let one = old.clone()
+        let of_net = Vec.new<board.Route>()
+        for r in left.routes {
+            if r.net == g.0 { of_net.push(r.clone()) }
+        }
+        one.routes = of_net
+        let near = Vec.new<str>()
+        for r in near_part(one, g.1).routes {
+            near.push(std.json.encode(r))
+        }
+        let rest = Vec.new<board.Route>()
+        for r in left.routes {
+            if r.net != g.0 || !in_list(near, std.json.encode(r)) { rest.push(r.clone()) }
+        }
+        left.routes = rest
+    }
+    for r in left.routes {
+        let rgb = SEE_THROUGH | (if board.route_layer(old, r) == "top" { FRONT_RGB } else { BACK_RGB })
+        for p in r.pieces {
+            // Twice: once alone is too faint under a veil.
+            add_track(mut out, piece_pts(p), r.width, rgb)
+            add_track(mut out, piece_pts(p), r.width, rgb)
+        }
+    }
+}
+
+priv fn has_pad(b: board.Board, id: str, net: str) -> bool {
+    for p in b.pads {
+        if p.id == id && p.net == net { return true }
+    }
+    false
+}
+
+/// The board of the row Placement: the parts bright, each track only a trace.
+pub fn traced(m: Model) -> Vec<Prim> {
+    let bare = m.board.clone()
+    bare.routes = []
+    bare.vias = []
+    bare.fills = []
+    let out = build(bare)
+    // What is drawn beside the board (part boxes, printed words) stays.
+    for i in build(m.board).len()..m.prims.len() {
+        out.push(m.prims[i].clone())
+    }
+    for r in m.board.routes {
+        let rgb = SEE_THROUGH | (if board.route_layer(m.board, r) == "top" { FRONT_RGB } else { BACK_RGB })
+        for p in r.pieces {
+            add_track(mut out, piece_pts(p), r.width, rgb)
+        }
+    }
+    out
 }

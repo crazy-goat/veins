@@ -1,0 +1,239 @@
+namespace veins
+
+// `veins update`: the newest published build of the same channel replaces the
+// program files. It runs only when the person asks. It sends nothing about
+// the person or the project.
+
+const RELEASES: str = "https://api.github.com/repos/crazy-goat/veins/releases?per_page=30"
+const ARCHIVE: str = "veins_linux_amd64.tar.gz"
+const PROGRAMS: [str; 3] = ["veins", "veins-mcp", "veins-desktop"]
+
+/// A version as numbers to compare: "0.1.0-dev.12" or "v0.1.0".
+struct Release {
+    tag: str
+    order: Vec<u64>
+    archive: str
+    sums: str
+}
+
+struct Refused {
+    message: str
+}
+
+/// (major, minor, patch, dev number); empty when the text is no version. The
+/// dev number only grows, so it decides between dev builds.
+fn version_order(tag: str, dev: bool) -> Vec<u64> {
+    let text: str = if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag.clone() }
+    let halves = text.split("-dev.")
+    let is_dev: bool = halves.len() == 2
+    if is_dev != dev || halves.len() > 2 {
+        return Vec.new<u64>()
+    }
+    let numbers = Vec.new<u64>()
+    for part in halves[0].split(".") {
+        let n: Option<u64> = try { .Some(std.num.parse_u64(part.clone())?) } catch { _ => .None }
+        let .Some(n) = n else { return Vec.new<u64>() }
+        numbers.push(n)
+    }
+    if numbers.len() != 3 {
+        return Vec.new<u64>()
+    }
+    if is_dev {
+        let n: Option<u64> = try { .Some(std.num.parse_u64(halves[1].clone())?) } catch { _ => .None }
+        let .Some(n) = n else { return Vec.new<u64>() }
+        let all = [n].to_vec()
+        for x in numbers {
+            all.push(x)
+        }
+        return all
+    }
+    numbers
+}
+
+fn newer(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() || a[i] != b[i] {
+            return i >= b.len() || a[i] > b[i]
+        }
+    }
+    false
+}
+
+fn run_program(words: Vec<str>) -> str needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() {
+        std.sys.arg(mut cmd, words[i])
+    }
+    let out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
+    let .Some(o) = out else {
+        fail Refused { message: "cannot run ${words[0]}" }
+    }
+    match o.status {
+        std.sys.Exit.Code { code } => if code != 0 { fail Refused { message: "${words[0]} failed: ${o.stderr.trim()}" } },
+        _ => fail Refused { message: "${words[0]} did not finish" },
+    }
+    o.stdout.clone()
+}
+
+/// A plain download; the client name says nothing about the person.
+fn download(url: str, to: str) needs { std.sys.Process } fails { Refused } {
+    let words = ["curl", "-fsSL", "--max-time", "600", "-A", "veins-update", "-o", to.clone(), url.clone()].to_vec()
+    try {
+        let _ = run_program(words)?
+    } catch {
+        Refused { .. } => fail Refused { message: "no network, or the download failed (${url})" },
+    }
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned().as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// The newest release of the channel that has the archive and its checksums.
+fn newest(list: str, dev: bool) -> Option<Release> {
+    let all: std.json.Value = std.json.Value.parse(list) catch { _ => std.json.Value.Null }
+    let best: Option<Release> = .None
+    for i in 0..all.len() {
+        let one: std.json.Value = all.at(i) catch { _ => std.json.Value.Null }
+        let tag = text_of(one.clone(), "tag_name")
+        let order = version_order(tag, dev)
+        if order.is_empty() {
+            continue
+        }
+        let archive = ""
+        let sums = ""
+        let assets: std.json.Value = one.get("assets") catch { _ => std.json.Value.Null }
+        for k in 0..assets.len() {
+            let a: std.json.Value = assets.at(k) catch { _ => std.json.Value.Null }
+            let name = text_of(a.clone(), "name")
+            if name == ARCHIVE { archive = text_of(a.clone(), "browser_download_url") }
+            if name == "checksums.txt" { sums = text_of(a.clone(), "browser_download_url") }
+        }
+        if archive.is_empty() || sums.is_empty() {
+            continue
+        }
+        if best is .Some(b) && !newer(order, b.order) {
+            continue
+        }
+        best = .Some(Release { tag: tag, order: order, archive: archive, sums: sums })
+    }
+    best
+}
+
+fn hex(bytes: [u8; 32]) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for i: u64 in 0..32 {
+        let b: u64 = bytes[i].to_u64()
+        out = "${out}${digits[b / 16..b / 16 + 1]}${digits[b % 16..b % 16 + 1]}"
+    }
+    out
+}
+
+/// True when the line of `checksums.txt` for the archive fits the file.
+fn sum_fits(sums: str, file: str) -> bool needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(file)? } catch { _ => Vec.new<u8>() }
+    if data.is_empty() {
+        return false
+    }
+    let want = "${hex(std.crypto.sha256(data.view_of()))}  ${ARCHIVE}"
+    for line in sums.split("\n") {
+        if line.trim() == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Replaces one program in one step; the old one stays as name.old.
+fn swap_in(dir: str, name: str, from: str) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let now = "${dir}/${name}"
+    let _ = run_program(["cp", "-p", from.clone(), "${dir}/.${name}.new"].to_vec())?
+    let _ = run_program(["cp", "-p", now.clone(), "${now}.old"].to_vec())?
+    let _ = run_program(["mv", "-f", "${dir}/.${name}.new", now.clone()].to_vec())?
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+/// Puts the programs of before the last update back.
+fn go_back(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let n: u64 = 0
+    for name in PROGRAMS {
+        if there("${dir}/${name}.old") {
+            let _ = run_program(["mv", "-f", "${dir}/${name}.old", "${dir}/${name}"].to_vec())?
+            n += 1
+        }
+    }
+    if n == 0 {
+        fail Refused { message: "there is no older version to go back to" }
+    }
+    "The version of before the last update is back."
+}
+
+/// `current` is the version of this program ("" in a local build), `dir` the
+/// directory of its files, `url` the list of releases.
+fn update_run(current: str, dir: str, url: str, check: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    if current.is_empty() {
+        fail Refused { message: "this veins is a local build: update it from the source with `git pull` and then `bin/install.sh`. Published builds: https://github.com/crazy-goat/veins/releases" }
+    }
+    let dev: bool = current.contains("-dev.")
+    let mine = version_order(current, dev)
+    let work = "${dir}/.veins-update"
+    // Fails here when the directory is not writable, before any download.
+    try {
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.write_atomic("${work}/probe", std.bytes.of_str("").view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail Refused { message: "cannot write in ${dir}: update this installation the way you made it" },
+    }
+    download(url, "${work}/releases.json")?
+    let list: str = try { std.sys.Fs.read_text("${work}/releases.json")? } catch { _ => "" }
+    let .Some(found) = newest(list, dev) else {
+        fail Refused { message: "no published build was found" }
+    }
+    if !newer(found.order, mine) {
+        return "You have ${current}; it is the newest."
+    }
+    let said = "You have ${current}; the newest is ${found.tag}. What changed: https://github.com/crazy-goat/veins/releases/tag/${found.tag}"
+    if check {
+        return "${said}\nTo get it: veins update"
+    }
+    download(found.archive, "${work}/${ARCHIVE}")?
+    download(found.sums, "${work}/checksums.txt")?
+    let sums: str = try { std.sys.Fs.read_text("${work}/checksums.txt")? } catch { _ => "" }
+    if !sum_fits(sums, "${work}/${ARCHIVE}") {
+        fail Refused { message: "the download does not match its checksum: nothing was changed" }
+    }
+    let _ = run_program(["tar", "-xzf", "${work}/${ARCHIVE}", "-C", work.clone()].to_vec())?
+    let bin = "${work}/veins_linux_amd64/bin"
+    if !there("${bin}/veins") {
+        fail Refused { message: "the archive has no veins program: nothing was changed" }
+    }
+    for name in PROGRAMS {
+        if there("${bin}/${name}") && there("${dir}/${name}") {
+            swap_in(dir, name, "${bin}/${name}")?
+        }
+    }
+    let _ = run_program(["rm", "-rf", work.clone()].to_vec())?
+    "${said}\nUpdated to ${found.tag}. To go back: veins update --back"
+}
+
+/// The command; returns the text and the exit code.
+pub fn update_command(version: str, check: bool, back: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let me: str = std.sys.Process.self_path() catch { _ => "" }
+    let parts = me.split("/")
+    let dir: str = me[0..me.len() - parts[parts.len() - 1].len() - 1].clone()
+    // Another list of releases is for tests of this command.
+    let url: str = std.sys.Env.var_non_empty("VEINS_UPDATE_URL") ?? RELEASES
+    try {
+        let said: str = if back { go_back(dir)? } else { update_run(version, dir, url, check)? }
+        (said, 0u8)
+    } catch {
+        Refused { message } => ("veins update: ${message}", 1u8),
+    }
+}
