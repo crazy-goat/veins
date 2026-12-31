@@ -1,0 +1,48 @@
+namespace desktop
+
+// What differs between macOS and Linux. Each question asks for the Linux
+// program first and falls back to the macOS one. The calls to AppKit have
+// their Linux form in linux/host.c.
+
+/// Shell lines: open "$1" with the program of the desktop.
+pub const OPEN_SCRIPT: str = r#"o=/usr/bin/open; [ -x /usr/bin/xdg-open ] && o=/usr/bin/xdg-open; exec "$o" "$1""#
+
+/// Shell lines: ask for a path with a dialog and write it to "$1". "$2" says it
+/// in AppleScript, "$3" is "folder" or "file".
+pub const ASK_SCRIPT: str = r#"if [ -x /usr/bin/osascript ]; then /usr/bin/osascript -e "POSIX path of ($2)"; elif command -v zenity >/dev/null; then if [ "$3" = folder ]; then zenity --file-selection --directory --title="Folder for your projects"; else zenity --file-selection --title="Open a board (name.board.json)"; fi; else if [ "$3" = folder ]; then kdialog --getexistingdirectory "$HOME"; else kdialog --getopenfilename "$HOME"; fi; fi >"$1.tmp" 2>/dev/null; mv "$1.tmp" "$1""#
+
+/// What the window says when the desktop has no file dialog.
+pub const NO_DIALOG: str = "There is no file dialog here (zenity or kdialog). In a terminal: veins open <path>"
+
+pub fn has_dialog() -> bool needs { std.sys.Fs } {
+    for at in ["/usr/bin/osascript", "/usr/bin/zenity", "/usr/bin/kdialog"] {
+        if std.sys.Fs.exists(at) catch { _ => false } {
+            return true
+        }
+    }
+    false
+}
+
+/// True on Linux, where the shortcuts use Ctrl.
+pub fn uses_ctrl() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("/proc/version") catch { _ => false }
+}
+
+/// A text with the name of the shortcut key of this system.
+pub fn key_words(text: str, ctrl: bool) -> str {
+    if ctrl { text.replace("Cmd", "Ctrl") } else { text.clone() }
+}
+
+/// True when GNOME (or a desktop that has its settings) does not ask for dark.
+/// .None where there is no gsettings.
+pub fn gnome_dark() -> Option<bool> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/gsettings")
+    std.sys.arg(mut cmd, "get")
+    std.sys.arg(mut cmd, "org.gnome.desktop.interface")
+    std.sys.arg(mut cmd, "color-scheme")
+    let out = try std.sys.Process.run_status(cmd)
+    match out {
+        .Ok(o) => if o.stdout.contains("default") || o.stdout.contains("light") { .Some(false) } else { .Some(true) },
+        .Err(_) => .None,
+    }
+}

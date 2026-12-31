@@ -592,7 +592,9 @@ fn manual(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std
         }
     }
     if g.open {
-        let cmd = std.sys.command("/usr/bin/open")
+        // Linux has xdg-open, macOS open.
+        let linux: bool = std.sys.Fs.exists("/usr/bin/xdg-open") catch { _ => false }
+        let cmd = std.sys.command(if linux { "/usr/bin/xdg-open" } else { "/usr/bin/open" })
         std.sys.arg(mut cmd, html)
         let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
         try {
@@ -607,6 +609,9 @@ fn manual(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std
     }
     0
 }
+
+/// The system packages of the window on Ubuntu and Debian (see README).
+const WINDOW_PACKAGES: str = "libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfreetype6 libfontconfig1 libdbus-1-3 libvulkan1 mesa-vulkan-drivers"
 
 /// Start the window that lies beside this program.
 fn open_window(board: str, focus: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
@@ -630,6 +635,11 @@ fn open_window(board: str, focus: bool) -> u8 needs { std.sys.Env, std.sys.Stdio
         std.sys.Stdio.eprintln("veins: the window program ${program} is not built (blood build --release desktop.main -o out/veins-desktop)")
         return 1
     }
+    let linux: bool = std.sys.Fs.exists("/proc/version") catch { _ => false }
+    if linux && (std.sys.Env.var_non_empty("DISPLAY") ?? "").is_empty() && (std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? "").is_empty() {
+        std.sys.Stdio.eprintln("veins open: there is no display here (no DISPLAY, no WAYLAND_DISPLAY). Run it on the desktop of this computer. The other commands work without one.")
+        return 1
+    }
     let dir: str = std.sys.Env.var("PWD") ?? ""
     let full: str = if !board.is_empty() { board.clone() } else if is_directory("boards") { "boards" } else { "." }
     if !full.starts_with("/") && !dir.is_empty() {
@@ -649,6 +659,11 @@ fn open_window(board: str, focus: bool) -> u8 needs { std.sys.Env, std.sys.Stdio
         }
     }
     std.sys.Stdio.eprintln("veins open: the window did not start: ${why}. See ${log}")
+    let said: str = std.sys.Fs.read_text(log) catch { _ => "" }
+    // The loader of Linux says this when a library of the window is missing.
+    if linux && said.contains("error while loading shared libraries") {
+        std.sys.Stdio.eprintln("veins open: libraries of the window are missing. On Ubuntu or Debian: sudo apt-get install ${WINDOW_PACKAGES}")
+    }
     1
 }
 
