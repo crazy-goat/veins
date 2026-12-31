@@ -1,0 +1,111 @@
+namespace mcp
+
+// The field printed_name: the place, the turn and the side of a name.
+
+fn one_named(kind: str, rotation: u64, side: str, name: str) -> BoardFile {
+    let text = "{\"name\": \"t\", \"width\": 60, \"height\": 60, \"parts\": [{\"ref\": \"Q1\", \"type\": \"${kind}\", \"value\": \"470k\", \"x\": 30, \"y\": 30, \"rotation\": ${rotation}, \"side\": \"${side}\", \"printed_name\": ${name}}], \"nets\": []}"
+    try {
+        parse(text)?
+    } catch {
+        FileError { .. } => new_file("bad", 1.0, 1.0),
+    }
+}
+
+/// The box around the name on one side, as seen from the front.
+fn name_box(f: BoardFile, back: bool) -> Option<Keep> {
+    let out: Option<Keep> = .None
+    for n in print_strokes(f, to_board(f), back).1 {
+        let a = Keep { x0: std.f64.min(n.1.x, n.2.x), y0: std.f64.min(n.1.y, n.2.y), x1: std.f64.max(n.1.x, n.2.x), y1: std.f64.max(n.1.y, n.2.y) }
+        out = .Some(match out {
+            .Some(b) => Keep { x0: std.f64.min(a.x0, b.x0), y0: std.f64.min(a.y0, b.y0), x1: std.f64.max(a.x1, b.x1), y1: std.f64.max(a.y1, b.y1) },
+            .None => a,
+        })
+    }
+    out
+}
+
+test "a printed name stands at the side of the part that is set, on both sides of the board" {
+    let wrong = Vec.new<str>()
+    for kind in ["R-7.62", "LED-5mm"] {
+        for rotation in [0u64, 90, 180, 270] {
+            for own in ["front", "back"] {
+                for back in [false, true] {
+                    for at in ["above", "below", "left", "right"] {
+                        for turn in ["flat", "upright"] {
+                            let f = one_named(kind, rotation, own, "{\"at\": \"${at}\", \"turn\": \"${turn}\", \"side\": \"${if back { "back" } else { "front" }}\"}")
+                            let .Some(t) = type_of(f.parts[0]) else {
+                                assert false
+                                return
+                            }
+                            let body = body_of(f.parts[0], t)
+                            let fits = name_box(f, !back) is .None
+                            if name_box(f, back) is .Some(n) {
+                                // Left on the back is right when seen from the front.
+                                let left = (at == "left") != back
+                                let beside = if at == "above" { n.y1 < body.y0 } else if at == "below" { n.y0 > body.y1 } else if left { n.x1 < body.x0 } else { n.x0 > body.x1 }
+                                fits = fits && beside && (n.y1 - n.y0 > n.x1 - n.x0) == (turn == "upright")
+                            } else {
+                                fits = false
+                            }
+                            if !fits {
+                                wrong.push("${kind} ${rotation} ${own}: ${at} ${turn} back ${back}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The first faults, to read in the message.
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "a name inside, a name that is off, and a name without room at its place" {
+    let f = one_named("R-7.62", 0, "front", "{\"at\": \"inside\"}")
+    let .Some(t) = type_of(f.parts[0]) else {
+        assert false
+        return
+    }
+    let body = body_of(f.parts[0], t)
+    assert name_box(f, false) is .Some(n) && n.x0 > body.x0 && n.x1 < body.x1 && n.y0 > body.y0 && n.y1 < body.y1
+    let off = one_named("R-7.62", 0, "front", "\"no\"")
+    assert name_box(off, false) is .None && name_box(off, true) is .None
+    assert unnamed(off, to_board(off), "").is_empty() && !picture(off, .None).contains("Q1<")
+    // At the lower edge there is no room below the part.
+    let low = one_named("R-7.62", 0, "front", "{\"at\": \"below\"}")
+    low.height = 32.0
+    let said = unnamed(low, to_board(low), "")
+    assert said.len() == 1 && said[0].location == "part Q1" && said[0].reason.contains("(below)")
+}
+
+test "printed_name stays in the file, and a wrong word is refused" {
+    for name in ["{\"at\": \"left\", \"turn\": \"upright\", \"side\": \"back\"}", "{\"turn\": \"flat\"}", "\"no\""] {
+        let f = one_named("R-7.62", 0, "front", name)
+        assert format(f).contains("\"printed_name\": ${name}")
+    }
+    assert !format(one_named("R-7.62", 0, "front", "{}")).contains("printed_name")
+    for name in ["{\"at\": \"under\"}", "{\"turn\": 90}", "\"off\"", "[1]"] {
+        assert one_named("R-7.62", 0, "front", name).name == "bad"
+    }
+}
+
+test "part_set sets and clears the printed name, and a script gives it" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let home = std.sys.Env.var_non_empty("HOME") ?? "."
+            let dir = "${home}/tmp/veins-mcp/tests/printed-${std.sys.Process.pid()}"
+            // A number of an earlier process: its files are not of this test.
+            let _ = try std.sys.Fs.remove_tree(dir)
+            try std.sys.Fs.make_dir_all(dir)
+            let path = "${dir}/p.board.json"
+            flow_call(path, "board_new", ",\"name\":\"p\"")
+            flow_call(path, "part_add", ",\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"1k\",\"printed_name\":\"no\"")
+            assert (read_maybe(path) ?? "").contains("\"printed_name\": \"no\"")
+            flow_call(path, "part_set", ",\"ref\":\"R1\",\"printed_name\":{\"at\":\"below\",\"side\":\"back\"}")
+            assert (read_maybe(path) ?? "").contains("\"printed_name\": {\"at\": \"below\", \"side\": \"back\"}")
+            flow_call(path, "part_set", ",\"ref\":\"R1\",\"printed_name\":{}")
+            assert !(read_maybe(path) ?? "").contains("printed_name")
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    }
+}
