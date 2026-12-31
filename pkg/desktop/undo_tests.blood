@@ -1,0 +1,141 @@
+namespace desktop
+
+// Undo and Redo of the window on a board with and without a history.
+
+priv fn undo_viewer(name: str, history: bool) -> (Viewer, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, mcp.FileError } {
+    let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-mcp-tests/undo-${name}-${history}-${std.sys.Process.pid()}"
+    // A number of an earlier process: its files are not of this test.
+    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/x.board.json"
+    let f = mcp.new_file("x", 40.0, 40.0)
+    f.parts.push(mcp.Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 16.0 })
+    f.parts.push(mcp.Part { ref: "R2", kind: "R-0805", x: 25.0, y: 25.0, side: "front" })
+    f.nc = ["R1.1", "R1.2", "R2.1", "R2.2"].to_vec()
+    mcp.save(path, f)?
+    // As written by hand: the program would write it in another way.
+    let by_hand: str = "${text_of_file(path) ?? ""}\n\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(by_hand).view_of())?
+    std.sys.Fs.write_atomic("${dir}/x.routed.json", std.bytes.of_str("{\"routes\": [], \"vias\": []}").view_of())?
+    if history {
+        record(path, "person")
+    }
+    let s = viewer(path)
+    look(mut s)
+    (s, dir)
+}
+
+priv fn files(path: str) -> str needs { std.sys.Fs } {
+    "${text_of_file(path) ?? ""}|${text_of_file(routed_path(path)) ?? ""}|${text_of_file(fill_path(path)) ?? ""}"
+}
+
+priv fn press_undo(mut s: Viewer, forward: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmds = ui.Cmds.new<Msg>()
+    on_msg(mut s, Msg.Undo { forward: forward }, mut cmds)
+}
+
+priv fn one_step(mut s: Viewer, what: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmds = ui.Cmds.new<Msg>()
+    if what == "move" || what == "turn" || what == "flip" {
+        if !s.edit.on { edit_switch(mut s) }
+        s.edit.sel = if what == "flip" { "R2" } else { "R1" }
+        if what == "move" { nudge(mut s, 1.0, 0.0, 0.0) } else if what == "turn" { edit_turn(mut s) } else { edit_flip(mut s) }
+    } else if what == "text" {
+        if !s.edit.on { edit_switch(mut s) }
+        text_add(mut s)
+    } else if what == "clear" {
+        on_msg(mut s, Msg.ClearTracks, mut cmds)
+    } else if what == "ground" {
+        on_msg(mut s, Msg.Gnd { at: (gnd_at(s.fill) + 1) % 4 }, mut cmds)
+    } else if what == "colour" {
+        on_msg(mut s, Msg.Colour { at: 1 }, mut cmds)
+    } else {
+        // A change of the board file from outside, then the window looks.
+        let f = try { mcp.load(s.file)? } catch { mcp.FileError { .. } => return }
+        f.parts[0].y += 2.0
+        let _ = try { mcp.save(s.file, f)? } catch { mcp.FileError { .. } => return }
+        s.seen_valid = false
+        look(mut s)
+    }
+}
+
+/// Do the steps, undo to the start, redo to the end. "" or what went wrong.
+priv fn there_and_back(name: str, history: bool, steps: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, mcp.FileError } {
+    let (s, dir) = undo_viewer(name, history)?
+    let states = [files(s.file)].to_vec()
+    for what in steps {
+        one_step(mut s, what)
+        let now = files(s.file)
+        if now == states[states.len() - 1] { return "${name}: the step ${what} changed nothing: ${s.notice}" }
+        states.push(now)
+    }
+    let out: str = ""
+    for i in 1..states.len() {
+        press_undo(mut s, false)
+        if out.is_empty() && files(s.file) != states[states.len() - 1 - i] { out = "${name}: undo $i is wrong: ${s.notice}\nwant ${states[states.len() - 1 - i]}\ngot ${files(s.file)}" }
+    }
+    for i in 1..states.len() {
+        press_undo(mut s, true)
+        if out.is_empty() && files(s.file) != states[i] { out = "${name}: redo $i is wrong: ${s.notice}" }
+    }
+    // A new step after an undo, and its undo.
+    press_undo(mut s, false)
+    let before = files(s.file)
+    one_step(mut s, "text")
+    press_undo(mut s, true)
+    if out.is_empty() && !s.redo.is_empty() { out = "${name}: redo after a new step" }
+    press_undo(mut s, false)
+    if out.is_empty() && files(s.file) != before { out = "${name}: undo of the new step is wrong" }
+    std.sys.Fs.remove_tree(dir)?
+    out
+}
+
+priv fn both(steps: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, mcp.FileError } {
+    let name: str = std.text.join(steps, "-")
+    let out: str = ""
+    for history in [false, true] {
+        let why = there_and_back(name, history, steps.clone())?
+        if !why.is_empty() { out.push("[history $history] $why; ") }
+    }
+    out
+}
+
+test "undo and redo of a moved part" { provide { std.sys.Host } { assert both(["move", "move"].to_vec())? == "" } }
+test "undo and redo of a turned part" { provide { std.sys.Host } { assert both(["turn", "turn"].to_vec())? == "" } }
+test "undo and redo of a flipped part" { provide { std.sys.Host } { assert both(["flip", "move"].to_vec())? == "" } }
+test "undo and redo of texts" { provide { std.sys.Host } { assert both(["text", "text"].to_vec())? == "" } }
+test "undo and redo of cleared tracks" { provide { std.sys.Host } { assert both(["clear", "move"].to_vec())? == "" } }
+test "undo and redo of the ground type" { provide { std.sys.Host } { assert both(["ground", "ground", "move"].to_vec())? == "" } }
+test "undo and redo of the board colour" { provide { std.sys.Host } { assert both(["colour"].to_vec())? == "" } }
+test "a change from outside between two steps is not lost" { provide { std.sys.Host } { assert both(["move", "outside", "move"].to_vec())? == "" } }
+
+test "a new text of a board without history goes away with the second undo" {
+    provide { std.sys.Host } {
+        let (s, dir) = undo_viewer("new-text", false)?
+        let start = files(s.file)
+        edit_switch(mut s)
+        text_add(mut s)
+        edit_turn(mut s)
+        press_undo(mut s, false)
+        press_undo(mut s, false)
+        assert files(s.file) == start
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "typed words that are not saved come back with redo" {
+    provide { std.sys.Host } {
+        let (s, dir) = undo_viewer("typed", false)?
+        edit_switch(mut s)
+        text_add(mut s)
+        ui.TextField.set(mut s.edit.words, "12 V")
+        s.edit.unsaved = true
+        press_undo(mut s, false)
+        assert mcp.written_texts(s.file)[0].text == "TEXT"
+        press_undo(mut s, true)
+        assert mcp.written_texts(s.file)[0].text == "12 V"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "undo and redo of a ground change that leaves the board file" { provide { std.sys.Host } { assert both(["ground", "ground", "ground"].to_vec())? == "" } }

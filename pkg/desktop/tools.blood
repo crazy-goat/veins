@@ -30,31 +30,32 @@ const ICON_DONE: str = "M3.2 8.5 l3.2 3.2 l6.4 -7.2"
 
 /// Keep the two lists in step with the history of the board.
 pub fn sync_undo(mut s: Viewer, entries: Vec<mcp.HistoryEntry>) {
+    let n = entries.len()
     if s.hist_file != s.file {
+        // What the board already has is not a step of this window.
         s.hist_file = s.file.clone()
-        s.hist_seen = 0
+        s.hist_seen = if n == 0 { 0u64 } else { entries[n - 1].id }
         s.undo = []
         s.redo = []
+        return
     }
-    let n = entries.len()
     if n == 0 || entries[n - 1].id == s.hist_seen {
         return
     }
-    if s.hist_seen != 0 {
-        let prev = s.hist_seen
-        for e in entries {
-            if e.id <= s.hist_seen {
-                continue
-            }
-            if e.who == "agent" {
-                s.undo = []
-                s.redo = []
-            } else {
-                s.undo.push(UndoStep { id: prev, words: undo_words(e.text) })
-                s.redo = []
-            }
-            prev = e.id
+    // 0: the board had no history; its first entry is the board as it was.
+    let prev = s.hist_seen
+    for e in entries {
+        if e.id <= s.hist_seen {
+            continue
         }
+        if e.who == "agent" {
+            s.undo = []
+            s.redo = []
+        } else if prev != 0 {
+            s.undo.push(UndoStep { id: prev, words: undo_words(e.text) })
+            s.redo = []
+        }
+        prev = e.id
     }
     s.hist_seen = entries[n - 1].id
 }
@@ -83,15 +84,10 @@ pub fn step_history(mut s: Viewer, forward: bool) needs { std.sys.Env, std.sys.F
     let none = UndoStep { id: 0, words: "" }
     let step = if forward { s.redo.pop() ?? none.clone() } else { s.undo.pop() ?? none.clone() }
     let here = s.hist_seen
-    let fill_now = text_of_file(fill_path(s.file)) ?? ""
     let why = mcp.history_back(s.file, step.id, "person")
     if !why.is_empty() {
         s.notice = why
         return
-    }
-    if !s.gnd_fills.is_empty() {
-        s.gnd_fills.push((here, fill_now))
-        fill_back(s, step.id)
     }
     // The card of an Optimize run that this step takes away says nothing now.
     if s.opt.back != 0 && step.id <= s.opt.back {
