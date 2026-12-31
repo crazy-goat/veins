@@ -1555,6 +1555,13 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
             // value, which the manual tells.
             let done = false
             let written = ""
+            // A height that the person set is never made smaller.
+            let own = name_height(f, x.0)
+            let sizes = if own > 0.0 { [own].to_vec() } else { sizes }
+            if own > 0.0 && own < std.f64.max(SMALLEST, min_height) {
+                none.push("${x.0.ref}${NO_ROOM}")
+                continue
+            }
             // The type before the value, when both do not fit.
             let short: str = if value.contains(" (") { "${x.0.ref} ${value.split(" (")[0]}" } else { full.clone() }
             let word: str = if x.0.label.is_empty() { x.0.ref.clone() } else { x.0.label.clone() }
@@ -1648,19 +1655,41 @@ pub fn unnamed_parts(lost: Vec<str>) -> Vec<str> {
     out
 }
 
-/// True when the person set the place, the turn or the side of the name.
+/// The smallest print, mm. A factory can have a higher limit.
+const SMALLEST: f64 = 0.8
+
+/// The height that the person set for the name of a part, for it or for all
+/// names of the board, mm; 0: none.
+fn name_height(f: BoardFile, p: Part) -> f64 {
+    if p.name_size > 0.0 { p.name_size } else { std.f64.max(f.name_size, 0.0) }
+}
+
+/// True when a picture shows the name as it is printed.
+fn name_as_printed(f: BoardFile, p: Part) -> bool {
+    name_is_set(p) || f.name_size > 0.0
+}
+
+/// True when the person set the place, the turn, the side or the height of
+/// the name of this part.
 fn name_is_set(p: Part) -> bool {
-    !p.name_at.is_empty() || !p.name_turn.is_empty() || !p.name_side.is_empty()
+    p.name_size > 0.0 || !p.name_at.is_empty() || !p.name_turn.is_empty() || !p.name_side.is_empty()
 }
 
 /// How the error of a name without a place starts.
 pub const UNNAMED: str = "its name does not fit on the board"
+/// How the error of a name below the smallest print starts.
+pub const TOO_SMALL: str = "its name is too small"
 
-/// The error for a part whose name is not in the print.
-pub fn unnamed_problem(f: BoardFile, ref: str) -> Problem {
+/// The error for a part whose name is not in the print. `limit`: the smallest
+/// text of the factory, mm; 0: not known.
+pub fn unnamed_problem(f: BoardFile, ref: str, limit: f64 = 0.0) -> Problem {
     let set = Vec.new<str>()
+    let high = 0.0
+    let own = false
     for p in f.parts {
         if p.ref == ref {
+            high = name_height(f, p)
+            own = p.name_size > 0.0
             for x in [p.name_at.clone(), p.name_turn.clone(), if p.name_side.is_empty() { "" } else { "on the ${p.name_side}" }] {
                 if !x.is_empty() {
                     set.push(x.clone())
@@ -1668,9 +1697,15 @@ pub fn unnamed_problem(f: BoardFile, ref: str) -> Problem {
             }
         }
     }
+    let least = std.f64.max(SMALLEST, limit)
+    let field = if own { "\"size\" in the \"printed_name\" of the part" } else { "\"name_size\" of the board" }
+    if high > 0.0 && high < least {
+        return Problem { location: "part ${ref}", reason: "${TOO_SMALL}: ${num(high)} mm high; the smallest print is ${num(least)} mm", hint: "Set ${num(least)} or more as ${field}, or take it away." }
+    }
+    let tall = if high > 0.0 { " with the height that is set (${num(high)} mm)" } else { "" }
     let at = if set.is_empty() { "" } else { " at the place that is set (${std.text.join(set, ", ")})" }
     let other = if set.is_empty() { "" } else { "Set another place in \"printed_name\", or take it away. " }
-    Problem { location: "part ${ref}", reason: "${UNNAMED}${at}", hint: "${other}Give the part more room, or make the board larger. Not wanted on the board: \"printed_name\": \"no\" in the part." }
+    Problem { location: "part ${ref}", reason: "${UNNAMED}${tall}${at}", hint: "${if high > 0.0 { "Set a smaller height as ${field}. " } else { "" }}${other}Give the part more room, or make the board larger. Not wanted on the board: \"printed_name\": \"no\" in the part." }
 }
 
 /// The parts of a placed board whose name is not in the print of their side.
@@ -1692,7 +1727,7 @@ fn unnamed(f: BoardFile, b: board.Board, rules: str) -> Vec<Problem> {
     }
     let out = Vec.new<Problem>()
     for r in refs {
-        out.push(unnamed_problem(f, r))
+        out.push(unnamed_problem(f, r, limits.1))
     }
     out
 }

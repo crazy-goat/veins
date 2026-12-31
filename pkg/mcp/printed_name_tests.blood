@@ -105,7 +105,57 @@ test "part_set sets and clears the printed name, and a script gives it" {
             assert (read_maybe(path) ?? "").contains("\"printed_name\": {\"at\": \"below\", \"side\": \"back\"}")
             flow_call(path, "part_set", ",\"ref\":\"R1\",\"printed_name\":{}")
             assert !(read_maybe(path) ?? "").contains("printed_name")
+            flow_call(path, "board_set", ",\"name_size\":1.2")
+            assert (read_maybe(path) ?? "").contains("\"name_size\": 1.2")
+            flow_call(path, "board_set", ",\"name_size\":0")
+            assert !(read_maybe(path) ?? "").contains("name_size")
             let _ = try std.sys.Fs.remove_tree(dir)
         }
+    }
+}
+
+/// The height of the letters of the name of the first part, from the lines.
+fn name_high(f: BoardFile) -> f64 {
+    match name_box(f, false) {
+        .Some(n) => std.f64.round((n.y1 - n.y0) * 100.0) / 100.0,
+        .None => 0.0,
+    }
+}
+
+test "a name has the height of its part, else that of the board, and is never made smaller" {
+    let flat = "\"at\": \"above\", \"turn\": \"flat\""
+    let f = one_named("R-7.62", 0, "front", "{${flat}}")
+    assert name_high(f) == 1.0
+    f.name_size = 1.5
+    assert name_high(f) == 1.5
+    let big = one_named("R-7.62", 0, "front", "{${flat}, \"size\": 2.5}")
+    big.name_size = 1.5
+    assert name_high(big) == 2.5
+    // 2.5 mm does not fit over the part; without a height the name is small.
+    big.parts[0].y = 3.5
+    f.name_size = 0.0
+    f.parts[0].y = 3.5
+    assert name_high(f) > 0.0 && name_high(big) == 0.0
+    let said = unnamed(big, to_board(big), "")
+    assert said.len() == 1 && said[0].reason.contains("2.5 mm") && said[0].hint.contains("\"size\"")
+}
+
+test "a name below the smallest print is an error, by the limit of the factory too" {
+    let f = one_named("R-7.62", 0, "front", "{}")
+    f.name_size = 0.6
+    let said = unnamed(f, to_board(f), "")
+    assert said.len() == 1 && said[0].reason.starts_with(TOO_SMALL) && said[0].hint.contains("name_size")
+    f.name_size = 0.9
+    assert unnamed(f, to_board(f), "").is_empty()
+    let strict = unnamed(f, to_board(f), "{\"silk_text_height\": {\"min\": 1.0}}")
+    assert strict.len() == 1 && strict[0].reason.contains("the smallest print is 1 mm")
+}
+
+test "the height of names stays in the file, and a wrong one is refused" {
+    let f = one_named("R-7.62", 0, "front", "{\"at\": \"left\", \"size\": 1.2}")
+    f.name_size = 1.5
+    assert format(f).contains("\"printed_name\": {\"at\": \"left\", \"size\": 1.2}") && format(f).contains("\"name_size\": 1.5")
+    for size in ["0", "-1", "\"big\""] {
+        assert one_named("R-7.62", 0, "front", "{\"size\": ${size}}").name == "bad"
     }
 }
