@@ -292,6 +292,35 @@ fn wait_lock(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fa
     }
 }
 
+/// Wait while another process makes the library (it holds the lock), at most
+/// `limit_ms`; a line on stderr says one time that it waits.
+/// False: it still works. The lock of a killed process is free.
+pub fn await_library(dir: str, limit_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let waited: u64 = 0
+    loop {
+        let free: bool = try {
+            match std.sys.Fs.try_lock_path(lock_file(dir))? {
+                .Some(lock) => {
+                    std.sys.Fs.Lock.release(move lock)
+                    true
+                }
+                .None => false,
+            }
+        } catch {
+            // No library directory: nothing to wait for.
+            std.sys.IoError { .. } => true,
+        }
+        if free || waited >= limit_ms {
+            return free
+        }
+        if waited == 0 {
+            std.sys.Stdio.eprintln("Veins prepares the part library")
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+        waited += 200
+    }
+}
+
 /// Install a download that fetch_poll reported as good, and record it.
 pub fn fetch_finish(move f: Fetch) -> Record needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { LibraryError } {
     let bytes = fetch_bytes(f)

@@ -6,7 +6,11 @@ Veins makes printed circuit boards with two copper layers. An LLM writes the boa
 
 ![A wall clock board with 106 parts, placed and routed by Veins](docs/img/clock.png)
 
-![The window with the first board](docs/img/window.png)
+![The window with the finished wall clock board, ready for the factory](docs/img/window.png)
+
+The start page of the window shows your projects.
+
+![The start page: a new project and the list "Your projects"](docs/img/start.png)
 
 ## Download
 

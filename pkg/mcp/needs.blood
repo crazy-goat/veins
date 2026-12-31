@@ -106,6 +106,20 @@ fn table_hits(need: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
             head = "${parts_of[0]} "
         }
     }
+    // The kind first.
+    for rows in [BOARD_WORDS.to_vec(), KIND_WORDS.to_vec()] {
+        for row in rows {
+            let cells = row.split("|")
+            for word in cells[0].split(",") {
+                let w = plain_words(word.trim())
+                if text.contains(w) && w.len() + 1000 > best {
+                    best = w.len() + 1000
+                    answers = cells[1].trim().clone()
+                    why = cells[2].trim().clone()
+                }
+            }
+        }
+    }
     let named = false
     for row in FIND_WORDS {
         for word in row.split("|")[0].split(",") {
@@ -166,6 +180,10 @@ fn table_hits(need: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
         if from == "CP-6.3" && value.ends_with("u") && (std.num.parse_u64(value[0..value.len() - 1].clone()) ?? 0) >= 470 {
             note = "${why}; a part of this value is often about 10 mm wide: compare with the part that you buy"
         }
+        let warned = value_warning(need, from, value)
+        if !warned.is_empty() {
+            note = "${warned}; ${note}"
+        }
         if out.len() < FIND_HITS {
             if hit_of(from, value, note) is .Some(h) {
                 out.push(h)
@@ -176,6 +194,54 @@ fn table_hits(need: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
         }
     }
     out
+}
+
+/// Microfarads of "1000u", "100n" or "10p"; .None: another value.
+fn microfarads(value: str) -> Option<f64> {
+    if value.len() < 2 {
+        return .None
+    }
+    let scale = match value.byte(value.len() - 1) {
+        117 => 1.0,
+        110 => 0.001,
+        112 => 0.000001,
+        _ => return .None,
+    }
+    let n: f64 = std.num.parse_f64(value[0..value.len() - 1].clone()) ?? -1.0
+    if n < 0.0 { .None } else { .Some(n * scale) }
+}
+
+/// A warning when the value does not go with the kind and size of a capacitor.
+/// The part is still offered.
+fn value_warning(need: str, from: str, value: str) -> str {
+    let .Some(uf) = microfarads(value) else {
+        return ""
+    }
+    if from == "CP-6.3" && uf < 0.1 {
+        return "WARNING: an electrolytic capacitor of ${value} is not usual; take a ceramic one"
+    }
+    let small = from.contains("C_0603") || from == "C-0805"
+    let limit = if small { 22.0 } else { 47.0 }
+    if (small || from == "C-5.0") && uf > limit && (from != "C-5.0" || need.lower().contains("ceramic") || uf >= 100.0) {
+        return "WARNING: a ceramic capacitor of ${value} in this size is not a usual shop part; for this value take an electrolytic capacitor"
+    }
+    ""
+}
+
+/// Polish words of a need, in English; other words stay.
+fn english(need: str) -> str {
+    let out = Vec.new<str>()
+    for w in need.split(" ") {
+        let said: str = w.clone()
+        let low = w.lower()
+        for (polish, word) in POLISH {
+            if low == polish {
+                said = word.clone()
+            }
+        }
+        out.push(said)
+    }
+    std.text.join(out, " ")
 }
 
 /// Parts of the collection with all words: with legs first, then the plain
@@ -256,7 +322,8 @@ fn without_ratings(need: str) -> str {
 }
 
 /// The best parts for one need, at most three. Scripts and check use it too.
-pub fn find_parts(need: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
+pub fn find_parts(asked: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
+    let need = english(asked)
     let (legs, smd, rest) = wish(need)
     let out = table_hits(need)
     if out.is_empty() {

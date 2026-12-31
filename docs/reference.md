@@ -361,4 +361,4 @@ A later change locks the later stages again. No file is deleted.
 
 ## veins update
 
-`veins update` puts the newest published build of the same channel (dev or stable) in place of the program files, after a sha256 check. `--check` only looks. `--back` brings the old version back. It runs only when you ask, and sends nothing about you or your project. A build from source says how to update with `git pull` and `bin/install.sh`.
+`veins update` puts the newest published build of the same channel (dev or stable) in place of the program files, after a sha256 check. `--check` only looks. When you have the newest build but not the window, it adds the window. `--back` brings the old version back. It runs only when you ask, and sends nothing about you or your project. A build from source says how to update with `git pull` and `bin/install.sh`.

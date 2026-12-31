@@ -144,7 +144,7 @@ pub fn loose_locks(f: BoardFile) -> Vec<str> {
             }
             for k in 0..f.locked.len() {
                 if k == i || f.locked[k].net != f.locked[i].net { continue }
-                if on_track(end, f.locked[k]) { joined = true }
+                if joins(end, f.locked[i], f.locked[k]) { joined = true }
             }
             if !joined {
                 out.push("the locked track of net ${f.locked[i].net} ends on nothing at (${num(end.x)}, ${num(end.y)})")
@@ -154,18 +154,25 @@ pub fn loose_locks(f: BoardFile) -> Vec<str> {
     out
 }
 
-/// True when the point lies on the track, also in the middle of it.
-fn on_track(at: geom.Pt, r: board.Route) -> bool {
+/// True when the end of track `r` joins the track `other`: their copper
+/// touches. On one side the ends need not meet on the middle line, because the
+/// router and the rule check do not ask for it either.
+fn joins(end: geom.Pt, r: board.Route, other: board.Route) -> bool {
+    on_track(end, other, if r.layer == other.layer { (r.width + other.width) / 2.0 } else { 0.01 })
+}
+
+/// True when the point lies within `reach` of the middle line of the track.
+fn on_track(at: geom.Pt, r: board.Route, reach: f64) -> bool {
     for p in r.pieces {
         if p.kind == "arc" || p.kind == "bezier" {
             let last = board.piece_start(p)
             for k: u64 in 1..33 {
                 let t = k.to_f64() / 32.0
                 let next = if p.kind == "arc" { geom.arc_pt(p.cx, p.cy, p.r, p.a0 + p.sweep * t) } else { geom.bez_pt(geom.Pt { x: p.x0, y: p.y0 }, geom.Pt { x: p.p1x, y: p.p1y }, geom.Pt { x: p.p2x, y: p.p2y }, geom.Pt { x: p.x1, y: p.y1 }, t) }
-                if geom.pt_seg_dist(at, last, next) < 0.01 { return true }
+                if geom.pt_seg_dist(at, last, next) < reach { return true }
                 last = next
             }
-        } else if geom.pt_seg_dist(at, board.piece_start(p), board.piece_end(p)) < 0.01 {
+        } else if geom.pt_seg_dist(at, board.piece_start(p), board.piece_end(p)) < reach {
             return true
         }
     }
@@ -175,10 +182,10 @@ fn on_track(at: geom.Pt, r: board.Route) -> bool {
 /// True when an end of one track lies on the other: end to end or a T.
 fn meet(a: board.Route, b: board.Route) -> bool {
     for end in ends_of(a) {
-        if on_track(end, b) { return true }
+        if joins(end, a, b) { return true }
     }
     for end in ends_of(b) {
-        if on_track(end, a) { return true }
+        if joins(end, b, a) { return true }
     }
     false
 }
@@ -255,7 +262,7 @@ fn path_between(f: BoardFile, routes: [board.Route], a: str, b: str) -> Vec<u64>
             }
             for n in 0..routes.len() {
                 if from[n] <= routes.len() { continue }
-                if on_track(end, routes[n]) {
+                if joins(end, routes[i], routes[n]) {
                     from[n] = i
                     touches.push(n)
                 }
