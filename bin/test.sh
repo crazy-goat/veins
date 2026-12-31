@@ -17,8 +17,21 @@ slow=(
     "mcp.schematic to factory files without an approval, also with an old one; open pins stop"
     "mcp.the smallest board is much smaller than a large wish, all pins connect, and it is the same twice"
 )
-args=()
-for t in "${slow[@]}"; do
-    args+=("--timeout=$t=120")
+# `blood test` refuses a timeout for a test that is not selected: with packages
+# on the command line, only a run with mcp gets them.
+packages=0
+mcp=0
+for a in "$@"; do
+    case "$a" in
+        -*) ;;
+        mcp|*pkg/mcp|*pkg/mcp/) packages=1; mcp=1 ;;
+        *) packages=1 ;;
+    esac
 done
-blood test "${args[@]}" "$@"
+args=()
+if [ "$packages" = 0 ] || [ "$mcp" = 1 ]; then
+    for t in "${slow[@]}"; do
+        args+=("--timeout=$t=120")
+    done
+fi
+blood test ${args[@]+"${args[@]}"} "$@"
