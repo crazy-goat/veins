@@ -20,8 +20,6 @@ pub const WORKER_ARG: str = "route-worker"
 /// Same values as the defaults of the flow command.
 const BEND_TURNS: u64 = 32
 const BEND_MM: f64 = 2.0
-/// Bending after a move takes at most this long.
-const REROUTE_BEND_MS: u64 = 8000
 
 /// Track length (mm) that one via is worth to the clean-up (devia, relay). The
 /// order is: all connected, look, length, then vias.
@@ -860,23 +858,28 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
         status.stage_started = now_s()
         write_status(base, status)
         let before = std.time.wall_ns()
-        if reroute_changed(base, path, f, status.hash) is .Some(done) {
+        // Bends and pad drops of before come back after the steps.
+        let shaped = rounded_before(routed) || drops_before(routed)
+        let laid = reroute_changed(base, path, f, status.hash)
+        if laid is .Some(done) && read_routed(routed) is .Some(r) {
             let seconds = ((std.time.wall_ns() - before) / 100000000).to_f64() / 10.0
-            status.results.push(measure(done.1, seconds, done.0))
-            status.state = "done"
-            status.stage = ""
-            write_status(base, status)
-            return
+            status.results.push(measure("route, ${done}", seconds, r.0))
+            // The same steps as after a whole route: the line of steps has no
+            // gap. Locked copper stays as it is.
+            b = r.0.clone()
+            mode = "finish"
+            status.stages = if shaped { ["devia", "relay", "flow", "drops"].to_vec() } else { ["devia", "relay"].to_vec() }
+        } else {
+            // No partial way: the whole route.
+            std.sys.Stdio.eprintln("veins-mcp: ${NOT_PARTIAL}")
+            status.reason = NOT_PARTIAL.clone()
+            // A rounded board gets its bends again.
+            // Without the finish steps before, only connect the pins again.
+            mode = if rounded_before(routed) { "finish" } else { "fast" }
+            status.stages = stage_list(mode)
+            let _ = remove_file(routed)
+            let _ = remove_file(straight)
         }
-        // No partial way: the whole route.
-        std.sys.Stdio.eprintln("veins-mcp: ${NOT_PARTIAL}")
-        status.reason = NOT_PARTIAL.clone()
-        // A rounded board gets its bends again.
-        // Without the finish steps before, only connect the pins again.
-        mode = if rounded_before(routed) { "finish" } else { "fast" }
-        status.stages = stage_list(mode)
-        let _ = remove_file(routed)
-        let _ = remove_file(straight)
     }
     let gained = false
     // The vias of a bending run come from a board that was thinned already.
@@ -1691,16 +1694,6 @@ fn in_the_way(path: str, net: str) -> str needs { std.sys.Fs } {
     "Most likely open: ${a.0} to ${b.0} (net ${net}); ${blocker} stands nearest to this way. Next: part_move {\"file\":${std.json.encode(path)},\"ref\":${std.json.encode(blocker)},\"x\":${num(x)},\"y\":${num(y)}}, then board_route. If that does not help, make the board larger (board_set)."
 }
 
-/// Bend the tracks of `nets`; the rest stays. A plane stays as it was.
-fn bend_nets(mut b: board.Board, nets: Vec<str>, count: str) -> board.Board needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let planar = !b.fills.is_empty()
-    let work = if planar { plane.hide(b.clone()) } else { b.clone() }
-    provide { RunTimer(count.clone(), 0) } {
-        let _ = flow.run_board_nets(mut work, BEND_TURNS, BEND_MM, REROUTE_BEND_MS, nets)
-    }
-    if planar { plane.keep_pieces(b, plane.show(work, b)) } else { work }
-}
-
 const NOT_PARTIAL: str = "the old tracks could not be kept: everything is routed again"
 
 /// True when the tracks in the file have curves.
@@ -1716,6 +1709,17 @@ fn rounded_before(routed: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// True when the tracks in the file have pad drops.
+fn drops_before(routed: str) -> bool needs { std.sys.Fs } {
+    let .Some(old) = read_routed(routed) else {
+        return false
+    }
+    for r in old.0.routes {
+        if r.kind == "drop" { return true }
+    }
+    false
+}
+
 /// The routing of before the change, repaired: the board and what to say.
 /// Up to this many pads a new complete route takes only seconds.
 const QUICK_PADS: u64 = 200
@@ -1726,10 +1730,17 @@ fn much_worse(a: board.Board, b: board.Board) -> bool {
     board.total_len(a) + 10.0 * a.vias.len().to_f64() > 1.03 * (board.total_len(b) + 10.0 * b.vias.len().to_f64())
 }
 
-fn reroute_changed(base: str, path: str, f: BoardFile, hash: str) -> Option<(board.Board, str)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// Writes the straight tracks of before, repaired, and says what was done.
+/// .None: nothing was written.
+fn reroute_changed(base: str, path: str, f: BoardFile, hash: str) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let routed = "${base}.routed.json"
-    let .Some(old) = read_routed(routed) else {
+    let .Some(before) = read_routed(routed) else {
         return .None
+    }
+    // The tracks of before the bends, when they are of the same run.
+    let old = before
+    if read_routed("${base}.straight.routed.json") is .Some(s) && s.1 == old.1 {
+        old = s.clone()
     }
     let fresh = holes_kept(path, to_board(f))
     let planar = plane_kept(f, old.0)
@@ -1758,94 +1769,20 @@ fn reroute_changed(base: str, path: str, f: BoardFile, hash: str) -> Option<(boa
     if !measure("", 0.0, plain.clone()).verify_errors.is_empty() {
         return .None
     }
-    let done = plain.clone()
-    let rounded = rounded_before(routed)
-    let drops = false
-    for r in old.0.routes {
-        if r.kind == "drop" { drops = true }
-    }
-    // As after a route, but only the laid tracks take the new shape.
-    if rounded || drops {
-        let mut_part = part.clone()
-        let bent = if rounded { bend_nets(mut mut_part, touched.clone(), "${base}.progress") } else { mut_part }
-        let shaped = with_laid(done.clone(), bent.clone(), old.0.clone())
-        if drc_clean(f, shaped.clone()) { done = shaped }
-        if drops {
-            let again = with_copper(f, bent.clone())
-            let round = clear_of_holes(plane_stage_or_plain("drops", f, mut again, base, 0), hole_need(path))
-            let more = done.clone()
-            for r in round.routes {
-                if r.kind == "drop" && touched.contains(r.net) { more.routes.push(r.clone()) }
-            }
-            if drc_clean(f, more.clone()) { done = more }
-        }
-    }
-    // The file before the bends: the nets that stayed as they were there.
-    let straight = plain.clone()
-    if read_routed("${base}.straight.routed.json") is .Some(s) {
-        let mixed = plain.clone()
-        mixed.routes = []
-        for r in plain.routes {
-            if touched.contains(r.net) { mixed.routes.push(r.clone()) }
-        }
-        for r in s.0.routes {
-            if !touched.contains(r.net) && plain.nets.contains(r.net) { mixed.routes.push(r.clone()) }
-        }
-        let checked = measure("", 0.0, mixed.clone())
-        if checked.verify_errors.is_empty() && checked.missing.is_empty() { straight = mixed }
-    }
-    if !write_whole(routed, routed_text(done.clone(), hash)) || !write_whole("${base}.straight.routed.json", routed_text(straight, hash)) {
+    if !write_whole(routed, routed_text(plain.clone(), hash)) || !write_whole("${base}.straight.routed.json", routed_text(plain.clone(), hash)) {
         return .None
     }
     let was: u64 = 0
     for r in old.0.routes {
         if r.kind != "drop" { was += 1 }
     }
-    let said = "partial, ${optimize.same_tracks(done.clone(), old.0.clone())} of ${was} tracks kept as they were"
+    let said = "partial, ${optimize.same_tracks(plain.clone(), old.0.clone())} of ${was} tracks kept as they were"
     if anew {
         said = "all tracks laid anew: keeping the old ones made the board more than 3 % worse"
     } else if !got.neighbours.is_empty() {
         said = "${said}; laid again to make room: ${std.text.join(got.neighbours.clone(), ", ")}"
     }
-    .Some((done, said))
-}
-
-fn drc_clean(f: BoardFile, b: board.Board) -> bool {
-    measure("", 0.0, b).verify_errors.is_empty()
-}
-
-/// `b` with each track that is not in `old` replaced by the track of `shaped`
-/// between the same two ends.
-fn with_laid(b: board.Board, shaped: board.Board, old: board.Board) -> board.Board {
-    let have = Vec.new<str>()
-    for r in old.routes {
-        have.push(std.json.encode(r))
-    }
-    let out = b.clone()
-    out.routes = []
-    for r in b.routes {
-        let got = r.clone()
-        if !have.contains(std.json.encode(r)) && !r.pieces.is_empty() {
-            for s in shaped.routes {
-                if s.net == r.net && s.layer == r.layer && s.kind == r.kind && !s.pieces.is_empty() &&
-                    geom.dist(board.piece_start(s.pieces[0]), board.piece_start(r.pieces[0])) < 0.001 &&
-                    geom.dist(board.piece_end(s.pieces[s.pieces.len() - 1]), board.piece_end(r.pieces[r.pieces.len() - 1])) < 0.001 {
-                    got = s.clone()
-                    break
-                }
-            }
-        }
-        out.routes.push(got)
-    }
-    out
-}
-
-fn plane_stage_or_plain(stage: str, f: BoardFile, mut b: board.Board, base: str, bend_ms: u64) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    if b.fills.is_empty() {
-        run_stage(stage, mut b, "${base}.progress", bend_ms)
-    } else {
-        plane_stage(stage, b, f.ground_plane != "yes", false, "${base}.progress", bend_ms)
-    }
+    .Some(said)
 }
 
 /// The pins of the small open groups of a net and their places: "M31.4 at
