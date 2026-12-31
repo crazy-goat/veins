@@ -163,10 +163,19 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
         } else {
             v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, Msg.Undo { forward: false })
             v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, Msg.Undo { forward: true })
-            v.key(.Escape, ui.Mods {}, if s.track_opts { Msg.TrackOptions } else { Msg.Panel { what: "" } })
+            if s.parts_view {
+                v.key(.Up, ui.Mods {}, Msg.PartsStep { down: false })
+                v.key(.Down, ui.Mods {}, Msg.PartsStep { down: true })
+                if !s.parts_at.is_empty() {
+                    v.key(.Enter, ui.Mods {}, Msg.PartsEnter)
+                }
+            }
+            v.key(.Escape, ui.Mods {}, if s.parts_view && !s.parts_open.is_empty() { Msg.PartsRow { id: s.parts_open.clone() } } else if !s.parts_lit.is_empty() { Msg.PartsBack } else if s.track_opts { Msg.TrackOptions } else { Msg.Panel { what: "" } })
         }
         let st = status_of(s)
-        if approving(s) {
+        if s.parts_view && !s.parts_at.is_empty() {
+            // Enter opens the chosen row.
+        } else if approving(s) {
             v.key(.Enter, ui.Mods {}, if at_last(s) { Msg.Approve } else { Msg.NextBlock })
         } else if st.act == "place" {
             v.key(.Enter, ui.Mods {}, Msg.Clicked { button: .Place })
@@ -180,12 +189,6 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
     let asks = !s.libs.asks.is_empty() && !s.libs.open
     let top = top_rows(s) + if asks { ROW_H } else { 0.0 }
     let ch = h - top
-    if s.bare_picture {
-        if s.good is .Some(m) {
-            draw_bare(mut v, s, m, k, w, h)
-        }
-        return
-    }
     let clip = v.style(ui.Style { clip_children: true })
     v.stack("root", ui.Box { style: v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 1.0))), h: ui.Sizing.Fill }) { mut v =>
     v.col("main", ui.Box { h: ui.Sizing.Fill, gap: 0.0 }) { mut v =>
@@ -214,7 +217,7 @@ pub fn draw(_w: ui.app.Main, s: Viewer, mut v: ui.View<Msg>) {
                     }
                     let ch = inner_h
                 if s.parts_view && !s.show_code && !s.manual_tab {
-                    draw_parts_list(mut v, s, k, cw, ch)
+                    draw_parts_page(mut v, s, k, cw, ch)
                 } else if s.show_code {
                     draw_code(mut v, s.code, s.editor, s.selecting, cw, ch, k, s.follow_state.mark_lines)
                 } else if s.manual_tab {
@@ -306,14 +309,18 @@ priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors
                         prims.push(p.clone())
                     }
                 }
+                let lit = lit_parts(s, m)
+                for p in lit_prims(m, lit) {
+                    prims.push(p.clone())
+                }
                 let changed = marked_parts(s)
                 let pages = page_starts(prims)
                 for k in 0..pages.len() {
                     let from = pages[k]
                     let to = if k + 1 < pages.len() { pages[k + 1] } else { prims.len() }
-                    v.canvas_static("p${k}-${s.placing_view}-${s.edit.on}-${bare}-${light}-${s.front}-${s.back}-${s.picked}-${net}-${s.chosen}-${changed.len()}-${moved.len()}-${s.live.ghost}-${s.live.n}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => paint_page(mut ctx, prims, from, to, f, light) })
+                    v.canvas_static("p${k}-${s.placing_view}-${s.edit.on}-${bare}-${light}-${s.front}-${s.back}-${s.picked}-${net}-${s.chosen}-${changed.len()}-${moved.len()}-${s.live.ghost}-${s.live.n}-${s.parts_lit}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx => paint_page(mut ctx, prims, from, to, f, light) })
                 }
-                if s.names {
+                if s.names && lit.is_empty() {
                     draw_labels(mut v, m, f, cw, ch, k, s.picked, s.panel)
                 }
                 // Edit is on: what can move, and the part under the pointer.
@@ -336,6 +343,7 @@ priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors
                     }
                 }
                 draw_part_tools(mut v, s, m, f, cw, ch, k)
+                draw_lit_card(mut v, s, m, f, cw, ch, k)
                 // Its own canvas: the board under it is not drawn again.
                 if s.edit.drag is .Some(d) && d.moved {
                     let over = ghost(m.board, d)
@@ -453,23 +461,97 @@ pub fn seen_from_back(s: Viewer) -> bool {
     s.back && !s.front
 }
 
-/// The parts to buy, one in a line: a plain list until the view Parts is there.
-priv fn draw_parts_list(mut v: ui.View<Msg>, s: Viewer, k: Colors, cw: f64, ch: f64) {
-    let strong = v.style(ui.Style.plain().with_font(ui.Font.sized(17.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
-    let name = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
-    let few = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
-    let back = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 1.0)))
-    v.scroll("parts", ui.Box { style: back, w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), gap: 6.0, pad: ui.Insets { left: 32.0, top: 20.0, right: 32.0, bottom: 20.0 } }) { mut v =>
-        if s.good is .Some(m) {
-            v.text("head", if m.info.len() == 0 { "No parts yet. Your agent chooses them first." } else { "Parts to buy" }, strong)
-            for i in 0..m.info.len() {
-                let p = m.info[i].clone()
-                v.row_ix(i, ui.Box { h: ui.Sizing.fixed(22.0), gap: 16.0 }) { mut v =>
-                    v.col("ref", ui.Box { w: ui.Sizing.fixed(72.0) }) { mut v => v.text("t", p.r#ref, name) }
-                    v.col("value", ui.Box { w: ui.Sizing.fixed(180.0) }) { mut v => v.text("t", p.value, few) }
-                    v.text("kind", p.kind, few)
+/// The parts of the row that "Show on the board" lights.
+priv fn lit_parts(s: Viewer, m: Model) -> Vec<str> {
+    for r in m.buy.rows {
+        if r.id == s.parts_lit {
+            return r.refs.clone()
+        }
+    }
+    Vec.new<str>()
+}
+
+/// The board at about a third, and the lit parts bright on it with a frame.
+priv fn lit_prims(m: Model, lit: Vec<str>) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    if lit.is_empty() {
+        return out
+    }
+    let w = m.board.width
+    let h = m.board.height
+    for _ in 0..6 {
+        add_area(mut out, rect_pts(w / 2.0, h / 2.0, w, h), [], BOARD_RGB | SEE_THROUGH)
+    }
+    for p in m.board.pads {
+        if lit.contains(pad_ref(p.id)) {
+            add_area(mut out, rect_pts(p.x, p.y, p.w, p.h), if p.hole > 0.0 { [rect_pts(p.x, p.y, p.hole, p.hole)].to_vec() } else { Vec.new<Vec<geom.Pt>>() }, 0x00e8d49au32)
+        }
+    }
+    for o in m.outline.boxes {
+        if lit.contains(o.ref) {
+            let at = rect_pts((o.x0 + o.x1) / 2.0, (o.y0 + o.y1) / 2.0, o.x1 - o.x0, o.y1 - o.y0)
+            for i in 0..at.len() {
+                add_line(mut out, at[i], at[(i + 1) % at.len()], 0.3, 2.0, SEL_RGB)
+            }
+        }
+    }
+    out
+}
+
+/// "J1, J4 and J5 on the board."
+pub fn on_board_words(refs: Vec<str>) -> str {
+    let n = refs.len()
+    if n == 0 {
+        return ""
+    }
+    if n == 1 {
+        return "${refs[0]} on the board."
+    }
+    let first = Vec.new<str>()
+    for i in 0..n - 1 {
+        first.push(refs[i].clone())
+    }
+    "${std.text.join(first, ", ")} and ${refs[n - 1]} on the board."
+}
+
+/// The card beside the first lit part, with the way back to the list.
+priv fn draw_lit_card(mut v: ui.View<Msg>, s: Viewer, m: Model, f: Fit, cw: f64, ch: f64, k: Colors) {
+    for r in m.buy.rows {
+        if r.id != s.parts_lit || r.refs.is_empty() {
+            continue
+        }
+        // The names of the lit parts, in the corner of their frames.
+        let tag = v.style(ui.Style.plain().with_font(ui.Font.sized(12.5, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+        for i in 0..m.outline.boxes.len() {
+            let part = m.outline.boxes[i].clone()
+            if !r.refs.contains(part.ref) {
+                continue
+            }
+            let at = span_x(f, part.x0, part.x1)
+            v.col("name$i", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), pad: ui.Insets { left: std.f64.max(0.0, at.0 + 5.0).to_f32(), top: std.f64.max(0.0, f.oy + part.y0 * f.scale + 3.0).to_f32() } }) { mut v => v.text("t", part.ref, tag) }
+        }
+        for bx in m.outline.boxes {
+            if bx.ref != r.refs[0] {
+                continue
+            }
+            let sx = span_x(f, bx.x0, bx.x1)
+            let wide = 260.0
+            // Under the part, or above it at the lower edge.
+            let under = f.oy + bx.y1 * f.scale + 12.0
+            let y = if under + 120.0 > ch { std.f64.max(0.0, f.oy + bx.y0 * f.scale - 132.0) } else { under }
+            let x = std.f64.max(0.0, std.f64.min(sx.0, cw - wide))
+            let card = v.style(ui.Style.plain().with_radius(12.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.column, 1.0)))
+            let name = v.style(ui.Style.plain().with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+            let few = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+            let button = v.style(ui.Style.plain().with_pad_xy(11.0, 6.0).with_radius(7.0).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+            v.col("lit", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), pad: ui.Insets { left: x.to_f32(), top: y.to_f32() } }) { mut v =>
+                v.col("card", ui.Box { style: card, w: ui.Sizing.fixed(wide.to_f32()), gap: 6.0, pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 12.0 } }) { mut v =>
+                    v.text("n", r.name.clone(), name)
+                    v.text("w", on_board_words(r.refs), few)
+                    v.button_styled("back", "‹ Back to the list", button, Msg.PartsBack)
                 }
             }
+            return
         }
     }
 }

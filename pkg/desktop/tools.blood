@@ -83,10 +83,15 @@ pub fn step_history(mut s: Viewer, forward: bool) needs { std.sys.Env, std.sys.F
     let none = UndoStep { id: 0, words: "" }
     let step = if forward { s.redo.pop() ?? none.clone() } else { s.undo.pop() ?? none.clone() }
     let here = s.hist_seen
+    let fill_now = text_of_file(fill_path(s.file)) ?? ""
     let why = mcp.history_back(s.file, step.id, "person")
     if !why.is_empty() {
         s.notice = why
         return
+    }
+    if !s.gnd_fills.is_empty() {
+        s.gnd_fills.push((here, fill_now))
+        fill_back(s, step.id)
     }
     let entries = mcp.history(s.file)
     if entries.len() > 0 {
@@ -230,41 +235,10 @@ pub fn show_selected(mut s: Viewer, x: f64, y: f64) {
 }
 
 /// The space around the board in the copied picture, points.
-const PICTURE_AIR: f64 = 16.0
+const PICTURE_AIR: f64 = 8.0
 
-/// The whole board, as large as the window takes it, for one frame.
-pub fn draw_bare(mut v: ui.View<Msg>, s: Viewer, m: Model, k: Colors, w: f64, h: f64) {
-    let f = fit(m.board.width, m.board.height, w, h, PICTURE_AIR + 8.0)
-    f.back = seen_from_back(s)
-    f.width = m.board.width
-    let light = s.light
-    let back = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.back, 1.0)))
-    v.stack("bare", ui.Box { style: back, w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()) }) { mut v =>
-        let prims = m.prims
-        let pages = page_starts(prims)
-        for n in 0..pages.len() {
-            let from = pages[n]
-            let to = if n + 1 < pages.len() { pages[n + 1] } else { prims.len() }
-            v.canvas_static("bare${n}-${light}-${f.scale}-${prims.len()}", ui.Size { w: w.to_f32(), h: h.to_f32() }, { ctx => paint_page(mut ctx, prims, from, to, f, light) })
-        }
-        draw_labels(mut v, m, f, w, h, k, "", "")
-    }
-}
-
-/// Draw a few frames, so that the window shows what was just set.
-priv fn frames(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
-    let end = std.perf.now_ns() + 120000000
-    loop {
-        let _ = r.next(mut a, app_shell, app_draw, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
-        if std.perf.now_ns() >= end {
-            break
-        }
-        continue
-    }
-}
-
-/// The picture of the whole board to the clipboard. The file stays in the
-/// history directory of the board.
+/// What the view shows of the board, at the present zoom, to the clipboard.
+/// The file stays in the history directory of the board.
 pub fn copy_picture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost } {
     a.views[a.active].want_picture = false
     let dir = "${run_base(a.views[a.active].file)}.history"
@@ -276,92 +250,76 @@ pub fn copy_picture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { 
     } catch {
         std.sys.IoError { .. } => {},
     }
-    let _ = r.send(mut a, ui.app.MAIN, Msg.Bare { on: true }, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
-    frames(mut r, mut a)
     let _ = r.with_window(ui.app.MAIN, { win => done = ui.Window.screenshot(win, whole) })
-    let said: str = if done { crop_and_copy(a.views[a.active], whole, part) } else { "" }
-    let _ = r.send(mut a, ui.app.MAIN, Msg.Bare { on: false }, { st, move msg, cmds => app_msg(mut st, move msg, mut cmds) })
+    let ok = done && crop_and_copy(a.views[a.active], whole, part)
     try {
         std.sys.Fs.remove(whole)?
     } catch {
         std.sys.IoError { .. } => {},
     }
-    if said == COPIED {
+    if ok {
         a.views[a.active].copied_until = std.perf.now_ns() + 2500000000
     } else {
-        a.views[a.active].notice = if said.is_empty() { "The picture could not be copied." } else { said }
+        a.views[a.active].notice = "The picture could not be copied."
     }
 }
 
-const COPIED: str = "copied"
-
-/// Cut the board with its margin out of the picture of the window, and give it
-/// to the clipboard. COPIED when it worked, "" when not, else what to tell.
-/// Under VEINS_NO_SHOW only the file is made.
-priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let .Some(m) = s.good else {
-        return ""
+/// The part of the window that shows the board, x0, y0, x1, y1 in points: the
+/// board, as far as the view shows it, without the tools and the legend.
+fn visible_part(s: Viewer, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let column = if w >= 1100.0 { COLUMN_W } else { COLUMN_NARROW }
+    let cw = w - column
+    let asks = !s.libs.asks.is_empty() && !s.libs.open
+    let top = top_rows(s) + if asks { ROW_H } else { 0.0 }
+    let ch = h - top - VIEWS_H
+    let board = s.good is .Some(m) && !on_sheet(s) && !s.three.open && !s.show_code && !s.manual_tab
+    let under = if board { strip_h(cw) } else { ZOOM_H }
+    let (x0, y0, x1, y1) = (0.0f64, 0.0f64, cw, ch - under)
+    if board && s.good is .Some(m) {
+        let f = view_fit(fit(m.board.width, m.board.height, cw, ch - under, MARGIN), s.camera)
+        x0 = std.f64.max(x0, f.ox - PICTURE_AIR)
+        y0 = std.f64.max(y0, f.oy - PICTURE_AIR)
+        x1 = std.f64.min(x1, f.ox + m.board.width * f.scale + PICTURE_AIR)
+        y1 = std.f64.min(y1, f.oy + m.board.height * f.scale + PICTURE_AIR)
     }
+    (column + x0, top + VIEWS_H + y0, column + x1, top + VIEWS_H + y1)
+}
+
+/// Cut that part out of the picture of the window, and give it to the
+/// clipboard. Under VEINS_NO_SHOW only the file is made.
+priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     try {
         let head = std.sys.Fs.read(whole)?
         if head.len() < 24 {
-            return ""
+            return false
         }
         let w = s.width.to_f64()
         let scale = big_end(head[16..20].to_vec()).to_f64() / w
         if scale <= 0.0 {
-            return ""
+            return false
         }
         let h = big_end(head[20..24].to_vec()).to_f64() / scale
-        let f = fit(m.board.width, m.board.height, w, h, PICTURE_AIR + 8.0)
-        let left = std.f64.max(f.ox - PICTURE_AIR, 0.0)
-        let top = std.f64.max(f.oy - PICTURE_AIR, 0.0)
-        let wide = m.board.width * f.scale + 2.0 * PICTURE_AIR
-        let high = m.board.height * f.scale + 2.0 * PICTURE_AIR
-        if std.os.linux() {
-            let small = cut_png(std.sys.Fs.read(whole)?, (left * scale).to_u64(), (top * scale).to_u64(), (wide * scale).to_u64(), (high * scale).to_u64())
-            if small.is_empty() {
-                return ""
-            }
-            std.sys.Fs.write_atomic(part, small.view_of())?
-            return give_linux(s.file, part, small)?
+        let (x0, y0, x1, y1) = visible_part(s, w, h)
+        if x1 <= x0 + 1.0 || y1 <= y0 + 1.0 {
+            return false
         }
         let cut = std.sys.command("/usr/bin/sips")
-        for arg in ["-c", "${(high * scale).to_u64()}", "${(wide * scale).to_u64()}", "--cropOffset", "${(top * scale).to_u64()}", "${(left * scale).to_u64()}", whole.clone(), "--out", part.clone()] {
+        for arg in ["-c", "${((y1 - y0) * scale).to_u64()}", "${((x1 - x0) * scale).to_u64()}", "--cropOffset", "${(y0 * scale).to_u64()}", "${(x0 * scale).to_u64()}", whole.clone(), "--out", part.clone()] {
             cut.args.push(arg.clone())
         }
         let _ = std.sys.Process.run_status(cut)?
         if std.sys.Env.var("VEINS_NO_SHOW") is .Some(_) {
-            return COPIED
+            return true
         }
         let give = std.sys.command("/usr/bin/osascript")
         for arg in ["-e", "on run a", "-e", "set the clipboard to (read (POSIX file (item 1 of a)) as «class PNGf»)", "-e", "end run", part.clone()] {
             give.args.push(arg.clone())
         }
         let _ = std.sys.Process.run_status(give)?
-        COPIED
+        true
     } catch {
-        std.sys.IoError { .. } => "",
+        std.sys.IoError { .. } => false,
     }
-}
-
-/// Give the file to the clipboard of Wayland or X11. Without wl-copy and xclip
-/// it stays as a file beside the board.
-priv fn give_linux(board: str, part: str, data: Vec<u8>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    if std.sys.Env.var("VEINS_NO_SHOW") is .Some(_) {
-        return COPIED
-    }
-    let cmd = std.sys.command("/bin/sh")
-    for arg in ["-c", COPY_SCRIPT, "veins", part.clone()] {
-        cmd.args.push(arg.clone())
-    }
-    let out = std.sys.Process.run_status(cmd)?
-    if out.status is .Code { code } && code == 0 {
-        return COPIED
-    }
-    let at = "${run_base(board)}.picture.png"
-    std.sys.Fs.write_atomic(at, data.view_of())?
-    "No wl-copy or xclip here. The picture is in ${at}"
 }
 
 /// A number of four bytes, the high one first.

@@ -61,7 +61,7 @@ git push origin vX.Y.Z
 
 Pushing the tag starts `.github/workflows/release.yaml`. It builds with `blood build --release`
 two archives: `veins_macos_arm64.tar.gz` (`veins`, `veins-mcp`, `veins-desktop`) and
-`veins_linux_amd64.tar.gz` (`veins`, `veins-mcp`, `veins-desktop` and `libwgpu_native.so` with its licence files). It creates
+`veins_linux_amd64.tar.gz` (`veins`, `veins-mcp`; the window is for macOS only). It creates
 the GitHub Release with the notes from the matching `CHANGELOG.md` section and attaches the
 archives and a `checksums.txt` file. It fails when the section is missing. The workflow reads
 `CHANGELOG.md` from the tagged commit, so the release PR with the `## [X.Y.Z]` section must be

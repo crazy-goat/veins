@@ -1,0 +1,64 @@
+namespace mcp
+
+/// A barrel jack and a screw terminal that stand 2 mm inside the bottom edge,
+/// both placed by the program, and a second terminal with a set position.
+fn edge_board(dir: str) -> Option<BoardFile> needs { std.sys.Fs } {
+    let jack = "{\"name\":\"Barrel_Jack\",\"pads\":[{\"number\":\"1\",\"x\":0,\"y\":0,\"w\":4,\"h\":2,\"drill\":1,\"slot\":3,\"shape\":\"rect\"},{\"number\":\"2\",\"x\":0,\"y\":6,\"w\":3.3,\"h\":2,\"drill\":1,\"slot\":2.3,\"shape\":\"oval\"}],\"pins\":[{\"number\":\"1\",\"name\":\"1\"},{\"number\":\"2\",\"name\":\"2\"}],\"body\":[-5,-1,5,12]}"
+    let body = "{\"name\":\"e\",\"width\":60,\"height\":40,\"parts\":[{\"ref\":\"J1\",\"type\":\"Barrel_Jack\",\"from\":\"lib:Barrel_Jack\"},{\"ref\":\"J2\",\"type\":\"Terminal-3.5-1x2\"},{\"ref\":\"J3\",\"type\":\"Terminal-3.5-1x2\",\"x\":48,\"y\":30}],\"nets\":[{\"name\":\"A\",\"pins\":[\"J1.1\",\"J2.1\",\"J3.1\"]},{\"name\":\"B\",\"pins\":[\"J1.2\",\"J2.2\",\"J3.2\"]}],\"overrides\":{\"placement\":[{\"ref\":\"J1\",\"x\":12,\"y\":26},{\"ref\":\"J2\",\"x\":30,\"y\":33.5}]}}"
+    try {
+        std.sys.Fs.make_dir_all("${dir}/parts")?
+        std.sys.Fs.write("${dir}/e.board.json", bytes_of(body))?
+        std.sys.Fs.write("${dir}/parts/lib.Barrel_Jack.part.json", bytes_of(jack))?
+        .Some(load("${dir}/e.board.json")?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// The room between the body of the part and its edge.
+fn room_of(f: BoardFile, ref: str) -> f64 {
+    let now = resolved(f)
+    for p in now.parts {
+        if p.ref == ref && edge_room(now, p) is .Some(r) {
+            return r.1
+        }
+    }
+    999.0
+}
+
+test "a socket and a plug that the program placed go flush with the edge; a set position stays" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let .Some(f) = edge_board(test_dir("edge-flush")) else {
+            assert false
+            return
+        }
+        assert std.f64.abs(room_of(f, "J1") - 2.0) < 0.01 && std.f64.abs(room_of(f, "J2") - 2.0) < 0.01
+        let set = room_of(f, "J3")
+        let next = f.clone()
+        edge_flush(mut next)
+        assert std.f64.abs(room_of(next, "J1")) < 0.01
+        assert room_of(next, "J2") < 0.51
+        assert room_of(next, "J3") == set
+        assert next.width == f.width && next.height == f.height
+        let again = f.clone()
+        edge_flush(mut again)
+        assert same_places(next, again)
+    }
+    }
+}
+
+test "a socket goes out without the routing of the board, a plug does not" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let .Some(f) = edge_board(test_dir("edge-socket")) else {
+            assert false
+            return
+        }
+        let next = f.clone()
+        sockets_flush(mut next)
+        assert std.f64.abs(room_of(next, "J1")) < 0.01
+        assert room_of(next, "J2") == room_of(f, "J2")
+    }
+    }
+}

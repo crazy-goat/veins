@@ -6,9 +6,6 @@ namespace desktop
 /// Names of the dots, in order.
 pub const DOTS: [str; 7] = ["parts", "schematic", "board", "placement", "tracks", "no errors", "factory"]
 
-/// The factory limits that the window checks.
-const RULES: str = "rules/jlcpcb-2layer.json"
-
 /// What the window knows about the board for the dots.
 pub struct Facts {
     /// The stage from mcp.stage_of, "" for a text that is not a board.
@@ -58,40 +55,15 @@ pub fn wiring_error(errors: Vec<str>) -> bool {
     false
 }
 
-/// The factory rules beside the program (out/..) or in the present directory.
-priv fn rules_text() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    let places = Vec.new<str>()
-    let me = try std.sys.Process.self_path()
-    if me is .Ok(path) {
-        let parts = std.text.split(path, "/")
-        if parts.len() > 2 {
-            let n = path.len() - parts[parts.len() - 1].len() - parts[parts.len() - 2].len() - 1
-            places.push("${path[0..n]}${RULES}")
-        }
-    }
-    places.push(RULES.clone())
-    for p in places {
-        if text_of_file(p) is .Some(text) {
-            return .Some(text)
-        }
-    }
-    .None
-}
-
 /// The checks of a routed board: connections, clearances and factory limits.
-pub fn check_copper(mut f: Facts, b: board.Board) needs { std.sys.Fs, std.sys.Process } {
+/// The rules are built into the program: no file and no directory is read.
+pub fn check_copper(mut f: Facts, b: board.Board) {
     f.connected = missing_wires(b, verify.pad_groups(b)).is_empty()
     if !f.connected {
         return
     }
     f.clean = verify.verify_board(b).violations.is_empty()
-    if rules_text() is .Some(text) {
-        f.factory = try {
-            verify.factory_check(b, verify.parse_rules(text)?).errors == 0
-        } catch {
-            std.json.Bad { .. } => false,
-        }
-    }
+    f.factory = mcp.built_in_report(b) is .Some(r) && r.errors == 0
 }
 
 /// Write the factory files beside the board file. The window and the MCP tool

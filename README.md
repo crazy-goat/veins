@@ -16,18 +16,9 @@ Linux (x86_64): every change of `main` that passes the tests makes a `dev` build
 tar xzf veins_linux_amd64.tar.gz
 mkdir -p ~/.local/bin && cp veins_linux_amd64/bin/* ~/.local/bin/
 ~/.local/bin/veins version
-veins_linux_amd64/tools/linux-menu.sh   # optional: Veins in the menu of your desktop
 ```
 
-Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, so that `veins` works. The copy also takes the window (`veins-desktop`) and the library that it draws with (`libwgpu_native.so`, [wgpu-native](https://github.com/gfx-rs/wgpu-native), licence files in the archive).
-
-The window (`veins open`) needs these system packages on Ubuntu or Debian (built and tried on Ubuntu 24.04):
-
-```sh
-sudo apt-get install libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfreetype6 libfontconfig1 libvulkan1 mesa-vulkan-drivers
-```
-
-It also needs a Vulkan driver of your graphics card (`mesa-vulkan-drivers` has most). `wl-clipboard` or `xclip` let "Copy picture" use the clipboard. `veins` and `veins-mcp` need none of these. The Linux window was tested only under a virtual display; nobody tried it on a real desktop yet.
+Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, so that `veins` works.
 
 Mac: there is no download; build it from the source, see [On a Mac](#on-a-mac).
 
@@ -54,7 +45,7 @@ cd veins && git pull && bin/install.sh
 
 ### What you need
 
-- macOS on Apple silicon (tested). Linux x86_64 has the commands and the window (see [Download](#download)); it is not fully tested.
+- macOS on Apple silicon (tested). Linux x86_64 can build the commands, but it is not fully tested. There is no window on Linux.
 - The [Blood](https://github.com/anomalyco/blood) compiler 0.0.25 (the first line above installs it).
 - `rsvg-convert` for PNG pictures (`brew install librsvg`). Without it you get SVG only.
 - `curl` for the part search.
@@ -268,8 +259,8 @@ Exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file.
 | Our own independent reader checks the factory files. No real order and no KiCad check proved them yet. | Look at the Gerber files in a second viewer. Order a small quantity first. |
 | Two copper layers only. | Make the board larger if the tracks do not fit. |
 | The program does not check safety distances. | Do not use it for mains voltage. |
-| The window has tests without a mouse only. On Linux it was tested only under a virtual display. | If the window fails on Linux, use the commands. |
-| The window tests and the install steps were not run on Linux. Windows was not tested. | Use macOS on Apple silicon. |
+| The window has tests without a mouse only. It does not build on Linux. | On Linux, use the commands. |
+| The tests and the install steps were not run on Linux. Windows was not tested. | Use macOS on Apple silicon. |
 
 Parts from the KiCad libraries have the licence CC-BY-SA 4.0 with the KiCad library exception.
 

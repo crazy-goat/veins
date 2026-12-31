@@ -139,6 +139,12 @@ priv fn card_text(mut v: ui.View<Msg>, k: Colors, name: str, words: str, state: 
     }
 }
 
+/// The one target of a tile: it lies on all of it and tints it under the mouse.
+priv fn tile_button(mut v: ui.View<Msg>, k: Colors, w: f64, h: f64, move msg: Msg) {
+    let over = v.style(ui.Style.plain().with_radius(10.0).with_bg(ui.Color.from_rgb(k.text, 0.0)).with_hover_bg(ui.Color.from_rgb(k.text, 0.08)))
+    v.button_box("tile-hit", "", ui.Sizing.fixed(w.to_f32()), ui.Sizing.fixed(h.to_f32()), over, move msg)
+}
+
 /// One project: the picture, the name, the state. `beside`: in the small strip
 /// the words stand at the right of the picture.
 priv fn project_card(mut v: ui.View<Msg>, s: Viewer, k: Colors, c: Card, at: u64, column: f64, small: bool) {
@@ -150,17 +156,21 @@ priv fn project_card(mut v: ui.View<Msg>, s: Viewer, k: Colors, c: Card, at: u64
     let name = short_name(c.name, letters)
     let words = state_words(c, small)
     if small {
-        v.row("c", ui.Box { w: ui.Sizing.fixed(column.to_f32()), gap: 8.0 }) { mut v =>
+        v.stack("c", ui.Box { w: ui.Sizing.fixed(column.to_f32()), h: ui.Sizing.fixed(38.0) }) { mut v =>
+        v.row("r", ui.Box { w: ui.Sizing.fixed(column.to_f32()), gap: 8.0 }) { mut v =>
             v.col("p", ui.Box { w: ui.Sizing.fixed(tw.to_f32()) }) { mut v => card_picture(mut v, s, k, c, tw, th) }
             v.col("t", ui.Box { gap: 1.0, pad: ui.Insets { top: 2.0 } }) { mut v => card_text(mut v, k, name, words, c.state, name_look, state_look) }
-            v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "p$at" }) } else { ui.Reply.Pass } })
+        }
+        tile_button(mut v, k, column - 4.0, 38.0, Msg.Page { act: "p$at" })
         }
     } else {
-        v.col("c", ui.Box { w: ui.Sizing.fixed(column.to_f32()), gap: 1.0 }) { mut v =>
+        v.stack("c", ui.Box { w: ui.Sizing.fixed(column.to_f32()), h: ui.Sizing.fixed(132.0) }) { mut v =>
+        v.col("r", ui.Box { w: ui.Sizing.fixed(column.to_f32()), gap: 1.0 }) { mut v =>
             card_picture(mut v, s, k, c, tw, th)
             v.spacer("air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(8.0))
             card_text(mut v, k, name, words, c.state, name_look, state_look)
-            v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "p$at" }) } else { ui.Reply.Pass } })
+        }
+        tile_button(mut v, k, column - 6.0, 132.0, Msg.Page { act: "p$at" })
         }
     }
 }
@@ -202,11 +212,14 @@ pub fn draw_strip_projects(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid) {
         let strong = v.style(ui.Style.plain().with_font(ui.Font.aligned(if small { 12.5 } else { 13.5 }, ui.FACE_SEMIBOLD, ui.TextAlign.Right)).with_color(ui.Color.from_rgb(k.text, 1.0)))
         let few = v.style(ui.Style.plain().with_font(ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
         let wide: f64 = if small { 97.0 } else { 150.0 }
-        v.col("more", pos(right - wide, g.h - m(g, 69.0, 48.0))) { mut v =>
-            v.col("c", ui.Box { w: ui.Sizing.fixed(wide.to_f32()), gap: 2.0 }) { mut v =>
-                v.text("a", "Show more ›", strong)
-                v.text("b", "${p.projects.len() - count} older", few)
-                v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "list" }) } else { ui.Reply.Pass } })
+        v.col("more", pos(right - wide - 8.0, g.h - m(g, 69.0, 48.0) - 6.0)) { mut v =>
+            let high = 48.0f64
+            v.stack("tile", ui.Box { w: ui.Sizing.fixed((wide + 16.0).to_f32()), h: ui.Sizing.fixed(high.to_f32()) }) { mut v =>
+                v.col("c", ui.Box { w: ui.Sizing.fixed(wide.to_f32()), gap: 2.0, pad: ui.Insets { left: 8.0, top: 6.0 } }) { mut v =>
+                    v.text("a", "Show more ›", strong)
+                    v.text("b", "${p.projects.len() - count} older", few)
+                }
+                tile_button(mut v, k, wide + 16.0, high, Msg.Page { act: "list" })
             }
         }
     }
@@ -274,8 +287,9 @@ pub fn draw_project_list(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64, h: f
                     v.row_ix(r, ui.Box { h: ui.Sizing.fixed(if small { 38.0 } else { 132.0 }) }) { mut v =>
                         for j in r * columns..std.num.min((r + 1) * columns, hits.len()) {
                             let at = hits[j]
-                            if at < p.cards.len() {
-                                let c = p.cards[at].clone()
+                            if at < p.projects.len() {
+                                // Not read yet: the name shows at once.
+                                let c = if at < p.cards.len() { p.cards[at].clone() } else { Card { id: p.projects[at].id.clone(), name: p.projects[at].name.clone(), state: CARD_TIME, words: "" } }
                                 v.col("p$at", ui.Box { w: ui.Sizing.fixed(column.to_f32()) }) { mut v => project_card(mut v, s, k, c, at, column, small) }
                             }
                         }

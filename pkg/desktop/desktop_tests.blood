@@ -762,8 +762,10 @@ test "a moved part, another ground or a clear opens the track steps; the old sta
         // The ground as one area and back.
         choose_fill(mut s, GND_WORDS.len() - 1)
         assert !s.run.running && !current(s)
-        choose_fill(mut s, 0)
-        assert !s.run.running && current(s)
+        // A new ground clears the tracks; one Undo brings both back.
+        assert stamp_of(routed_path(path)) is .None
+        step_history(mut s, false)
+        assert s.fill == "off" && current(s)
         // Files made now; a move and its undo leave them good.
         std.sys.Fs.make_dir_all("${mcp.run_base(path)}-gerber")?
         mcp.files_stamp(path)
@@ -1260,7 +1262,7 @@ test "nothing routed, route only, bent, moved after bend, export, run, skipped: 
     for (rounding, made, running, busy, head, button, tracks) in [
         ("straight", false, false, "", "All pins are connected. The finish steps are still possible.", "Finish the tracks", false),
         ("round", false, false, "", "Your board is ready.", "Make the factory files", true),
-        ("skipped", false, false, "", "Your board is ready.", "Make the factory files", true),
+        ("skipped", false, false, "", "All pins are connected. The finish steps are still possible.", "Finish the tracks", true),
         ("round", true, false, "", "The factory files are ready.", "Show the files", true),
         ("straight", false, true, "", "It draws the tracks.", "", false),
         ("round", false, false, "tries other places", "It tries other places.", "", true)] {
@@ -1268,6 +1270,8 @@ test "nothing routed, route only, bent, moved after bend, export, run, skipped: 
         if s.good is .Some(m) {
             let done = m.clone()
             done.routed = true
+            // All pins are connected: no airwire is left.
+            done.prims = Vec.new<Prim>()
             s.good = .Some(done)
         }
         s.rounding = rounding.clone()
@@ -1461,4 +1465,13 @@ test "a long project name loses words in its middle; old times are dates" {
     assert time_words(now, now - 15 * day, "") == "15 December"
     assert time_words(now, now - 400 * day, "") == "November 2024"
     assert found(Vec.new<mcp.Project>(), "x").len() == 0
+}
+
+test "the window knows the factory limits with no rules file, from any directory" {
+    // No needs: the check cannot read the present directory or the disk.
+    let b = board.Board { name: "t", width: 10.0, height: 10.0, pads: [], routes: [], nets: [] }
+    let f = Facts {}
+    check_copper(mut f, b)
+    assert f.connected
+    assert f.factory
 }

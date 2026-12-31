@@ -201,8 +201,9 @@ priv fn state_of(s: Viewer) -> Status {
         .Some(m) => "${wired_parts(m)} parts, ${std.f64.round(m.board.width).to_i64()} x ${std.f64.round(m.board.height).to_i64()} mm. ",
         .None => "",
     }
-    if at >= 3 && s.rounding == "straight" {
-        return Status { kind: WHO_YOU, who: "Your turn", head: "All pins are connected. The finish steps are still possible.", sub: "${size}The board can be made as it is.", next: "Finish the tracks", act: "round", other: "Make the factory files", other_act: "gerber" }
+    if at >= 3 && finish_left(s) {
+        let made = at > 3
+        return Status { kind: WHO_YOU, who: "Your turn", head: "All pins are connected. The finish steps are still possible.", sub: "${size}The board can be made as it is.", next: "Finish the tracks", act: "round", other: if made { "Show the files" } else { "Make the factory files" }, other_act: if made { "finder" } else { "gerber" } }
     }
     if at == 3 {
         return Status { kind: WHO_DONE, who: "No problems", head: "Your board is ready.", sub: "A factory makes it from one zip file.", next: "Make the factory files", act: "gerber", other: manual_words(s), other_act: manual_act(s) }
@@ -216,4 +217,19 @@ priv fn manual_words(s: Viewer) -> str {
 
 priv fn manual_act(s: Viewer) -> str {
     if s.manual == MANUAL_NEW { "manual" } else { "book" }
+}
+
+/// True when the tracks are complete and a finish step has no result: by the
+/// chain of runs, or by the circles that the column shows.
+pub fn finish_left(s: Viewer) -> bool {
+    if !(s.good is .Some(m) && m.routed) || s.rounding == "" {
+        return false
+    }
+    let clean = s.lit.len() > 5 && s.lit[5] != GREY
+    let circles = window_circles(s)
+    let empty = false
+    for i in 1..5u64 {
+        empty = empty || circles[i].state != DONE
+    }
+    mcp.chain_done(s.ran, s.rounding, true, clean) < 6 || (circles[0].state == DONE && empty)
 }

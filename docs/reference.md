@@ -261,7 +261,7 @@ The board file can have `color` (solder mask: `green` default, `red`, `blue`, `b
 
 ## Board window (desktop)
 
-The window runs on macOS and on Linux (Wayland or X11; on Linux tested only under a virtual display, see the [README](../README.md#download) for the system packages). It shows one board file. It updates by itself when the file changes. You can edit the text on the left; Cmd+S (Ctrl+S on Linux) saves, Cmd+R loads the file, Cmd+Z and Cmd+Shift+Z undo and redo, Cmd+A, C, X and V select all, copy, cut and paste.
+The window shows one board file. It updates by itself when the file changes. You can edit the text on the left; Cmd+S (Ctrl+S on Linux) saves, Cmd+R loads the file, Cmd+Z and Cmd+Shift+Z undo and redo, Cmd+A, C, X and V select all, copy, cut and paste.
 
 ### Start
 
