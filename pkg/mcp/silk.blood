@@ -247,6 +247,13 @@ fn write_text(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, upright: bool) {
     }
 }
 
+/// The same for a text turned by 0, 90, 180 or 270 degrees.
+fn write_turned(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, turn: f64) {
+    for l in turned_lines(text, cx, cy, h, turn) {
+        stroke(mut s, l.0.x, l.0.y, l.1.x, l.1.y)
+    }
+}
+
 /// The name of the part `own` ("": of a panel group). The comments tell the
 /// window which strokes are a name, and of which part.
 fn write_name(mut s: Silk, own: str, text: str, cx: f64, cy: f64, h: f64, upright: bool) {
@@ -1039,9 +1046,10 @@ fn marks_of(t: SilkText) -> Vec<(str, f64, f64)> {
 
 /// The box of a word (empty: a dot) when it is free of pads, holes, parts and
 /// other texts.
-fn mark_box(s: Silk, printed: Vec<(Part, Keep)>, word: str, x: f64, y: f64, h: f64) -> Option<Keep> {
-    let long = if word.is_empty() { 0.4 } else { word.len().to_f64() * h * 0.75 - h * 0.25 }
-    let tall = if word.is_empty() { 0.4 } else { h }
+fn mark_box(s: Silk, printed: Vec<(Part, Keep)>, word: str, x: f64, y: f64, h: f64, turn: f64) -> Option<Keep> {
+    let half = text_half(word, h, turn)
+    let long = if word.is_empty() { 0.4 } else { 2.0 * half.0 }
+    let tall = if word.is_empty() { 0.4 } else { 2.0 * half.1 }
     let a = Keep { x0: x - long / 2.0 - s.line, y0: y - tall / 2.0 - s.line, x1: x + long / 2.0 + s.line, y1: y + tall / 2.0 + s.line }
     let free = free_box(s, a)
     for p in printed {
@@ -1088,7 +1096,7 @@ fn group_text(mut s: Silk, t: SilkText, size: f64, least: f64, printed: Vec<(Par
             for m in marks {
                 for along in slides {
                     let at = nudged(t, m.1, m.2, along, across)
-                    if mark_box(s, printed, m.0, at.0, at.1, h) is .Some(_) {
+                    if mark_box(s, printed, m.0, at.0, at.1, h, t.turn) is .Some(_) {
                         fit += 1
                         moved += std.f64.abs(along)
                         break
@@ -1104,13 +1112,13 @@ fn group_text(mut s: Silk, t: SilkText, size: f64, least: f64, printed: Vec<(Par
             for along in slides {
                 if done { continue }
                 let at = nudged(t, m.1, m.2, along, best.2)
-                if mark_box(s, printed, m.0, at.0, at.1, h) is .Some(a) {
+                if mark_box(s, printed, m.0, at.0, at.1, h, t.turn) is .Some(a) {
                     if m.0.is_empty() {
                         for dy in [-0.1f64, 0.0, 0.1] {
                             stroke(mut s, at.0 - 0.12, at.1 + dy, at.0 + 0.12, at.1 + dy)
                         }
                     } else {
-                        write_text(mut s, m.0, at.0, at.1, h, false)
+                        write_turned(mut s, m.0, at.0, at.1, h, t.turn)
                     }
                     s.texts.push(a)
                     done = true
@@ -1131,8 +1139,8 @@ fn own_text(mut s: Silk, t: SilkText, h: f64, least: f64, printed: Vec<(Part, Ke
     // The back is drawn turned over; the words name the places of the file.
     let shown = if s.turn { s.width - t.x } else { t.x }
     let asked = "x ${num(shown)}, y ${num(t.y)}"
-    if mark_box(s, printed, t.text, t.x, t.y, h) is .Some(a) {
-        write_text(mut s, t.text, t.x, t.y, h, false)
+    if mark_box(s, printed, t.text, t.x, t.y, h, t.turn) is .Some(a) {
+        write_turned(mut s, t.text, t.x, t.y, h, t.turn)
         s.texts.push(a)
         return
     }
@@ -1148,14 +1156,14 @@ fn own_text(mut s: Silk, t: SilkText, h: f64, least: f64, printed: Vec<(Part, Ke
                 .Some(b) => far < b.0,
                 .None => true,
             }
-            if near && mark_box(s, printed, t.text, x, y, h) is .Some(_) {
+            if near && mark_box(s, printed, t.text, x, y, h, t.turn) is .Some(_) {
                 best = .Some((far, x, y))
             }
         }
     }
     if best is .Some(b) {
-        if mark_box(s, printed, t.text, b.1, b.2, h) is .Some(a) {
-            write_text(mut s, t.text, b.1, b.2, h, false)
+        if mark_box(s, printed, t.text, b.1, b.2, h, t.turn) is .Some(a) {
+            write_turned(mut s, t.text, b.1, b.2, h, t.turn)
             s.texts.push(a)
             let at = if s.turn { s.width - b.1 } else { b.1 }
             none.push("text ${t.text}: no room for ${num(h)} mm at ${asked}; printed at full size at x ${num(at)}, y ${num(b.2)}")
@@ -1167,8 +1175,8 @@ fn own_text(mut s: Silk, t: SilkText, h: f64, least: f64, printed: Vec<(Part, Ke
         if size < least {
             break
         }
-        if mark_box(s, printed, t.text, t.x, t.y, size) is .Some(a) {
-            write_text(mut s, t.text, t.x, t.y, size, false)
+        if mark_box(s, printed, t.text, t.x, t.y, size, t.turn) is .Some(a) {
+            write_turned(mut s, t.text, t.x, t.y, size, t.turn)
             s.texts.push(a)
             none.push("text ${t.text}: asked ${num(h)} mm, only ${num(std.f64.floor(size * 10.0) / 10.0)} mm fits at ${asked}; no free place for ${num(h)} mm on this side")
             return
