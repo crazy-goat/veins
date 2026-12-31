@@ -282,6 +282,8 @@ Exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file.
 | Veins makes no program for a chip. | Write the program with other tools. |
 | Our own independent reader checks the factory files. No real order and no KiCad check proved them yet. | Look at the Gerber files in a second viewer. Order a small quantity first. |
 | Two copper layers only. | Make the board larger if the tracks do not fit. |
+| A board with more than 120 parts has a limit of work for Connect pins. A full board can end with open pins that more time would join. | Give the parts more room. |
+| Connect pins has no time limit for a board with more than 120 parts that has a ground plane or many flat (SMD) parts. This was not measured. | Stop the run if it takes too long. |
 | The program does not check safety distances. | Do not use it for mains voltage. |
 | The window has tests without a mouse only. On Linux, a build from the source was used on GNOME only; the window of the download was tested only under a virtual display. | If the window fails on Linux, use the commands. |
 | Linux was tested on Ubuntu only. Windows was not tested. | Use macOS on Apple silicon or Ubuntu. |

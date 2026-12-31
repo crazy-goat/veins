@@ -51,3 +51,25 @@ test "at 5 A the narrow pad stays open and the text says why" {
         assert notes.1[0].1.contains("pad U2.2 is 0.6 mm wide") && notes.1[0].1.contains("wider pads or more pins")
     }
 }
+
+test "between pads at 0.5 mm pitch the necks leave the chip and break no rule" {
+    provide { std.tasks.PoolTasks, route.Timer.Null } {
+        // Pads 0.35 mm wide, gaps 0.15 mm: only a neck of 0.25 mm can leave.
+        let pads = Vec.new<board.Pad>()
+        pads.push(neck_pad_at("U1.1", "GND", 10.0, 9.0, 1.625, 0.35))
+        pads.push(neck_pad_at("U1.2", "VCC", 10.0, 9.5, 1.625, 0.35))
+        pads.push(neck_pad_at("U1.3", "TXD", 10.0, 10.0, 1.625, 0.35))
+        pads.push(neck_pad_at("J1.1", "GND", 20.0, 6.0, 1.7, 1.7))
+        pads.push(neck_pad_at("J1.2", "VCC", 20.0, 10.0, 1.7, 1.7))
+        pads.push(neck_pad_at("J1.3", "TXD", 20.0, 14.0, 1.7, 1.7))
+        // TXD has no rule: a signal net of the board width.
+        let rules = [board.NetRule { net: "GND", width: 0.8, clearance: 0.2, neck: .Some(0.2) }, board.NetRule { net: "VCC", width: 0.55, clearance: 0.2, neck: .Some(0.35) }].to_vec()
+        let b = board.Board { name: "n", width: 30.0, height: 20.0, pads: pads, nets: ["GND", "VCC", "TXD"].to_vec(), routes: Vec.new<board.Route>(), net_rules: rules }
+        let done = router.route_parallel(b, "")
+        assert router.net_missing(done, "GND") + router.net_missing(done, "VCC") + router.net_missing(done, "TXD") == 0
+        assert board.drc(done).is_empty()
+        for r in done.routes {
+            if r.kind == "neck" { assert r.width >= 0.16 && r.width <= 0.25 }
+        }
+    }
+}
