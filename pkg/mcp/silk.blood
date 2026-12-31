@@ -36,39 +36,79 @@ struct Sign {
     others: Vec<geom.Pt>
 }
 
-/// The strokes of a character on a grid 4 wide and 6 high, y down: polylines
-/// of "xy" points, separated by spaces.
-fn glyph(c: u8, small: bool) -> str {
-    if c == '(' { return "30 12 14 36" }
-    if c == ')' { return "10 32 34 16" }
-    // Unit letters after a digit keep their case: m and M are not the same.
-    if small {
-        if c == 'u' { return "02 05 16 36 45,42 46" }
-        if c == 'n' { return "02 06,03 12 32 43 46" }
-        if c == 'm' { return "06 02 12 23 26,23 32 42 46" }
-        if c == 'p' { return "02 08,02 32 43 44 35 05" }
-        if c == 'k' { return "00 06,42 04,23 46" }
-    }
-    let all: [(u8, str); 43] = [
-        ('0', "10 30 41 45 36 16 05 01 10"), ('1', "11 20 26"), ('2', "01 10 30 41 42 06 46"), ('3', "00 40 23 43 45 36 06"),
-        ('4', "36 30 04 44"), ('5', "40 00 03 33 44 45 36 06"), ('6', "40 10 01 05 16 36 45 44 33 03"), ('7', "00 40 16"),
-        ('8', "13 02 01 10 30 41 42 33 13 04 05 16 36 45 44 33"), ('9', "43 13 02 01 10 30 41 45 36 06"),
-        ('A', "06 01 10 30 41 46,03 43"), ('B', "06 00 30 41 42 33 03,33 44 45 36 06"), ('C', "41 30 10 01 05 16 36 45"),
-        ('D', "00 30 41 45 36 06 00"), ('E', "40 00 06 46,03 33"), ('F', "40 00 06,03 33"), ('G', "41 30 10 01 05 16 36 45 43 23"),
-        ('H', "00 06,40 46,03 43"), ('I', "10 30,20 26,16 36"), ('J', "40 45 36 16 05"), ('K', "00 06,40 04,22 46"),
-        ('L', "00 06 46"), ('M', "06 00 23 40 46"), ('N', "06 00 46 40"), ('O', "10 30 41 45 36 16 05 01 10"),
-        ('P', "06 00 30 41 42 33 03"), ('Q', "10 30 41 45 36 16 05 01 10,24 46"), ('R', "06 00 30 41 42 33 03,23 46"),
-        ('S', "41 30 10 01 02 13 33 44 45 36 16 05"), ('T', "00 40,20 26"), ('U', "00 05 16 36 45 40"), ('V', "00 26 40"),
-        ('W', "00 16 23 36 40"), ('X', "00 46,40 06"), ('Y', "00 23 40,23 26"), ('Z', "00 40 06 46"),
-        ('.', "25 26"), ('-', "03 43"), ('+', "03 43,21 25"), ('/', "06 40"), ('_', "06 46"), (',', "25 17"), (':', "22 23,25 26")
-    ]
-    let u = if c >= 'a' && c <= 'z' { c - 32 } else { c }
-    for g in all {
-        if g.0 == u {
-            return g.1.clone()
+/// The letters, drawn for this program. A letter stands on a grid 8 wide and
+/// 12 high, y down; the tails of small letters go to 14. Polylines with a comma
+/// between them; a point is two hexadecimal digits, x and y. A point with "~"
+/// is not on the line: it pulls the line to a curve between its neighbours.
+const FONT: [(u8, str); 71] = [
+        ('0', "14 ~10 40 ~70 74 78 ~7c 4c ~1c 18 14"), ('1', "13 40 4c"), ('2', "03 ~00 40 ~80 83 ~86 0c 8c"),
+        ('3', "02 ~10 40 ~80 83 ~86 46 26,46 ~86 89 ~8c 4c ~1c 0a"), ('4', "6c 60 08 88"), ('5', "70 10 05 ~14 44 ~84 88 ~8c 4c ~1c 0a"),
+        ('6', "70 ~00 07 08 ~0c 4c ~8c 88 ~84 44 ~04 08"), ('7', "00 80 3c"), ('8', "46 ~16 13 ~10 40 ~70 73 ~76 46 ~86 89 ~8c 4c ~0c 09 ~06 46"),
+        ('9', "1c ~8c 85 84 ~80 40 ~00 04 ~08 48 ~88 84"), ('A', "0c 40 8c,18 78"), ('B', "06 46 ~76 73 ~70 40 00 0c 4c ~8c 89 ~86 46"),
+        ('C', "82 ~70 40 ~00 04 08 ~0c 4c ~7c 8a"), ('D', "00 30 ~80 85 87 ~8c 3c 0c 00"), ('E', "80 00 0c 8c,06 66"), ('F', "80 00 0c,06 66"),
+        ('G', "82 ~70 40 ~00 04 08 ~0c 4c ~8c 88 87 57"), ('H', "00 0c,80 8c,06 86"), ('I', "20 60,40 4c,2c 6c"), ('J', "80 88 ~8c 4c ~0c 08"),
+        ('K', "00 0c,80 07,34 8c"), ('L', "00 0c 8c"), ('M', "0c 00 47 80 8c"), ('N', "0c 00 8c 80"), ('O', "04 ~00 40 ~80 84 88 ~8c 4c ~0c 08 04"),
+        ('P', "0c 00 40 ~80 83 84 ~87 47 07"), ('Q', "04 ~00 40 ~80 84 88 ~8c 4c ~0c 08 04,59 8c"), ('R', "0c 00 40 ~80 83 84 ~87 47 07,47 8c"),
+        ('S', "82 ~70 40 ~00 03 ~05 46 ~87 89 ~8c 4c ~1c 0a"), ('T', "00 80,40 4c"), ('U', "00 08 ~0c 4c ~8c 88 80"), ('V', "00 4c 80"),
+        ('W', "00 2c 44 6c 80"), ('X', "00 8c,80 0c"), ('Y', "00 46 80,46 4c"), ('Z', "00 80 0c 8c"), ('(', "60 ~20 26 ~2c 6c"),
+        (')', "20 ~60 66 ~6c 2c"), ('.', "4b 4c"), ('-', "06 86"), ('+', "06 86,42 4a"), ('/', "0c 80"), ('_', "0c 8c"), (',', "4a 4c 3e"),
+        (':', "44 45,4b 4c"), ('a', "84 8c,88 ~84 44 ~04 08 ~0c 4c ~8c 88"), ('b', "00 0c,08 ~04 44 ~84 88 ~8c 4c ~0c 08"),
+        ('c', "85 ~74 44 ~04 08 ~0c 4c ~7c 8b"), ('d', "80 8c,88 ~84 44 ~04 08 ~0c 4c ~8c 88"), ('e', "08 88 ~84 44 ~04 08 ~0c 4c ~7c 8b"),
+        ('f', "70 ~40 43 4c,14 74"), ('g', "84 8b ~8e 4e ~1e 0d,87 ~84 44 ~04 07 ~0b 4b ~8b 87"), ('h', "00 0c,07 ~04 44 ~84 87 8c"),
+        ('i', "44 4c,41 40"), ('j', "54 5c ~5e 2e,51 50"), ('k', "00 0c,74 09,37 8c"), ('l', "30 3a ~3c 6c"),
+        ('m', "04 0c,06 ~04 24 ~44 46 4c,46 ~44 64 ~84 86 8c"), ('n', "04 0c,07 ~04 44 ~84 87 8c"), ('o', "08 ~04 44 ~84 88 ~8c 4c ~0c 08"),
+        ('p', "04 0e,07 ~04 44 ~84 87 ~8b 4b ~0b 07"), ('q', "84 8e,87 ~84 44 ~04 07 ~0b 4b ~8b 87"), ('r', "14 1c,17 ~14 54 74"),
+        ('s', "85 ~74 44 ~04 06 ~08 48 ~88 8a ~8c 4c ~1c 0b"), ('t', "40 49 ~4c 7c,14 74"), ('u', "04 09 ~0c 4c ~8c 89,84 8c"), ('v', "04 4c 84"),
+        ('w', "04 2c 46 6c 84"), ('x', "04 8c,84 0c"), ('y', "04 4b,84 4b 2e"), ('z', "04 84 0c 8c")
+]
+/// Straight pieces of one curve.
+const CURVE: u64 = 4
+
+fn hex(b: u8) -> f64 {
+    if b >= 'a' { (b - 'a').to_f64() + 10.0 } else { (b - '0').to_f64() }
+}
+
+/// The lines of a character 1 high and 0.5 wide; none for an unknown one.
+fn glyph(c: u8) -> Vec<(geom.Pt, geom.Pt)> {
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
+    for g in FONT {
+        if g.0 != c {
+            continue
+        }
+        for poly in g.1.split(",") {
+            let points = poly.split(" ")
+            let at = geom.Pt { x: 0.0, y: 0.0 }
+            let pull: Option<geom.Pt> = .None
+            for k in 0..points.len() {
+                let off = points[k].starts_with("~")
+                let n: u64 = if off { 1 } else { 0 }
+                let p = geom.Pt { x: hex(points[k].byte(n)) / 16.0, y: hex(points[k].byte(n + 1)) / 12.0 }
+                if off {
+                    pull = .Some(p)
+                    continue
+                }
+                if pull is .Some(q) {
+                    let from = at
+                    for i in 1..CURVE + 1 {
+                        let u = i.to_f64() / CURVE.to_f64()
+                        let to = geom.Pt { x: bend(u, from.x, q.x, p.x), y: bend(u, from.y, q.y, p.y) }
+                        out.push((at, to))
+                        at = to
+                    }
+                } else if k > 0 {
+                    out.push((at, p))
+                }
+                pull = .None
+                at = p
+            }
         }
     }
-    ""
+    out
+}
+
+/// The place at `u` (0 to 1) of a curve from `a` to `b` that `q` pulls.
+fn bend(u: f64, a: f64, q: f64, b: f64) -> f64 {
+    (1.0 - u) * (1.0 - u) * a + 2.0 * u * (1.0 - u) * q + u * u * b
 }
 
 struct Silk {
@@ -185,19 +225,15 @@ pub fn text_lines(text: str, cx: f64, cy: f64, h: f64, upright: bool) -> Vec<(ge
     let step = h * 0.75
     let long = text.len().to_f64() * step - h * 0.25
     for i in 0..text.len() {
-        let small = i > 0 && text.byte(i - 1) >= '0' && text.byte(i - 1) <= '9'
-        for poly in glyph(text.byte(i), small).split(",") {
-            let points = poly.split(" ")
-            for k in 1..points.len() {
-                let u0 = i.to_f64() * step + (points[k - 1].byte(0) - '0').to_f64() * h / 8.0
-                let v0 = (points[k - 1].byte(1) - '0').to_f64() * h / 6.0
-                let u1 = i.to_f64() * step + (points[k].byte(0) - '0').to_f64() * h / 8.0
-                let v1 = (points[k].byte(1) - '0').to_f64() * h / 6.0
-                if upright {
-                    out.push((geom.Pt { x: cx - h / 2.0 + v0, y: cy + long / 2.0 - u0 }, geom.Pt { x: cx - h / 2.0 + v1, y: cy + long / 2.0 - u1 }))
-                } else {
-                    out.push((geom.Pt { x: cx - long / 2.0 + u0, y: cy - h / 2.0 + v0 }, geom.Pt { x: cx - long / 2.0 + u1, y: cy - h / 2.0 + v1 }))
-                }
+        for l in glyph(text.byte(i)) {
+            let u0 = i.to_f64() * step + l.0.x * h
+            let v0 = l.0.y * h
+            let u1 = i.to_f64() * step + l.1.x * h
+            let v1 = l.1.y * h
+            if upright {
+                out.push((geom.Pt { x: cx - h / 2.0 + v0, y: cy + long / 2.0 - u0 }, geom.Pt { x: cx - h / 2.0 + v1, y: cy + long / 2.0 - u1 }))
+            } else {
+                out.push((geom.Pt { x: cx - long / 2.0 + u0, y: cy - h / 2.0 + v0 }, geom.Pt { x: cx - long / 2.0 + u1, y: cy - h / 2.0 + v1 }))
             }
         }
     }
