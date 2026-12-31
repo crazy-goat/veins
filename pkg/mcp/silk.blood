@@ -696,6 +696,58 @@ fn count_texts(f: BoardFile, t: PartType, p: Part) -> u64 {
     n
 }
 
+/// The far search for a word of the person, after all other print: around
+/// the part, further out and along its sides, and nearer to it than to any
+/// other part. False: there is no place.
+fn far_word(mut s: Silk, own: str, body: Keep, text: str, sizes: Vec<f64>) -> bool {
+    let mx = (body.x0 + body.x1) / 2.0
+    let my = (body.y0 + body.y1) / 2.0
+    for h in sizes {
+        let long = text.len().to_f64() * h * 0.75 - h * 0.25
+        // (cost, centre, turned)
+        let best: Option<(f64, f64, f64, bool)> = .None
+        for turn in [false, true] {
+            let bw = if turn { h } else { long }
+            let bh = if turn { long } else { h }
+            for i in 0..11u64 {
+                let out = s.line + 0.15 + i.to_f64() * 0.4
+                for j in 0..33u64 {
+                    let slide = (j.to_f64() - 16.0) * 0.4
+                    let places: [(f64, f64); 4] = [(mx + slide, body.y0 - bh / 2.0 - out), (mx + slide, body.y1 + bh / 2.0 + out), (body.x0 - bw / 2.0 - out, my + slide), (body.x1 + bw / 2.0 + out, my + slide)]
+                    let cost = out + std.f64.abs(slide)
+                    for c in places {
+                        if best is .Some(b) && b.0 <= cost {
+                            continue
+                        }
+                        let a = Keep { x0: c.0 - bw / 2.0 - s.line, y0: c.1 - bh / 2.0 - s.line, x1: c.0 + bw / 2.0 + s.line, y1: c.1 + bh / 2.0 + s.line }
+                        if !name_free(s, a, own) {
+                            continue
+                        }
+                        let near = gap_of(a, body)
+                        let clear = true
+                        for other in s.bodies {
+                            clear = clear && (other.0 == own || gap_of(a, other.1) > near)
+                        }
+                        if clear {
+                            best = .Some((cost, c.0, c.1, turn))
+                        }
+                    }
+                }
+            }
+        }
+        if best is .Some(b) {
+            let bw = if b.3 { h } else { long }
+            let bh = if b.3 { long } else { h }
+            let a = Keep { x0: b.1 - bw / 2.0 - s.line, y0: b.2 - bh / 2.0 - s.line, x1: b.1 + bw / 2.0 + s.line, y1: b.2 + bh / 2.0 + s.line }
+            s.texts.push(a)
+            s.names.push((own.clone(), a))
+            write_text(mut s, text.clone(), b.1, b.2, h, b.3)
+            return true
+        }
+    }
+    false
+}
+
 /// The name of a pin of a plug that found no place beside it at first.
 struct Late {
     part: Part
@@ -1397,6 +1449,8 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
             pin_labels(mut s, f, x.0, x.1, sizes, mut none, mut late)
         }
     }
+    // Words of the person (a lamp, a button) that found no place.
+    let lost = Vec.new<(str, Keep, str)>()
     for first in [true, false] {
         for x in printed {
             if connector_kind(x.0.kind) != first || !turn && front_names_off(f) {
@@ -1407,6 +1461,7 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
             // In the own outline, then beside it; then the same without the
             // value, which the manual tells.
             let done = false
+            let written = ""
             // The type before the value, when both do not fit.
             let short: str = if value.contains(" (") { "${x.0.ref} ${value.split(" (")[0]}" } else { full.clone() }
             let word: str = if x.0.label.is_empty() { x.0.ref.clone() } else { x.0.label.clone() }
@@ -1417,6 +1472,9 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
                     for size in sizes {
                         if !done {
                             done = label(mut s, text, x.0.ref, x.1, size, inside)
+                            if done {
+                                written = text.clone()
+                            }
                         }
                     }
                 }
@@ -1429,6 +1487,9 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
             }
             if !done {
                 none.push("${x.0.ref}: no place for its name on the board; the manual shows where it goes")
+            }
+            if !x.0.label.is_empty() && !written.contains(x.0.label) {
+                lost.push((x.0.ref.clone(), x.1, x.0.label.clone()))
             }
         }
     }
@@ -1448,6 +1509,16 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
         }
         if !late_label(mut s, f, l, sizes, flat) {
             none.push("${l.part.ref}: no place for the name '${l.words[l.words.len() - 1]}' of pin ${l.pin}")
+        }
+    }
+    for l in lost {
+        // A text of the file with the same word says it already.
+        let said = false
+        for t in f.silk_texts {
+            said = said || t.text == l.2
+        }
+        if !said && !far_word(mut s, l.0, l.1, l.2, sizes) {
+            none.push("${l.0}: the word '${l.2}' is not on the board")
         }
     }
     // A "+" under a body is hidden after soldering: a second one outside.

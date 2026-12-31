@@ -703,8 +703,9 @@ fn buy_name(lang: str, x: Item) -> str {
     }
     let named: str = if is_builtin(x.p.origin) { x.p.value.clone() } else { x.t.name.replace("_", " ") }
     let name: str = if named.is_empty() { x.p.kind.clone() } else { named }
-    let sort: str = if x.kind == "D" { if lang == "en" { "Diode" } else { "Dioda" } } else if x.kind == "Q" && !name.lower().contains("transistor") { if lang == "en" { "Transistor" } else { "Tranzystor" } } else { "" }
-    let head: str = if sort.is_empty() { name } else { "${sort} ${name}" }
+    let sort: str = if x.kind == "D" { if lang == "en" { "Diode" } else { "Dioda" } } else if x.kind == "Q" && !name.lower().contains("transistor") { if lang == "en" { "Transistor" } else { "Tranzystor" } } else if lang == "pl" && x.kind == "REL" { "Przekaźnik" } else if lang == "pl" && x.kind == "FUSE" { "Bezpiecznik" } else { "" }
+    let plain: str = if sort == "Bezpiecznik" && name.starts_with("Fuse ") { name[5..name.len()].clone() } else { name.clone() }
+    let head: str = if sort.is_empty() { plain } else { "${sort} ${plain}" }
     let extra = ready_in(lang, own_value(x))
     // "ICM7555xP": the x stands for a package letter; no shop sells that.
     if x.kind == "IC" && !is_builtin(x.p.origin) && (x.t.name.ends_with("xP") || x.t.name.ends_with("xN")) {
@@ -798,6 +799,14 @@ fn volts_care(lang: str, supply: f64) -> str {
         if lang == "en" { "any voltage from the shop is usually 50 V or more; enough for this board" } else { "kondensatory w sklepie mają zwykle 50 V lub więcej; to wystarczy dla tej płytki" }
     } else {
         if lang == "en" { "no voltage is given: ask for it; it must be well above the supply of the board" } else { "brak napięcia: zapytaj o nie; musi być dużo wyższe niż zasilanie płytki" }
+    }
+}
+
+/// The "buy" words of an also_buy entry, once on its row.
+fn add_buy(mut r: BuyRow, words: str) {
+    if !words.is_empty() && !r.details.contains(words) {
+        r.buy_with.push(("shop", words.clone()))
+        r.details = if r.details.is_empty() { words.clone() } else { "${r.details}; ${words}" }
     }
 }
 
@@ -1002,6 +1011,10 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
                 let r = connect[i].clone()
                 let mine = Vec.new<str>()
                 covered(r.name, mut mine)
+                if is_repeat(entry.text, mine) {
+                    add_buy(mut r, entry.buy)
+                    connect[i] = r.clone()
+                }
                 if entry.have > 0 && is_repeat(entry.text, mine) {
                     r.have = std.num.min(std.num.max(r.have, entry.have), r.qty)
                     connect[i] = r
@@ -1025,7 +1038,10 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
             for ref in named {
                 this = this || r.refs.contains(ref)
             }
+            // The words of the plug hold the whole entry: one row.
+            this = this || rest.len() >= 8 && r.name.lower().contains(rest.lower())
             if this {
+                add_buy(mut r, entry.buy)
                 listed = true
                 r.have = std.num.min(std.num.max(r.have, entry.have), r.qty)
                 connect[i] = r
@@ -1035,6 +1051,7 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
             let r = also[i].clone()
             if r.name.lower() == rest.lower() {
                 listed = true
+                add_buy(mut r, entry.buy)
                 r.have = std.num.min(std.num.max(r.have, entry.have), r.qty)
                 also[i] = r
             }
@@ -1045,6 +1062,7 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
         let qty: u64 = if entry.qty > 0 { entry.qty } else if n > 0 { n } else { 1 }
         let why: str = if entry.what_for.is_empty() || named.contains(entry.what_for) { why_of(f, named) } else { entry.what_for.clone() }
         let row = BuyRow { id: "${if named.is_empty() { "also" } else { "connect" }}|${rest.lower()}", section: if named.is_empty() { "also" } else { "connect" }, qty: qty, name: rest.clone(), why: why, refs: named.clone(), line: with_refs(rest, named), have: std.num.min(entry.have, qty) }
+        add_buy(mut row, entry.buy)
         if named.is_empty() {
             if low == "box" || low.starts_with("box ") {
                 row.buy_with = [("board size", if f.width > 0.0 { "${num(f.width)} x ${num(f.height)} mm" } else { "" })].to_vec()
