@@ -28,6 +28,8 @@ One call with `board_set` sets this: `{"parts_side": "back", "front": "H*,M*"}`.
 
 `bin/veins <command>` works on a board file. It needs no LLM. It calls the same code as the MCP server and the window. The first run builds `out/veins`. The binary also works from any directory.
 
+The folder `parts/` beside the board file holds copies of the library parts that the board uses, also after a command that only reads; you may keep it.
+
 ```sh
 bin/veins new mine                      # an empty board file mine.board.json
 bin/veins check mine.board.json         # errors, warnings and hints

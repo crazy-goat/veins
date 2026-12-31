@@ -441,48 +441,6 @@ pub fn footprint_warnings(f: BoardFile) -> Vec<(str, str)> {
     out
 }
 
-/// The library copies that a command which only reads made for itself.
-pub struct Borrowed {
-    dir: str = ""
-    files: Vec<str> = []
-    /// True when parts/ was not there before.
-    made: bool = false
-}
-
-/// Make the parts/ files that the board needs for the time of one command
-/// that only reads. `return_elements` takes away those that were not there.
-pub fn borrow_elements(board_path: str) -> Borrowed needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let text = read_maybe(board_path) ?? ""
-    let dir = "${dir_of(board_path)}/parts"
-    let out = Borrowed { dir: dir.clone(), made: !(std.sys.Fs.exists(dir) catch { _ => true }) }
-    let f = try {
-        parse(text)?
-    } catch {
-        FileError { .. } => return out,
-    }
-    for p in f.parts {
-        if is_builtin(p.origin) || p.origin.starts_with("file:") { continue }
-        if component_path(p.origin) is .Some(rel) {
-            let target = "${dir_of(board_path)}/$rel"
-            if !file_there(target) && !out.files.contains(target) { out.files.push(target) }
-        }
-    }
-    if !out.files.is_empty() {
-        let _ = fetch_elements(board_path)
-    }
-    out
-}
-
-pub fn return_elements(b: Borrowed) needs { std.sys.Fs } {
-    if b.files.is_empty() { return }
-    for file in b.files {
-        let _ = remove_file(file)
-    }
-    if b.made && names_in(b.dir).is_empty() {
-        let _ = try std.sys.Fs.remove_tree(b.dir)
-    }
-}
-
 /// A file written by hand may name library parts that are not copied beside
 /// it yet: copy them now. Returns what to say when they cannot be written, or "".
 pub fn fetch_elements(board_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
