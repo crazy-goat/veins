@@ -8,6 +8,8 @@ const RELEASES: str = "https://api.github.com/repos/crazy-goat/veins/releases?pe
 const ARCHIVE: str = "veins_linux_amd64.tar.gz"
 const PROGRAMS: [str; 3] = ["veins", "veins-mcp", "veins-desktop"]
 const WINDOW_LIBRARY: str = "libwgpu_native.so"
+/// The files of the window. A build from before the window does not have them.
+const WINDOW: [str; 2] = ["veins-desktop", WINDOW_LIBRARY]
 
 /// A version as numbers to compare: "0.1.0-dev.12" or "v0.1.0".
 struct Release {
@@ -161,6 +163,27 @@ fn there(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { _ => false }
 }
 
+fn window_missing(dir: str) -> bool needs { std.sys.Fs } {
+    for name in WINDOW {
+        if !there("${dir}/${name}") { return true }
+    }
+    false
+}
+
+/// Copies the files of the window that the installation does not have. True
+/// when it copied one.
+fn add_window(dir: str, bin: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let added = false
+    for name in WINDOW {
+        if there("${bin}/${name}") && !there("${dir}/${name}") {
+            let _ = run_program(["cp", "-p", "${bin}/${name}", "${dir}/.${name}.new"].to_vec())?
+            let _ = run_program(["mv", "-f", "${dir}/.${name}.new", "${dir}/${name}"].to_vec())?
+            added = true
+        }
+    }
+    added
+}
+
 /// Puts the programs of before the last update back.
 fn go_back(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Refused } {
     let n: u64 = 0
@@ -197,10 +220,11 @@ fn update_run(current: str, dir: str, url: str, check: bool) -> str needs { std.
     let .Some(found) = newest(list, dev) else {
         fail Refused { message: "no published build was found" }
     }
-    if !newer(found.order, mine) {
+    let same: bool = found.order == mine
+    if !newer(found.order, mine) && !(same && window_missing(dir)) {
         return "You have ${current}; it is the newest."
     }
-    let said = "You have ${current}; the newest is ${found.tag}. What changed: https://github.com/crazy-goat/veins/releases/tag/${found.tag}"
+    let said = if same { "You have ${current}; it is the newest, but the window (veins open) is missing here." } else { "You have ${current}; the newest is ${found.tag}. What changed: https://github.com/crazy-goat/veins/releases/tag/${found.tag}" }
     if check {
         return "${said}\nTo get it: veins update"
     }
@@ -215,19 +239,22 @@ fn update_run(current: str, dir: str, url: str, check: bool) -> str needs { std.
     if !there("${bin}/veins") {
         fail Refused { message: "the archive has no veins program: nothing was changed" }
     }
+    if same {
+        // Only the missing files: the programs and the way back stay.
+        let added = add_window(dir, bin)?
+        let _ = run_program(["rm", "-rf", work.clone()].to_vec())?
+        return if added { "${said}\nThe window is installed now: veins open" } else { "You have ${current}; it is the newest. This build has no window." }
+    }
     for name in PROGRAMS {
         if there("${bin}/${name}") && there("${dir}/${name}") {
             swap_in(dir, name, "${bin}/${name}")?
         }
     }
-    // The window and its library also come to an installation without them.
-    for name in ["veins-desktop", WINDOW_LIBRARY] {
-        if there("${bin}/${name}") && !there("${dir}/${name}") {
-            let _ = run_program(["cp", "-p", "${bin}/${name}", "${dir}/${name}"].to_vec())?
-        } else if name == WINDOW_LIBRARY && there("${bin}/${name}") {
-            swap_in(dir, name.clone(), "${bin}/${name}")?
-        }
+    if there("${bin}/${WINDOW_LIBRARY}") && there("${dir}/${WINDOW_LIBRARY}") {
+        swap_in(dir, WINDOW_LIBRARY.clone(), "${bin}/${WINDOW_LIBRARY}")?
     }
+    // The window and its library also come to an installation without them.
+    let _ = add_window(dir, bin)?
     let _ = run_program(["rm", "-rf", work.clone()].to_vec())?
     "${said}\nUpdated to ${found.tag}. To go back: veins update --back"
 }

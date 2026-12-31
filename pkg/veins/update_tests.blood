@@ -26,6 +26,8 @@ test "an update checks the sum, replaces the program and can go back; a local bu
             std.sys.Fs.make_dir_all(dir)?
             std.sys.Fs.make_dir_all("${rel}/veins_linux_amd64/bin")?
             put_file("${dir}/veins", "old")?
+            put_file("${dir}/veins-desktop", "window")?
+            put_file("${dir}/libwgpu_native.so", "library")?
             put_file("${rel}/veins_linux_amd64/bin/veins", "new")?
             let _ = run_program(["tar", "-czf", "${rel}/veins_linux_amd64.tar.gz", "-C", rel.clone(), "veins_linux_amd64"].to_vec())?
             let sum = hex(std.crypto.sha256(std.sys.Fs.read("${rel}/veins_linux_amd64.tar.gz")?.view_of()))
@@ -45,6 +47,44 @@ test "an update checks the sum, replaces the program and can go back; a local bu
             assert refused.contains("checksum") && text_at("${dir}/veins") == "old"
             let local: str = try { update_run("", dir, url, false)? } catch { Refused { message } => message }
             assert local.contains("bin/install.sh")
+            std.sys.Fs.remove_tree(root)?
+        } catch {
+            _ => assert false,
+        }
+    }
+}
+
+test "the newest build without the window gets it, and the programs stay" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let root = "${home}/tmp/veins-tests/update-window-${std.sys.Process.pid()}"
+        try {
+            let dir = "${root}/installed"
+            let rel = "${root}/release"
+            let bin = "${rel}/veins_linux_amd64/bin"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.make_dir_all(bin)?
+            put_file("${dir}/veins", "mine")?
+            put_file("${dir}/veins.old", "before")?
+            put_file("${bin}/veins", "new")?
+            put_file("${bin}/veins-desktop", "window")?
+            put_file("${bin}/libwgpu_native.so", "library")?
+            let _ = run_program(["tar", "-czf", "${rel}/veins_linux_amd64.tar.gz", "-C", rel.clone(), "veins_linux_amd64"].to_vec())?
+            let sum = hex(std.crypto.sha256(std.sys.Fs.read("${rel}/veins_linux_amd64.tar.gz")?.view_of()))
+            put_file("${rel}/checksums.txt", "${sum}  veins_linux_amd64.tar.gz\n")?
+            let list = "[{\"tag_name\":\"v0.1.0-dev.15\",\"assets\":[{\"name\":\"veins_linux_amd64.tar.gz\",\"browser_download_url\":\"file://${rel}/veins_linux_amd64.tar.gz\"},{\"name\":\"checksums.txt\",\"browser_download_url\":\"file://${rel}/checksums.txt\"}]}]"
+            put_file("${rel}/releases.json", list)?
+            let url = "file://${rel}/releases.json"
+            let looked = update_run("0.1.0-dev.15", dir, url, true)?
+            assert looked.contains("the window (veins open) is missing") && looked.contains("To get it: veins update")
+            assert !there("${dir}/veins-desktop")
+            assert update_run("0.1.0-dev.15", dir, url, false)?.contains("The window is installed now")
+            assert text_at("${dir}/veins-desktop") == "window" && text_at("${dir}/libwgpu_native.so") == "library"
+            assert text_at("${dir}/veins") == "mine" && text_at("${dir}/veins.old") == "before"
+            assert update_run("0.1.0-dev.15", dir, url, false)? == "You have 0.1.0-dev.15; it is the newest."
+            // A build that is newer than each published one is left alone.
+            std.sys.Fs.remove("${dir}/veins-desktop")?
+            assert update_run("0.1.0-dev.16", dir, url, false)? == "You have 0.1.0-dev.16; it is the newest."
             std.sys.Fs.remove_tree(root)?
         } catch {
             _ => assert false,
