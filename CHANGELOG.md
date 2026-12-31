@@ -21,3 +21,4 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - The button "Find a part" shows its pictogram on Linux.
 - Part libraries: a click on the words checks the box too, and without a library "All KiCad" is already checked.
 - `tools/linux-menu.sh` puts Veins with its icon into the menu of a Linux desktop.
+- `tools/linux-menu.sh` renews the icon cache, so the Dock shows the icon of Veins.
