@@ -126,6 +126,8 @@ pub struct Net {
     width: f64 = 0.0
     /// The track type ("": default).
     track: str = ""
+    /// Who is laid first: "first", "normal", "last" ("": from the type).
+    priority: str = ""
 }
 
 /// A named block of the schematic: parts that are drawn together.
@@ -354,6 +356,8 @@ pub struct BoardFile {
     silk_color: str = ""
     /// GND as a plane on the back: "auto", "yes" or "no" (also empty).
     ground_plane: str = ""
+    /// "auto": supply nets are laid first, then GND (also empty: off).
+    priorities: str = ""
     /// Own track types.
     track_types: Vec<TrackType> = []
     /// The steps of the assembly manual (empty: made from the blocks).
@@ -872,7 +876,7 @@ pub fn parse(text: str) -> BoardFile fails { FileError } {
         .Some(list) => {
             for i in 0..list.len() {
                 match list.at_view(i) {
-                    .Some(item) => nets.push(Net { name: text_or(item, "name", ""), pins: texts(item, "pins"), width: num_or(item, "width", 0.0), track: text_or(item, "track", "") }),
+                    .Some(item) => nets.push(Net { name: text_or(item, "name", ""), pins: texts(item, "pins"), width: num_or(item, "width", 0.0), track: text_or(item, "track", ""), priority: text_or(item, "priority", "") }),
                     .None => (),
                 }
             }
@@ -960,6 +964,7 @@ pub fn parse(text: str) -> BoardFile fails { FileError } {
         color: text_or(root, "color", text_or(root, "colour", "")).lower(),
         silk_color: text_or(root, "silk_color", ""),
         ground_plane: text_or(root, "ground_plane", ""),
+        priorities: text_or(root, "priorities", ""),
         assembly: assembly_of(root),
         manual_parts: manual_parts_of(root),
         manual_pages: manual_pages_of(root),
@@ -1311,7 +1316,8 @@ pub fn format(f: BoardFile) -> str {
             let pins = as_written(f, n.pins)
             let track = if n.track.is_empty() { "" } else { "\"track\": ${std.json.encode(n.track)}, " }
             let width = if n.width == 0.0 { "" } else { "\"width\": ${num(n.width)}, " }
-            s.push("    {\"name\": ${std.json.encode(n.name)}, ${width}${track}\"pins\": [${std.text.join(pins, ", ")}]}${comma}\n")
+            let first = if n.priority.is_empty() { "" } else { "\"priority\": ${std.json.encode(n.priority)}, " }
+            s.push("    {\"name\": ${std.json.encode(n.name)}, ${width}${track}${first}\"pins\": [${std.text.join(pins, ", ")}]}${comma}\n")
             i += 1
         }
         s.push("  ]")
@@ -1423,6 +1429,9 @@ pub fn format(f: BoardFile) -> str {
     }
     if !f.ground_plane.is_empty() {
         s.push(",\n  \"ground_plane\": ${std.json.encode(f.ground_plane)}")
+    }
+    if !f.priorities.is_empty() {
+        s.push(",\n  \"priorities\": ${std.json.encode(f.priorities)}")
     }
     if !f.parts_side.is_empty() {
         s.push(",\n  \"parts_side\": ${std.json.encode(f.parts_side)}")

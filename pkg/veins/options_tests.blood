@@ -42,7 +42,7 @@ test "each option that help, the skill and the documents name is one the command
                     continue
                 }
                 let value: str = if option == "--lang" { "en" } else if option == "--percent" || option == "--minutes" { "5" } else { "x" }
-                let takes_value = ["--lang", "--out", "--view", "--rules", "--moves", "--goal", "--percent", "--minutes", "--size", "--back"].to_vec().contains(option)
+                let takes_value = ["--lang", "--out", "--view", "--rules", "--moves", "--goal", "--percent", "--minutes", "--size", "--back", "--id", "--about"].to_vec().contains(option)
                 let args: Vec<str> = if takes_value { [option.clone(), value].to_vec() } else { [option.clone()].to_vec() }
                 if given(args) is .None { bad.push("veins ${name} does not take ${option}") }
             }
@@ -136,4 +136,37 @@ test "history and clear answer in plain lines" {
     let list = history_words("{\"changes\": [{\"id\": 2, \"time\": 3720, \"who\": \"person\", \"text\": \"Cleared the tracks\"}]}")
     assert list == "2  1:02 UTC  person  Cleared the tracks"
     assert cleared_words("{\"cleared\": true, \"back\": 2, \"message\": \"x\"}", "a").contains("veins history a --back 2")
+}
+
+test "an ID is made with 00, the short one of before still means it, a topic is no name" {
+    assert mcp.long_id("p-7k2m") == "p-7k2m00" && mcp.long_id("p-7k2m00") == "p-7k2m00" && mcp.long_id("lamp") == "lamp"
+    assert mcp.id_form("p-7k2m00") && !mcp.id_form("p-7k2m") && !mcp.id_form("p-7k1m00") && !mcp.id_form("x-7k2m00")
+    assert mcp.not_a_topic("route") == "route-board" && mcp.not_a_topic("lamp") == "lamp"
+    assert mcp.unknown_project("p-7k2m").contains("There is no project p-7k2m00 yet. To make it: veins new <name> --id p-7k2m00 --about")
+    assert mcp.unknown_project("water-plants-2").contains("veins new water-plants-2 --about")
+}
+
+test "veins help and veins new make the project that the page announced" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let name = "lamp-${std.sys.Process.pid()}"
+        let id = mcp.free_id()
+        // Neither a command nor help knows it yet: both fail.
+        assert command("help", [id.clone()].to_vec()) == 2
+        assert command("check", [id.clone()].to_vec()) == 2
+        assert command("route", [name.clone()].to_vec()) == 2
+        assert command("new", [name.clone(), "--id", "p-1111", "--about", "a lamp"].to_vec()) != 0
+        assert command("new", [name.clone(), "--id", id.clone(), "--about", "a red lamp"].to_vec()) == 0
+        assert mcp.find_project(id) is .Some(p) && p.name == name && p.description == "a red lamp"
+        // The short form of before works too, and the ID is used.
+        assert command("help", [id[0..6].clone()].to_vec()) == 0
+        assert command("help", [name.clone()].to_vec()) == 0
+        assert command("new", ["other-${name}", "--id", id.clone()].to_vec()) != 0
+        // A topic wins over a name, and no project gets the name of a topic.
+        assert command("help", ["route"].to_vec()) == 0
+        // A second run of the tests finds it there.
+        let _ = command("new", ["route", "--about", "x"].to_vec())
+        assert mcp.find_project("route-board") is .Some(_)
+    }
+    }
 }

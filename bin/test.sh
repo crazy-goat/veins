@@ -13,7 +13,9 @@ slow=(
     "mcp.a change sends the design back: the rows of the table"
     "mcp.a robot that only follows next reaches ALL DONE"
     "mcp.the robot also repairs three planted faults"
+    "mcp.each call of the lamp example and of the help topics is right and runs"
     "mcp.schematic to factory files without an approval, also with an old one; open pins stop"
+    "mcp.the smallest board is much smaller than a large wish, all pins connect, and it is the same twice"
 )
 args=()
 for t in "${slow[@]}"; do

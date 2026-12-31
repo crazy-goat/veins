@@ -1,0 +1,169 @@
+namespace mcp
+
+// The smallest board: the program finds the smallest size on which all parts
+// stand legally and all pins connect in a fast routing. The sizes grow from a
+// lower bound (the areas of the parts, the longest part, the parts of each
+// edge) in small steps, in some shapes; the first that works wins.
+
+/// The sides get shorter by these factors of the area, one after the other.
+const SMALL_STEPS: [f64; 3] = [0.8, 0.9, 0.95]
+/// A board this much larger is also tried; it wins when its routed price is
+/// below this share.
+const SMALL_ROOMY: f64 = 1.10
+const SMALL_ROOMY_WIN: f64 = 0.85
+
+/// The routing of one try stops each of its jobs after this many search
+/// nodes, and this many more for each pad. Counted work, not time: the same
+/// board gives the same result on each computer.
+const TRY_WORK: u64 = 300000
+const TRY_PAD_WORK: u64 = 10000
+
+/// A routing with a work limit; it keeps what it has when the limit comes.
+fn fast_route(f: BoardFile, base: u64, each: u64) -> board.Board needs { std.tasks.Tasks } {
+    let start = to_board(f)
+    provide { route.Timer.Null } { router.route_parallel_work(start, "", base + each * start.pads.len()) }
+}
+
+/// One size that works.
+@derive(Copy)
+struct Small {
+    width: f64
+    height: f64
+    vias: u64
+    mm: f64
+}
+
+/// The lower bounds of the size: least width, least height, least area, and
+/// for each side the plain reason when parts of an edge set it.
+struct Floor {
+    width: f64
+    height: f64
+    area: f64
+    why_w: str
+    why_h: str
+}
+
+fn floor_of(f: BoardFile) -> Floor {
+    let area = 0.0
+    let longest = 0.0
+    let across = 0.0
+    for p in resolved(f).parts {
+        if type_of(p) is .Some(t) {
+            let s = box_size(f, p, t)
+            area += (s.0 + 1.0) * (s.1 + 1.0)
+            longest = std.f64.max(longest, std.f64.max(s.0, s.1))
+            across = std.f64.max(across, std.f64.min(s.0, s.1))
+        }
+    }
+    let out = Floor { width: across + 1.0, height: across + 1.0, area: area, why_w: "", why_h: "" }
+    let names = ["bottom", "right", "top", "left"]
+    let (need, refs, taken) = edge_needs(f)
+    for k in 0..4u64 {
+        if refs[k].len() < 2 { continue }
+        let least = std.f64.ceil(need[k] + taken)
+        let why = "${std.text.join(refs[k].clone(), ", ")} stand side by side at the ${names[k]} edge and need ${num(std.f64.ceil(need[k]))} mm, so that edge cannot be shorter than ${num(least)} mm"
+        if k % 2 == 0 && least > out.width {
+            out.width = least
+            out.why_w = why
+        } else if k % 2 == 1 && least > out.height {
+            out.height = least
+            out.why_h = why
+        }
+    }
+    out
+}
+
+/// All parts on this size, legal, and all pins connected by a fast routing.
+fn small_try(f: BoardFile, width: f64, height: f64) -> Option<Small> needs { std.tasks.Tasks } {
+    small_why(f, width, height).0
+}
+
+/// small_try, and why the size does not work.
+fn small_why(f: BoardFile, width: f64, height: f64) -> (Option<Small>, str) needs { std.tasks.Tasks } {
+    let size = "${num(width)} x ${num(height)} mm"
+    let g = resized(f, width, height)
+    g.overrides = Vec.new<Placement>()
+    let done = place_with(g, true, TRY_STEPS)
+    if !done.unplaced.is_empty() { return (.None, "${size}: no place for ${std.text.join(done.unplaced, ", ")}") }
+    if !bodies_free(done.file) { return (.None, "${size}: parts touch") }
+    for r in rules_broken(done.file) {
+        if r.0 { return (.None, "${size}: ${r.1}") }
+    }
+    let b = fast_route(done.file, TRY_WORK, TRY_PAD_WORK)
+    let open = router.missing_count(b, "")
+    if open > 0 { return (.None, "${size}: ${open} connections stay open in a fast routing") }
+    (.Some(Small { width: width, height: height, vias: b.vias.len(), mm: board.total_len(b) }), "")
+}
+
+/// The sizes that work, the smallest first, each with one plain sentence.
+/// The search starts from the size that the placement proposes for a board
+/// without a size and makes it smaller: both sides, then the width alone,
+/// then the height alone, in large steps first. Empty: no size works inside
+/// the limits of the file.
+pub fn smallest(source: BoardFile) -> Vec<(f64, f64, str)> needs { std.tasks.Tasks } {
+    let f = source.clone()
+    f.width = 0.0
+    f.height = 0.0
+    f.auto_w = 0.0
+    f.auto_h = 0.0
+    f.overrides = Vec.new<Placement>()
+    let out = Vec.new<(f64, f64, str)>()
+    let .Some(first) = proposed(f, true) else { return out }
+    let low = floor_of(f)
+    let w = first.0.width
+    let h = first.0.height
+    let works = Vec.new<Small>()
+    let why = ""
+    // The proposed size may leave pins open: then it grows.
+    for _ in 0..4 {
+        let got = small_why(f, w, h)
+        if got.0 is .Some(s) {
+            works.push(s)
+            break
+        }
+        why = got.1.clone()
+        w = std.f64.ceil(w * 1.1)
+        h = std.f64.ceil(h * 1.1)
+        if (f.max_w > 0.0 && w > f.max_w) || (f.max_h > 0.0 && h > f.max_h) { break }
+    }
+    if works.is_empty() {
+        out.push((0.0, 0.0, why))
+        return out
+    }
+    for step in SMALL_STEPS {
+        let goes = true
+        while goes {
+            goes = false
+            // Both sides, the width alone, the height alone.
+            for way in [(std.f64.sqrt(step), std.f64.sqrt(step)), (step, 1.0), (1.0, step)] {
+                let nw = std.f64.max(std.f64.floor(w * way.0), std.f64.ceil(low.width))
+                let nh = std.f64.max(std.f64.floor(h * way.1), std.f64.ceil(low.height))
+                if (nw >= w && nh >= h) || nw > 2.0 * nh || nh > 2.0 * nw { continue }
+                if small_try(f, nw, nh) is .Some(s) {
+                    works.push(s)
+                    w = nw
+                    h = nh
+                    goes = true
+                    break
+                }
+            }
+        }
+    }
+    let k = works.len()
+    for i in 0..k {
+        let s = works[k - 1 - i]
+        let said = "the smallest board that holds all parts and connects all pins is ${num(s.width)} x ${num(s.height)} mm (${s.vias} vias, ${num(std.f64.floor(s.mm))} mm of tracks in a fast routing)"
+        // A little more room can save many vias or much copper.
+        if i == 0 && k >= 2 {
+            let r = works[k - 2]
+            let more = r.width * r.height / (s.width * s.height)
+            if more <= SMALL_ROOMY && 20.0 * r.vias.to_f64() + r.mm < SMALL_ROOMY_WIN * (20.0 * s.vias.to_f64() + s.mm) {
+                out.push((r.width, r.height, "${num(s.width)} x ${num(s.height)} mm is the smallest board that works (${s.vias} vias, ${num(std.f64.floor(s.mm))} mm of tracks); ${num(r.width)} x ${num(r.height)} mm has ${r.vias} vias and ${num(std.f64.floor(r.mm))} mm, so this larger size is taken"))
+            }
+        }
+        if s.width <= std.f64.ceil(low.width) + 0.01 && !low.why_w.is_empty() { said = "${said}. ${low.why_w}" }
+        if s.height <= std.f64.ceil(low.height) + 0.01 && !low.why_h.is_empty() { said = "${said}. ${low.why_h}" }
+        out.push((s.width, s.height, said))
+    }
+    out
+}

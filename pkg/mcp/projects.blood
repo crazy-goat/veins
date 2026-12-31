@@ -219,7 +219,9 @@ priv fn last_part(path: str) -> str {
 priv fn project_mark(folder: str) -> Option<ProjectMark> needs { std.sys.Fs } {
     let .Some(text) = read_maybe("${folder}/veins.project") else { return .None }
     try {
-        .Some(std.json.decode<ProjectMark>(text)?)
+        let mark = std.json.decode<ProjectMark>(text)?
+        mark.id = long_id(mark.id)
+        .Some(mark)
     } catch {
         std.json.Bad { .. } => .None,
     }
@@ -253,6 +255,7 @@ priv fn registry_lines() -> Vec<Project> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.new<Project>()
     for line in std.text.split(read_maybe(registry_file()) ?? "", "\n") {
         if parse_line(line) is .Some(p) {
+            p.id = long_id(p.id)
             out.push(p)
         }
     }
@@ -303,8 +306,9 @@ pub fn projects() -> Vec<Project> needs { std.sys.Fs, std.sys.Env } {
 /// The project with this id or name.
 pub fn find_project(word: str) -> Option<Project> needs { std.sys.Fs, std.sys.Env } {
     let all = projects()
+    let id = long_id(word)
     for p in all {
-        if p.id == word {
+        if p.id == id {
             return .Some(p.clone())
         }
     }
@@ -348,6 +352,7 @@ priv fn new_id(taken: Vec<Project>) -> str needs { std.sys.Clock, std.sys.Proces
             id = "${id}${LETTERS[at..at + 1]}"
             n /= LETTERS.len()
         }
+        id = "${id}00"
         let used = false
         for p in taken {
             used = used || p.id == id
@@ -375,9 +380,59 @@ priv fn free_name(list: Vec<Project>, want: str, id: str) -> str {
     }
 }
 
+/// An ID has four letters and "00". The short form of before still works.
+pub fn long_id(word: str) -> str {
+    if word.len() == 6 && word.starts_with("p-") { "${word}00" } else { word.clone() }
+}
+
+/// True for the long form of an ID.
+pub fn id_form(id: str) -> bool {
+    if id.len() != 8 || !id.starts_with("p-") || !id.ends_with("00") {
+        return false
+    }
+    for i in 2..6u64 {
+        if !LETTERS.contains(id[i..i + 1].clone()) {
+            return false
+        }
+    }
+    true
+}
+
+/// An ID that no project has yet.
+pub fn free_id() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    new_id(registry_lines())
+}
+
+/// The words that are a help topic or a command: no project has such a name.
+const TOPIC_WORDS: [str; 33] = ["start", "json", "lua", "schematic", "board", "place", "route", "check", "factory", "notes", "errors", "repair", "own-part", "change", "clear", "history", "finish", "lock", "unlock", "component", "note", "manual", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "projects"]
+
+/// The name that a new project gets for the word that the person gave.
+pub fn not_a_topic(name: str) -> str {
+    if TOPIC_WORDS.to_vec().contains(name) { "$name-board" } else { name.clone() }
+}
+
+/// What to say for an ID or a name that no project has.
+pub fn unknown_project(word: str) -> str {
+    let id = long_id(word)
+    let (what, make) = if id_form(id) { (id.clone(), "veins new <name> --id $id --about \"<what the person wants>\"") } else { (word.clone(), "veins new ${not_a_topic(folder_name(word))} --about \"<what the person wants>\"") }
+    "There is no project $what yet. To make it: $make\nTake the name and the wish from the text that the person gave you."
+}
+
+/// The start of the work on one project: what it is and the next command.
+pub fn start_text(p: Project) -> str needs { std.sys.Fs, std.sys.Env } {
+    let want: str = if p.description.trim().is_empty() { "(not said: ask the person)" } else { p.description.trim().clone() }
+    let next: str = if file_there(p.board) { "  veins check ${p.id}" } else { "Write the whole design as one JSON file into ${p.board}\n(how: veins help json start), then run:\n  veins check ${p.id}" }
+    "Project: ${p.name} (ID ${p.id})\nFolder: ${p.folder}\nWhat the person wants: ${want}\nState: ${project_stage(p)}\n\nNext:\n$next\n"
+}
+
 /// Enter a board file, or say again that it is used. A folder that was moved
 /// keeps its id. None when the registry cannot be written.
 pub fn register_project(name: str, board: str, description: str) -> Option<Project> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    register_project_as(name, board, description, "")
+}
+
+/// As register_project; a new project takes the ID `want` when it is free.
+pub fn register_project_as(name: str, board: str, description: str, want: str) -> Option<Project> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let folder = folder_of_file(board)
     let done: Option<Project> = try {
         std.sys.Fs.make_dir_all(state_dir())?
@@ -411,7 +466,7 @@ pub fn register_project(name: str, board: str, description: str) -> Option<Proje
             // A folder of the registry that was lost keeps its id.
             let id: str = match mark {
                 .Some(m) => m.id.clone(),
-                .None => new_id(list),
+                .None => if id_form(want) { want.clone() } else { new_id(list) },
             }
             for x in list {
                 if x.id == id {
@@ -419,7 +474,7 @@ pub fn register_project(name: str, board: str, description: str) -> Option<Proje
                 }
             }
             let now = now_seconds()
-            let made = Project { id: id.clone(), name: free_name(list, if name.is_empty() { "project-1" } else { name.clone() }, id), folder: folder.clone(), board: board.clone(), description: description.clone(), created: now, used: now }
+            let made = Project { id: id.clone(), name: free_name(list, if name.is_empty() { "project-1" } else { not_a_topic(name) }, id), folder: folder.clone(), board: board.clone(), description: description.clone(), created: now, used: now }
             list.push(made.clone())
             made
         }
@@ -436,7 +491,8 @@ pub fn register_project(name: str, board: str, description: str) -> Option<Proje
 }
 
 /// Change the name of a project ("" to forget it). The reason when not done.
-pub fn change_project(id: str, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn change_project(short: str, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let id = long_id(short)
     let want = folder_name(name)
     if want.is_empty() && !name.is_empty() {
         return "give a name with letters or digits"

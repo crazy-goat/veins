@@ -462,6 +462,12 @@ const LNS_ROUNDS: u64 = 150
 const WIDE_SUPPLY: f64 = 1.0
 const SUPPLY_CLEAR: f64 = 0.25
 
+/// The routing for the price stops each job after this many search nodes, and
+/// this many more for each pad. A board that routes with less work (the clock
+/// with 355 pads does) gets the result of a routing without a limit.
+const PRICE_WORK: u64 = 2000000
+const PRICE_PAD_WORK: u64 = 110000
+
 /// So many placements of the search are routed at most.
 const LNS_ROUTED: u64 = 4
 
@@ -471,7 +477,7 @@ const LNS_WIN: f64 = 0.99
 /// What the first routing of the places costs: 20 mm for a via, 1000 mm for an
 /// open connection, and the copper.
 fn route_price(f: BoardFile) -> f64 needs { std.tasks.Tasks } {
-    let b = provide { route.Timer.Null } { router.route_parallel(to_board(f), "") }
+    let b = fast_route(f, PRICE_WORK, PRICE_PAD_WORK)
     1000.0 * router.missing_count(b, "").to_f64() + 20.0 * b.vias.len().to_f64() + board.total_len(b)
 }
 
@@ -493,28 +499,31 @@ fn better_of_both(done: Placed) -> Placed needs { std.tasks.Tasks } {
         spots.push(place.Spot { x: it.x, y: it.y, turn: it.turn })
     }
     let found = place.lns_all(built.problem.clone(), place.Answer { spots: spots, failed: Vec.new<u64>(), cost: 0.0 }, LNS_ROUNDS)
-    // One routed result of a placement moves much: route the best few. The
-    // first must win against the places as they are, else the others are not
-    // tried (this keeps the time of a board that the search does not help).
-    let base = route_price(f) + place.supply_price(built.problem)
-    let best = base * LNS_WIN
-    let kept = f.clone()
-    let won = false
-    let last = -1.0
-    let tried: u64 = 0
+    // One routed result of a placement moves much: route the best few, side
+    // by side with the places as they are, and keep the cheapest.
+    let files = [f.clone()].to_vec()
     for got in found {
-        if tried >= LNS_ROUTED { break }
+        if files.len() > LNS_ROUTED { break }
         let file = spread(f, built, got.spots.view_of()).0
         if check(file).len() > check(f).len() || rules_broken(file).len() > rules_broken(f).len() { continue }
-        tried += 1
-        let price = route_price(file) + place.supply_price(problem_of(file, false, free.view_of()).problem)
-        if price < best {
-            best = price
-            kept = file
+        files.push(file)
+    }
+    let prices = std.tasks.par_map(files.view_of(), {
+        (g: BoardFile) -> f64 => route_price(g) + place.supply_price(problem_of(g, false, free.view_of()).problem)
+    })
+    let best = prices[0] * LNS_WIN
+    let kept = f.clone()
+    let won = false
+    // The first result of the search must win against the places as they are,
+    // else no other is taken: on a large board the fast routing says too
+    // little (the clock got 92 vias for 52 with the cheapest of four).
+    let last = if files.len() > 1 && prices[1] < best { files.len() } else { 1u64 }
+    for k in 1..last {
+        if prices[k] < best {
+            best = prices[k]
+            kept = files[k].clone()
             won = true
         }
-        if !won || std.f64.abs(price - last) < 1.0e-6 { break }
-        last = price
     }
     if !won { return done.clone() }
     Placed { file: kept.clone(), moved: done.moved, unplaced: Vec.new<str>(), before_mm: done.before_mm, after_mm: airwire_mm(kept), spread: done.spread }
@@ -1367,7 +1376,10 @@ fn place_sized(path: str, said: str) -> ToolOut needs { std.tasks.Tasks, std.sys
     }
     let next = resized(f, size.0, size.1)
     let refused = "the parts do not fit on ${num(size.0)} x ${num(size.1)} mm: the file is unchanged"
-    if !holds(next, size.0, size.1) {
+    // The quick packing test says no for some boards that the placement
+    // fills well (a module with parts at its edge): only a board that is
+    // smaller than its parts is refused without a try.
+    if !holds(next, size.0, size.1) && fill_of(next) > 1.0 {
         return tool_error(refused.clone())
     }
     try {
@@ -1401,6 +1413,29 @@ pub fn board_place(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, std
     }
     if arg_text(args, "size") is .Some(said) {
         return place_sized(path, said)
+    }
+    if args.get_view("smallest") is .Some(v) && (v.as_bool() ?? false) {
+        let f = try {
+            load(path)?
+        } catch {
+            FileError { message } => return tool_error(message),
+        }
+        let .Some(before) = read_maybe(path) else {
+            return tool_error("cannot read ${path}")
+        }
+        let why = ""
+        for got in smallest(f) {
+            if got.0 <= 0.0 {
+                why = " (${got.2})"
+                continue
+            }
+            let out = place_sized(path, "${num(got.0)}x${num(got.1)}")
+            if !out.is_error {
+                return ToolOut { text: "{\"smallest\": ${std.json.encode(got.2)}, ${out.text[1..out.text.len()]}", is_error: false, image: out.image.clone() }
+            }
+            let _ = write_whole(path, before)
+        }
+        return tool_error("no tried board size holds all parts and connects all pins${why}; the file is unchanged. Raise board_limits or take parts away")
     }
     let all = match args.get_view("all") {
         .Some(v) => v.as_bool() ?? false,

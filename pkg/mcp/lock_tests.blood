@@ -263,3 +263,25 @@ test "past the time limit the open nets are joined only until the end, and the b
     }
     }
 }
+
+test "a net with priority is laid before the others, by hand and by auto" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("priority"), "")
+        assert !lock_call("net_set", "\"file\":${std.json.encode(path)},\"name\":\"C\",\"priority\":\"first\"").contains("\"isError\":true")
+        assert lock_call("net_set", "\"file\":${std.json.encode(path)},\"name\":\"C\",\"priority\":\"soon\"").contains("\"isError\":true")
+        let f = try {
+            load(path)?
+        } catch {
+            FileError { .. } => { assert false; return },
+        }
+        let b = to_board(f)
+        assert board.net_priority(b, "C") == 0
+        assert board.net_priority(b, "A") == 2
+        assert router.order_nets(b, "", 0)[0] == "C"
+        let g = f.clone()
+        g.priorities = "auto"
+        assert board.net_priority(to_board(g), "GND") == 1
+    }
+    }
+}

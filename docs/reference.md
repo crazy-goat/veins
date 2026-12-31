@@ -104,7 +104,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `schematic_approve` | `file`, `person_said` | Optional mark "a person checked this schematic" (`<name>.approved.json`). No tool waits for it; a change of parts, values, nets or `nc` makes it old. Without it `board_check`, `board_factory` and the order text say so. |
 | `erc_accept` | `file`, `rule`, `where`, `reason` | Accepts one electrical warning. `board_check` and `schematic_show` list the findings in `electrical`; an error stops placing, routing and the factory files. |
 | `schematic_list` | `file` | The netlist as text. |
-| `net_set` | `file`, `name`, `width` | Changes the track width of a net. |
+| `net_set` | `file`, `name`, `width`, `track`, `priority` | Changes the track width, type or priority of a net. `priority`: `first`, `normal` or `last` (also on a track type, `""`: from the type); a first net is laid earlier, pushed away last and changes side by a via 5 times dearer. Locked tracks stay above all. |
 | `board_route` | `ground_fill` | `lines` (default), `small`, `medium`, `full`; `auto` removes the choice. `board_factory` and `board_export` add the GND fill; the choice in the window wins. |
 | `part_move` | `file`, `ref`, `x`, `y`, optional `rotation`, `side` | Writes the position in `parts` and deletes the generated position of the part. |
 | `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |

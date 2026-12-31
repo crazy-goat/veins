@@ -18,6 +18,7 @@ pub struct TrackType {
     current: f64 = 0.0
     clearance: f64 = 0.0
     note: str = ""
+    priority: str = ""
 }
 
 /// 0.048 * 10^0.44.
@@ -178,6 +179,17 @@ pub fn net_width_of(f: BoardFile, n: Net) -> f64 {
         .Some(t) => t.width,
         .None => 0.0,
     }
+}
+
+/// When the router takes a net: 0 first, 1 GND in "auto", 2 normal, 3 last.
+/// None: nothing is said. The field by hand wins over that of the type.
+fn priority_of(f: BoardFile, n: Net) -> Option<u64> {
+    let said = if !n.priority.is_empty() { n.priority.clone() } else { match type_used(f, n) { .Some(t) => t.priority.clone(), .None => "" } }
+    if said == "first" { return .Some(0) }
+    if said == "normal" { return .Some(2) }
+    if said == "last" { return .Some(3) }
+    if f.priorities != "auto" { return .None }
+    if feeds(n) { .Some(0) } else if is_ground(n.name) { .Some(1) } else { .None }
 }
 
 /// A supply net by what the board file says: its name or its track type.
@@ -393,7 +405,7 @@ fn types_of(root: std.json.Value) -> Vec<TrackType> {
     if owned is std.json.Value.Object { keys, values } {
         for i in 0..keys.len() {
             let v = values[i].clone()
-            out.push(TrackType { name: keys[i].clone(), width: num_or(v, "width", 0.0), current: num_or(v, "current", 0.0), clearance: num_or(v, "clearance", 0.0), note: text_or(v, "note", "") })
+            out.push(TrackType { name: keys[i].clone(), width: num_or(v, "width", 0.0), current: num_or(v, "current", 0.0), clearance: num_or(v, "clearance", 0.0), note: text_or(v, "note", ""), priority: text_or(v, "priority", "") })
         }
     }
     out
@@ -423,6 +435,7 @@ fn types_text(types: Vec<TrackType>) -> str {
         if t.current != 0.0 { fields.push("\"current\": ${num(t.current)}") }
         if t.clearance != 0.0 { fields.push("\"clearance\": ${num(t.clearance)}") }
         if !t.note.is_empty() { fields.push("\"note\": ${std.json.encode(t.note)}") }
+        if !t.priority.is_empty() { fields.push("\"priority\": ${std.json.encode(t.priority)}") }
         rows.push("    ${std.json.encode(t.name)}: {${std.text.join(fields, ", ")}}")
     }
     "{\n${std.text.join(rows, ",\n")}\n  }"

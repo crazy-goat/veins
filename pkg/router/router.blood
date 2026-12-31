@@ -45,6 +45,8 @@ const BLOCKERS_TRIED: u64 = 4
 const SHORT_MM: f64 = 5.0
 /// Extra path length that one via costs.
 const VIA_COST: f64 = 10.0
+/// A via in a net that goes first costs this many times more.
+const FIRST_VIA: f64 = 5.0
 /// Layer policies: no preference; long on top and short on the bottom; top
 /// horizontal and bottom vertical.
 pub const POLICY_FREE: u64 = 0
@@ -86,8 +88,9 @@ fn wall_deadline() -> u64 needs { route.Timer } {
 }
 
 /// The work counter of one job. A board with more than BIG_PADS pads gets BOARD_WORK.
-fn job_clock(b: board.Board, wall: u64) -> route.Work {
-    let end = if b.pads.len() > BIG_PADS { BOARD_WORK } else { 0u64 }
+fn job_clock(b: board.Board, wall: u64, most: u64) -> route.Work {
+    let big = b.pads.len() > BIG_PADS
+    let end = if most != 0 && !(big && most > BOARD_WORK) { most } else if big { BOARD_WORK } else { 0u64 }
     route.Work { used: 0, end: end, wall: wall }
 }
 
@@ -636,6 +639,8 @@ priv fn search_link(b: board.Board, net: str, sources: [route.Terminal], target:
         if clk.used >= lim || expired(clk) { return Option.None }
         let w = if i == 0 && !rough { width + 0.4 } else { width }
         let lc = layered_config(cfgs[i], vias, policy, rough)
+        // A supply track that goes first changes the side at a pin, rarely by a via.
+        if board.net_priority(b, net) == 0 { lc.via_cost = lc.via_cost * FIRST_VIA }
         // A pad "~name" is on a ground plane (see pkg/plane).
         for p in b.pads {
             if p.net.starts_with("~") {
@@ -863,6 +868,9 @@ fn net_mst(b: board.Board, net: str) -> f64 {
 fn net_better(kind: u64, b: board.Board, na: str, nb: str) -> bool {
     let pa = terminals(b, na).len()
     let pb = terminals(b, nb).len()
+    let ra = board.net_priority(b, na)
+    let rb = board.net_priority(b, nb)
+    if ra != rb { return ra < rb }
     let ma = net_mst(b, na)
     let mb = net_mst(b, nb)
     if kind == 1 {
@@ -961,7 +969,9 @@ fn find_blockers(work: board.Board, failed_net: str, order: [str], tabu: [str]) 
         if name != failed_net && !contains(tabu, name) && has_unlocked(work, name) {
             let score = net_corridor_score(work, name, terms.view_of())
             if score <= 8.0 {
-                found.push(Blocker { net: name.clone(), score: score, idx: oi })
+                // A net that goes first is pushed away last.
+                let dear = 4.0 * (2.0 - board.net_priority(work, name).to_f64())
+                found.push(Blocker { net: name.clone(), score: score + dear, idx: oi })
             }
         }
         oi = oi + 1
@@ -1493,9 +1503,11 @@ struct Air {
     len: f64
     /// Sort key of the start order; 0 without one.
     key: f64
+    rank: u64
 }
 
 fn air_less(x: Air, y: Air) -> bool {
+    if x.rank != y.rank { return x.rank < y.rank }
     if std.f64.abs(x.key - y.key) > EPS { return x.key < y.key }
     if std.f64.abs(x.len - y.len) > EPS { return x.len < y.len }
     if x.name != y.name { return x.name < y.name }
@@ -1546,7 +1558,7 @@ fn airwires(b: board.Board, names: [str], order: u64) -> Vec<Air> {
                 }
             }
             used[bj] = true
-            all.push(Air { net: ni, name: name.clone(), a: bi, c: bj, ida: terms[bi].id.clone(), idc: terms[bj].id.clone(), len: bd, key: order_key(b, order, terms[bi].pt, terms[bj].pt) })
+            all.push(Air { net: ni, name: name.clone(), a: bi, c: bj, ida: terms[bi].id.clone(), idc: terms[bj].id.clone(), len: bd, key: order_key(b, order, terms[bi].pt, terms[bj].pt), rank: board.net_priority(b, name) })
         }
         ni = ni + 1
     }
@@ -1561,7 +1573,7 @@ fn airwires(b: board.Board, names: [str], order: u64) -> Vec<Air> {
         if best < 0 { break }
         let u = best.to_u64()
         done[u] = true
-        out.push(Air { net: all[u].net, name: all[u].name.clone(), a: all[u].a, c: all[u].c, ida: all[u].ida.clone(), idc: all[u].idc.clone(), len: all[u].len, key: all[u].key })
+        out.push(Air { net: all[u].net, name: all[u].name.clone(), a: all[u].a, c: all[u].c, ida: all[u].ida.clone(), idc: all[u].idc.clone(), len: all[u].len, key: all[u].key, rank: all[u].rank })
     }
     out
 }
@@ -1841,8 +1853,8 @@ fn staged_pass(b: board.Board, only_net: str, policy: u64, order: u64, mut clk: 
 
 /// Candidate `kind` of the first phase: 0 is the staged router, 1..=4 are the
 /// net orderings on top of the short connections. Each candidate has its own work counter.
-fn start_candidate(b: board.Board, short: board.Board, only_net: str, kind: u64, policy: u64, order: u64, wall: u64, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
-    let clk = job_clock(b, wall)
+fn start_candidate(b: board.Board, short: board.Board, only_net: str, kind: u64, policy: u64, order: u64, wall: u64, most: u64, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let clk = job_clock(b, wall, most)
     if kind == 0 {
         staged_pass(b, only_net, policy, order, mut clk, emit)
     } else {
@@ -1851,8 +1863,8 @@ fn start_candidate(b: board.Board, short: board.Board, only_net: str, kind: u64,
 }
 
 /// One continuation job: fill the board in one net order with its own work counter.
-fn improve_job(b: board.Board, order: Vec<str>, only_net: str, mode: Mode, wall: u64, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
-    let clk = job_clock(b, wall)
+fn improve_job(b: board.Board, order: Vec<str>, only_net: str, mode: Mode, wall: u64, most: u64, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
+    let clk = job_clock(b, wall, most)
     improve_core(b, order, only_net, mode, mut clk, emit)
 }
 
@@ -1897,9 +1909,17 @@ pub fn route_parallel(b: board.Board, only_net: str) -> board.Board needs { std.
     route_parallel_policy(b, only_net, POLICY)
 }
 
+/// route_parallel that stops each of its jobs after `most` search nodes and
+/// keeps what it has: for a try that must take the same time on each computer.
+pub fn route_parallel_work(b: board.Board, only_net: str, most: u64) -> board.Board needs { std.tasks.Tasks, route.Timer } {
+    // A board with many SMD parts has its own way, as in route_parallel.
+    if only_net.is_empty() && many_smd(b) { return connect(b, only_net) }
+    route_parallel_start(b, only_net, POLICY, ORDER_NONE, most)
+}
+
 /// route_parallel with a chosen layer policy (POLICY_*).
 pub fn route_parallel_policy(b: board.Board, only_net: str, policy: u64) -> board.Board needs { std.tasks.Tasks, route.Timer } {
-    route_parallel_start(b, only_net, policy, ORDER_NONE)
+    route_parallel_start(b, only_net, policy, ORDER_NONE, 0)
 }
 
 /// The start order of `route --order NAME`.
@@ -1911,13 +1931,13 @@ pub fn parse_order(name: str) -> Option<u64> {
 
 /// route_parallel with one start candidate: all links in the start order `order`.
 pub fn route_parallel_ordered(b: board.Board, only_net: str, order: u64) -> board.Board needs { std.tasks.Tasks, route.Timer } {
-    route_parallel_start(b, only_net, POLICY, order)
+    route_parallel_start(b, only_net, POLICY, order, 0)
 }
 
-fn route_parallel_start(b: board.Board, only_net: str, policy: u64, order: u64) -> board.Board needs { std.tasks.Tasks, route.Timer } {
+fn route_parallel_start(b: board.Board, only_net: str, policy: u64, order: u64, most: u64) -> board.Board needs { std.tasks.Tasks, route.Timer } {
     let wall = wall_deadline()
     // The main thread counts its own work: the short pass, the vias and the finish.
-    let mc = job_clock(b, wall)
+    let mc = job_clock(b, wall, most)
     // A start order has no short pass and only the staged candidate.
     let short = if order == ORDER_NONE {
         provide { route.Sink.Null } {
@@ -1933,7 +1953,7 @@ fn route_parallel_start(b: board.Board, only_net: str, policy: u64, order: u64) 
     }
     let results = std.tasks.par_map(jobs.view_of(), {
         (j: Job) -> board.Board => provide { route.Sink.Null } {
-            start_candidate(b, j.board, only_net, j.kind, policy, order, wall, false)
+            start_candidate(b, j.board, only_net, j.kind, policy, order, wall, most, false)
         }
     })
     let best = pick(results, only_net, results[0])
@@ -1954,7 +1974,7 @@ fn route_parallel_start(b: board.Board, only_net: str, policy: u64, order: u64) 
             }
             let next = std.tasks.par_map(more.view_of(), {
                 (j: Job) -> board.Board => provide { route.Sink.Null } {
-                    improve_job(j.board, j.order, only_net, mode, wall, false)
+                    improve_job(j.board, j.order, only_net, mode, wall, most, false)
                 }
             })
             let cand = pick(next, only_net, best)
@@ -1983,11 +2003,11 @@ fn report_progress(b: board.Board, only_net: str, total: u64, phase: str) needs 
 /// library use). Same candidates, same order, same choice.
 fn route_serial_core(b: board.Board, only_net: str, policy: u64, emit: bool) -> board.Board needs { route.Sink, route.Timer } {
     let wall = wall_deadline()
-    let mc = job_clock(b, wall)
+    let mc = job_clock(b, wall, 0)
     let short = airwire_pass(b, order_nets(b, only_net, 0).view_of(), SHORT_MM, policy, ORDER_NONE, mut mc, false)
     let results = Vec.new<board.Board>()
     for kind in 0..START_KINDS {
-        results.push(start_candidate(b, short, only_net, kind, policy, ORDER_NONE, wall, emit))
+        results.push(start_candidate(b, short, only_net, kind, policy, ORDER_NONE, wall, 0, emit))
     }
     let best = pick(results, only_net, results[0])
     for vias in [false, true] {
@@ -1999,7 +2019,7 @@ fn route_serial_core(b: board.Board, only_net: str, policy: u64, emit: bool) -> 
             if expired(mc) || missing_count(best, only_net) == 0 { break }
             let next = Vec.new<board.Board>()
             for kind in 0..NEXT_KINDS {
-                next.push(improve_job(best, next_order(b, only_net, kind), only_net, mode, wall, emit))
+                next.push(improve_job(best, next_order(b, only_net, kind), only_net, mode, wall, 0, emit))
             }
             let cand = pick(next, only_net, best)
             if !score_less(score(cand, only_net), score(best, only_net)) { break }

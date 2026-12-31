@@ -117,7 +117,7 @@ test "a choice keeps the text of each choice" {
         assert mcp.name_from("A bell for my garden gate.") == "garden-gate-bell"
         assert mcp.name_from("") == "my-board"
         assert p.idea.text == "my own wish"
-        assert agent_text("x", "", "").contains("made when you create")
+        assert agent_text("x", "p-2kms00", "").contains("Run \"veins help p-2kms00\" first")
     }
 }
 
@@ -235,4 +235,30 @@ test "names from words: plain letters, no small words, whole words" {
     assert mcp.folder_name("Лампа") == "project-1" && mcp.folder_name("  ../ ") == ""
     assert mcp.next_name("project-1", 2) == "project-2" && mcp.next_name("lamp", 2) == "lamp-2"
     assert mcp.safe_name("Überraschung für Zoë, très ČESKÁ") == "uberraschung-fur-zoe-tres-ceska"
+}
+
+test "the text alone makes no folder; a project that a command made gets a waiting tab" {
+    provide { std.sys.Host } {
+        let s = viewer("")
+        new_page(mut s.page)
+        reserve(mut s.page)
+        let id = s.page.reserved.clone()
+        replace_all_text(mut s.page, "A lamp ${std.sys.Process.pid()}")
+        ui.TextField.set(mut s.page.name, "text-only-${std.sys.Process.pid()}")
+        s.page.name_mine = true
+        let before = mcp.projects().len()
+        on_page(mut s, "copy-only")
+        assert mcp.id_form(id) && s.page.folder.is_empty() && mcp.projects().len() == before
+        assert s.clip is .Some(text) && text.contains("veins help ${id}") && s.page.notice == "Copied"
+        let a = app_of(viewer(""), false)
+        let folder = "${mcp.projects_home()}/made-${std.sys.Process.pid()}"
+        try std.sys.Fs.make_dir_all(folder)
+        assert mcp.register_project_as("made-${std.sys.Process.pid()}", "${folder}/made.board.json", "x", id) is .Some(p) && p.id == id
+        let tabs = a.views.len()
+        add_quiet(mut a)
+        assert a.views.len() > tabs && a.active == 0 && a.views[a.views.len() - 1].page.folder == folder
+        // The page reserves another ID now.
+        on_page(mut s, "copy-only")
+        assert s.page.reserved != id
+    }
 }

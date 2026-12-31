@@ -143,7 +143,7 @@ You can look at the schematic at any time in the window (`veins open`). Click **
 
 The usual way is the command line. Start `veins open` (or the window program): the page "New project" makes a folder and gives you a text for your agent (Claude Code, Codex or another one that can run commands). The window shows the board when the agent writes it. There is one window, and each project is a tab in it. `veins` must be in the `PATH`.
 
-Each project has a name and a short ID (`p-7k2m`) that never changes: `veins new lamp "a red lamp"`, then `veins check lamp` or `veins check p-7k2m`. `veins projects` lists them; `veins projects rename <id> <name>` and `veins projects forget <id>` change only the list, never your files.
+Each project has a name and a short ID (`p-7k2m00`) that never changes: `veins new lamp "a red lamp"`, then `veins check lamp` or `veins check p-7k2m00`. `veins help <id or name>` starts the work on one project. An ID is `p-` and six characters, the last two are `00`; the short form of before still works. `veins new lamp --id p-7k2m00 --about "a red lamp"` makes the project that the window announced. `veins projects` lists them; `veins projects rename <id> <name>` and `veins projects forget <id>` change only the list, never your files.
 
 Install the skill, in the folder where you work with the LLM:
 

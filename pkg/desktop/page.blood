@@ -38,6 +38,8 @@ pub struct Page {
     /// The project of step 2; "" in step 1.
     folder: str = ""
     id: str = ""
+    /// The ID that the next new project gets: the text has it already.
+    reserved: str = ""
     title: str = ""
     seen_file: str = ""
     /// The text box has the keyboard.
@@ -76,9 +78,10 @@ pub struct Page {
 
 /// The text for the agent. The ID is "" before the project is made.
 pub fn agent_text(name: str, id: str, words: str) -> str {
-    let project: str = if id.is_empty() { "Project: $name (its ID is made when you create the project)" } else { "Project: $name (ID $id)\nUse the ID in every veins command, for example: veins check $id" }
+    let first: str = if id.is_empty() { "veins help" } else { "veins help $id" }
+    let project: str = if id.is_empty() { "Project: $name" } else { "Project: $name (ID $id)\nUse the ID in every veins command, for example: veins check $id" }
     let want: str = if words.trim().is_empty() { "(ask me)" } else { words.trim().clone() }
-    "Design a circuit board for me with the command line program \"veins\".\n\n$project\n\nWhat I want: $want\n\n1. Run \"veins help\" first and follow it.\n2. Do many things in one command: search all parts together, write the whole design as one file.\n3. Run \"veins check\" and repair until it says OK. Connect the pins with \"veins route\" and look at the picture. When you are content with the places, run \"veins finish\", then make the factory files.\nAsk me only what I alone can know: my parts, my power supply, my box."
+    "Design a circuit board for me with the command line program \"veins\".\n\n$project\n\nWhat I want: $want\n\n1. Run \"$first\" first and follow it.\n2. Do many things in one command: search all parts together, write the whole design as one file. Do not write a board size: leave it out and the program makes a small good board; write it only when I named a size or a box.\n3. Run \"veins check\" and repair until it says OK. Connect the pins with \"veins route\" and look at the picture. When you are content with the places, run \"veins finish\", then make the factory files.\nAsk me only what I alone can know: my parts, my power supply, my box."
 }
 
 priv fn parent_of(p: Page) -> str needs { std.sys.Env } {
@@ -166,6 +169,14 @@ pub fn replace_all_text(mut p: Page, text: str) {
     replace(mut p.idea, text, false)
 }
 
+/// A new reserved ID when there is none or a project took it.
+pub fn reserve(mut p: Page) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if p.reserved.is_empty() || mcp.find_project(p.reserved) is .Some(_) {
+        p.reserved = mcp.free_id()
+        free_name(mut p)
+    }
+}
+
 /// "Create project": the folder with the text of the page.
 pub fn create_project(mut p: Page) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     free_name(mut p)
@@ -175,7 +186,7 @@ pub fn create_project(mut p: Page) needs { std.sys.Fs, std.sys.Env, std.sys.Proc
     }
     let folder = "${parent_of(p)}/${p.free}"
     let done = (try std.sys.Fs.make_dir_all(folder)).is_ok()
-    let entered: Option<mcp.Project> = if done { mcp.register_project(p.free, "${folder}/${p.free}.board.json", p.idea.text) } else { .None }
+    let entered: Option<mcp.Project> = if done { mcp.register_project_as(p.free, "${folder}/${p.free}.board.json", p.idea.text, p.reserved) } else { .None }
     let .Some(project) = entered else {
         p.notice = "Veins may not write in this folder. Choose another one with \"Change…\"."
         return
@@ -327,6 +338,16 @@ pub fn on_page(mut s: Viewer, act: str) needs { std.sys.Env, std.sys.Fs, std.sys
     if act == "create" && s.page.folder.is_empty() && s.page.idea.text.trim().is_empty() {
         // The button is quiet until there is a description.
         s.page.want_words = true
+    } else if act == "copy-only" && s.page.folder.is_empty() {
+        // The text alone: the agent makes the project.
+        if s.page.idea.text.trim().is_empty() {
+            s.page.want_words = true
+        } else {
+            reserve(mut s.page)
+            free_name(mut s.page)
+            copy_text(mut s, s.page.free.clone(), s.page.reserved.clone(), s.page.idea.text.clone())
+            s.page.notice = "Copied"
+        }
     } else if act == "create" && s.page.folder.is_empty() {
         // One button: the project, and its text to the clipboard.
         create_project(mut s.page)
@@ -439,6 +460,7 @@ pub fn page_tick(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process
         return
     }
     if s.page.folder.is_empty() {
+        reserve(mut s.page)
         // The name from the words follows the words.
         if s.page.name.value.trim().is_empty() {
             free_name(mut s.page)
