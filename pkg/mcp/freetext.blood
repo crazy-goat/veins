@@ -1,0 +1,163 @@
+namespace mcp
+
+// Printed texts of the person ("texts"): the turn, a place at an edge or in a
+// corner, and the words {version} and {date}.
+
+/// From the edge of the board to a text with a place such as "top-left", in mm.
+const TEXT_EDGE: f64 = 1.5
+/// Stands for the date until the factory files are made; as long as a date.
+const NO_DATE: str = "YYYY-MM-DD"
+const TEXT_PLACES: [str; 8] = ["top-left", "top", "top-right", "left", "right", "bottom-left", "bottom", "bottom-right"]
+
+/// What is wrong with one item of "texts"; "": nothing.
+fn text_fault(item: std.json.Value) -> str {
+    let name = "text ${std.json.encode(text_or(item, "text", ""))}"
+    if item.get_view("turn") is .Some(v) {
+        let n = v.as_f64() ?? -1.0
+        if n != 0.0 && n != 90.0 && n != 180.0 && n != 270.0 {
+            return "${name}: turn is 0, 90, 180 or 270 degrees, not ${std.json.encode(v.to_owned())}"
+        }
+    }
+    if item.get_view("at") is .Some(v) {
+        let word = text_or(item, "at", "")
+        if kind_of(v.clone()) != "a text" || !word.is_empty() && !TEXT_PLACES.to_vec().contains(word) {
+            return "${name}: at is ${std.text.join(TEXT_PLACES.to_vec(), ", ")}, not ${std.json.encode(v.to_owned())}"
+        }
+        if !word.is_empty() && (item.get_view("x") is .Some(_) || item.get_view("y") is .Some(_)) {
+            return "${name}: give the place as x and y, or as at, not both"
+        }
+        if !word.is_empty() && (num_or(item, "r", 0.0) > 0.0 || !text_or(item, "of", "").is_empty()) {
+            return "${name}: a text on a circle (r) or of a part (of) needs x and y, not at"
+        }
+    }
+    ""
+}
+
+/// The first fault of the texts under `key`; "": none.
+fn texts_fault(v: std.json.Value) -> str {
+    for item in list_of(v, "texts") {
+        let fault = text_fault(item)
+        if !fault.is_empty() {
+            return fault
+        }
+    }
+    ""
+}
+
+/// Half the width and half the height that a word takes in the print, in mm.
+fn text_half(word: str, h: f64, turn: f64) -> (f64, f64) {
+    let long = std.f64.max(0.4, word.len().to_f64() * h * 0.75 - h * 0.25) / 2.0
+    if turn == 90.0 || turn == 270.0 { (h / 2.0, long) } else { (long, h / 2.0) }
+}
+
+/// The lines of a text turned by 0, 90, 180 or 270 degrees, against the clock.
+fn turned_lines(text: str, cx: f64, cy: f64, h: f64, turn: f64) -> Vec<(geom.Pt, geom.Pt)> {
+    let lines = text_lines(text, cx, cy, h, turn == 90.0 || turn == 270.0)
+    if turn < 180.0 {
+        return lines
+    }
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
+    for l in lines {
+        out.push((geom.Pt { x: 2.0 * cx - l.0.x, y: 2.0 * cy - l.0.y }, geom.Pt { x: 2.0 * cx - l.1.x, y: 2.0 * cy - l.1.y }))
+    }
+    out
+}
+
+/// The words with the version and the date in them.
+fn filled(text: str, version: str, day: str) -> str {
+    if !text.contains("{") {
+        return text.clone()
+    }
+    let with_version = if version.is_empty() { text.clone() } else { std.text.replace(text, "{version}", version) }
+    std.text.replace(with_version, "{date}", if day.is_empty() { NO_DATE } else { day })
+}
+
+/// Fills the words and turns "at" into x and y. The parts have their places.
+fn settle_texts(mut f: BoardFile) {
+    for i in 0..f.silk_texts.len() {
+        let t = f.silk_texts[i].clone()
+        t.text = filled(t.text, f.version, f.today)
+        if !t.at.is_empty() && has_size(f) {
+            let at = edge_place(f, t)
+            t.x = at.0
+            t.y = at.1
+            t.at = ""
+        }
+        f.silk_texts[i] = t
+    }
+}
+
+/// The centre of a text at an edge or in a corner: as near as the outline
+/// allows, and beside a mounting hole that has the same corner.
+fn edge_place(f: BoardFile, t: SilkText) -> (f64, f64) {
+    let half = text_half(t.text, std.f64.max(t.size, 0.8), t.turn)
+    let left = t.at.ends_with("left")
+    let right = t.at.ends_with("right")
+    let top = t.at.starts_with("top")
+    let bottom = t.at.starts_with("bottom")
+    let dx: f64 = if left { 1.0 } else if right { -1.0 } else { 0.0 }
+    let dy: f64 = if top { 1.0 } else if bottom { -1.0 } else { 0.0 }
+    let x = if left { TEXT_EDGE + half.0 } else if right { f.width - TEXT_EDGE - half.0 } else { f.width / 2.0 }
+    let y = if top { TEXT_EDGE + half.1 } else if bottom { f.height - TEXT_EDGE - half.1 } else { f.height / 2.0 }
+    let radii = radii_of(f)
+    let edges = edges_of(f)
+    for _ in 0..400 {
+        let inside = true
+        for c in [(-1.0f64, -1.0f64), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            inside = inside && board.inside_outline(f.width, f.height, radii, edges.view_of(), x + c.0 * half.0, y + c.1 * half.1, EDGE_PRINT + 0.2)
+        }
+        if inside { break }
+        x += dx * f.width / 800.0
+        y += dy * f.height / 800.0
+    }
+    if dx != 0.0 && dy != 0.0 {
+        let upright = t.turn == 90.0 || t.turn == 270.0
+        for p in f.parts {
+            if p.corner != t.at { continue }
+            let .Some(hole) = type_of(p) else { continue }
+            let r = std.f64.max(hole.keepout, hole.drill / 2.0)
+            if upright {
+                y = if top { std.f64.max(y, p.y + r + 0.5 + half.1) } else { std.f64.min(y, p.y - r - 0.5 - half.1) }
+            } else {
+                x = if left { std.f64.max(x, p.x + r + 0.5 + half.0) } else { std.f64.min(x, p.x - r - 0.5 - half.0) }
+            }
+        }
+    }
+    (x, y)
+}
+
+/// A text wants the version, and the board has none.
+fn check_texts(f: BoardFile, mut out: Vec<Problem>) {
+    for t in f.silk_texts {
+        if t.text.contains("{version}") && f.version.is_empty() {
+            out.push(Problem { location: "board", reason: "the text '${t.text}' prints the version, but the board has no version", hint: "Set \"version\" of the board, for example \"1.0\" (board_set version)." })
+            return
+        }
+    }
+}
+
+/// The day of a time in seconds since 1970, as 2026-01-31.
+fn day_text(seconds: i64) -> str {
+    // Days from 1 March of the year 0, so that a leap day is the last of a year.
+    let z = seconds / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    "${year}-${if month < 10 { "0" } else { "" }}${month}-${if day < 10 { "0" } else { "" }}${day}"
+}
+
+/// The day of today in the time zone of the machine.
+fn today() -> str needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let offset = try {
+        std.sys.Clock.zone_offset(std.time.Timestamp { ns: now })?
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    day_text(now / 1000000000 + offset)
+}

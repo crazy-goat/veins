@@ -1,0 +1,102 @@
+namespace mcp
+
+fn text_board(texts: str, more: str) -> BoardFile fails { FileError } {
+    parse("{\"name\":\"t\",\"width\":60,\"height\":40${more},\"parts\":[],\"nets\":[],\"texts\":[${texts}]}")?
+}
+
+test "a text turns against the clock around its centre" {
+    let flat = turned_lines("L", 10.0, 10.0, 2.0, 0.0)
+    for turn in [90.0f64, 180.0, 270.0] {
+        let now = turned_lines("L", 10.0, 10.0, 2.0, turn)
+        assert now.len() == flat.len()
+        for i in 0..flat.len() {
+            let x = flat[i].0.x - 10.0
+            let y = flat[i].0.y - 10.0
+            let want = if turn == 90.0 { (y, 0.0 - x) } else if turn == 180.0 { (0.0 - x, 0.0 - y) } else { (0.0 - y, x) }
+            assert std.f64.abs(now[i].0.x - 10.0 - want.0) < 0.001 && std.f64.abs(now[i].0.y - 10.0 - want.1) < 0.001
+        }
+    }
+    assert text_half("ABCD", 2.0, 90.0).0 == text_half("ABCD", 2.0, 0.0).1
+}
+
+test "a text at an edge follows the size of the board and keeps off its corner hole" {
+    let f = text_board("{\"text\":\"V1\",\"at\":\"bottom-left\",\"size\":2},{\"text\":\"V1\",\"at\":\"right\",\"turn\":90}", "")?
+    let now = resolved(f).silk_texts
+    let half = text_half("V1", 2.0, 0.0)
+    assert std.f64.abs(now[0].x - TEXT_EDGE - half.0) < 0.001 && std.f64.abs(now[0].y - 40.0 + TEXT_EDGE + half.1) < 0.001
+    assert std.f64.abs(now[1].x - 60.0 + TEXT_EDGE + half.1) < 0.001 && now[1].y == 20.0
+    f.width = 80.0
+    f.height = 50.0
+    assert resolved(f).silk_texts[0].y == now[0].y + 10.0 && resolved(f).silk_texts[1].x == now[1].x + 20.0
+    // With a hole in that corner the text stands beside it.
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 0.0, y: 0.0, corner: "bottom-left" })
+    let beside = resolved(f)
+    assert beside.silk_texts[0].x - half.0 > beside.parts[0].x + 3.5
+    // On a round board the whole word stays inside.
+    f.parts = []
+    f.width = 40.0
+    f.height = 40.0
+    f.shape = "round"
+    let inside = resolved(f).silk_texts[0]
+    assert std.f64.hypot(inside.x - 20.0 - half.0, inside.y - 20.0 + half.1) < 20.0 && std.f64.hypot(inside.x - 20.0 - half.0, inside.y - 20.0 + half.1) > 0.0
+    assert std.f64.hypot(20.0 - inside.x + half.0, inside.y + half.1 - 20.0) < 20.0
+}
+
+test "the version and the date stand in the words" {
+    let f = text_board("{\"text\":\"v{version} {date}\",\"x\":30,\"y\":20}", ",\"version\":\"1.2\"")?
+    assert resolved(f).silk_texts[0].text == "v1.2 YYYY-MM-DD"
+    f.today = "2026-12-31"
+    assert resolved(resolved(f)).silk_texts[0].text == "v1.2 2026-12-31"
+    let b = to_board(f)
+    assert silkscreen(f, b, 0.0, 0.0).0 == silkscreen(f, b, 0.0, 0.0).0
+    assert f.silk_texts[0].text == "v{version} {date}"
+    f.version = ""
+    let out = Vec.new<Problem>()
+    check_texts(f, mut out)
+    assert out.len() == 1
+    assert day_text(0) == "1970-01-01" && day_text(951782400) == "2000-02-29" && day_text(1798675200) == "2026-12-31" && day_text(1798761600) == "2027-01-01"
+}
+
+test "turn, place and version are written back, old texts as before" {
+    let f = text_board("{\"text\":\"A\",\"x\":5,\"y\":6,\"turn\":270,\"side\":\"back\"},{\"text\":\"B\",\"at\":\"top\"},{\"text\":\"C\",\"x\":7,\"y\":8}", ",\"version\":\"2\"")?
+    let text = format(f)
+    assert text.contains("{\"text\": \"A\", \"x\": 5, \"y\": 6, \"r\": 0, \"size\": 2, \"side\": \"back\", \"turn\": 270}")
+    assert text.contains("{\"text\": \"B\", \"at\": \"top\", \"size\": 2, \"side\": \"front\"}")
+    assert text.contains("{\"text\": \"C\", \"x\": 7, \"y\": 8, \"r\": 0, \"size\": 2, \"side\": \"front\"}")
+    assert text.contains("\"version\": \"2\"") && format(parse(text)?) == text
+}
+
+test "a wrong turn or place of a text is told" {
+    for x in [("{\"text\":\"A\",\"x\":1,\"y\":1,\"turn\":45}", "turn is 0"), ("{\"text\":\"A\",\"at\":\"corner\"}", "at is top-left"), ("{\"text\":\"A\",\"at\":\"top\",\"x\":3}", "not both"), ("{\"text\":\"A\",\"at\":\"top\",\"r\":3}", "needs x and y")] {
+        let v = std.json.Value.parse(x.0)?
+        assert text_fault(v).contains(x.1)
+    }
+    assert text_fault(std.json.Value.parse("{\"text\":\"A\",\"x\":1,\"y\":1,\"turn\":90}")?).is_empty()
+}
+
+test "a turned text on the back reads right on the turned board" {
+    let f = text_board("{\"text\":\"L\",\"x\":10,\"y\":10,\"turn\":90,\"side\":\"back\"}", "")?
+    let g = text_board("{\"text\":\"L\",\"x\":50,\"y\":10,\"turn\":90}", "")?
+    let b = to_board(f)
+    let .Some(under) = back_silkscreen(f, b, 0.0, 0.0) else { assert false; return }
+    // Seen from the back it is the front text at the mirrored place: X is 60 - X.
+    let back = own_points(under.0)
+    let front = own_points(silkscreen(g, b, 0.0, 0.0).0)
+    assert back.len() == front.len() && back.len() > 2
+    for i in 0..back.len() {
+        assert back[i].0 + front[i].0 == 60000000 && back[i].1 == front[i].1
+    }
+}
+
+/// The points of the own texts of a print, in the units of the Gerber file.
+fn own_points(print: str) -> Vec<(i64, i64)> {
+    let out = Vec.new<(i64, i64)>()
+    for line in print.split("G04 own texts*")[1].split("G04 end")[0].split("\n") {
+        if !line.starts_with("X") { continue }
+        let words = std.text.replace(line, "X", "").split("D0")
+        let rest: str = words[0].clone()
+        let xy = rest.split("Y")
+        out.push((std.num.parse_i64(xy[0]) ?? 0, std.num.parse_i64(xy[1]) ?? 0))
+    }
+    out
+}

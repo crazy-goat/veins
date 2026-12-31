@@ -208,12 +208,16 @@ pub struct SilkText {
     lx: f64 = 0.0
     ly: f64 = 0.0
     written_side: str = "front"
+    /// 0, 90, 180 or 270 degrees against the clock, as read from its side.
+    turn: f64 = 0.0
+    /// A place at an edge or in a corner ("bottom-left"), instead of x and y.
+    at: str = ""
 }
 
 pub fn silk_texts_of(v: std.json.Value, key: str) -> Vec<SilkText> {
     let out = Vec.new<SilkText>()
     for item in list_of(v, key) {
-        out.push(SilkText { text: text_or(item, "text", ""), x: num_or(item, "x", 0.0), y: num_or(item, "y", 0.0), r: num_or(item, "r", 0.0), size: num_or(item, "size", 2.0), side: text_or(item, "side", "front"), of: text_or(item, "of", ""), lx: num_or(item, "x", 0.0), ly: num_or(item, "y", 0.0), written_side: text_or(item, "side", "front") })
+        out.push(SilkText { text: text_or(item, "text", ""), x: num_or(item, "x", 0.0), y: num_or(item, "y", 0.0), r: num_or(item, "r", 0.0), size: num_or(item, "size", 2.0), side: text_or(item, "side", "front"), of: text_or(item, "of", ""), lx: num_or(item, "x", 0.0), ly: num_or(item, "y", 0.0), written_side: text_or(item, "side", "front"), turn: num_or(item, "turn", 0.0), at: text_or(item, "at", "") })
     }
     out
 }
@@ -375,6 +379,11 @@ pub struct BoardFile {
     mounting: str = ""
     /// Own printed texts of the silkscreen.
     silk_texts: Vec<SilkText> = []
+    /// The version of the board, for the text {version}; empty: none.
+    version: str = ""
+    /// The day for the text {date}; empty until the factory files are made.
+    /// Not a part of the file.
+    today: str = ""
     /// "silk": {"gnd": false}: no ground marks beside the GND pads.
     no_gnd_marks: bool = false
     /// The vias of the routed board, for the manual; not a part of the file.
@@ -1066,6 +1075,7 @@ pub fn parse(text: str) -> BoardFile fails { FileError } {
             .None => "",
         },
         silk_texts: silk_texts_of(root, "texts"),
+        version: text_or(root, "version", ""),
         no_gnd_marks: gnd_marks_said(root) == .Some(false),
         panel: panel_of(root),
         rules: placement_rules_of(root),
@@ -1524,6 +1534,9 @@ pub fn format(f: BoardFile) -> str {
         }
         s.push(",\n  \"assembly\": [\n${std.text.join(rows, ",\n")}\n  ]")
     }
+    if !f.version.is_empty() {
+        s.push(",\n  \"version\": ${std.json.encode(f.version)}")
+    }
     if f.width != 0.0 && f.width != f.auto_w {
         s.push(",\n  \"width\": ${num(f.width)}")
     }
@@ -1585,7 +1598,9 @@ pub fn format(f: BoardFile) -> str {
         for t in f.silk_texts {
             let owned = !t.of.is_empty()
             let of = if owned { "\"of\": ${std.json.encode(t.of)}, " } else { "" }
-            rows.push("    {\"text\": ${std.json.encode(t.text)}, ${of}\"x\": ${num(if owned { t.lx } else { t.x })}, \"y\": ${num(if owned { t.ly } else { t.y })}, \"r\": ${num(t.r)}, \"size\": ${num(t.size)}, \"side\": ${std.json.encode(if owned { t.written_side.clone() } else { t.side.clone() })}}")
+            let turn = if t.turn == 0.0 { "" } else { ", \"turn\": ${num(t.turn)}" }
+            let where = if t.at.is_empty() { "\"x\": ${num(if owned { t.lx } else { t.x })}, \"y\": ${num(if owned { t.ly } else { t.y })}, \"r\": ${num(t.r)}" } else { "\"at\": ${std.json.encode(t.at)}" }
+            rows.push("    {\"text\": ${std.json.encode(t.text)}, ${of}${where}, \"size\": ${num(t.size)}, \"side\": ${std.json.encode(if owned { t.written_side.clone() } else { t.side.clone() })}${turn}}")
         }
         s.push(",\n  \"texts\": [\n${std.text.join(rows, ",\n")}\n  ]")
     }
