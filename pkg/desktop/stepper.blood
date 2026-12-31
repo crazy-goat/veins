@@ -105,7 +105,7 @@ pub fn circles(status: Option<mcp.RunStatus>, routed: bool, running: bool, live_
         let mm = "${std.f64.round(r.copper_mm).to_u64()} mm"
         let words: str = if i == 1 {
             let from: u64 = if n > 0 { results[n - 1].vias } else { r.vias }
-            "vias $from → ${r.vias} · $took"
+            if from == 0 && r.vias == 0 { "no vias · $took" } else { "vias $from → ${r.vias} · $took" }
         } else if i == 0 || i == 2 || i == 3 {
             "$mm · $took"
         } else {
@@ -220,7 +220,20 @@ pub fn window_circles(s: Viewer) -> Vec<Circle> {
     let open = if !better && s.good is .Some(m) && routed { open_wires(m) } else { 0u64 }
     let clean = better || s.lit.len() > 5 && s.lit[5] != GREY
     let done = mcp.chain_done(s.ran, s.rounding, better || routed && open == 0, clean)
-    chain_line(out, done, .None, s.rounding == "skipped", open)
+    by_results(chain_line(out, done, .None, false, open), out, done > 0 && !s.ran.is_empty(), s.rounding == "skipped")
+}
+
+/// A step of the finished line is done only when the status has a result for
+/// it: `out` has its numbers then. `ready`: the tracks are complete and current.
+priv fn by_results(line: Vec<Circle>, out: Vec<Circle>, ready: bool, skipped: bool) -> Vec<Circle> {
+    let all = line.clone()
+    for i in 0..5u64 {
+        let c = out[i].clone()
+        let has = ready && c.state == DONE && !c.under.is_empty()
+        let left: str = if skipped && (i == 3 || i == 4) { "skipped" } else { "" }
+        all[i] = if has { Circle { state: DONE, under: c.under.clone(), fill: 1.0 } } else { Circle { state: TODO, under: left, fill: 0.0 } }
+    }
+    all
 }
 
 /// The small form for the other views: five dots in the top bar.

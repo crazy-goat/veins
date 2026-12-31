@@ -1,0 +1,314 @@
+namespace mcp
+
+// Twins: two or more sets of parts with equal types, equal values and an equal
+// pattern of nets, for example two pump outputs. A person places them the same
+// way. The program finds them without names and without a rule. It places
+// one twin by itself on a small board and gives this arrangement to all of
+// them, when the routed board gets at most a little longer.
+
+/// The name of the group of a twin while the program places it.
+const TWIN: str = "twin"
+/// The small board of one twin has this much of the area of its parts, and
+/// the placing on it takes this many steps.
+const TWIN_ROOM: f64 = 3.0
+const TWIN_STEPS: u64 = 100000
+/// A part with more pins is in no twin.
+const TWIN_PINS: u64 = 4
+/// A twin has at least this many parts.
+const TWIN_PARTS: u64 = 3
+/// A net with more pins joins no parts to a twin.
+const TWIN_NET_PINS: u64 = 8
+/// The copper of the board with equal twins may be this much longer.
+const TWIN_LONGER: f64 = 1.05
+
+/// True when the part may be in a twin: the program placed it, and no rule
+/// holds it at a place.
+fn twin_free(f: BoardFile, i: u64) -> bool {
+    let p = f.parts[i].clone()
+    if p.placed || !may_move(f, i) || by_hand(f, p.ref) || in_group(f, p.ref) {
+        return false
+    }
+    // A part with many pins, a chip or a module, is what the twins hang on.
+    if type_of(p) is .Some(t) && t.pads.len() > TWIN_PINS {
+        return false
+    }
+    let at_edge = match p.edge {
+        .Some(v) => v,
+        .None => false,
+    }
+    !at_edge && p.edge_side.is_empty() && p.corner.is_empty() && !p.fixed && !p.centre && lock_on(f, p.ref).is_empty()
+}
+
+fn twin_local(n: Net) -> bool {
+    !is_ground(n.name) && !is_supply(n.name) && n.pins.len() <= TWIN_NET_PINS
+}
+
+fn twin_line(list: Vec<str>, between: str) -> str {
+    let out = ""
+    for k in 0..list.len() {
+        out = if k == 0 { list[k].clone() } else { "${out}${between}${list[k]}" }
+    }
+    out
+}
+
+fn part_index(f: BoardFile, ref: str) -> Option<u64> {
+    for i in 0..f.parts.len() {
+        if f.parts[i].ref == ref {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// What a part is in its twin: type, value, and for each pin its net, said
+/// by the pins on that net and not by names.
+fn twin_word(f: BoardFile, i: u64, set: Vec<u64>) -> str {
+    let own = "${f.parts[i].ref}."
+    let pins = Vec.new<str>()
+    for n in f.nets {
+        for pin in n.pins {
+            if !pin.starts_with(own) {
+                continue
+            }
+            let net = "N ${n.name}"
+            if twin_local(n) {
+                let on = Vec.new<str>()
+                for other in n.pins {
+                    let ref: str = other.split(".")[0].clone()
+                    let name: str = other[ref.len() + 1..other.len()].clone()
+                    match part_index(f, ref) {
+                        .Some(k) => {
+                            let q = f.parts[k].clone()
+                            if has_index(set.view_of(), k) {
+                                on.push("${q.kind} ${q.value} ${name}")
+                            } else {
+                                on.push("out ${q.kind}")
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+                on.sort()
+                net = twin_line(on, ",")
+            }
+            pins.push("${pin[own.len()..pin.len()]}>${net}")
+        }
+    }
+    pins.sort()
+    "${f.parts[i].kind}|${f.parts[i].value}|${twin_line(pins, ";")}"
+}
+
+/// The twins of the board: each entry is a list of sets of equal length, and
+/// part k of a set is the same part as part k of the other sets.
+fn twins_of(f: BoardFile) -> Vec<Vec<Vec<u64>>> {
+    let n = f.parts.len()
+    // The sets: parts that the small nets join.
+    let set_of = Vec.new<u64>()
+    for i in 0..n {
+        set_of.push(i)
+    }
+    for net in f.nets {
+        if !twin_local(net) {
+            continue
+        }
+        let first: u64 = n
+        for pin in net.pins {
+            let ref: str = pin.split(".")[0].clone()
+            let .Some(i) = part_index(f, ref) else {
+                continue
+            }
+            if !twin_free(f, i) {
+                continue
+            }
+            if first == n {
+                first = i
+            } else if set_of[i] != set_of[first] {
+                let from = set_of[i]
+                let to = set_of[first]
+                for k in 0..n {
+                    if set_of[k] == from {
+                        set_of[k] = to
+                    }
+                }
+            }
+        }
+    }
+    let words = Vec.new<str>()
+    let sets = Vec.new<Vec<u64>>()
+    for s in 0..n {
+        let set = Vec.new<u64>()
+        for i in 0..n {
+            if set_of[i] == s && twin_free(f, i) {
+                set.push(i)
+            }
+        }
+        if set.len() < TWIN_PARTS {
+            continue
+        }
+        // The parts in the order of their words; equal words: no twin.
+        let named = Vec.new<str>()
+        for i in set {
+            named.push(twin_word(f, i, set))
+        }
+        let order = named.clone()
+        order.sort()
+        let clear = true
+        for k in 1..order.len() {
+            clear = clear && order[k] != order[k - 1]
+        }
+        if !clear {
+            continue
+        }
+        let sorted = Vec.new<u64>()
+        for w in order {
+            for k in 0..set.len() {
+                if named[k] == w {
+                    sorted.push(set[k])
+                }
+            }
+        }
+        words.push(twin_line(order, "\n"))
+        sets.push(sorted)
+    }
+    let out = Vec.new<Vec<Vec<u64>>>()
+    let used = Vec.new<u64>()
+    for a in 0..sets.len() {
+        if has_index(used.view_of(), a) {
+            continue
+        }
+        let same = [sets[a].clone()].to_vec()
+        for b in a + 1..sets.len() {
+            if words[b] == words[a] {
+                same.push(sets[b].clone())
+                used.push(b)
+            }
+        }
+        if same.len() > 1 {
+            out.push(same)
+        }
+    }
+    out
+}
+
+/// The arrangement of one twin by itself: its parts alone on a small board,
+/// with only the connections between them. One pose for each part, from the
+/// first part. Empty when the parts found no place.
+fn twin_cell(f: BoardFile, set: Vec<u64>) -> Vec<Pose> needs { std.tasks.Tasks } {
+    let sub = f.clone()
+    sub.parts = Vec.new<Part>()
+    sub.nets = Vec.new<Net>()
+    sub.overrides = Vec.new<Placement>()
+    sub.groups = Vec.new<Group>()
+    sub.zones = Vec.new<Zone>()
+    let area = 0.0
+    for i in set {
+        sub.parts.push(f.parts[i].clone())
+        if type_of(f.parts[i]) is .Some(t) {
+            area += (t.x1 - t.x0 + 2.0) * (t.y1 - t.y0 + 2.0)
+        }
+    }
+    for n in f.nets {
+        let pins = Vec.new<str>()
+        for pin in n.pins {
+            let ref: str = pin.split(".")[0].clone()
+            for i in set {
+                if f.parts[i].ref == ref {
+                    pins.push(pin.clone())
+                }
+            }
+        }
+        if pins.len() > 1 {
+            let net = n.clone()
+            net.pins = pins
+            sub.nets.push(net)
+        }
+    }
+    let side = std.f64.ceil(std.f64.sqrt(TWIN_ROOM * area)) + 6.0
+    sub.width = side
+    sub.height = side
+    let built = problem_of(sub, true, [])
+    let answer = place.solve(built.problem.clone(), TWIN_STEPS)
+    let out = Vec.new<Pose>()
+    if !answer.failed.is_empty() {
+        return out
+    }
+    let spots = Vec.new<place.Spot>()
+    for s in answer.spots {
+        spots.push(place.Spot { x: s.x, y: s.y, turn: s.turn })
+    }
+    let made = spread(sub, built, spots.view_of())
+    let now = resolved(made.0)
+    for p in now.parts {
+        out.push(Pose { dx: p.x - now.parts[0].x, dy: p.y - now.parts[0].y, rotation: p.rotation })
+    }
+    out
+}
+
+/// The board with each twin as a group in the arrangement cells[t]. The parts
+/// of the twins lose their places.
+fn twin_file(f: BoardFile, twins: Vec<Vec<Vec<u64>>>, cells: Vec<Vec<Pose>>) -> BoardFile {
+    let with = f.clone()
+    for t in 0..twins.len() {
+        for s in 0..twins[t].len() {
+            let refs = Vec.new<str>()
+            for i in twins[t][s] {
+                refs.push(f.parts[i].ref.clone())
+                with.overrides = without_override(with, f.parts[i].ref)
+            }
+            with.groups.push(Group { name: "${TWIN} ${t} ${s}", parts: refs, at: cells[t].clone() })
+        }
+    }
+    with
+}
+
+/// Missing connections, vias and copper of the first fast routing.
+fn twin_price(f: BoardFile) -> (u64, u64, f64) needs { std.tasks.Tasks } {
+    let b = fast_route(f, PRICE_WORK, PRICE_PAD_WORK)
+    (router.missing_count(b, ""), b.vias.len(), board.total_len(b))
+}
+
+/// The places with equal twins, when the first routing has no more open
+/// connections, no more vias and at most TWIN_LONGER of the copper. Else the
+/// places as they are. A part with a set position is in no twin. The parts
+/// that the program placed get new places: only for a run that starts new.
+fn twins_equal(done: Placed) -> Placed needs { std.tasks.Tasks } {
+    if !done.unplaced.is_empty() {
+        return done.clone()
+    }
+    let f = done.file.clone()
+    let twins = twins_of(f)
+    if twins.is_empty() {
+        return done.clone()
+    }
+    let files = [f.clone()].to_vec()
+    // Each twin as a small block that was placed by itself.
+    let cells = Vec.new<Vec<Pose>>()
+    for t in twins {
+        let cell = twin_cell(f, t[0])
+        if cell.len() == t[0].len() {
+            cells.push(cell)
+        }
+    }
+    if cells.len() != twins.len() {
+        return done.clone()
+    }
+    let next = place_with(twin_file(f, twins, cells), true, PLACE_STEPS)
+    next.file.groups = f.groups.clone()
+    if !next.unplaced.is_empty() || check(next.file).len() > check(f).len() || rules_broken(next.file).len() > rules_broken(f).len() {
+        return done.clone()
+    }
+    files.push(next.file.clone())
+    let prices = std.tasks.par_map(files.view_of(), { (g: BoardFile) -> (u64, u64, f64) => twin_price(g) })
+    let best: u64 = 0
+    for k in 1..files.len() {
+        let p = prices[k]
+        if p.0 <= prices[0].0 && p.1 <= prices[0].1 && p.2 <= prices[0].2 * TWIN_LONGER && (best == 0 || p.2 < prices[best].2) {
+            best = k
+        }
+    }
+    if best == 0 {
+        return done.clone()
+    }
+    let kept = files[best].clone()
+    Placed { file: kept.clone(), moved: done.moved, unplaced: Vec.new<str>(), before_mm: done.before_mm, after_mm: airwire_mm(kept), spread: done.spread }
+}
