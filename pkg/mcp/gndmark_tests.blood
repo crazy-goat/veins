@@ -72,3 +72,30 @@ test "board_set over MCP turns the ground symbols off and on" {
     }
     }
 }
+
+test "a mark is at its pad or left out, and a pin word - gets no second sign" {
+    let f = new_file("t", 30.0, 20.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 8.0, y: 8.0 })
+    f.nets.push(Net { name: "GND", pins: ["R1.1"].to_vec() })
+    // Vias fill the room around the pad R1.1 (at 4.19, 8): only places
+    // further off are free.
+    let b = to_board(f)
+    for i in 0..9u64 {
+        for k in 0..9u64 {
+            let dx = i.to_f64() * 0.55 - 2.2
+            let dy = k.to_f64() * 0.55 - 2.2
+            if std.f64.hypot(dx, dy) > 1.0 && std.f64.hypot(dx, dy) < 2.4 {
+                b.vias.push(board.Via { x: b.pads[0].x + dx, y: b.pads[0].y + dy, net: "GND" })
+            }
+        }
+    }
+    let out = silkscreen(f, b, 0.15, 1.0)
+    assert mark_lines(out.0) == 0
+    assert std.text.join(out.1, "\n").contains("no room at R1.1")
+    let j = new_file("t", 40.0, 30.0)
+    j.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", x: 15.0, y: 15.0 })
+    j.nets.push(Net { name: "GND", pins: ["J1.2"].to_vec() })
+    j.nets.push(Net { name: "VCC", pins: ["J1.1"].to_vec() })
+    j.pin_words.push(PinWords { ref: "J1", words: ["+", "-"].to_vec() })
+    assert !silkscreen(j, to_board(j), 0.15, 1.0).0.contains("G04 ground word*")
+}

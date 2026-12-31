@@ -120,3 +120,25 @@ test "the short list says each fact once and the legs at the heading" {
     assert text.contains("3.5 mm between pins. Terminals with another distance do not fit.")
     assert buy_table(buy_list(shop_board(), "en"), "", true).contains("what:")
 }
+
+test "what the person has is not bought: true, a number, also_buy; a bad number is refused" {
+    let f = shop_board()
+    f.parts[2].have = HAVE_ALL
+    f.parts[5].have = 0
+    f.manual_buy[1].have = 1
+    f.manual_buy[2].have = HAVE_ALL
+    let back = parse(format(f)) catch { _ => new_file("x", 1.0, 1.0) }
+    assert back.parts[2].have == HAVE_ALL && back.manual_buy[1].have == 1 && back.manual_buy[2].have == HAVE_ALL
+    let list = buy_list(back, "en")
+    let all = ""
+    for r in list.rows {
+        all = "${all}${to_buy(r)}/${r.qty} "
+    }
+    assert all == "1/2 3/3 1/2 1/1 0/2 3/3 "
+    let table = buy_table(list, "", false)
+    assert table.contains("- you have 1, buy 1") && table.contains("- you have it")
+    assert buy_csv(list).contains("M3 screws and standoffs - you have it") && buy_json(list, "").contains("\"have\": 2, \"buy\": 0")
+    assert have_of(std.json.Value.parse("{\"have\": -1}") catch { _ => std.json.Value.Null }).is_none()
+    let bad = parse(std.text.replace(format(f), "\"have\": true", "\"have\": \"some\"")) catch { _ => new_file("x", 1.0, 1.0) }
+    assert bad.file_faults.len() == 2 && bad.file_faults[0].contains("how many the person has")
+}

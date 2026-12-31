@@ -40,6 +40,37 @@ pub struct BuyRow {
     pub params: Vec<(str, str)> = []
     /// The whole wish in one line, as parts.csv and the manual write it.
     pub line: str = ""
+    /// How many of qty the person has already.
+    pub have: u64 = 0
+}
+
+/// How many of the row the person still buys.
+pub fn to_buy(r: BuyRow) -> u64 {
+    r.qty - std.num.min(r.have, r.qty)
+}
+
+/// "you have it", "you have 2, buy 3", or "".
+fn have_words(lang: str, r: BuyRow) -> str {
+    if r.have == 0 {
+        return ""
+    }
+    if to_buy(r) == 0 {
+        return if lang == "en" { "you have it" } else { "masz to" }
+    }
+    if lang == "en" { "you have ${r.have}, buy ${to_buy(r)}" } else { "masz ${r.have}, kup ${to_buy(r)}" }
+}
+
+/// What the person has of the parts of a row: each "have": true is one part,
+/// a number is how many of this thing.
+fn parts_have(f: BoardFile, refs: Vec<str>) -> u64 {
+    let ones: u64 = 0
+    let most: u64 = 0
+    for p in f.parts {
+        if refs.contains(p.ref) {
+            if p.have == HAVE_ALL { ones += 1 } else { most = std.num.max(most, p.have) }
+        }
+    }
+    std.num.max(ones, most)
 }
 
 /// All rows, in the order of the sections.
@@ -407,7 +438,7 @@ fn missing_values(list: BuyList) -> u64 {
     let n: u64 = 0
     for r in list.rows {
         for (_, value) in r.buy_with {
-            if !r.exact_type && value.is_empty() {
+            if !r.exact_type && value.is_empty() && to_buy(r) > 0 {
                 n += 1
             }
         }
@@ -845,6 +876,11 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
         }
     }
     let rows = board_rows(f, lang, items)
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        r.have = std.num.min(parts_have(f, r.refs), r.qty)
+        rows[i] = r
+    }
     let kinds = Vec.new<str>()
     let connect = Vec.new<BuyRow>()
     for (thing, refs) in plug_things(f, items, mut kinds) {
@@ -853,34 +889,60 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
     let also = Vec.new<BuyRow>()
     let holes = screw_holes(f)
     let screws = ""
+    let screws_have: u64 = 0
     for entry in f.manual_buy {
-        if entry.text == "nothing" || entry.text.trim().is_empty() || is_repeat(entry.text, kinds) {
+        if entry.text == "nothing" || entry.text.trim().is_empty() {
+            continue
+        }
+        if is_repeat(entry.text, kinds) {
+            // The row of the plugs stands for the entry, also for "have".
+            for i in 0..connect.len() {
+                let r = connect[i].clone()
+                let mine = Vec.new<str>()
+                covered(r.name, mut mine)
+                if entry.have > 0 && is_repeat(entry.text, mine) {
+                    r.have = std.num.min(std.num.max(r.have, entry.have), r.qty)
+                    connect[i] = r
+                }
+            }
             continue
         }
         let low = entry.text.lower()
         if !holes.is_empty() && low.contains("screw") && !low.contains("screw terminal") {
             screws = entry.text.clone()
+            screws_have = entry.have
             continue
         }
         let (n, said) = count_in(entry.text)
         let rest = capital(said)
         let named = named_plugs("${entry.text} ${entry.what_for}", items)
         let listed = false
-        for r in connect {
-            listed = listed || same_thing(r.name, rest)
+        for i in 0..connect.len() {
+            let r = connect[i].clone()
+            let this = same_thing(r.name, rest)
             for ref in named {
-                listed = listed || r.refs.contains(ref)
+                this = this || r.refs.contains(ref)
+            }
+            if this {
+                listed = true
+                r.have = std.num.min(std.num.max(r.have, entry.have), r.qty)
+                connect[i] = r
             }
         }
-        for r in also {
-            listed = listed || r.name.lower() == rest.lower()
+        for i in 0..also.len() {
+            let r = also[i].clone()
+            if r.name.lower() == rest.lower() {
+                listed = true
+                r.have = std.num.min(std.num.max(r.have, entry.have), r.qty)
+                also[i] = r
+            }
         }
         if listed {
             continue
         }
         let qty: u64 = if entry.qty > 0 { entry.qty } else if n > 0 { n } else { 1 }
         let why: str = if entry.what_for.is_empty() || named.contains(entry.what_for) { why_of(f, named) } else { entry.what_for.clone() }
-        let row = BuyRow { id: "${if named.is_empty() { "also" } else { "connect" }}|${rest.lower()}", section: if named.is_empty() { "also" } else { "connect" }, qty: qty, name: rest.clone(), why: why, refs: named.clone(), line: with_refs(rest, named) }
+        let row = BuyRow { id: "${if named.is_empty() { "also" } else { "connect" }}|${rest.lower()}", section: if named.is_empty() { "also" } else { "connect" }, qty: qty, name: rest.clone(), why: why, refs: named.clone(), line: with_refs(rest, named), have: std.num.min(entry.have, qty) }
         if named.is_empty() {
             if low == "box" || low.starts_with("box ") {
                 row.buy_with = [("board size", if f.width > 0.0 { "${num(f.width)} x ${num(f.height)} mm" } else { "" })].to_vec()
@@ -924,7 +986,7 @@ pub fn buy_list(source: BoardFile, lang: str) -> BuyList {
         for h in holes {
             refs.push(h.ref.clone())
         }
-        rows.push(BuyRow { id: "also|screws", section: "also", qty: holes.len(), name: name.clone(), what: if lang == "en" { "They hold the board" } else { "Trzymają płytkę" }, buy_with: [("thread", size.clone()), ("length", if size == "M3" || size == "M2.5" { "6 mm" } else { "" })].to_vec(), refs: refs, line: name })
+        rows.push(BuyRow { id: "also|screws", section: "also", qty: holes.len(), name: name.clone(), what: if lang == "en" { "They hold the board" } else { "Trzymają płytkę" }, buy_with: [("thread", size.clone()), ("length", if size == "M3" || size == "M2.5" { "6 mm" } else { "" })].to_vec(), refs: refs, line: name, have: std.num.min(screws_have, holes.len()) })
     }
     for r in also {
         rows.push(r.clone())
@@ -1027,10 +1089,12 @@ pub fn buy_table(list: BuyList, next: str, all: bool) -> str {
         out.push("${if out.is_empty() { "" } else { "\n" }}${head}")
         out.push("  Qty  Name")
         for r in here {
-            let qty = "${r.qty}"
+            let qty = "${to_buy(r)}"
             let refs = row_refs(r)
-            out.push("  ${if qty.len() < 2 { "  " } else { " " }}${qty}  ${r.name}${if refs.is_empty() { "" } else { "  [${refs}]" }}")
+            out.push("  ${if qty.len() < 2 { "  " } else { " " }}${qty}  ${r.name}${if refs.is_empty() { "" } else { "  [${refs}]" }}${if r.have == 0 { "" } else { "  - ${have_words("en", r)}" }}")
             if !all {
+                // Nothing to choose in a shop for a thing that the person has.
+                if to_buy(r) == 0 { continue }
                 let facts = short_facts(r, !wired)
                 if !facts.is_empty() { out.push("         ${facts}") }
                 continue
@@ -1076,7 +1140,7 @@ fn uses_json(uses: Vec<(str, str)>) -> str {
 pub fn buy_json(list: BuyList, next: str) -> str {
     let rows = Vec.new<str>()
     for r in list.rows {
-        rows.push("{\"id\": ${std.json.encode(r.id)}, \"section\": ${std.json.encode(r.section)}, \"qty\": ${r.qty}, \"name\": ${std.json.encode(r.name)}, \"what\": ${std.json.encode(r.what)}, \"kind\": ${std.json.encode(r.kind)}, \"smd\": ${if r.smd { "true" } else { "false" }}, \"pitch\": ${if r.pitch > 0.0 { num(r.pitch) } else { "null" }}, \"uses\": ${uses_json(r.uses)}, \"details\": ${std.json.encode(r.details)}, \"why\": ${std.json.encode(r.why)}, \"buy_with\": ${pairs_json(r.buy_with)}, \"take_care\": ${std.json.encode(r.take_care)}, \"exact_type\": ${if r.exact_type { "true" } else { "false" }}, \"refs\": ${text_list(r.refs)}, \"datasheet\": ${std.json.encode(r.datasheet)}, \"mpn\": ${std.json.encode(r.mpn)}, \"lcsc\": ${std.json.encode(r.lcsc)}, \"tme\": ${std.json.encode(r.tme)}, \"params\": ${pairs_json(r.params)}}")
+        rows.push("{\"id\": ${std.json.encode(r.id)}, \"section\": ${std.json.encode(r.section)}, \"qty\": ${r.qty}, \"have\": ${r.have}, \"buy\": ${to_buy(r)}, \"name\": ${std.json.encode(r.name)}, \"what\": ${std.json.encode(r.what)}, \"kind\": ${std.json.encode(r.kind)}, \"smd\": ${if r.smd { "true" } else { "false" }}, \"pitch\": ${if r.pitch > 0.0 { num(r.pitch) } else { "null" }}, \"uses\": ${uses_json(r.uses)}, \"details\": ${std.json.encode(r.details)}, \"why\": ${std.json.encode(r.why)}, \"buy_with\": ${pairs_json(r.buy_with)}, \"take_care\": ${std.json.encode(r.take_care)}, \"exact_type\": ${if r.exact_type { "true" } else { "false" }}, \"refs\": ${text_list(r.refs)}, \"datasheet\": ${std.json.encode(r.datasheet)}, \"mpn\": ${std.json.encode(r.mpn)}, \"lcsc\": ${std.json.encode(r.lcsc)}, \"tme\": ${std.json.encode(r.tme)}, \"params\": ${pairs_json(r.params)}}")
     }
     let more: str = if next.is_empty() { "" } else { ", \"next\": ${std.json.encode(next)}" }
     "{\"rows\": [${std.text.join(rows, ", ")}], \"factory\": ${text_list(list.factory)}, \"missing_why\": ${without_why(list).len()}, \"missing_values\": ${missing_values(list)}${more}}"
@@ -1098,7 +1162,7 @@ pub fn buy_csv(list: BuyList) -> str {
         let sheet: str = if has_sheet { ",${csv_cell(r.datasheet)}" } else { "" }
         let refs: str = if on { csv_cell(std.text.join(r.refs, " ")) } else { "" }
         let footprint: str = if on { csv_cell(r.footprint) } else { "not on the board" }
-        out.push("${refs},${csv_cell(r.value)},${footprint},${r.qty}${code}${sheet},${csv_cell(r.line)},${r.section},${csv_cell(r.what)},${csv_cell(r.why)},${csv_cell(r.take_care)},${csv_cell(r.details)}\n")
+        out.push("${refs},${csv_cell(r.value)},${footprint},${to_buy(r)}${code}${sheet},${csv_cell(if r.have == 0 { r.line } else { "${r.line} - ${have_words("en", r)}" })},${r.section},${csv_cell(r.what)},${csv_cell(r.why)},${csv_cell(r.take_care)},${csv_cell(r.details)}\n")
     }
     out
 }

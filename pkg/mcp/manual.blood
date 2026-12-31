@@ -1419,9 +1419,9 @@ fn overview_page(f: BoardFile, lang: str, items: Vec<Item>, steps: Vec<Leaf>, pa
     let more = ""
     for r in buy_list(f, lang).rows {
         if r.section == "solder" {
-            s.push("<tr><td><input type=\"checkbox\" data-k=\"p-${h_esc(r.line)}\"> ${manual_cell(lang, r)}</td><td>${r.qty}</td><td>${h_esc(std.text.join(r.refs, ", "))}</td></tr>")
+            s.push("<tr><td><input type=\"checkbox\" data-k=\"p-${h_esc(r.line)}\"> ${manual_cell(lang, r)}</td><td>${if r.have == 0 { "${r.qty}" } else { h_esc(have_words(lang, r)) }}</td><td>${h_esc(std.text.join(r.refs, ", "))}</td></tr>")
         } else {
-            let x: str = if r.qty > 1 { "${r.qty} x ${r.line}" } else { r.line.clone() }
+            let x: str = if r.have > 0 { "${r.line} - ${have_words(lang, r)}" } else if r.qty > 1 { "${r.qty} x ${r.line}" } else { r.line.clone() }
             more.push("<li><label><input type=\"checkbox\" data-k=\"b-${h_esc(x)}\"> ${h_esc(x)}</label></li>")
         }
     }
@@ -1786,6 +1786,11 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     let removed = false
     let left_out = Vec.new<str>()
     if also {
+        for x in list_of(args, "also_buy") {
+            if have_of(x).is_none() {
+                return tool_error("not done: also_buy '${text_or(x, "text", "")}': ${HAVE_FORM}")
+            }
+        }
         let split = not_on_board(f, also_of(args))
         f.manual_buy = split.0
         left_out = split.1
@@ -1848,7 +1853,7 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     } catch {
         FileError { message } => return tool_error(message),
     }
-    let dropped = if left_out.is_empty() { "" } else { ", \"left_out\": ${std.json.encode("already in the buy list from the board, not repeated: ${std.text.join(left_out, "; ")}")}" }
+    let dropped = if left_out.is_empty() { "" } else { ", \"left_out\": ${std.json.encode("already in the buy list from the board, not repeated: ${std.text.join(left_out, "; ")}. If the person has one of these, write \"have\" on the part (part_set).")}" }
     ToolOut { text: "{\"written\": true, \"removed\": ${if removed { "true" } else { "false" }}${dropped}}", is_error: false, image: "" }
 }
 
@@ -2085,7 +2090,7 @@ pub fn manual_outline(source: BoardFile, lang: str) -> ManualOutline {
     }
     for r in buy_list(f, lang).rows {
         if r.section == "solder" {
-            out.buy.push("${r.qty} × ${r.line} (${std.text.join(r.refs, ", ")})")
+            out.buy.push("${r.qty} × ${r.line} (${std.text.join(r.refs, ", ")})${if r.have == 0 { "" } else { " - ${have_words(lang, r)}" }}")
         }
     }
     out

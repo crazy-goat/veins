@@ -1,0 +1,289 @@
+namespace desktop
+
+// "Your projects" (start-design b-spec 9): the strip at the lower edge of the
+// start page and the complete list with its search.
+
+const TIP_OPEN: u64 = 20
+const TIP_CLOSE: u64 = 21
+
+const ICON_OPEN: str = "M2 11.25 v-6.5 a1.5 1.5 0 0 1 1.5 -1.5 h2.4 l1.7 1.75 h3.9 a1.5 1.5 0 0 1 1.5 1.5 v.75 M2 11.25 l1.55 -3.35 a1.5 1.5 0 0 1 1.36 -.87 h7.9 a1 1 0 0 1 .91 1.42 l-1.56 3.43 a1.5 1.5 0 0 1 -1.37 .88 h-7.29 a1.5 1.5 0 0 1 -1.5 -1.51 z"
+const ICON_CLOSE: str = "M4.5 4.5 l7 7 M11.5 4.5 l-7 7"
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// Year and month (0..11) and day of a day number since 1970.
+priv fn civil(days: i64) -> (i64, u64, i64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1i64 } else { 0 }
+    (year, (month - 1).to_u64(), day)
+}
+
+/// "today 10:46", "yesterday", "3 days ago", "16 December", "December 2025".
+/// `now` and `then` are seconds of the local clock.
+pub fn time_words(now: i64, then: i64, clock: str) -> str {
+    let age = now / 86400 - then / 86400
+    if age <= 0 {
+        return "today $clock"
+    }
+    if age == 1 {
+        return "yesterday"
+    }
+    if age <= 13 {
+        return "$age days ago"
+    }
+    let a = civil(then / 86400)
+    let b = civil(now / 86400)
+    if a.0 == b.0 { "${a.2} ${MONTHS[a.1]}" } else { "${MONTHS[a.1]} ${a.0}" }
+}
+
+/// The time of a project in words, with the clock of this computer.
+pub fn used_words(seconds: u64) -> str needs { std.sys.Clock } {
+    let now = std.time.wall_ns() / 1000000000
+    let clock = local_clock(seconds.to_i64() * 1000000000)
+    let hm: str = if clock.len() > 5 { clock[0..5].clone() } else { clock.clone() }
+    // The zone: what the local clock says beyond the clock of the world.
+    let parts = std.text.split(hm, ":")
+    let local = (std.num.parse_f64(parts[0]) ?? 0.0).to_u64().to_i64() * 3600 + if parts.len() > 1 { (std.num.parse_f64(parts[1]) ?? 0.0).to_u64().to_i64() * 60 } else { 0i64 }
+    let zone = local - seconds.to_i64() % 86400 / 60 * 60
+    if zone < -43200 { zone += 86400 }
+    if zone > 50400 { zone -= 86400 }
+    time_words(now + zone, seconds.to_i64() + zone, hm)
+}
+
+/// A name that is too long loses whole words in its middle.
+pub fn short_name(name: str, letters: u64) -> str {
+    if name.len() <= letters {
+        return name.clone()
+    }
+    let words = std.text.split(name, "-")
+    let n = words.len()
+    if n >= 3 {
+        let head = words[0].clone()
+        let tail = words[n - 1].clone()
+        let keep: u64 = 1
+        // More words of the start while they fit.
+        while keep + 1 < n - 1 && head.len() + words[keep].len() + tail.len() + 4 <= letters {
+            head = "${head}-${words[keep]}"
+            keep += 1
+        }
+        let out = "$head-…-$tail"
+        if out.len() <= letters + 2 {
+            return out
+        }
+    }
+    let at = std.num.max(letters, 2) - 1
+    // Not inside a letter of two or more bytes.
+    while at > 1 && name.byte(at) >= 128u8 && name.byte(at) < 192u8 {
+        at -= 1
+    }
+    "${name[0..at]}…"
+}
+
+/// The sign of the state: the agent's hexagon, a check, or a ring.
+priv fn state_sign(mut v: ui.View<Msg>, k: Colors, key: str, state: u8) {
+    let ink: u32 = if state == CARD_WORKS { k.agent } else if state == CARD_DONE { k.ok } else { k.muted }
+    let back = k.back
+    v.canvas_static("$key-$state-$ink", ui.Size { w: 12.0, h: 12.0 }, { ctx =>
+        if state == CARD_WORKS {
+            stroke_path(mut ctx, "M6 1 L10.3 3.5 V8.5 L6 11 L1.7 8.5 V3.5 Z", 0.0, 0.0, 1.0, 2.0, ink)
+        } else if state == CARD_DONE {
+            stroke_circle(mut ctx, 6.0, 6.0, 3.0, 6.0, ink)
+            stroke_path(mut ctx, "M3.5 6 L5.3 7.8 L8.6 4.4", 0.0, 0.0, 1.0, 1.5, back)
+        } else {
+            stroke_circle(mut ctx, 6.0, 6.0, 4.5, 1.5, ink)
+        }
+    })
+}
+
+/// The words of the state line.
+priv fn state_words(c: Card, small: bool) -> str {
+    if c.state == CARD_WORKS {
+        return if small { "agent works" } else { "agent works now" }
+    }
+    let head: str = if c.state == CARD_DONE { "finished, " } else if c.width > 0.0 { "not finished, " } else { "not started, " }
+    if small { c.words.clone() } else { "$head${c.words}" }
+}
+
+/// The small picture of a card in a box of tw x th.
+priv fn card_picture(mut v: ui.View<Msg>, s: Viewer, k: Colors, c: Card, tw: f64, th: f64) {
+    let edge = tones_of(s.light).edge
+    let front: u32 = if s.light { 0xc24e0a } else { 0xf28c4c }
+    let back: u32 = if s.light { 0x0b5fc0 } else { 0x4fa3ff }
+    let pad: u32 = if s.light { 0xa98737 } else { 0xe9d29a }
+    let lines = c.lines.clone()
+    let (width, height) = (c.width, c.height)
+    // One canvas takes only some hundred marks: several, on top of each other.
+    v.stack("th", ui.Box { w: ui.Sizing.fixed(tw.to_f32()), h: ui.Sizing.fixed(th.to_f32()) }) { mut v =>
+        for part in 0..std.num.max((lines.len() + THUMB_CHUNK - 1) / THUMB_CHUNK, 1) {
+            let some = Vec.new<ThumbLine>()
+            for j in part * THUMB_CHUNK..std.num.min((part + 1) * THUMB_CHUNK, lines.len()) {
+                some.push(lines[j])
+            }
+            v.canvas_static("th-${c.id}-${c.stamp}-${s.light}-$part-$tw", ui.Size { w: tw.to_f32(), h: th.to_f32() }, { ctx => draw_thumb(mut ctx, some, tw, th, width, height, edge, front, back, pad) })
+        }
+    }
+}
+
+priv fn card_text(mut v: ui.View<Msg>, k: Colors, name: str, words: str, state: u8, name_look: ui.StyleId, state_look: ui.StyleId) {
+    v.text("n", name.clone(), name_look)
+    v.row("s", ui.Box { gap: 5.0 }) { mut v =>
+        v.col("sign", ui.Box { pad: ui.Insets { top: 2.0 }, w: ui.Sizing.fixed(12.0) }) { mut v => state_sign(mut v, k, "sg", state) }
+        v.text("w", words.clone(), state_look)
+    }
+}
+
+/// One project: the picture, the name, the state. `beside`: in the small strip
+/// the words stand at the right of the picture.
+priv fn project_card(mut v: ui.View<Msg>, s: Viewer, k: Colors, c: Card, at: u64, column: f64, small: bool) {
+    let name_look = v.style(ui.Style.plain().with_font(ui.Font.sized(if small { 12.5 } else { 13.5 }, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let state_look = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let tw: f64 = if small { 46.0 } else { THUMB_W }
+    let th: f64 = if small { 36.0 } else { THUMB_H }
+    let letters = if small { ((column - 66.0) / 6.4).to_u64() } else { ((column - 12.0) / 7.2).to_u64() }
+    let name = short_name(c.name, letters)
+    let words = state_words(c, small)
+    if small {
+        v.row("c", ui.Box { w: ui.Sizing.fixed(column.to_f32()), gap: 8.0 }) { mut v =>
+            v.col("p", ui.Box { w: ui.Sizing.fixed(tw.to_f32()) }) { mut v => card_picture(mut v, s, k, c, tw, th) }
+            v.col("t", ui.Box { gap: 1.0, pad: ui.Insets { top: 2.0 } }) { mut v => card_text(mut v, k, name, words, c.state, name_look, state_look) }
+            v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "p$at" }) } else { ui.Reply.Pass } })
+        }
+    } else {
+        v.col("c", ui.Box { w: ui.Sizing.fixed(column.to_f32()), gap: 1.0 }) { mut v =>
+            card_picture(mut v, s, k, c, tw, th)
+            v.spacer("air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(8.0))
+            card_text(mut v, k, name, words, c.state, name_look, state_look)
+            v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "p$at" }) } else { ui.Reply.Pass } })
+        }
+    }
+}
+
+/// The strip at the lower edge of the start page.
+pub fn draw_strip_projects(mut v: ui.View<Msg>, s: Viewer, k: Colors, g: Grid) {
+    let p = s.page
+    let small = g.small
+    let title_y = g.h - m(g, 200.0, 80.0)
+    let small_button = small_look(mut v, k)
+    v.col("po", pos(g.left, title_y)) { mut v =>
+        v.row("t", ui.Box { gap: 8.0, h: ui.Sizing.fixed(28.0) }) { mut v =>
+            v.col("y", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 4.0 } }) { mut v => note(mut v, "yl", if p.projects.is_empty() { "No projects yet" } else { "Your projects" }, m(g, 14.0, 13.0).to_f32(), ui.FACE_SEMIBOLD, k.text, if p.projects.is_empty() { 120.0 } else { m(g, 101.0, 94.0) }) }
+            icon_button(mut v, s, k, "open", ICON_OPEN, false, true, k.muted, TIP_OPEN, Msg.Page { act: "open" })
+            if s.zoom_tip == TIP_OPEN {
+                note(mut v, "tip", "Open another project", 12.5, ui.FACE_REGULAR, k.text, 150.0)
+            }
+        }
+        if p.projects.is_empty() {
+            v.button_styled("example", "Look at an example", small_button, Msg.Page { act: "example" })
+            note(mut v, "ex", "A finished board for a night light", 12.0, ui.FACE_REGULAR, k.muted, 220.0)
+        }
+    }
+    if p.projects.is_empty() {
+        return
+    }
+    let right = g.right + g.right_w
+    let room = right - g.left
+    let fit: u64 = if small { 4 } else { 6 }
+    let more = p.projects.len() > fit
+    let count = least(p.cards.len(), if more && !small { fit - 1 } else { fit })
+    let column = if small { (room - if more { 97.0 } else { 0.0 }) / 4.0 } else { room / 6.0 }
+    let y = g.h - m(g, 160.0, 50.0)
+    for i in 0..count {
+        let c = p.cards[i].clone()
+        v.col("pr$i", pos(g.left + i.to_f64() * column, y)) { mut v => project_card(mut v, s, k, c, i, column, small) }
+    }
+    if more {
+        let strong = v.style(ui.Style.plain().with_font(ui.Font.aligned(if small { 12.5 } else { 13.5 }, ui.FACE_SEMIBOLD, ui.TextAlign.Right)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+        let few = v.style(ui.Style.plain().with_font(ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Right)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+        let wide: f64 = if small { 97.0 } else { 150.0 }
+        v.col("more", pos(right - wide, g.h - m(g, 69.0, 48.0))) { mut v =>
+            v.col("c", ui.Box { w: ui.Sizing.fixed(wide.to_f32()), gap: 2.0 }) { mut v =>
+                v.text("a", "Show more ›", strong)
+                v.text("b", "${p.projects.len() - count} older", few)
+                v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(Msg.Page { act: "list" }) } else { ui.Reply.Pass } })
+            }
+        }
+    }
+}
+
+/// The projects that the words of the search find, best first; all without words.
+pub fn found(projects: Vec<mcp.Project>, query: str) -> Vec<u64> {
+    let q = query.trim().lower()
+    let out = Vec.new<u64>()
+    if q.is_empty() {
+        for i in 0..projects.len() {
+            out.push(i)
+        }
+        return out
+    }
+    // Names that begin with it, with a word that begins with it, other names,
+    // descriptions.
+    for rank in 0..4u64 {
+        for i in 0..projects.len() {
+            let name = projects[i].name.lower()
+            let is: u64 = if name.starts_with(q) { 0 } else if name.contains("-$q") || name.contains(" $q") { 1 } else if name.contains(q) { 2 } else if projects[i].description.lower().contains(q) { 3 } else { 4 }
+            if is == rank {
+                out.push(i)
+            }
+        }
+    }
+    out
+}
+
+/// The complete list, over the whole page.
+pub fn draw_project_list(mut v: ui.View<Msg>, s: Viewer, k: Colors, w: f64, h: f64) {
+    let p = s.page
+    let small = w < 1100.0
+    let edge: f64 = if small { 30.0 } else { 88.0 }
+    let columns: u64 = if small { 4 } else { 6 }
+    let column = (w - 2.0 * edge) / columns.to_f64()
+    let hits = found(p.projects, p.query.value)
+    let title = v.style(ui.Style.plain().with_font(ui.Font.sized(if small { 20.0 } else { 29.0 }, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let number = v.style(ui.Style.plain().with_font(ui.Font.sized(if small { 13.0 } else { 15.0 }, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let field = v.style(ui.Style.plain().with_radius(10.0).with_pad_xy(12.0, 7.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)).with_font(ui.Font.sized(14.0, ui.FACE_REGULAR)))
+    let button = small_look(mut v, k)
+    let faint = v.style(ui.Style.plain().with_font(ui.Font.sized(14.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(tones_of(s.light).placeholder, 1.0)))
+    let rows = (hits.len() + columns - 1) / columns
+    v.col("list", ui.Box { w: ui.Sizing.fixed(w.to_f32()), h: ui.Sizing.fixed(h.to_f32()), pad: ui.Insets { left: edge.to_f32(), right: edge.to_f32(), top: if small { 14.0 } else { 36.0 } }, gap: if small { 16.0 } else { 30.0 } }) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, h: ui.Sizing.fixed(38.0) }) { mut v =>
+            v.text("t", "Your projects", title)
+            v.col("count", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: if small { 5.0 } else { 12.0 } } }) { mut v => v.text("n", if p.query.value.trim().is_empty() { "${p.projects.len()}" } else { "${hits.len()} of ${p.projects.len()}" }, number) }
+            v.col("o", ui.Box { w: ui.Sizing.fixed(30.0), pad: ui.Insets { top: if small { 1.0 } else { 6.0 } } }) { mut v => icon_button(mut v, s, k, "open", ICON_OPEN, false, true, k.muted, TIP_OPEN, Msg.Page { act: "open" }) }
+            v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+            let fw: f64 = if small { 280.0 } else { 340.0 }
+            v.stack("sf", ui.Box { w: ui.Sizing.fixed(fw.to_f32()), h: ui.Sizing.fixed(34.0) }) { mut v =>
+                v.text_field("find", "", p.query, ui.FieldSpec { w: ui.Sizing.fixed(if small { 280.0 } else { 340.0 }), h: ui.Sizing.fixed(34.0), style: field }, { move change => Msg.ProjectFind { change: change } })
+                if p.query.value.is_empty() {
+                    v.col("hint", ui.Box { pad: ui.Insets { left: 13.0, top: 8.0 } }) { mut v => v.text("t", "Search, Return opens the first", faint) }
+                }
+            }
+            v.col("x", ui.Box { w: ui.Sizing.fixed(30.0), pad: ui.Insets { top: 4.0 } }) { mut v => icon_button(mut v, s, k, "close", ICON_CLOSE, false, true, k.muted, TIP_CLOSE, Msg.Page { act: "close-list" }) }
+        }
+        if hits.is_empty() {
+            v.text("none", "No project has \"${p.query.value.trim()}\" in its name or in its text.", number)
+            v.button_styled("other", "Open another project…", button, Msg.Page { act: "open" })
+        } else {
+            v.scroll("rows", ui.Box { w: ui.Sizing.fixed((w - 2.0 * edge).to_f32()), h: ui.Sizing.Fill, gap: if small { 14.0 } else { 16.0 } }) { mut v =>
+                for r in 0..rows {
+                    v.row_ix(r, ui.Box { h: ui.Sizing.fixed(if small { 38.0 } else { 132.0 }) }) { mut v =>
+                        for j in r * columns..std.num.min((r + 1) * columns, hits.len()) {
+                            let at = hits[j]
+                            if at < p.cards.len() {
+                                let c = p.cards[at].clone()
+                                v.col("p$at", ui.Box { w: ui.Sizing.fixed(column.to_f32()) }) { mut v => project_card(mut v, s, k, c, at, column, small) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.key(.Escape, ui.Mods {}, Msg.Page { act: "escape-list" })
+        v.key(.Enter, ui.Mods {}, Msg.Page { act: "first" })
+    }
+}

@@ -39,6 +39,8 @@ pub struct Part {
     /// What the part does here, and the wrong purchase to avoid, in plain
     /// words for the shopping list.
     why: str = ""
+    /// How many the person has already (HAVE_ALL: "have": true).
+    have: u64 = 0
     take_care: str = ""
     /// The type of an element that is not built in, read by attach.
     own: Option<PartType> = .None
@@ -214,12 +216,33 @@ pub struct ManualPart {
     buy: str = ""
 }
 
+/// "have": true. The person has all of it.
+const HAVE_ALL: u64 = 1000000000
+
+const HAVE_FORM: str = "\"have\" is true (the person has it) or a whole number, 0 or more (how many the person has)"
+
+/// The field "have": what the person has already. Empty: not that form.
+fn have_of(v: std.json.Value) -> Option<u64> {
+    let .Some(x) = v.get_view("have") else { return .Some(0u64) }
+    let one = x.to_owned()
+    if one.as_bool() is .Some(yes) { return .Some(if yes { HAVE_ALL } else { 0u64 }) }
+    let .Some(n) = one.as_f64() else { return .None }
+    if n < 0.0 || std.f64.floor(n) != n { return .None }
+    .Some(if n >= 1000000.0 { HAVE_ALL } else { n.to_u64() })
+}
+
+/// The field "have" of one part or thing as it is written back.
+fn have_json(have: u64) -> str {
+    if have == 0 { "" } else if have == HAVE_ALL { ", \"have\": true" } else { ", \"have\": ${have}" }
+}
+
 /// One thing of "also_buy": a plain text, or {"text", "qty", "for"}.
 pub struct AlsoBuy {
     text: str
     /// 0: not given.
     qty: u64 = 0
     what_for: str = ""
+    have: u64 = 0
 }
 
 fn also_of(v: std.json.Value) -> Vec<AlsoBuy> {
@@ -231,7 +254,7 @@ fn also_of(v: std.json.Value) -> Vec<AlsoBuy> {
                 if one.as_str() is .Some(text) {
                     out.push(AlsoBuy { text: text.clone() })
                 } else {
-                    out.push(AlsoBuy { text: text_or(one, "text", ""), qty: num_or(one, "qty", 0.0).to_u64(), what_for: text_or(one, "for", "") })
+                    out.push(AlsoBuy { text: text_or(one, "text", ""), qty: num_or(one, "qty", 0.0).to_u64(), what_for: text_or(one, "for", ""), have: have_of(one) ?? 0 })
                 }
             }
         }
@@ -242,12 +265,12 @@ fn also_of(v: std.json.Value) -> Vec<AlsoBuy> {
 fn also_json(list: Vec<AlsoBuy>) -> str {
     let out = Vec.new<str>()
     for x in list {
-        if x.qty == 0 && x.what_for.is_empty() {
+        if x.qty == 0 && x.what_for.is_empty() && x.have == 0 {
             out.push(std.json.encode(x.text))
         } else {
             let qty: str = if x.qty == 0 { "" } else { ", \"qty\": ${x.qty}" }
             let what: str = if x.what_for.is_empty() { "" } else { ", \"for\": ${std.json.encode(x.what_for)}" }
-            out.push("{\"text\": ${std.json.encode(x.text)}${qty}${what}}")
+            out.push("{\"text\": ${std.json.encode(x.text)}${qty}${what}${have_json(x.have)}}")
         }
     }
     "[${std.text.join(out, ", ")}]"
@@ -470,6 +493,7 @@ fn part_from(item: std.json.Value) -> Part {
         vmax: num_or(item, "vmax", 0.0),
         note: text_or(item, "note", ""),
         why: text_or(item, "why", ""),
+        have: have_of(item) ?? 0,
         take_care: text_or(item, "take_care", ""),
         module: match item.get_view("module") {
             .Some(v) => module_of(v.to_owned()),
@@ -988,6 +1012,14 @@ pub fn parse(text: str) -> BoardFile fails { FileError } {
         fail FileError { message: "the board file is refused: ${m}" }
     }
     file_outline(mut f, text)
+    for p in list_of(root, "parts") {
+        if have_of(p).is_none() { f.file_faults.push("part ${text_or(p, "ref", "")}: ${HAVE_FORM}") }
+    }
+    if manual_root(root) is .Some(m) {
+        for x in list_of(m, "also_buy") {
+            if have_of(x).is_none() { f.file_faults.push("also_buy '${text_or(x, "text", "")}': ${HAVE_FORM}") }
+        }
+    }
     for x in held.2 {
         f.file_faults.push(x.clone())
     }
@@ -1302,7 +1334,7 @@ pub fn format(f: BoardFile) -> str {
             let source = if p.pins_source.is_empty() { "" } else { ", \"pins_source\": ${std.json.encode(p.pins_source)}" }
             let pins = if order.is_empty() { "" } else { ", \"pins\": {${std.text.join(order, ", ")}}${source}" }
             let corner = if p.corner.is_empty() { "" } else { ", \"corner\": ${std.json.encode(p.corner)}${inset}" }
-            s.push("    {\"ref\": ${std.json.encode(p.ref)}, \"type\": ${std.json.encode(p.kind)}, ${from}${value}${at}\"rotation\": ${num(p.rotation)}${if p.label.is_empty() { "" } else { ", \"label\": ${std.json.encode(p.label)}" }}, \"side\": ${std.json.encode(p.side)}${fixed}${auto}${edge}${corner}${near}${if p.height > 0.0 { ", \"height\": ${num(p.height)}" } else { "" }}${if p.find.is_empty() { "" } else { ", \"find\": ${std.json.encode(p.find)}" }}${pins}${under}${sheet}${body}${code}${note}${said}${solder}${limit}}${comma}\n")
+            s.push("    {\"ref\": ${std.json.encode(p.ref)}, \"type\": ${std.json.encode(p.kind)}, ${from}${value}${at}\"rotation\": ${num(p.rotation)}${if p.label.is_empty() { "" } else { ", \"label\": ${std.json.encode(p.label)}" }}, \"side\": ${std.json.encode(p.side)}${fixed}${auto}${edge}${corner}${near}${if p.height > 0.0 { ", \"height\": ${num(p.height)}" } else { "" }}${if p.find.is_empty() { "" } else { ", \"find\": ${std.json.encode(p.find)}" }}${pins}${under}${sheet}${body}${code}${note}${said}${have_json(p.have)}${solder}${limit}}${comma}\n")
             i += 1
         }
         s.push("  ]")
