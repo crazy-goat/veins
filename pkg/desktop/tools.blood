@@ -250,17 +250,26 @@ pub fn copy_picture(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { 
     } catch {
         std.sys.IoError { .. } => {},
     }
-    let _ = r.with_window(ui.app.MAIN, { win => done = ui.Window.screenshot(win, whole) })
-    let ok = done && crop_and_copy(a.views[a.active], whole, part)
+    if std.os.linux() {
+        // The window library of Linux reads the pixels only of a window that
+        // is not on the screen: draw the same view there once.
+        let off = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer off.close()
+        let _ = turns(mut off, mut a, 300)
+        let _ = off.with_window(ui.app.MAIN, { win => done = ui.Window.screenshot(win, whole) })
+    } else {
+        let _ = r.with_window(ui.app.MAIN, { win => done = ui.Window.screenshot(win, whole) })
+    }
+    let said: str = if done { crop_and_copy(a.views[a.active], whole, part) } else { "" }
     try {
         std.sys.Fs.remove(whole)?
     } catch {
         std.sys.IoError { .. } => {},
     }
-    if ok {
+    if said == COPIED {
         a.views[a.active].copied_until = std.perf.now_ns() + 2500000000
     } else {
-        a.views[a.active].notice = "The picture could not be copied."
+        a.views[a.active].notice = if said.is_empty() { "The picture could not be copied." } else { said }
     }
 }
 
@@ -285,23 +294,34 @@ fn visible_part(s: Viewer, w: f64, h: f64) -> (f64, f64, f64, f64) {
     (column + x0, top + VIEWS_H + y0, column + x1, top + VIEWS_H + y1)
 }
 
+const COPIED: str = "copied"
+
 /// Cut that part out of the picture of the window, and give it to the
-/// clipboard. Under VEINS_NO_SHOW only the file is made.
-priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// clipboard. COPIED when it worked, "" when not, else what to tell. Under
+/// VEINS_NO_SHOW only the file is made.
+priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     try {
         let head = std.sys.Fs.read(whole)?
         if head.len() < 24 {
-            return false
+            return ""
         }
         let w = s.width.to_f64()
         let scale = big_end(head[16..20].to_vec()).to_f64() / w
         if scale <= 0.0 {
-            return false
+            return ""
         }
         let h = big_end(head[20..24].to_vec()).to_f64() / scale
         let (x0, y0, x1, y1) = visible_part(s, w, h)
         if x1 <= x0 + 1.0 || y1 <= y0 + 1.0 {
-            return false
+            return ""
+        }
+        if std.os.linux() {
+            let small = cut_png(std.sys.Fs.read(whole)?, (x0 * scale).to_u64(), (y0 * scale).to_u64(), ((x1 - x0) * scale).to_u64(), ((y1 - y0) * scale).to_u64())
+            if small.is_empty() {
+                return ""
+            }
+            std.sys.Fs.write_atomic(part, small.view_of())?
+            return give_linux(s.file, part, small)?
         }
         let cut = std.sys.command("/usr/bin/sips")
         for arg in ["-c", "${((y1 - y0) * scale).to_u64()}", "${((x1 - x0) * scale).to_u64()}", "--cropOffset", "${(y0 * scale).to_u64()}", "${(x0 * scale).to_u64()}", whole.clone(), "--out", part.clone()] {
@@ -309,17 +329,36 @@ priv fn crop_and_copy(s: Viewer, whole: str, part: str) -> bool needs { std.sys.
         }
         let _ = std.sys.Process.run_status(cut)?
         if std.sys.Env.var("VEINS_NO_SHOW") is .Some(_) {
-            return true
+            return COPIED
         }
         let give = std.sys.command("/usr/bin/osascript")
         for arg in ["-e", "on run a", "-e", "set the clipboard to (read (POSIX file (item 1 of a)) as «class PNGf»)", "-e", "end run", part.clone()] {
             give.args.push(arg.clone())
         }
         let _ = std.sys.Process.run_status(give)?
-        true
+        COPIED
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => "",
     }
+}
+
+/// Give the file to the clipboard of Wayland or X11. Without wl-copy and xclip
+/// it stays as a file beside the board.
+priv fn give_linux(board: str, part: str, data: Vec<u8>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Env.var("VEINS_NO_SHOW") is .Some(_) {
+        return COPIED
+    }
+    let cmd = std.sys.command("/bin/sh")
+    for arg in ["-c", COPY_SCRIPT, "veins", part.clone()] {
+        cmd.args.push(arg.clone())
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status is .Code { code } && code == 0 {
+        return COPIED
+    }
+    let at = "${run_base(board)}.picture.png"
+    std.sys.Fs.write_atomic(at, data.view_of())?
+    "No wl-copy or xclip here. The picture is in ${at}"
 }
 
 /// A number of four bytes, the high one first.
