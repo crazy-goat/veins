@@ -38,6 +38,22 @@ pub fn pick_newest(names: Vec<str>, mtimes: Vec<i64>) -> str {
     best
 }
 
+/// True for a board that a run or the editor writes for itself: the places of
+/// a try, a candidate of Optimize, unsaved text.
+fn is_scratch(name: str) -> bool {
+    let stem: str = name[0..name.len() - BOARD_SUFFIX.len()].clone()
+    if stem.ends_with(".live") || stem.ends_with(".try") || stem.ends_with(".unsaved") {
+        return true
+    }
+    let parts = stem.split("-try")
+    let last: str = parts[parts.len() - 1].clone()
+    let digits = !last.is_empty()
+    for i in 0..last.len() {
+        digits = digits && last.byte(i) >= '0' && last.byte(i) <= '9'
+    }
+    parts.len() > 1 && digits
+}
+
 /// Path of the newest board file (name ends with BOARD_SUFFIX) in a directory.
 /// Returns "" when the directory has no such file or cannot be listed.
 pub fn newest_board(dir: str) -> str needs { std.sys.Fs } {
@@ -49,7 +65,7 @@ pub fn newest_board(dir: str) -> str needs { std.sys.Fs } {
     let names = Vec.new<str>()
     let times = Vec.new<i64>()
     for e in entries {
-        if e.kind is .File && std.text.ends_with(e.name, BOARD_SUFFIX) {
+        if e.kind is .File && std.text.ends_with(e.name, BOARD_SUFFIX) && !is_scratch(e.name) {
             let path = "${dir}/${e.name}"
             match stamp_of(path) {
                 .Some(st) => {
@@ -118,7 +134,7 @@ pub fn board_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
         std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
     }
     for e in entries {
-        if e.kind is .File && std.text.ends_with(e.name, BOARD_SUFFIX) && !std.text.ends_with(e.name, ".unsaved${BOARD_SUFFIX}") {
+        if e.kind is .File && std.text.ends_with(e.name, BOARD_SUFFIX) && !is_scratch(e.name) {
             out.push("${dir}/${e.name}")
             let k = out.len() - 1
             while k > 0 && out[k] < out[k - 1] {

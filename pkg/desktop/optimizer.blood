@@ -30,6 +30,8 @@ pub struct Optimizer {
     /// The change of the history before the run, and the straight tracks then.
     back: u64 = 0
     straight: str = ""
+    /// 1: the person pressed Stop; 2: the run ends.
+    stop: u64 = 0
     /// The process that starts a run, 0 when there is none.
     start: u64 = 0
     /// The person opened the card of the goal and the time.
@@ -69,6 +71,9 @@ pub fn look_optimizer(mut s: Viewer, status: Option<mcp.RunStatus>) needs { std.
     }
     let .Some(st) = status else {
         return
+    }
+    if s.opt.stop == 2 && !s.run.running {
+        s.opt.stop = 0
     }
     if st.optimize is .Some(o) {
         if st.pid != s.opt.pid {
@@ -185,21 +190,9 @@ pub fn moved_parts(s: Viewer) -> Vec<str> {
     Vec.new<str>()
 }
 
-/// The tries of the run by kind of move, one line each.
-pub fn move_lines(o: mcp.OptState) -> Vec<str> {
-    let out = Vec.new<str>()
-    if o.moves.contains("vias") || o.moves.contains("length") {
-        out.push("Loops: ${o.loops_tries} tries, ${o.loops_kept} kept")
-        out.push("Tracks: ${o.tracks_tries} tries, ${o.tracks_kept} kept")
-    }
-    if o.moves.contains("parts") {
-        out.push("Parts: ${o.parts_tries} tries, ${o.parts_kept} kept")
-    }
-    out
-}
-
 /// Stop the run; the best board so far stays, and its tracks are bent again.
 pub fn optimize_stop(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    s.opt.stop = 2
     let gains: u64 = if s.opt.state is .Some(o) { o.gains } else { 0u64 }
     let _ = press_button(.Stop, s.file)
     if gains > 0 {
@@ -249,11 +242,6 @@ pub fn left_words(seconds: u64) -> str {
     "${seconds / 60}:${if seconds % 60 < 10 { "0" } else { "" }}${seconds % 60}"
 }
 
-/// "vias 68 → 61, tracks 1661 → 1604 mm".
-pub fn gain_words(o: mcp.OptState, status: Option<mcp.RunStatus>) -> str {
-    "vias ${o.start_vias} → ${o.vias}, tracks ${std.f64.round(o.start_mm + rounding_gain(status, o)).to_i64()} → ${std.f64.round(o.mm + rounding_gain(status, o)).to_i64()} mm"
-}
-
 /// True when the person may start a run now.
 pub fn can_offer(s: Viewer) -> bool {
     quiet_and_done(s) && s.opt.start == 0
@@ -280,103 +268,105 @@ priv fn quiet_and_done(s: Viewer) -> bool {
     finished && !s.run.running && !(s.live.on && !s.live.ended) && !agent
 }
 
-/// Height of the item, for the list under it.
-pub fn optimize_h(s: Viewer) -> f64 {
-    let card = optimize_card(s)
-    if card == "offer" { 250.0 } else if card == "closed" { 56.0 } else if card.is_empty() { 0.0 } else { 220.0 }
+/// What the run gained, in plain words; "" for no gain.
+pub fn gain_line(o: mcp.OptState) -> str {
+    let said = Vec.new<str>()
+    let mm = std.f64.round(o.start_mm - o.mm).to_i64()
+    if mm > 0 { said.push("$mm mm shorter") }
+    if o.start_vias > o.vias {
+        let n = o.start_vias - o.vias
+        said.push("$n ${if n == 1 { "via" } else { "vias" }} less")
+    }
+    if said.is_empty() {
+        return if o.moved.is_empty() { "" } else { "parts in better places" }
+    }
+    // Moved parts can trade length for vias.
+    if mm < 0 { said.push("${0 - mm} mm longer") }
+    std.text.join(said, ", ")
 }
 
-pub fn draw_optimizer(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64) {
-    let card = optimize_card(s)
-    if card.is_empty() {
+/// The window goes away: a run that it started does not go on without it.
+pub fn leave_optimize(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !s.follow_state.own_run {
         return
     }
-    let head = v.style(ui.Style.plain().with_font(ui.Font.sized(14.0, ui.FACE_BOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
-    let text = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.text, 1.0)))
-    let big = v.style(ui.Style.plain().with_font(ui.Font.sized(20.0, ui.FACE_SEMIBOLD)).with_color(ui.Color.from_rgb(k.text, 1.0)))
-    let item = ui.Style.plain().with_pad_xy(8.0, 4.0).with_radius(7.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0))
+    if s.opt.start != 0 {
+        end_process(s.opt.start)
+        s.opt.start = 0
+        let _ = press_button(.Stop, s.file)
+    } else if optimizing(s) {
+        let _ = press_button(.Stop, s.file)
+    }
+}
+
+/// The content of the row "Optimize…" below the steps: the row itself, the
+/// choice, the run or the result. Each line is short: the height is fixed, see
+/// optimize_row_h.
+pub fn draw_optimizer(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, step: f64) {
+    let card = optimize_card(s)
+    let ink = ui.Color.from_rgb(k.text, 1.0)
+    let name = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_pad_xy(0.0, ((step - 17.0) / 2.0).to_f32()).with_color(ink))
+    let few = v.style(ui.Style.plain().with_font(ui.Font.aligned(12.5, ui.FACE_REGULAR, ui.TextAlign.Right)).with_pad_xy(0.0, ((step - 16.0) / 2.0).to_f32()).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let pale = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
+    let item = ui.Style.plain().with_pad_xy(8.0, 5.0).with_radius(7.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ink)
     let on = v.style(item.with_font(ui.Font.sized(12.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.line, 1.0)))
     let off = v.style(item.with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)))
-    let button = v.style(ui.Style.plain().with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, 8.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_bg(ui.Color.from_rgb(k.card, 1.0)).with_hover_bg(ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+    let plain = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_pad_xy(4.0, 4.0).with_radius(7.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ink))
     let wide = ui.Sizing.fixed(width.to_f32())
-    let small = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
-    let plain = v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_pad_xy(4.0, 4.0).with_radius(7.0).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
-    let rule = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(k.line, 1.0)))
-    let shut = v.style(ui.Style.plain().with_font(ui.Font.aligned(13.0, ui.FACE_REGULAR, ui.TextAlign.Center)).with_pad_xy(14.0, 8.0).with_radius(9.0).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.off_text, 1.0)))
-    v.col("better", ui.Box { w: wide, gap: 6.0 }) { mut v =>
-        v.rect("rule", ui.Box { style: rule, w: wide, h: ui.Sizing.fixed(1.0) })
-        if card == "closed" {
-            // Grey while the tracks are not complete: a click does nothing.
-            v.button_box("open", "Optimize", wide, ui.Sizing.Hug, if quiet_and_done(s) { button } else { shut }, Msg.OptOpen)
-        } else if card == "offer" {
-            v.text("t", "Optimize", head)
+    if card == "closed" {
+        let quiet = v.style(ui.Style.plain().with_pad_xy(0.0, ((step - 17.0) / 2.0).to_f32()).with_radius(7.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(if can_offer(s) { k.text } else { k.off_text }, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+        v.button_styled("opt", "Optimize…", quiet, Msg.OptOpen)
+        v.text("say", "Try for shorter tracks and fewer vias.", pale)
+        return
+    }
+    let took: str = if card == "run" && s.live.on { "${s.live.seconds} s" } else { "" }
+    v.row("head", ui.Box { w: wide, h: ui.Sizing.fixed(step.to_f32()), gap: 0.0 }) { mut v =>
+        v.col("n", ui.Box { w: ui.Sizing.fixed((width - 56.0).to_f32()) }) { mut v => v.text("t", "Optimize", name) }
+        v.col("s", ui.Box { w: ui.Sizing.fixed(56.0) }) { mut v => v.text("t", took, few) }
+    }
+    if card == "offer" {
+        v.col("choice", ui.Box { w: wide, gap: 5.0 }) { mut v =>
+            v.text("what", "What may the program change?", pale)
             for i in 0..3u64 {
                 v.row("move$i", ui.Box { gap: 6.0 }) { mut v =>
                     v.button_box("tick$i", if is_ticked(s, i) { "✓" } else { " " }, ui.Sizing.fixed(24.0), ui.Sizing.Hug, if is_ticked(s, i) { on } else { off }, Msg.OptMove { at: i })
                     v.button_styled("name$i", MOVE_NAMES[i].clone(), plain, Msg.OptMove { at: i })
                 }
             }
-            v.text("never", "Never parts with a set place or moved by hand.", small)
+            v.text("never", "A via is a hole between the sides.", pale)
+            v.text("never2", "Parts that you placed stay.", pale)
+            v.text("long", "How long at most?", pale)
             v.row("time", ui.Box { gap: 4.0 }) { mut v =>
                 for i in 0..TIMES.len() {
-                    v.button_styled("m$i", "${TIMES[i]} minutes", if TIMES[i] == s.opt.minutes { on } else { off }, Msg.OptTime { minutes: TIMES[i] })
+                    v.button_styled("m$i", "${TIMES[i]} min", if TIMES[i] == s.opt.minutes { on } else { off }, Msg.OptTime { minutes: TIMES[i] })
                 }
             }
-            let none = ticked(s).is_empty()
-            v.button_box("go", "Start", wide, ui.Sizing.Hug, if none { shut } else { button }, if none { Msg.Tick } else { Msg.OptStart })
-            if none {
-                v.text("why", "Tick at least one thing.", small)
-            }
-        } else if card == "run" {
-            v.text("t", "Optimize", head)
-            if optimizing(s) && s.opt.state is .Some(o) {
-                let searching = o.ended.is_empty()
-                // The time and the best result stand in the line over the board.
-                for line in move_lines(o) {
-                    v.text(line[0..5].clone(), line.clone(), small)
+            v.row("go", ui.Box { gap: 6.0 }) { mut v =>
+                if !ticked(s).is_empty() {
+                    v.button_styled("start", "Start", on, Msg.OptStart)
                 }
-                if searching {
-                    v.button_box("stop", "Stop and keep the best", wide, ui.Sizing.Hug, button, Msg.OptStop)
-                }
-            } else {
-                v.text("wait", "Starting…", text)
-            }
-        } else if s.opt.state is .Some(o) {
-            v.text("t", if o.gains > 0 { "Optimize: done" } else { "Optimize: no gain found" }, head)
-            v.text("gain", gain_words(o, s.status.clone()), text)
-            for line in move_lines(o) {
-                v.text(line[0..5].clone(), line.clone(), small)
-            }
-            if !o.moved.is_empty() {
-                let names = Vec.new<str>()
-                for r in o.moved {
-                    if names.len() < 4 { names.push(r.clone()) }
-                }
-                let more: str = if o.moved.len() > 4 { " and ${o.moved.len() - 4} more" } else { "" }
-                v.text("moved", "moved ${std.text.join(names, ", ")}${more}", small)
-            }
-            v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
-                if o.gains > 0 && s.opt.back != 0 {
-                    v.button_styled("back", "Back to before Optimize", off, Msg.OptBack)
-                }
-                v.button_styled("close", "Close", off, Msg.OptClose)
+                v.button_styled("cancel", "Cancel", off, Msg.OptOpen)
             }
         }
-    }
-}
-
-/// Optimize counts straight tracks until it has rounded them; the steps count
-/// rounded ones. This much makes its lengths the same kind as the steps.
-pub fn rounding_gain(status: Option<mcp.RunStatus>, o: mcp.OptState) -> f64 {
-    let .Some(st) = status else { return 0.0 }
-    if o.tracks == "rounded" {
-        return 0.0
-    }
-    let gain = 0.0
-    for list in [st.earlier.clone(), st.results.clone()] {
-        for r in list {
-            if r.stage == "drops" { gain = r.copper_mm - o.start_mm }
+    } else if card == "run" {
+        let best: str = if s.opt.state is .Some(o) { gain_line(o) } else { "" }
+        let say: str = if s.opt.stop != 0 { "Keeping the best board." } else if s.opt.state is .None { "Starting…" } else if best.is_empty() { "nothing better yet" } else { best }
+        v.text("best", say, pale)
+        v.spacer("air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(6.0))
+        if s.opt.stop != 0 || s.opt.state is .Some(o) && !o.ended.is_empty() {
+            v.button_styled("stopping", if s.opt.stop != 0 { "Stopping…" } else { "Finishing…" }, off, Msg.Tick)
+        } else if optimizing(s) {
+            v.button_styled("stop", "Stop and keep the best", off, Msg.OptStop)
+        }
+    } else if s.opt.state is .Some(o) {
+        let gain = gain_line(o)
+        v.text("gain", if gain.is_empty() { "Found nothing better." } else { gain }, pale)
+        v.spacer("air", ui.Sizing.fixed(1.0), ui.Sizing.fixed(6.0))
+        v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+            if o.gains > 0 && s.opt.back != 0 {
+                v.button_styled("back", "Undo", off, Msg.OptBack)
+            }
+            v.button_styled("close", "OK", off, Msg.OptClose)
         }
     }
-    gain
 }
