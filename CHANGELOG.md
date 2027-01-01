@@ -35,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- The window names an electrical error of the schematic, for example an LED without a resistor, before the parts that wait for a place (#135).
 - `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).
 - `veins show` draws the part names and texts where the factory prints them, those of the back pale (#102).
