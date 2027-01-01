@@ -74,6 +74,10 @@ pub struct Page {
     worker: u64 = 0
     /// The command that puts veins into the PATH, "" when it is there.
     repair: str = ""
+    /// The id of the project of the shown board, "" without a project.
+    pid: str = ""
+    /// When the line above the column copied its text, seconds; 0 says nothing.
+    id_copied: u64 = 0
     /// A file dialog is open: 1 a folder for projects, 2 a board file.
     asking: u8 = 0
     focused: bool = false
@@ -85,6 +89,17 @@ pub fn agent_text(name: str, id: str, words: str) -> str {
     let project: str = if id.is_empty() { "Project: $name" } else { "Project: $name (ID $id)\nUse the ID in every veins command, for example: veins check $id" }
     let want: str = if words.trim().is_empty() { "(ask me)" } else { words.trim().clone() }
     "Design a circuit board for me with the command line program \"veins\".\n\n$project\n\nWhat I want: $want\n\n1. Run \"$first\" first and follow it.\n2. Do many things in one command: search all parts together, write the whole design as one file. Do not write a board size: leave it out and the program makes a small good board; write it only when I named a size or a box.\n3. Run \"veins check\" and repair until it says OK. Connect the pins with \"veins route\" and look at the picture. When you are content with the places, run \"veins finish\", then make the factory files.\nAsk me only what I alone can know: my parts, my power supply, my box."
+}
+
+/// The text to go on with a board that is there. `id` is "" for a board in no
+/// project; `veins` is the path of the program, "" when it is not known.
+pub fn continue_text(name: str, id: str, board: str, veins: str) -> str {
+    let quoted: str = "\"$board\""
+    let which: str = if id.is_empty() { "board $name" } else { "project $name (ID $id)" }
+    let check: str = if id.is_empty() { "veins check $quoted" } else { "veins check $id" }
+    let file: str = if id.is_empty() { "\nBoard file: $board" } else { "" }
+    let missing: str = if veins.is_empty() { "" } else { "\nIf the command \"veins\" is not found, it is here: $veins" }
+    "Go on with my Veins $which.$file\n\n1. First run: $check\n   It shows the board file, what is done and what comes next.\n2. Read the board file before you change it (how: veins help change). Do not start a new design.\n3. Ask me what I want to change, if I did not say it yet. When no step is open and there is no error, the board is ready: a \"Next\" line is then only advice.\nThe Veins window shows the board live.$missing"
 }
 
 priv fn parent_of(p: Page) -> str needs { std.sys.Env } {
@@ -386,10 +401,11 @@ pub fn on_page(mut s: Viewer, act: str) needs { std.sys.Env, std.sys.Fs, std.sys
             }
         }
     } else if act == "agenttext" {
-        if mcp.project_of(mcp.full_path(s.file)) is .Some(project) {
-            copy_text(mut s, project.name.clone(), project.id.clone(), project.description.clone())
-            s.notice = "Copied. Paste it into your agent."
-        }
+        let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+        let veins: str = if me.is_empty() || stamp_of("${dir_of(me)}/veins") is .None { "" } else { "${dir_of(me)}/veins" }
+        s.clip = .Some(continue_text(window_name(s), s.page.pid, mcp.full_path(s.file), veins))
+        s.page.copy_failed = false
+        s.page.id_copied = (std.time.wall_ns() / 1000000000).to_u64()
     } else if act == "list" {
         s.page.list_open = true
         ui.TextField.set(mut s.page.query, "")
@@ -497,6 +513,8 @@ pub fn page_tick(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process
         s.page.seen_file = s.file.clone()
         let project = mcp.project_of(mcp.full_path(s.file))
         s.page.title = if project is .Some(p) { p.name.clone() } else { "" }
+        s.page.pid = if project is .Some(p) { p.id.clone() } else { "" }
+        s.page.id_copied = 0
         // A project with no part yet never shows an empty board: its tab
         // shows the text for the agent.
         if project is .Some(p) && empty_board(s.file) {
@@ -508,6 +526,9 @@ pub fn page_tick(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process
             s.target = ""
             s.page.seen_file = ""
         }
+    }
+    if s.page.id_copied != 0 && (std.time.wall_ns() / 1000000000).to_u64() >= s.page.id_copied + 6 {
+        s.page.id_copied = 0
     }
     if !on_start(s) {
         return
