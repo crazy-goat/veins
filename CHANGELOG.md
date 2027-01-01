@@ -35,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- Shopping list: "Also needed" does not repeat the parts of the board, a voltage in the note of a capacitor counts as its voltage, and "5 volt charger" is not five chargers (#134).
 - Notes of the person are not lost when the board file gets a new name by hand: `veins check` and `veins answer` name the notes file of the old name and say how to keep it (#122).
 - `veins route --json` and the other runs: after Ctrl+C or a stop signal they print one JSON value, the same as after `veins stop` (#124).
 - `veins check`: for the type `Terminal-3.5-1xN` the answer says to put the number of pins in place of N, and no answer proposes a name that does not exist (#127).
