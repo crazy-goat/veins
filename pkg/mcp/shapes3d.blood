@@ -20,6 +20,14 @@ priv fn shape_roll(x: f64, y: f64, z: f64, d: f64, length: f64, along_x: bool, c
     parts.Solid { shape: "cylinder", x: x, y: y, z: z, size: [d, length].to_vec(), rotation: if along_x { 90.0 } else { 0.0 }, rotation_x: 90.0, colour: "$colour" }
 }
 
+/// The body of a TO-92: round, with its flat side at the +y side of the
+/// outline, the same as on the print and in the manual.
+fn shape_to92(t: PartType) -> parts.Solid {
+    let d = std.f64.min(std.f64.max(t.x1 - t.x0, t.y1 - t.y0), 4.8)
+    let y = t.y0 + d / 2.0
+    parts.Solid { shape: "cylinder", x: (t.x0 + t.x1) / 2.0, y: y, z: 1.5, size: [d, 5.0, std.f64.max(0.0, std.f64.min(t.y1 - y, d * 0.43))].to_vec(), colour: "$BLACK" }
+}
+
 /// The footprint name starts with one of these words.
 priv fn is_one(key: str, starts: [str]) -> bool {
     for s in starts {
@@ -151,7 +159,7 @@ priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
     } else if is_one(key, ["LED_D"]) {
         out.push(shape_can(cx - (w - small) / 2.0 * (if w > d { 1.0 } else { 0.0 }), cy, small, 1.0, 1.0 + small * 1.6, "#b8bcc0"))
     } else if is_one(key, ["TO-92"]) {
-        out.push(shape_can(cx, cy, std.f64.min(std.f64.max(w, d), 4.8), 1.5, 6.5, BLACK))
+        out.push(if key.contains("Horizontal") { shape_can(cx, cy, std.f64.min(std.f64.max(w, d), 4.8), 1.5, 6.5, BLACK) } else { shape_to92(t) })
     } else if is_one(key, ["TO-220"]) {
         if key.contains("Horizontal") {
             out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 4.6, BLACK))
@@ -251,6 +259,10 @@ fn plain_shapes(t: PartType) -> Vec<parts.Solid> {
     let as_resistor = t.model.is_empty() || t.model.len() == 1 && t.model[0].colour == "#c8a165" || t.model.len() == 2 && t.model[0].colour == "#c8a165"
     if is_one(key, ["D_", "D-7"]) && as_resistor && family_shapes(t) is .Some(made) {
         return made
+    }
+    // A stored model of one round body does not show the flat side.
+    if is_one(key, ["TO-92", "TO92"]) && !key.contains("Horizontal") && t.model.len() <= 1 {
+        return [shape_to92(t)].to_vec()
     }
     let builtin = t.model.is_empty()
     if builtin && !is_one(t.name, ["Button", "Relay"]) {

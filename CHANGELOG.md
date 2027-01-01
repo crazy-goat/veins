@@ -31,9 +31,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - The small pictures of the start page are in the cache directory (`~/.cache/veins/thumbs`), are smaller, and go away when a project is forgotten (#51).
 - Release candidates (`vX.Y.Z-rc.N`): end to end tests of the packed program, without a language model, run on each one. A version goes out only when its last candidate passed (#72).
 
+- Tests of distances: `"kind": "distance"` between parts, pins and board edges, for example holes that must fit a box. `veins check` and `veins test` tell the wanted and the measured value (#69).
+
 ### Fixed
 
 - `veins check`: for the type `Terminal-3.5-1xN` the answer says to put the number of pins in place of N, and no answer proposes a name that does not exist (#127).
+- Print: the direction of each part is easy to see. A "+" stands outside a capacitor and a light, at the right pin; a TO-92 has its flat side, a chip its notch; the mark at pin 1 is larger, and a part that fits both ways has none (#111).
+- 3D view: a TO-92 transistor has its flat side, at the same side as on the print (#112).
+- Window, What to buy: one thing is "1 thing", not "1 things" (#113).
 - `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).
 - `veins show` draws the part names and texts where the factory prints them, those of the back pale (#102).
