@@ -27,6 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Window: "+ Text" beside "Move parts" adds a printed text. A press takes a text: move it with the mouse or the arrow keys, change its words and height, turn it, put it on the other side, or delete it. Undo works for each step.
 - Window: no headline while the tracks are drawn. The list of steps stays in its place and shows which step runs (#100).
 
+- The small pictures of the start page are in the cache directory (`~/.cache/veins/thumbs`), are smaller, and go away when a project is forgotten (#51).
 - Release candidates (`vX.Y.Z-rc.N`): end to end tests of the packed program, without a language model, run on each one. A version goes out only when its last candidate passed (#72).
 
 ### Fixed
