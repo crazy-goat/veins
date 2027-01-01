@@ -10,6 +10,8 @@ fn look_tests(mut s: Viewer, f: mcp.BoardFile) needs { std.sys.Fs } {
     s.tests = mcp.run_tests(f, s.file)
     s.tests_gap = mcp.tests_gap(s.tests)
     s.testable = !mcp.first_tests(f).is_empty()
+    s.tests_unchecked = mcp.unchecked_words(f)
+    s.tests_removed = mcp.first_removed(f, s.file)
     s.tests_changed = mcp.tests_since_mark(f, s.file)
     s.tests_marked = mcp.tests_marked(f, s.file)
 }
@@ -95,7 +97,7 @@ fn see_tests(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, st
 fn tests_card(mut v: ui.View<Msg>, s: Viewer, l: Ink, width: f64) {
     heading(mut v, l, MEASURE)
     if s.tests.is_empty() {
-        lines(mut v, "none", if s.testable { "The board has no tests yet. A test says what you measure on the real board before the first power on. The program writes the first ones when it makes the files." } else { "No connection joins two parts, so there is nothing to measure." }, l.quiet, width)
+        lines(mut v, "none", if s.tests_removed { "The board has no tests: the first tests were removed by a person or an agent, so the program does not write them again. The button below brings them back." } else if s.testable { "The board has no tests yet. A test says what you measure on the real board before the first power on. The program writes the first ones when it makes the files." } else { "No connection joins two parts, so there is nothing to measure." }, l.quiet, width)
         if s.testable { wide_button(mut v, "first", "Write the first tests", l, width, Msg.FirstTests) }
     }
     if !s.tests_changed.is_empty() {
@@ -105,10 +107,11 @@ fn tests_card(mut v: ui.View<Msg>, s: Viewer, l: Ink, width: f64) {
     for i in 0..s.tests.len() {
         let t = s.tests[i].clone()
         let sign: str = if t.result == "passed" { "✓" } else if t.result == "failed" { "✗" } else { "?" }
-        lines(mut v, "t$i", "$sign ${t.id}", l.head, width)
-        lines(mut v, "w$i", t.text, l.quiet, width)
+        lines(mut v, "t$i", "$sign ${t.text}", l.head, width)
+        v.text("w$i", t.id, l.small)
         if t.result == "failed" && !t.if_wrong.is_empty() { lines(mut v, "f$i", t.if_wrong, l.text, width) }
     }
+    if !s.tests_unchecked.is_empty() { lines(mut v, "unchecked", s.tests_unchecked, l.head, width) }
     if !s.tests_marked && (!s.tests.is_empty() || !s.tests_changed.is_empty()) {
         wide_button(mut v, "seen", "I have seen the tests", l, width, Msg.SeenTests)
     } else if s.tests_marked && !s.tests.is_empty() {
