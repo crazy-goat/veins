@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Changed
 
+- A 3.5 mm screw terminal counts as 7 A again, the lowest rating in the data sheets of three usual cheap parts; for more, Veins says which mark to buy (issue 213).
+- `simulate` is easier to read: a slow blink is calculated longer and does not read as off; a light over 30 mA "burns"; a light that is off says why (wrong way round, not connected); the current says which plugged-in parts are not in it; a scenario `{}` is accepted (issue 214).
 - `simulate` names a part of an unknown type first, with the same advice as `check`.
 - On a board with more than 200 pads and GND as tracks, `veins route` after a moved part removes vias, shortens, rounds tracks and makes pad drops only on the nets that changed; the other nets keep their tracks, and a small move is several times faster (issue 194).
 - The GND choice has only Tracks and Whole back; small and large copper areas are gone, and old boards with them count as Tracks (issue 198).
@@ -18,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- An unknown type such as Screw-5.08-2 or Header-4 gets a part of the same kind, or the search to run; never a part of another kind for similar letters (issue 215).
 - A search for a built-in type name asks no shop, says so when the shop does not understand the text, shows its pins and size in the long list, and says "NO 5 mm found" only when no part has that size (issue 201).
 - `veins test` and other messages at the command line show a command that runs, or the part of the board file, and no longer a piece of the agent tool's JSON call (issue 203).
 - With the source `kicad` off, its parts are not used for anything new, also when the library is on the computer: no pins and no new part. The help and the library dialog say that it is off (#176).

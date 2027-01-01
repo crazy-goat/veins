@@ -16,6 +16,10 @@ struct SimRow {
     nodes: Vec<u64>
     /// Supply: mAh of its battery, 0: no battery.
     mah: f64 = 0.0
+    /// A light: volts of its colour, 0: no light.
+    volts: f64 = 0.0
+    /// A light of the board: the meter of the volts from K to A.
+    back: Option<u64> = .None
 }
 
 struct Bench {
@@ -210,6 +214,9 @@ fn put_part(mut b: Bench, p: Part, args: std.json.Value) -> str {
         let x = pin_node(mut b, p.ref, a)
         let y = pin_node(mut b, p.ref, c)
         row(mut b, p.ref, "light", light(mut b, x, y, volts), [x, y].to_vec())
+        let back = meter(mut b, simulate.Meter { a: y, b: x })
+        b.rows[b.rows.len() - 1].volts = volts
+        b.rows[b.rows.len() - 1].back = .Some(back)
         return ""
     }
     for d in DIODES {
@@ -536,6 +543,7 @@ fn put_joins(mut b: Bench, args: std.json.Value) -> str {
             let volts = colour_volts(led)
             if volts == 0.0 { return "join: led is a colour: red, yellow, green, blue or white" }
             row(mut b, "${led} light at ${from}", "light", light(mut b, x, y, volts), [x, y].to_vec())
+            b.rows[b.rows.len() - 1].volts = volts
         }
     }
     ""
@@ -703,6 +711,119 @@ fn sim_words(r: SimRow, s: SimStats) -> str {
     "${if lamp && s.last < on { "off, " } else if lamp { "on, " } else { "" }}still changes: ${sim_value(s.first, unit)} -> ${sim_value(s.last, unit)}"
 }
 
+/// A light or a buzzer that is off only at the end of a change.
+fn off_but_changes(r: SimRow, s: SimStats) -> bool {
+    let on: f64 = if r.what == "sound" { 0.008 } else { 0.0003 }
+    (r.what == "light" || r.what == "sound") && !is_steady(s, "A") && s.hz == 0.0 && s.last < on
+}
+
+/// The value of the usual resistor series (10, 15, 22, 33, 47, 68) that is
+/// nearest to these ohms.
+fn usual_ohms(ohms: f64) -> f64 {
+    let best: f64 = 1.0
+    let scale: f64 = 0.1
+    for _ in 0..7u64 {
+        for v in [10.0f64, 15.0, 22.0, 33.0, 47.0, 68.0, 100.0] {
+            if std.f64.abs(v * scale - ohms) < std.f64.abs(best - ohms) { best = v * scale }
+        }
+        scale *= 10.0
+    }
+    best
+}
+
+/// A light over 30 mA dies. The ohms are named only when the light is on the
+/// two wires of a steady supply: else other parts take a part of the volts.
+fn burn_words(b: Bench, r: SimRow, current: f64) -> str {
+    let how = "It needs a resistor (or a larger one) in front of it."
+    for d in b.c.devices {
+        if !(d.kind is .Source) || d.n != r.nodes || d.wave.shape != "steady" { continue }
+        let left = d.wave.high - r.volts
+        if left > 0.0 { how = "Put a resistor of ${num(usual_ohms(left / 0.02))} to ${num(usual_ohms(left / 0.01))} ohm before it." }
+    }
+    "burns: ${sim_value(current, "A")}, it takes about 20 mA. ${how}"
+}
+
+/// A pin of a light or a buzzer that nothing else touches, as "D1.A", or "".
+fn lonely_pin(b: Bench, r: SimRow) -> str {
+    let pins = match sim_part(b.f, r.name) { .Some(p) => p, .None => return "" }
+    for i in 0..r.nodes.len() {
+        let at = r.nodes[i]
+        let uses: u64 = 0
+        for d in b.c.devices {
+            if d.n.contains(at) { uses += 1 }
+        }
+        for c in b.c.chips {
+            if c.vcc == at || c.gnd == at || c.ins.contains(at) || c.outs.contains(at) { uses += 1 }
+        }
+        let name = b.names[at].clone()
+        let shared = false
+        for n in b.f.nets {
+            if n.name == name && n.pins.len() > 1 { shared = true }
+        }
+        if uses != 1 || shared { continue }
+        let letter = if r.what == "light" { if i == 0 { "A" } else { "K" } } else { "" }
+        if !letter.is_empty() { return "${r.name}.${letter}" }
+        for x in pins_of(pins) {
+            if net_of(b.f, "${r.name}.${x.number}") == name || name == "${r.name}.${x.number}" { return "${r.name}.${x.number}" }
+        }
+    }
+    ""
+}
+
+/// True when the light, turned round, would be on: then it is the wrong way
+/// round. Calculated only when its K is above its A.
+fn turned_lights(b: Bench, r: SimRow, out: simulate.Run, seconds: f64) -> bool {
+    let back = match r.back { .Some(m) => m, .None => return false }
+    if stats_of(out.t, out.values[back]).min < 1.0 { return false }
+    // A second light the other way round: this one is off by plan.
+    for o in b.rows {
+        if o.what == "light" && o.nodes == [r.nodes[1], r.nodes[0]].to_vec() { return false }
+    }
+    let at = match b.c.meters[r.meter].device { .Some(i) => i, .None => return false }
+    let turned = b.c.clone()
+    turned.devices[at].n[0] = r.nodes[1]
+    turned.devices[at - 1].n[1] = r.nodes[0]
+    let again = simulate.run(turned, seconds)
+    if !again.fault.is_empty() || again.t.is_empty() { return false }
+    let s = stats_of(again.t, again.values[r.meter])
+    is_steady(s, "A") && s.last >= 0.001
+}
+
+/// Connectors that give what is plugged in the supply and a way back (ground
+/// or a transistor): the current of that part is not in the numbers.
+fn plugged_in(b: Bench, args: std.json.Value) -> Vec<str> {
+    // The connectors that bring the supply or that the scenario speaks of.
+    let told = Vec.new<str>()
+    for s in supplies(b.f) { told.push(s.0.split(".")[0].clone()) }
+    let feeds = Vec.new<str>()
+    for r in b.rows {
+        if r.what == "supply" { feeds.push(b.names[r.nodes[0]].clone()) }
+    }
+    for (list, keys) in [("sources", ["at", "ref"]), ("join", ["from", "to"])] {
+        for s in list_of(args, list) {
+            for key in keys { told.push(text_or(s, key, "").split(".")[0].clone()) }
+        }
+    }
+    let found = Vec.new<str>()
+    for p in b.f.parts {
+        if !is_connector(p.kind) || told.contains(p.ref) { continue }
+        let fed = false
+        let back = false
+        for x in pins_of(p) {
+            let pin = "${p.ref}.${x.number}"
+            let net = net_of(b.f, pin)
+            if net.is_empty() { continue }
+            if positive(net) || feeds.contains(net) { fed = true }
+            if is_ground(net) { back = true }
+            for d in b.c.devices {
+                if (d.kind is .Bipolar || d.kind is .Mosfet) && b.names[d.n[0]] == net && !positive(net) { back = true }
+            }
+        }
+        if fed && back { found.push(p.ref.clone()) }
+    }
+    found
+}
+
 /// A value at so many equal times of the whole run: [[ms, value], ...].
 fn sampled(t: Vec<f64>, v: Vec<f64>, count: u64) -> Vec<(f64, f64)> {
     let out = Vec.new<(f64, f64)>()
@@ -812,15 +933,37 @@ fn simulated(f: BoardFile, args: std.json.Value) -> ToolOut {
     }
     let out = simulate.run(b.c, ms / 1000.0)
     if out.t.is_empty() { return tool_error("not calculated: ${out.fault}. A short circuit between two sources can be the cause") }
-    sim_answer(b, out, ms, count.to_u64())
+    // A slow change must not read as off: once more, ten times as long. The
+    // steps of a run have a limit, so this takes some seconds at most.
+    let longer = false
+    if args.get_view("time_ms") is .None {
+        let dark = darkened(b)
+        let changes = false
+        for r in b.rows {
+            if r.what != "light" && r.what != "sound" { continue }
+            let unknown = false
+            for n in r.nodes { unknown = unknown || dark[n] }
+            if !unknown && off_but_changes(r, stats_of(out.t, out.values[r.meter])) { changes = true }
+        }
+        if changes {
+            let again = simulate.run(b.c, ms / 100.0)
+            if again.fault.is_empty() && !again.t.is_empty() {
+                out = again
+                longer = true
+            }
+        }
+    }
+    let plugged = plugged_in(b, args)
+    sim_answer(b, out, if longer { ms * 10.0 } else { ms }, count.to_u64(), longer, plugged)
 }
 
-fn sim_answer(b: Bench, out: simulate.Run, ms: f64, count: u64) -> ToolOut {
+fn sim_answer(b: Bench, out: simulate.Run, ms: f64, count: u64, longer: bool, plugged: Vec<str>) -> ToolOut {
     let dark = darkened(b)
     let end = out.t[out.t.len() - 1]
     let lines = Vec.new<str>()
     let values = Vec.new<str>()
     lines.push("typical values, not your real parts. ${num(tenth(end * 1000.0))} ms from the moment the supply comes on${if out.fault.is_empty() { "" } else { " (of ${num(ms)} ms: stopped, ${out.fault})" }}; the values are of the second half.")
+    if longer { lines.push("the values still changed after ${num(ms / 10.0)} ms, so this is a longer time.") }
     if !b.assumed.is_empty() { lines.push("assumed: ${std.text.join(b.assumed, "; ")}") }
     if !b.stated.is_empty() { lines.push("with the pin states that you gave: ${std.text.join(b.stated, ", ")}") }
     let wide: u64 = 6
@@ -842,10 +985,24 @@ fn sim_answer(b: Bench, out: simulate.Run, ms: f64, count: u64) -> ToolOut {
             let s = stats_of(out.t, out.values[r.meter])
             if is_steady(s, unit) { s.hz = 0.0 }
             let text = sim_words(r, s)
+            let more = ""
+            if what == "light" && s.mean > 0.03 {
+                text = burn_words(b, r, s.mean)
+                more = ", \"burns\": true"
+            } else if (what == "light" || what == "sound") && text == "off" {
+                let lonely = lonely_pin(b, r)
+                let why = if !lonely.is_empty() { "nothing is connected to ${lonely}" } else if turned_lights(b, r, out, ms / 1000.0) { "the light is the wrong way round: + is at K" } else { "" }
+                if !why.is_empty() {
+                    text = "off: ${why}"
+                    more = ", \"why\": ${std.json.encode(why)}"
+                }
+            }
             if what == "supply" {
                 if !is_steady(s, "A") { text.push(", ${sim_value(s.mean, "A")} on average") }
                 if !not_sure.is_empty() { text.push(", WITHOUT the parts that are not calculated") }
                 if r.mah > 0.0 && s.mean > 1e-7 { text.push("; a battery of ${num(r.mah)} mAh lasts ${if r.mah / 1000.0 / s.mean > 20000.0 { "for years" } else { "about ${num(std.f64.round(r.mah / 1000.0 / s.mean))} hours" }}") }
+                if plugged.len() == 1 { text.push("; WITHOUT the part that you plug into ${plugged[0]}: its current comes on top") }
+                if plugged.len() > 1 { text.push("; WITHOUT the parts that you plug into ${std.text.join(plugged, ", ")}: their current comes on top") }
             }
             lines.push("${sim_pad(r.name, wide)}  ${text}")
             let points = Vec.new<str>()
@@ -857,7 +1014,7 @@ fn sim_answer(b: Bench, out: simulate.Run, ms: f64, count: u64) -> ToolOut {
                 }
                 if what == "volts" { lines.push("${sim_pad("", wide)}  over time, ms: ${std.text.join(short, "  ")}") }
             }
-            values.push("{\"at\": ${std.json.encode(r.name)}, \"what\": \"${what}\", \"unit\": \"${unit}\", \"result\": \"calculated\", \"text\": ${std.json.encode(text)}, \"last\": ${std.json.encode(s.last)}, \"min\": ${std.json.encode(s.min)}, \"max\": ${std.json.encode(s.max)}, \"mean\": ${std.json.encode(s.mean)}, \"hz\": ${std.json.encode(s.hz)}${if count > 0 { ", \"points\": [${std.text.join(points, ", ")}]" } else { "" }}}")
+            values.push("{\"at\": ${std.json.encode(r.name)}, \"what\": \"${what}\", \"unit\": \"${unit}\", \"result\": \"calculated\", \"text\": ${std.json.encode(text)}, \"last\": ${std.json.encode(s.last)}, \"min\": ${std.json.encode(s.min)}, \"max\": ${std.json.encode(s.max)}, \"mean\": ${std.json.encode(s.mean)}, \"hz\": ${std.json.encode(s.hz)}${more}${if count > 0 { ", \"points\": [${std.text.join(points, ", ")}]" } else { "" }}}")
         }
     }
     let gone = Vec.new<str>()
@@ -866,17 +1023,18 @@ fn sim_answer(b: Bench, out: simulate.Run, ms: f64, count: u64) -> ToolOut {
         gone.push("{\"part\": ${std.json.encode(m.0)}, \"why\": ${std.json.encode(m.1)}}")
     }
     let text = std.text.join(lines, "\n")
-    ToolOut { text: "{\"result\": \"${if out.fault.is_empty() { "calculated" } else { "stopped" }}\", \"ms\": ${num(end * 1000.0)}, \"assumed\": ${std.json.encode(b.assumed)}, \"values\": [${std.text.join(values, ", ")}], \"not_calculated\": [${std.text.join(gone, ", ")}], \"text\": ${std.json.encode(text)}}", is_error: false, image: "" }
+    ToolOut { text: "{\"result\": \"${if out.fault.is_empty() { "calculated" } else { "stopped" }}\", \"ms\": ${num(end * 1000.0)}, \"assumed\": ${std.json.encode(b.assumed)}, \"values\": [${std.text.join(values, ", ")}], \"not_calculated\": [${std.text.join(gone, ", ")}], \"plugged_in\": ${std.json.encode(plugged)}, \"text\": ${std.json.encode(text)}}", is_error: false, image: "" }
 }
 
 /// The fields of a scenario file as text for the arguments of board_simulate
-/// (",\"set\":{...}"), or "" when it is no JSON object with known fields.
-pub fn scenario_fields(text: str) -> str {
-    let v = json_value(text)
+/// (",\"set\":{...}"), "" for `{}`. None: no JSON object with known fields.
+pub fn scenario_fields(text: str) -> Option<str> {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    if !(v is .Object) { return .None }
     let out = ""
     for key in test_keys(v) {
-        if !["sources", "set", "join", "pins", "probe", "time_ms", "samples"].to_vec().contains(key) { return "" }
+        if !["sources", "set", "join", "pins", "probe", "time_ms", "samples"].to_vec().contains(key) { return .None }
         out.push(",${std.json.encode(key)}:${test_field(v, key)}")
     }
-    out
+    .Some(out)
 }

@@ -51,7 +51,7 @@ test "simulation: wrong words get an answer that says how to do it" {
     for (given, wanted) in [(r#""probe":["Q9"]"#, "there is no net and no pin Q9"), (r#""set":{"X1":"on"}"#, "there is no part X1"), (r#""sources":[{"at":"J1.1","volts":"5"}]"#, "volts"), (r#""sources":[{"at":"J1.1","ref":"J1.2","wave":"saw","high":5}]"#, "steady, square or sine"), (r#""pins":{"U1.5":"up"}"#, "high, low, input"), (r#""time_ms":0"#, "time_ms"), (r#""probe":"OUT""#, "probe is a list"), (r#""join":[{"from":"J1.1","to":"J1.9"}]"#, "join: ")] {
         assert(text_or(sim_json(given), "error", "").contains(wanted))
     }
-    assert(scenario_fields("[1]") == "" && scenario_fields("{\"foo\":1}") == "" && scenario_fields("{\"time_ms\":5}") == ",\"time_ms\":5")
+    assert(scenario_fields("[1]") is .None && scenario_fields("{\"foo\":1}") is .None && (scenario_fields("{}") ?? "x") == "" && (scenario_fields("{\"time_ms\":5}") ?? "") == ",\"time_ms\":5")
 }
 
 test "simulation: an unknown type is said before the supply, with the advice of check" {
@@ -79,4 +79,23 @@ test "simulation: a light on a 555 blinks as its data sheet says" {
     let v = json_value(out.text)
     assert(!out.is_error && list_of(v, "not_calculated").is_empty() && std.f64.abs(sim_field(v, "D1", "hz") - 1.385) < 0.03)
     assert(text_or(v, "text", "").contains("D1           blinks") && text_or(v, "text", "").contains("a battery of 2200 mAh lasts about"))
+}
+
+/// The text of the answer for a board with these parts and nets.
+fn sim_said(parts: str, nets: str) -> str {
+    let f = read_text_board("{\"name\":\"t\",\"width\":40,\"height\":30,\"parts\":[${parts}],\"nets\":[${nets}]}", Vec.new<(str, str)>()) catch { _ => new_file("", 0.0, 0.0) }
+    simulated(f, json_value("{}")).text
+}
+
+test "simulation: a light that burns, turned round or not connected says so" {
+    let parts: str = r#"{"ref":"J1","type":"Terminal-3.5-1x2","value":"5V"},{"ref":"R1","type":"R-7.62","value":"330"},{"ref":"D1","type":"LED-5mm","value":"red"}"#
+    assert(sim_said(parts, r#"{"name":"+5V","pins":["J1.1","D1.A"]},{"name":"GND","pins":["J1.2","D1.K"]}"#).contains("burns: 374 mA, it takes about 20 mA. Put a resistor of 150 to 330 ohm before it."))
+    assert(sim_said(parts, r#"{"name":"+5V","pins":["J1.1","R1.1"]},{"name":"X","pins":["R1.2","D1.K"]},{"name":"GND","pins":["J1.2","D1.A"]}"#).contains("off: the light is the wrong way round: + is at K"))
+    assert(sim_said(parts, r#"{"name":"+5V","pins":["J1.1","R1.1"]},{"name":"GND","pins":["J1.2","D1.K"]}"#).contains("off: nothing is connected to D1.A"))
+}
+
+test "simulation: a part that is plugged in is named with the current of the supply" {
+    let parts: str = r#"{"ref":"J1","type":"Terminal-3.5-1x2","value":"5V"},{"ref":"J2","type":"PinSocket-1x3","value":"PIR"}"#
+    let text = sim_said(parts, r#"{"name":"+5V","pins":["J1.1","J2.1"]},{"name":"OUT","pins":["J2.2"]},{"name":"GND","pins":["J1.2","J2.3"]}"#)
+    assert(text.contains("WITHOUT the part that you plug into J2: its current comes on top"))
 }

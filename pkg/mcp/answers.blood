@@ -92,24 +92,58 @@ fn nearest_type(name: str) -> str {
     best
 }
 
-/// Real parts for a short word such as R or LED, or "". Each name exists.
-fn short_advice(kind: str) -> str {
-    match kind.lower() {
+/// The real part for one word such as r, led or header, or "".
+fn word_advice(word: str) -> str {
+    match word {
         "r" | "resistor" => "a resistor is type R-7.62",
         "c" | "capacitor" => "a capacitor is type C-5.0, or CP-6.3 with plus and minus",
         "d" | "diode" => "a diode is type D-7.62",
         "led" => "an LED is type LED-5mm",
         "q" | "t" | "transistor" => "a transistor is a library part: \"from\": \"lib:BC547\" or \"lib:2N3904\"",
         "u" | "ic" | "chip" => "a chip is a library part with its own name, for example \"from\": \"lib:NE555P\"",
-        "j" | "p" | "conn" | "connector" => "a plug is type PinHeader-1x2, or Terminal-3.5-1x2 for bare wires",
-        "sw" | "s" | "switch" | "button" => "a button is type Button-12mm",
+        "j" | "p" | "conn" | "connector" | "plug" => "a plug is type PinHeader-1x2, or Terminal-3.5-1x2 for bare wires",
+        "sw" | "s" | "switch" | "button" | "pushbutton" => "a button is type Button-12mm",
         "k" | "relay" => "a relay is type Relay-SRD",
         "rv" | "pot" => "a trim potentiometer is a library part: \"from\": \"lib:R_Potentiometer_Trim\"",
         "l" => "a coil is a library part: \"from\": \"lib:L_Radial_D6.0mm_P4.00mm\"",
         "y" | "x" => "a crystal is a library part: \"from\": \"lib:Crystal\"",
         "bz" | "buzzer" => "a buzzer is a library part: \"from\": \"lib:Buzzer\"",
+        "screw" | "terminal" | "screwterminal" | "terminalblock" => "a screw terminal is type Terminal-3.5-1x2 (pins 3.5 mm apart; the last number is the number of pins)",
+        "header" | "pinheader" => "a pin header is type PinHeader-1x2 (the last number is the number of pins)",
+        "socket" | "pinsocket" => "a pin socket is type PinSocket-1x2 (the last number is the number of pins)",
+        "battery" => "the wires of a battery go to a screw terminal, type Terminal-3.5-1x2",
         _ => "",
     }
+}
+
+/// The runs of letters in a name, small: Screw-5.08-2 has only "screw".
+fn letter_runs(name: str) -> Vec<str> {
+    let low = name.lower()
+    let runs = Vec.new<str>()
+    let from: u64 = 0
+    for i in 0..low.len() + 1 {
+        if i < low.len() && low.byte(i) >= 97 && low.byte(i) <= 122 { continue }
+        if i > from { runs.push(low[from..i].clone()) }
+        from = i + 1
+    }
+    runs
+}
+
+/// True when the first word of both names is the same, or one letter differs in
+/// a long word. Only then are similar letters a good proposal.
+fn same_kind(kind: str, known: str) -> bool {
+    let a = letter_runs(kind)
+    let b = letter_runs(known)
+    !a.is_empty() && !b.is_empty() && (a[0] == b[0] || a[0].len() >= 4 && distance(a[0], b[0]) <= 1)
+}
+
+/// Real parts for a word such as R or Screw-5.08-2, or "". Each name exists.
+/// All words of the name count, so USB-Socket gets no pin socket.
+fn short_advice(kind: str) -> str {
+    let said = word_advice(kind.lower())
+    if !said.is_empty() || same_kind(kind, nearest_type(kind)) { return said }
+    let words = letter_runs(kind).filter(|w| w.len() > 1 && w != "mm" && w != "pin" && w != "pins")
+    word_advice(std.text.join(words, ""))
 }
 
 /// What to write in place of an unknown type: always a name that exists. The N
@@ -119,7 +153,10 @@ fn type_advice(kind: str) -> str {
     if !short.is_empty() { return short }
     let best = nearest_type(kind)
     let hole = kind.len() > 1 && (kind.byte(0) | 32) == 109 && kind.byte(1) >= 48 && kind.byte(1) <= 57
-    if best == "M3" && !hole { return "no type has a name like this: search the part by its name or its work" }
+    if !same_kind(kind, best) || best == "M3" && !hole {
+        let runs = letter_runs(kind)
+        return "no type has a name like this: search with veins parts find ${if runs.is_empty() { kind } else { runs[0].clone() }}"
+    }
     if !best.ends_with("N") { return "did you mean ${best}?" }
     let family = best[0..best.len() - 1]
     let example = "${family}${if family == "DIP-" { "8" } else { "2" }}"
