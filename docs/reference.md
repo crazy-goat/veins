@@ -78,6 +78,8 @@ The factory files and the manual need tests. `veins export` and `veins manual` (
 
 `veins test <board> --first` (tool: `test_add` with `first: true`) writes the first tests: no short between each supply net and the ground, or, without a supply, one pair of pins that must be joined. The manual tells the person to measure them. The 3D file and the KiCad file need no test.
 
+In the window the row **Measurements** opens the tests with their results. **I have seen the tests** keeps them in `<name>.seen-tests.json`. When a test is later changed or removed, the window, `veins check` (`tests-changed`) and the manual say so until you mark the tests again. A new test, or other words in `why` and `if_wrong`, give no message. No tool of an agent sets the mark.
+
 ```json
 "tests": [
   {"id": "no-short", "kind": "open", "a": "net +5V", "b": "net GND", "when": "before_power", "why": "A short overloads the charger", "if_wrong": "Look for solder between the pins of J1"},
