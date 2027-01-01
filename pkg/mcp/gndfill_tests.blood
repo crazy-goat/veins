@@ -1,6 +1,6 @@
 namespace mcp
 
-test "one fill choice: auto by the parts, the model, and the person wins" {
+test "the fill is tracks or full; old small and medium read as tracks" {
     provide { std.sys.Host } {
         let home = std.sys.Env.var_non_empty("HOME") ?? "."
         let dir = "${home}/tmp/veins-mcp/tests/fill-${std.sys.Process.pid()}"
@@ -8,32 +8,22 @@ test "one fill choice: auto by the parts, the model, and the person wins" {
         let _ = try std.sys.Fs.remove_tree(dir)
         try std.sys.Fs.make_dir_all(dir)
         let path = "${dir}/t.board.json"
-        let _ = try std.sys.Fs.remove("${dir}/t.fill")
-        let f = new_file("t", 30.0, 20.0)
-        assert fill_choice(f, path) == "lines"
-        f.parts.push(Part { ref: "L1", kind: "L_SWPA6045", x: 0.0, y: 0.0 })
-        // Without the field GND stays tracks; a written auto chooses as before.
-        assert fill_choice(f, path) == "lines" && !plane_on(f)
-        f.ground_plane = "auto"
-        assert fill_choice(f, path) == "medium"
-        assert write_whole("${dir}/t.fill", "agent full") && !owner_chose(path) && fill_choice(f, path) == "full"
-        assert write_whole("${dir}/t.fill", "off") && owner_chose(path) && fill_choice(f, path) == "lines"
-    }
-}
-
-test "the fill of the factory files is the fill that the window asks pkg/fill for" {
-    provide { std.sys.Host } {
         let f = new_file("t", 30.0, 20.0)
         f.parts.push(Part { ref: "L1", kind: "L_SWPA6045", x: 10.0, y: 10.0 })
         f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 20.0, y: 10.0 })
         f.nets.push(Net { name: "GND", pins: ["R1.1", "R1.2"].to_vec() })
         f.ground_plane = "auto"
+        // A coil no more brings copper by itself.
+        assert fill_choice(f, path) == "lines" && plane_on(f)
+        for word in ["small", "patches", "agent medium", "off"] {
+            assert write_whole("${dir}/t.fill", word) && fill_choice(f, path) == "lines"
+        }
         let exported = to_board(f)
-        add_fill(f, "none.board.json", mut exported)
-        let window = to_board(f)
-        fill.apply(mut window, ["top", "bottom"], fill.Options { size: fill_mm("patches") })
+        add_fill(f, path, mut exported)
+        assert exported.fills.is_empty()
+        assert write_whole("${dir}/t.fill", "agent full") && !owner_chose(path) && fill_choice(f, path) == "full"
+        add_fill(f, path, mut exported)
         assert !exported.fills.is_empty()
-        assert std.json.encode(exported) == std.json.encode(window)
     }
 }
 

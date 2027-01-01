@@ -6,13 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Changed
 
+- The GND choice has only Tracks and Whole back; small and large copper areas are gone, and old boards with them count as Tracks (issue 198).
 - The program writes the first tests of a board itself, so export and the manual never stop for a missing test; only a failed test stops them. Test results are in plain words, and `veins test` has `--add` and `--remove` (issue 188).
+- `veins probe` uses the words of the tests; the manual says "first try"; removed first tests and a supply that no test checks are said plainly; the window shows the sentence of a test in bold and its name small (issue 196).
 
 ### Fixed
 
 - With the source `kicad` off, its parts are not used for anything new, also when the library is on the computer: no pins and no new part. The help and the library dialog say that it is off (#176).
+- A search for a built-in type takes small letters too, keeps the notes of the part, and `veins find` says it in one line (issue 199).
+- The part search gives a built-in type first when you write its exact name, and every place gives the same advice for a short type (issue 195).
 - A short unknown type such as `R` or `LED` gets real parts of that kind, never a screw hole, and one error names all parts with it (issue 191).
-- Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
 - Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
 - In 3D a resistor or diode that stands has its wire from the top down to the second hole. The bodies of a light in the STL file no longer share edges, which print programs can complain about (#186).
 - A slow part search no longer switches off the server of makers and data sheets for 10 minutes: a pause starts only when that server had its full time and did not answer (#182).

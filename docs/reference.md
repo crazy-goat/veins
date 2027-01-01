@@ -170,7 +170,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `erc_accept` | `file`, `rule`, `where`, `reason` | Accepts one electrical warning. `board_check` and `schematic_show` list the findings in `electrical`; an error stops placing, routing and the factory files. |
 | `schematic_list` | `file` | The netlist as text. |
 | `net_set` | `file`, `name`, `width`, `track`, `priority` | Changes the track width, type or priority of a net. `priority`: `first`, `normal` or `last` (also on a track type, `""`: from the type); a first net is laid earlier, pushed away last and changes side by a via 5 times dearer. Locked tracks stay above all. |
-| `board_route` | `ground_fill` | `lines` (default), `small`, `medium`, `full`; `auto` removes the choice. `board_factory` and `board_export` add the GND fill; the choice in the window wins. |
+| `board_route` | `ground_fill` | `lines` (default) or `full`; `auto` removes the choice. `board_factory` and `board_export` add the GND fill; the choice in the window wins. |
 | `part_move` | `file`, `ref`, `x`, `y`, optional `rotation`, `side` | Writes the position in `parts` and deletes the generated position of the part. |
 | `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |
 | `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
@@ -357,7 +357,7 @@ There is one window. Each project is a tab. `+` or Cmd+T opens a new tab.
 - The yellow button does your next step: **Draw the tracks**, **Finish and optimize**, **Make the factory files** or **Show the files**. **Make the manual** is below it.
 - **Optimize more…** searches longer for a better board.
 - **Parts** shows **What to buy**, with **Copy list** and **Save CSV**.
-- The gear beside **Tracks** sets how GND is connected: tracks (normal), small areas, large areas or the whole back.
+- The gear beside **Tracks** sets how GND is connected: tracks (normal) or the whole back.
 - **2D** and **3D** change the view of the board. The magnifier finds a part. The camera copies a picture. The eraser removes the tracks.
 - **Labels**, **Parts**, **Both sides**, **Front** and **Back** below the board show or hide things.
 - **What changed** (bottom left) is the history of the board. You can go back.
