@@ -9,8 +9,6 @@ namespace mcp
 const TOLERANCE_MM: f64 = 0.1
 const NO_LIMIT_MM: f64 = 1.0e30
 const TEST_KEYS: [str; 16] = ["id", "kind", "a", "b", "axis", "mm", "tol", "min", "max", "amps", "max_mv", "max_mohm", "when", "why", "if_wrong", "file"]
-/// How to write the first tests; the command line puts its own words there.
-pub const FIRST_CALL: str = "test_add with first true"
 const TEST_FORM: str = "{\"id\":\"no-short-in\",\"kind\":\"open\",\"a\":\"J1.1\",\"b\":\"J1.2\",\"why\":\"...\",\"if_wrong\":\"...\"}"
 
 fn board_tests_of(root: std.json.Value) -> Vec<str> {
@@ -124,12 +122,36 @@ fn measured_distance(f: BoardFile, t: std.json.Value) -> Result<f64, str> {
     .Ok(if axis == "x" { std.f64.abs(p.x - q.x) } else if axis == "y" { std.f64.abs(p.y - q.y) } else { geom.dist(p, q) })
 }
 
+/// One side of a test in words for a person: "supply (VCC)", "R1 pin 2".
+fn side_words(side: str) -> str {
+    if side.starts_with("net ") {
+        let net: str = side[4..side.len()].trim().clone()
+        return if is_ground(net) { "ground (${net})" } else if is_supply(net) { "supply (${net})" } else { "connection ${net}" }
+    }
+    let edge = edge_word(side)
+    if !edge.is_empty() { return "the ${edge} edge" }
+    let at = side.split(".")
+    if at.len() < 2 { side.clone() } else { "${at[0]} pin ${at[1]}" }
+}
+
+fn two_sides(t: std.json.Value) -> str {
+    capital("${side_words(text_or(t, "a", ""))} and ${side_words(text_or(t, "b", ""))}")
+}
+
+/// What the copper between two points is, in the words of the tests and of the
+/// probe. `result` is "connected", "open", "short" or "not_connected".
+fn copper_words(result: str, a: str, b: str) -> str {
+    let how: str = if result == "short" { "touch: that is a short circuit" } else if result == "open" { "are not connected: a track is missing" } else if result == "connected" { "are connected" } else { "do not touch" }
+    "${capital("${side_words(a)} and ${side_words(b)}")} ${how}"
+}
+
 fn distance_result(f: BoardFile, t: std.json.Value) -> (str, str) {
     let axis = text_or(t, "axis", "straight")
-    let pair = "${text_or(t, "a", "")} -> ${text_or(t, "b", "")}${if axis == "straight" { "" } else { " along ${axis}" }}"
+    let along: str = if axis == "x" { ", from left to right," } else if axis == "y" { ", from top to bottom," } else { "" }
+    let pair = "from ${side_words(text_or(t, "a", ""))} to ${side_words(text_or(t, "b", ""))}${along}"
     let mm = match measured_distance(f, t) {
         .Ok(x) => x,
-        .Err(why) => return ("not_checked", "${pair}: ${why}"),
+        .Err(why) => return ("not_checked", "The distance ${pair} is not checked: ${why}"),
     }
     let (least, most, wanted) = if t.get_view("mm").is_some() {
         let want = num_or(t, "mm", 0.0)
@@ -145,7 +167,7 @@ fn distance_result(f: BoardFile, t: std.json.Value) -> (str, str) {
     }
     // The places are kept in steps of 0.001 mm.
     let fits = mm >= least - 0.0005 && mm <= most + 0.0005
-    (if fits { "passed" } else { "failed" }, "${pair} expected ${wanted}, measured ${two(mm)} mm")
+    (if fits { "passed" } else { "failed" }, "The distance ${pair} is ${two(mm)} mm. It must be ${wanted}")
 }
 
 /// One test: ("passed" | "failed" | "not_checked", the reason in words).
@@ -158,24 +180,31 @@ fn test_result(f: BoardFile, copper: Result<board.Board, str>, t: std.json.Value
     let amps = num_or(t, "amps", 0.0)
     let got = json_value(probe_said(f, copper, text_or(t, "a", ""), text_or(t, "b", ""), amps))
     let result = text_or(got, "result", "")
-    let words: str = text_or(got, "text", "").split("\n")[0].clone()
-    if result == "not_calculated" { return ("not_checked", words.replace("NOT CALCULATED: ", "")) }
-    if kind == "open" {
-        if result == "not_connected" { return ("passed", words) }
-        return ("failed", if result == "open" { "${words}, but both are in one net: they belong together" } else { "${words}; they must not be joined" })
+    let (a, b) = (text_or(t, "a", ""), text_or(t, "b", ""))
+    let pair = two_sides(t)
+    if result == "not_calculated" {
+        let words: str = text_or(got, "text", "").split("NOT CALCULATED: ")[1].split("\n")[0].split(". ")[0].clone()
+        return ("not_checked", "${pair}: not checked, ${words}")
     }
-    if result != "connected" { return ("failed", words) }
-    if kind == "connected" { return ("passed", words) }
-    if got.get_view("milliohm") is .None { return ("not_checked", "${words}, but the calculation of the resistance found no value") }
+    if kind == "open" {
+        if result == "not_connected" { return ("passed", copper_words(result, a, b)) }
+        if result == "short" { return ("failed", copper_words(result, a, b)) }
+        if result == "open" { return ("failed", "${pair} belong to one connection of the schematic, so they are meant to be connected") }
+        return ("failed", "${pair} are connected, but they must not be")
+    }
+    if result == "open" { return ("failed", copper_words(result, a, b)) }
+    if result == "short" { return ("failed", "${pair} are not connected, and their copper touches: that is a short circuit") }
+    if result != "connected" { return ("failed", "${pair} are not connected") }
+    if kind == "connected" { return ("passed", copper_words(result, a, b)) }
+    if got.get_view("milliohm") is .None { return ("not_checked", "${pair}: not checked, the resistance of the copper has no value") }
     let ohms = num_or(got, "milliohm", 0.0)
     let limit = num_or(t, "max_mohm", 0.0)
     let most = num_or(t, "max_mv", 0.0)
     let over = limit > 0.0 && ohms > limit || most > 0.0 && ohms * amps > most
-    let wanted = if most > 0.0 { "expected at most ${num(most)} mV at ${num(amps)} A, calculated ${two(ohms * amps)} mV" } else { "expected at most ${num(limit)} mOhm, calculated ${two(ohms)} mOhm" }
-    if limit > 0.0 && most > 0.0 && ohms > limit { wanted = "expected at most ${num(limit)} mOhm, calculated ${two(ohms)} mOhm" }
-    let said = "${text_or(t, "a", "")} -> ${text_or(t, "b", "")} ${wanted}"
-    if !over { return ("passed", said) }
-    ("failed", said)
+    let from = "The copper from ${side_words(text_or(t, "a", ""))} to ${side_words(text_or(t, "b", ""))}"
+    let said = "${from} loses ${two(ohms * amps)} mV at ${num(amps)} A. At most ${num(most)} mV is allowed"
+    if most <= 0.0 || limit > 0.0 && ohms > limit { said = "${from} has ${two(ohms)} mOhm. At most ${num(limit)} mOhm is allowed" }
+    (if over { "failed" } else { "passed" }, said)
 }
 
 pub struct TestLine {
@@ -228,25 +257,27 @@ pub fn board_test(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
     let lines = run_tests(f, path)
     let said = Vec.new<str>()
     let rows = Vec.new<str>()
-    let passed = Vec.new<str>()
+    let passed: u64 = 0
     for l in lines {
         rows.push("{\"id\": ${std.json.encode(l.id)}, \"kind\": ${std.json.encode(l.kind)}, \"result\": ${std.json.encode(l.result)}, \"text\": ${std.json.encode(l.text)}}")
-        if l.result == "passed" {
-            passed.push(l.id.clone())
-            continue
-        }
-        said.push("${if l.result == "failed" { "FAILED     " } else { "NOT CHECKED" }} ${l.id}: ${l.text}")
+        if l.result == "passed" { passed += 1 }
+        said.push("${if l.result == "failed" { "FAILED     " } else if l.result == "passed" { "PASSED     " } else { "NOT CHECKED" }} ${l.id}: ${l.text}")
         if l.result == "failed" && !l.if_wrong.is_empty() { said.push("            if wrong: ${l.if_wrong}") }
     }
-    if !passed.is_empty() { said.push("PASSED      ${std.text.join(passed, ", ")}") }
-    if lines.is_empty() {
-        said.push("there are no tests. Write what the board must do, for example with test_add ${TEST_FORM}")
-    } else {
+    let unchecked = unchecked_words(f)
+    if !unchecked.is_empty() { said.push(unchecked.clone()) }
+    if first_removed(f, path) {
+        said.push(FIRST_REMOVED.clone())
+    } else if !lines.is_empty() {
         said.push("${tests_count(lines)} (copper and distances only, no test of the function)")
+    } else if first_tests(f).is_empty() {
+        said.push("there are no tests: no connection joins two parts, so there is nothing to measure")
+    } else {
+        said.push("there are no tests yet. The program writes the first ones when it connects the pins or makes the files. Your own: test_add ${TEST_FORM}")
     }
     let text = std.text.join(said, "\n")
     if text_or(args, "format", "") == "json" {
-        text = "{\"tests\": [${std.text.join(rows, ", ")}], \"count\": ${std.json.encode(tests_count(lines))}, \"all_passed\": ${!lines.is_empty() && passed.len() == lines.len()}, \"text\": ${std.json.encode(text)}}"
+        text = "{\"tests\": [${std.text.join(rows, ", ")}], \"count\": ${std.json.encode(tests_count(lines))}, \"all_passed\": ${!lines.is_empty() && passed == lines.len()}, \"text\": ${std.json.encode(text)}}"
     }
     ToolOut { text: text, is_error: false, image: "" }
 }
@@ -261,6 +292,27 @@ fn test_keys(v: std.json.Value) -> Vec<str> {
 
 fn test_field(v: std.json.Value, key: str) -> str {
     if v.get_view(key) is .Some(x) { std.json.Value.encode(x.to_owned()) } else { "none" }
+}
+
+/// A field of a test in words for a person.
+fn field_name(key: str) -> str {
+    for (k, name) in [("a", "first point"), ("b", "second point"), ("kind", "check"), ("max_mv", "allowed voltage loss in mV"), ("max_mohm", "allowed resistance in mOhm"), ("amps", "current in A"), ("mm", "distance in mm"), ("tol", "allowed difference in mm"), ("min", "smallest distance in mm"), ("max", "largest distance in mm"), ("axis", "direction"), ("when", "time of the measurement"), ("why", "reason"), ("if_wrong", "advice")] {
+        if k == key { return name.clone() }
+    }
+    key.clone()
+}
+
+/// The value of a field in words for a person.
+fn field_words_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .None { return if key == "when" { "before the first power on" } else { "not set" } }
+    if key == "kind" {
+        let kind = text_or(v, key, "")
+        return if kind == "open" { "must not touch" } else if kind == "connected" { "must be connected" } else { kind }
+    }
+    if key == "when" { return if text_or(v, key, "") == "powered" { "with power on" } else { "before the first power on" } }
+    if key == "a" || key == "b" { return side_words(text_or(v, key, "")) }
+    let raw = test_field(v, key)
+    if raw.starts_with("\"") { text_or(v, key, "") } else { raw }
 }
 
 /// What differs in the tests of two board files, one text for each test.
@@ -282,7 +334,7 @@ fn test_changes(old: str, now: str) -> Vec<str> {
             }
             let parts = Vec.new<str>()
             for k in keys {
-                if test_field(a, k) != test_field(b, k) { parts.push("${k} ${test_field(a, k)} -> ${test_field(b, k)}") }
+                if test_field(a, k) != test_field(b, k) && field_words_of(a, k) != field_words_of(b, k) { parts.push("${field_name(k)} was ${field_words_of(a, k)}, now ${field_words_of(b, k)}") }
             }
             if !parts.is_empty() { out.push("test ${id}: ${std.text.join(parts, ", ")}") }
             break
@@ -319,6 +371,117 @@ fn put_test(mut f: BoardFile, given: std.json.Value) -> str {
     ""
 }
 
+/// The ids of the tests that were removed with test_remove: the program never
+/// writes them again by itself.
+fn removed_file(path: str) -> str {
+    "${run_base(path)}.removed-tests"
+}
+
+fn removed_ids(path: str) -> Vec<str> needs { std.sys.Fs } {
+    std.text.split(read_maybe(removed_file(path)) ?? "", "\n")
+}
+
+/// True when the board has no test of its connections.
+fn untested(f: BoardFile) -> bool {
+    for raw in f.tests {
+        if text_or(json_value(raw), "kind", "") != "distance" { return false }
+    }
+    true
+}
+
+/// The first tests that the board does not have under their name.
+fn new_first_tests(f: BoardFile, not: Vec<str>) -> Vec<str> {
+    let have = Vec.new<str>()
+    for raw in f.tests { have.push(text_or(json_value(raw), "id", "")) }
+    let out = Vec.new<str>()
+    for raw in first_tests(f) {
+        let id = text_or(json_value(raw), "id", "")
+        if !have.contains(id) && !not.contains(id) { out.push(raw.clone()) }
+    }
+    out
+}
+
+const FIRST_REMOVED: str = "There are no tests: the first tests were removed by a person or an agent, so the program does not write them again. To get them back: test_add with first true"
+
+/// True when the board has no test only because the first ones were removed.
+pub fn first_removed(f: BoardFile, path: str) -> bool needs { std.sys.Fs } {
+    f.tests.is_empty() && !first_tests(f).is_empty() && new_first_tests(f, removed_ids(path)).is_empty()
+}
+
+/// The net of a point of a test: "net GND", or a pin of a net.
+fn point_net(f: BoardFile, word: str) -> str {
+    if word.starts_with("net ") { return word[4..word.len()].trim().clone() }
+    if !word.contains(".") { return "" }
+    let pin = numbered(f, word)[0].clone()
+    for n in f.nets {
+        for p in n.pins {
+            if numbered(f, p)[0] == pin { return n.name.clone() }
+        }
+    }
+    ""
+}
+
+/// One sentence when a first test was changed so that no test looks for the
+/// short between its supply and the ground any more; else "".
+pub fn unchecked_words(f: BoardFile) -> str {
+    let supplies = Vec.new<str>()
+    let ground = ""
+    for raw in first_tests(f) {
+        let t = json_value(raw)
+        if text_or(t, "kind", "") != "open" { continue }
+        let (a, b) = (point_net(f, text_or(t, "a", "")), point_net(f, text_or(t, "b", "")))
+        let changed = false
+        let checked = false
+        for other in f.tests {
+            let u = json_value(other)
+            if text_or(u, "id", "") == text_or(t, "id", "") { changed = true }
+            if text_or(u, "kind", "") != "open" { continue }
+            let (x, y) = (point_net(f, text_or(u, "a", "")), point_net(f, text_or(u, "b", "")))
+            if x == a && y == b || x == b && y == a { checked = true }
+        }
+        if changed && !checked {
+            supplies.push(side_words("net ${a}"))
+            ground = side_words("net ${b}")
+        }
+    }
+    if supplies.is_empty() { "" } else { "Nobody checks now for a short circuit between ${ground} and ${std.text.join(supplies, " or ")}." }
+}
+
+/// The program writes the first tests of a board that has no test of its
+/// connections. Returns the line for the answer, or "" when there is nothing to
+/// say. `own_run`: the caller is the run that holds the board; else a board
+/// that a run holds stays as it is.
+pub fn write_first(path: str, own_run: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !own_run && run_active(run_base(path)) { return "" }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return "",
+    }
+    if !untested(f) { return "" }
+    let new = new_first_tests(f, removed_ids(path))
+    if new.is_empty() {
+        if !f.tests.is_empty() { return "" }
+        return if first_tests(f).is_empty() { "There is nothing to measure: no connection joins two parts." } else { FIRST_REMOVED }
+    }
+    // A change by hand that is not in the history yet stays the person's. A
+    // run records the tests with its tracks.
+    if !own_run { let _ = history_record(path, "person", "") }
+    let said = Vec.new<str>()
+    for raw in new {
+        let t = json_value(raw)
+        said.push("${two_sides(t)} ${if text_or(t, "kind", "") == "open" { "do not touch" } else { "are connected" }}")
+        f.tests.push(raw.clone())
+    }
+    try {
+        save(path, f)?
+    } catch {
+        FileError { .. } => return "",
+    }
+    if !own_run { let _ = history_record(path, "program", "Wrote the first tests") }
+    "The program wrote the first tests: ${std.text.join(said, "; ")}."
+}
+
 pub fn test_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
     let path = arg_path(args)
     if path.is_empty() { return tool_error("missing argument: file (the path of the board file)") }
@@ -330,10 +493,11 @@ pub fn test_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Pro
     let before = format(f)
     let given = list_of(args, "tests")
     if flag(args, "first") {
-        for raw in first_tests(f) { given.push(json_value(raw)) }
-        if given.is_empty() { return tool_error("not done: no net joins two parts, so there is nothing to measure") }
+        if first_tests(f).is_empty() { return tool_error("not done: no net joins two parts, so there is nothing to measure") }
+        // A test with the same name stays as it is.
+        for raw in new_first_tests(f, Vec.new<str>()) { given.push(json_value(raw)) }
     }
-    if given.is_empty() { given.push(merged(args, json_value("{}"), ["tests", "first"].to_vec())) }
+    if given.is_empty() && !flag(args, "first") { given.push(merged(args, json_value("{}"), ["tests", "first"].to_vec())) }
     for t in given {
         let fault = put_test(mut f, t)
         if !fault.is_empty() { return tool_error("not done: ${fault}") }
@@ -373,26 +537,11 @@ pub fn test_remove(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     } catch {
         FileError { message } => return tool_error(message),
     }
+    let gone = removed_ids(path)
+    if !gone.contains(id) { gone.push(id.clone()) }
+    let _ = write_whole(removed_file(path), std.text.join(gone, "\n"))
     let _ = history_record(path, "agent", "test ${id} removed: ${reason}")
     ToolOut { text: "test ${id} removed: ${reason}. The person sees this in the history.", is_error: false, image: "" }
-}
-
-/// The net of one side of a test: "net GND", or the net of a pin; "": none.
-fn test_net(f: BoardFile, side: str) -> str {
-    if side.starts_with("net ") { return side[4..side.len()].trim().clone() }
-    for pin in numbered(f, side) {
-        let net = net_of(f, pin)
-        if !net.is_empty() { return net }
-    }
-    ""
-}
-
-/// True for a test that says: this supply and the ground are not joined.
-fn guards_supply(f: BoardFile, t: std.json.Value) -> bool {
-    if text_or(t, "kind", "") != "open" { return false }
-    let a = test_net(f, text_or(t, "a", ""))
-    let b = test_net(f, text_or(t, "b", ""))
-    is_supply(a) && is_ground(b) || is_supply(b) && is_ground(a)
 }
 
 /// The first tests of a board, made from its nets: no short between each supply
@@ -419,36 +568,19 @@ pub fn first_tests(f: BoardFile) -> Vec<str> {
     out
 }
 
-/// Why the stage "measurements" is not complete, or "". The factory files and
-/// the manual wait for it. Pure: `lines` are the results of the tests.
-pub fn tests_gap(f: BoardFile, lines: Vec<TestLine>) -> str {
-    let first = first_tests(f)
-    // A board that joins nothing has nothing to measure.
-    if first.is_empty() && lines.is_empty() { return "" }
-    if lines.is_empty() { return "the board has no tests" }
+/// Why a test of the board stops the factory files and the manual, or "".
+/// Only a failed test does: it is a fault of the board. Pure: `lines` are the
+/// results of the tests.
+pub fn tests_gap(lines: Vec<TestLine>) -> str {
     let bad = Vec.new<str>()
-    let good: u64 = 0
     for l in lines {
         if l.result == "failed" { bad.push("${l.id}: ${l.text}") }
-        if l.result == "passed" && l.kind != "distance" { good += 1 }
     }
-    if !bad.is_empty() { return "${bad.len()} of ${lines.len()} tests failed: ${std.text.join(bad, "; ")}. Correct the board, not the test" }
-    if first.is_empty() { return "" }
-    if good == 0 { return "no test of the connections passed (${tests_count(lines)})" }
-    if guards_supply(f, json_value(first[0])) {
-        for i in 0..lines.len() {
-            if lines[i].result == "passed" && i < f.tests.len() && guards_supply(f, json_value(f.tests[i])) { return "" }
-        }
-        return "no test says that the supply and the ground are not joined"
-    }
-    ""
+    if bad.is_empty() { "" } else { "${bad.len()} of ${lines.len()} tests failed: ${std.text.join(bad, "; ")}. Correct the board, not the test" }
 }
 
-/// The refusal of export and manual, or "". A failed test has no call that
-/// repairs it; for a missing one the program can write the first tests.
+/// The refusal of export and manual, or "".
 pub fn tests_missing(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
-    let gap = tests_gap(f, run_tests(f, path))
-    if gap.is_empty() { return "" }
-    if gap.contains(" tests failed: ") { return "not done: ${gap}, then run the tests again: board_test" }
-    "not done: ${gap}. A test says what a person measures before the first power on. To write the first tests: ${FIRST_CALL}. Then add what YOUR board must do"
+    let gap = tests_gap(run_tests(f, path))
+    if gap.is_empty() { "" } else { "not done: ${gap}, then run the tests again: board_test" }
 }

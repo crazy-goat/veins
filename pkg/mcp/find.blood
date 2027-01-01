@@ -109,6 +109,14 @@ fn component_field(local: Option<(str, str)>) -> str {
     }
 }
 
+/// What a built-in type is for, in plain words.
+fn type_use(name: str) -> str {
+    for (start, use) in [("R-", "a resistor"), ("C", "a capacitor"), ("D-", "a diode"), ("DIP-", "a chip with two rows of legs"), ("LED", "an LED"), ("M3", "a screw hole"), ("PinHeader", "a row of pins"), ("PinSocket", "a pin socket"), ("Terminal", "a screw terminal"), ("TO92", "a small transistor"), ("Relay", "a relay"), ("Button", "a push button")] {
+        if name.starts_with(start) { return use.clone() }
+    }
+    "a part"
+}
+
 /// Search real parts: part number, maker, package, parameters, PDF link, LCSC
 /// number, stock and the local component.
 pub fn part_find(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -135,6 +143,11 @@ pub fn part_find(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.En
                 ordered.push(p.clone())
             }
         }
+    }
+    // The exact name of a built-in type is the first result, with or without web.
+    if builtin_name(words) is .Some(name) {
+        let said = "${name} is a built-in type, for ${type_use(name)}; a shop part is not needed for the design."
+        out.push("{\"part_number\": ${std.json.encode(name)}, \"type\": ${std.json.encode(name)}, \"component\": ${std.json.encode(name)}, \"match\": \"exact\", \"parameters\": ${std.json.encode(said)}}")
     }
     for p in ordered {
         let sheet = !p.pdf.is_empty() || !p.maker.is_empty()
@@ -169,7 +182,7 @@ pub fn part_find(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.En
             }
         }
     }
-    let none = if number && ordered.is_empty() { ", \"nothing_found\": \"no part with this number\"" } else { "" }
+    let none = if number && out.is_empty() { ", \"nothing_found\": \"no part with this number\"" } else { "" }
     let local = if own.is_empty() { "" } else { ", \"veins_only\": [${std.text.join(own, ", ")}]" }
     let failed = Vec.new<str>()
     let reasons = Vec.new<str>()

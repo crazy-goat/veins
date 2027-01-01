@@ -118,7 +118,18 @@ test "3D: the default height of a template is not a known one" {
             pins.push("{\"number\": \"$i\", \"name\": \"$i\", \"type\": \"passive\"}")
         }
         let dip = made_type("MyDip", "\"template\": \"dip\", \"params\": {\"pins\": 8}, \"pins\": [${std.text.join(pins, ", ")}]")
-        assert(heights_of(dip) == "stored 4, shown 4, estimate true")
+        assert(heights_of(dip) == "stored 4, shown 5.08, estimate false")
+        // A file from before the mark: the default of its template.
+        let params = std.json.decode<std.json.Value>("{\"pins\": 8}") catch { _ => std.json.Value.Null }
+        let shown = ""
+        if parts.template("dip", params) is .Ok(made) {
+            // Without the mark and the family, as an old file is.
+            let c = parts.Component { name: "NE555", footprint: made.footprint.clone(), model: made.model.clone(), origin: parts.Origin { source: "own" } }
+            if parts.decode(parts.encode(c)) is .Some(back) {
+                shown = heights_of(type_from(back))
+            }
+        }
+        assert(shown == "stored 4, shown 5.08, estimate false")
         let given = made_type("MyCan", "\"template\": \"radial\", \"params\": {\"pitch\": 5.08, \"diameter\": 8, \"height\": 11}, $TWO")
         assert(heights_of(given) == "stored 11, shown 11, estimate false")
     }
@@ -127,7 +138,7 @@ test "3D: the default height of a template is not a known one" {
 test "3D: a part from a built-in type takes the table or is an estimate" {
     provide { std.sys.Host } {
         let r = made_type("MyR", "\"base\": \"C-5.0\", $TWO")
-        assert(heights_of(r) == "stored 6, shown 6, estimate true")
+        assert(heights_of(r) == "stored 6, shown 8.5, estimate false")
     }
 }
 
@@ -165,4 +176,36 @@ test "3D: each hole has something that stands on it and reaches the body" {
         if !stands_on_holes(t) { bad.push("$name") }
     }
     assert(std.text.join(bad, " ") == "")
+}
+
+test "3D: a standing resistor has its wire from the top down to the second hole, and keeps its height" {
+    for first in [true, false] {
+        let a = TypePad { name: "1", pin: "1", x: 0.0, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+        let b = TypePad { name: "2", pin: "2", x: 5.08, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+        let name: str = "R_Axial_DIN0207_L6.3mm_D2.5mm_P5.08mm_Vertical"
+        // The body stands on the first pad of the list.
+        let t = PartType { name: "$name", element: "$name", guessed: true, pads: if first { [a, b].to_vec() } else { [b, a].to_vec() }, x0: -1.25, y0: -1.25, x1: 6.0, y1: 1.25, model: [shape_box(-1.25, -1.25, 6.0, 1.25, 0.0, 9.0, "#404040")].to_vec() }
+        let shapes = drawn_shapes(t)
+        let free: f64 = if first { 5.08 } else { 0.0 }
+        let high: f64 = 0.0
+        let wire: f64 = 0.0
+        for s in shapes {
+            let top = if s.shape == "box" { s.z + s.size[2] } else { s.z + s.size[1] }
+            high = std.f64.max(high, top)
+            if s.shape == "box" && std.f64.abs(s.x - free) < 0.01 && s.size[0] < 1.0 && s.z < 0.01 { wire = top }
+        }
+        assert(shapes.len() == 4 && std.f64.abs(high - body_height(t)) < 0.01 && wire > high - 0.3)
+    }
+}
+
+test "3D: no two rings of a light have the same circle" {
+    let shapes = drawn_shapes(part_type("LED-5mm") ?? PartType { name: "none" })
+    let rings: u64 = 0
+    for i in 1..shapes.len() {
+        if shapes[i].shape == "cone" {
+            rings += 1
+            assert(shapes[i].z < shapes[i - 1].z + shapes[i - 1].size[1] - 0.005)
+        }
+    }
+    assert(rings == 8)
 }

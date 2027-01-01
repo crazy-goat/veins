@@ -2,9 +2,9 @@ namespace mcp
 
 // The GND fill. One source of the choice for the window, the factory check,
 // the factory files and the pictures: <name>.fill beside the board. The window
-// writes "off", "patches" or "full"; the model writes "agent <choice>"
-// (board_route ground_fill). Without the file a board with a converter, a
-// radio module or a high current net gets a medium fill.
+// writes "off" or "full"; the model writes "agent <choice>" (board_route
+// ground_fill). Without the file GND is tracks. Older words (small, medium,
+// patches) read as tracks.
 
 /// A part that is a coil, which makes the board a switching converter.
 fn is_coil(p: Part) -> bool {
@@ -35,55 +35,26 @@ pub fn area_on(f: BoardFile, path: str) -> bool needs { std.sys.Fs } {
     f.ground_plane == "yes" || planar(f, path) || plane_on(f) && read_maybe("${run_base(path)}.routed.json") is .None
 }
 
-/// lines (no fill), small, medium or full. Without a choice GND is tracks; a
-/// file that says auto or yes gets a fill where the parts want one.
+/// "lines" (GND as tracks, no fill) or "full" (the whole back).
 pub fn fill_choice(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
     // The plane needs the full pour that routing planned with.
     if planar(f, path) { return "full" }
-    if read_maybe(fill_file(path)) is .Some(text) {
-        let word = text.trim().replace("agent ", "")
-        if word == "off" || word == "lines" {
-            return "lines"
-        }
-        if word == "patches" || word == "medium" {
-            return "medium"
-        }
-        if word == "small" || word == "full" {
-            return word
-        }
-    }
-    if f.ground_plane != "auto" && f.ground_plane != "yes" {
-        return "lines"
-    }
-    for p in f.parts {
-        if is_coil(p) || is_module(p) {
-            return "medium"
-        }
-    }
-    for n in f.nets {
-        if n.track == "high_current" {
-            return "medium"
-        }
-    }
-    "lines"
+    let word = (read_maybe(fill_file(path)) ?? "").trim().replace("agent ", "")
+    if word == "full" { "full" } else { "lines" }
 }
 
-/// How far the fill goes from the tracks, as pkg/fill takes it (0: no fill).
-pub fn fill_mm(choice: str) -> f64 {
-    if choice == "small" { 0.2 } else if choice == "medium" || choice == "patches" { 0.35 } else if choice == "full" { 1.0 } else { 0.0 }
-}
+/// How far the full fill goes from the tracks, as pkg/fill takes it (mm).
+pub const FILL_MM: f64 = 1.0
 
 /// Put the GND fill of the choice on a routed board. The tracks stay.
 pub fn add_fill(f: BoardFile, path: str, mut b: board.Board) needs { std.sys.Fs } {
     b.fills = []
-    let size = fill_mm(fill_choice(f, path))
-    if size > 0.0 {
-        fill.apply(mut b, ["top", "bottom"], fill.Options { size: size })
+    if fill_choice(f, path) == "full" {
+        fill.apply(mut b, ["top", "bottom"], fill.Options { size: FILL_MM })
     }
 }
 
-/// What the factory files have: "GND fill: medium" or "GND as tracks".
+/// What the factory files have: "GND fill: full" or "GND as tracks".
 fn fill_said(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
-    let choice = fill_choice(f, path)
-    if fill_mm(choice) > 0.0 { "GND fill: ${choice}" } else { "GND as tracks" }
+    if fill_choice(f, path) == "full" { "GND fill: full" } else { "GND as tracks" }
 }

@@ -4,11 +4,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ## [Unreleased]
 
+### Changed
+
+- The GND choice has only Tracks and Whole back; small and large copper areas are gone, and old boards with them count as Tracks (issue 198).
+- The program writes the first tests of a board itself, so export and the manual never stop for a missing test; only a failed test stops them. Test results are in plain words, and `veins test` has `--add` and `--remove` (issue 188).
+- `veins probe` uses the words of the tests; the manual says "first try"; removed first tests and a supply that no test checks are said plainly; the window shows the sentence of a test in bold and its name small (issue 196).
+
 ### Fixed
 
+- A search for a built-in type takes small letters too, keeps the notes of the part, and `veins find` says it in one line (issue 199).
+- The part search gives a built-in type first when you write its exact name, and every place gives the same advice for a short type (issue 195).
+- A short unknown type such as `R` or `LED` gets real parts of that kind, never a screw hole, and one error names all parts with it (issue 191).
+- Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
+- In 3D a resistor or diode that stands has its wire from the top down to the second hole. The bodies of a light in the STL file no longer share edges, which print programs can complain about (#186).
 - A slow part search no longer switches off the server of makers and data sheets for 10 minutes: a pause starts only when that server had its full time and did not answer (#182).
 - Three messages now give the next step: a missing library part, a missing element, and `veins finish` on a board with no tracks.
 - A part that `component_create` makes from a template or a built-in type now says that its height is an estimate, unless you give the height. A drawn 3D model alone does not make a guessed height known.
+- A part of a template or of a `base` takes the height of its family from the table with data sheets, also with another name (`base: C-5.0`, template `dip`). A component file from before the mark with the default height of its template gets it too (issue 183).
 - `veins find` asks a server that did not answer only after 10 minutes again, and says so; `veins providers test jlc-community` asks it at once. A link to a web page now stands under "page with the data sheet" (issue 174).
 - A `distance` test also works for a part that the program placed. Before, it said that the part has no place (#50).
 - `veins providers test jlc-community` gives one line for each of its two servers, with the answer and the time. It says "works in part" and not FAILED when only the maker and data sheet server does not answer. `veins find` then shows the parts first and one short line.
