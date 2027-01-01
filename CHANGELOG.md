@@ -35,6 +35,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- Notes of the person are not lost when the board file gets a new name by hand: `veins check` and `veins answer` name the notes file of the old name and say how to keep it (#122).
+- `veins route --json` and the other runs: after Ctrl+C or a stop signal they print one JSON value, the same as after `veins stop` (#124).
+- `veins check`: for the type `Terminal-3.5-1xN` the answer says to put the number of pins in place of N, and no answer proposes a name that does not exist (#127).
+- Print: the direction of each part is easy to see. A "+" stands outside a capacitor and a light, at the right pin; a TO-92 has its flat side, a chip its notch; the mark at pin 1 is larger, and a part that fits both ways has none (#111).
+- 3D view: a TO-92 transistor has its flat side, at the same side as on the print (#112).
 - Window, What to buy: one thing is "1 thing", not "1 things" (#113).
 - `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).

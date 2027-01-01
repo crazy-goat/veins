@@ -606,43 +606,113 @@ fn big_signs(mut s: Silk) {
     }
 }
 
-/// A second "+" for the pin at `at`, when the first one, in the box `first`,
-/// lies on a part: outside all parts, its own pin clearly the nearest, as
-/// near as it can be. No room: nothing.
-fn seen_plus(mut s: Silk, at: geom.Pt, first: Keep, pads: Vec<board.Pad>) {
-    let under = false
-    for b in s.bodies {
-        under = under || meets(first, b.1)
-    }
-    if !under {
-        return
-    }
-    let best: Option<(f64, f64)> = .None
-    let least = 8.0
-    for i in 0..65u64 {
-        for j in 0..65u64 {
-            let x = at.x + i.to_f64() * 0.25 - 8.0
-            let y = at.y + j.to_f64() * 0.25 - 8.0
-            let far = std.f64.hypot(x - at.x, y - at.y)
-            if far >= least {
-                continue
-            }
-            let box = Keep { x0: x - 0.5, y0: y - 0.5, x1: x + 0.5, y1: y + 0.5 }
-            let free = free_box(s, box) && nearest_is(pads, box, at)
-            for b in s.bodies {
-                free = free && !meets(box, b.1)
-            }
-            if free {
-                best = .Some((x, y))
-                least = far
+/// The "+" of the pin at `at`: outside all parts, so that it is seen when the
+/// part stands on the board, and its own pin clearly the nearest. Without room
+/// it goes beside the pin in the own outline, number `own` of the bodies, and
+/// last to `inside`, between the pin and the middle of the part.
+fn plus_sign(mut s: Silk, at: geom.Pt, inside: geom.Pt, own: u64, pads: Vec<board.Pad>) {
+    let best = inside
+    let found = false
+    for (out, clear) in [(true, LATE_CLEAR), (true, 0.5), (false, 0.5)] {
+        if found { break }
+        let least = 5.0
+        for i in 0..41u64 {
+            for j in 0..41u64 {
+                let x = at.x + i.to_f64() * 0.25 - 5.0
+                let y = at.y + j.to_f64() * 0.25 - 5.0
+                let far = std.f64.hypot(x - at.x, y - at.y)
+                if far >= least { continue }
+                let box = Keep { x0: x - 0.5, y0: y - 0.5, x1: x + 0.5, y1: y + 0.5 }
+                let free = nearest_is(pads, box, at, clear) && free_box(s, box)
+                for k in 0..s.bodies.len() {
+                    free = free && (!out && k == own || !meets(box, s.bodies[k].1))
+                }
+                if free {
+                    best = geom.Pt { x: x, y: y }
+                    least = far
+                    found = true
+                }
             }
         }
     }
-    if best is .Some(p) {
-        stroke(mut s, p.0 - 0.45, p.1, p.0 + 0.45, p.1)
-        stroke(mut s, p.0, p.1 - 0.45, p.0, p.1 + 0.45)
-        s.texts.push(Keep { x0: p.0 - 0.5, y0: p.1 - 0.5, x1: p.0 + 0.5, y1: p.1 + 0.5 })
+    stroke(mut s, best.x - 0.45, best.y, best.x + 0.45, best.y)
+    stroke(mut s, best.x, best.y - 0.45, best.x, best.y + 0.45)
+    s.texts.push(Keep { x0: best.x - 0.5, y0: best.y - 0.5, x1: best.x + 0.5, y1: best.y + 0.5 })
+}
+
+/// A part that stands in a TO-92 body: round with one flat side.
+fn has_flat_side(p: Part, t: PartType) -> bool {
+    for name in [p.kind.clone(), t.name.clone(), t.element.clone()] {
+        if (name.starts_with("TO-92") || name.starts_with("TO92")) && !name.contains("Horizontal") { return true }
     }
+    false
+}
+
+/// A chip with legs in two rows, which has a notch between pin 1 and the last.
+fn has_notch(t: PartType) -> bool {
+    let n = t.pads.len()
+    if n < 6 || n % 2 != 0 { return false }
+    let first = t.pads[0].clone()
+    let last = t.pads[n - 1].clone()
+    let chip = false
+    for name in [t.name.clone(), t.element.clone()] {
+        for word in ["DIP-", "SOIC-", "SSOP-", "SOP-", "MSOP-"] { chip = chip || name.contains(word) }
+    }
+    chip && std.f64.abs(first.y - last.y) < 0.1 && std.f64.abs(t.pads[n / 2 - 1].x - first.x) < 0.1
+}
+
+/// The outline of a part as a person sees the part from above.
+fn outline_strokes(mut s: Silk, p: Part, t: PartType, body: Keep) {
+    if has_flat_side(p, t) {
+        // The flat side is at +y of the footprint, drawn as a double line.
+        let cx = (t.x0 + t.x1) / 2.0
+        let r = (t.x1 - t.x0) / 2.0
+        let last = place(p, cx + r, std.f64.min(t.y0 + r, t.y1))
+        let left = cx
+        let right = cx
+        for k in 1..37u64 {
+            let a = std.f64.PI * k.to_f64() / 18.0
+            let low = t.y0 + r + r * std.f64.sin(a)
+            let x = cx + r * std.f64.cos(a)
+            if low >= t.y1 {
+                left = std.f64.min(left, x)
+                right = std.f64.max(right, x)
+            }
+            let next = place(p, x, std.f64.min(low, t.y1))
+            stroke(mut s, last.x, last.y, next.x, next.y)
+            last = next
+        }
+        let a = place(p, left, t.y1 - s.line)
+        let b = place(p, right, t.y1 - s.line)
+        stroke(mut s, a.x, a.y, b.x, b.y)
+        return
+    }
+    frame_strokes(mut s, body)
+    if has_notch(t) {
+        let cx = (t.pads[0].x + t.pads[t.pads.len() - 1].x) / 2.0
+        let r = std.f64.min(1.0, (t.x1 - t.x0) * 0.2)
+        let last = place(p, cx + r, t.y0)
+        for k in 1..13u64 {
+            let a = std.f64.PI * k.to_f64() / 12.0
+            let next = place(p, cx + r * std.f64.cos(a), t.y0 + r * std.f64.sin(a))
+            stroke(mut s, last.x, last.y, next.x, next.y)
+            last = next
+        }
+        let a = place(p, cx - r, t.y0)
+        let b = place(p, cx + r, t.y0 + r)
+        s.texts.push(Keep { x0: std.f64.min(a.x, b.x) - s.line, y0: std.f64.min(a.y, b.y) - s.line, x1: std.f64.max(a.x, b.x) + s.line, y1: std.f64.max(a.y, b.y) + s.line })
+    }
+}
+
+/// True when the dot at pin 1 helps: not at a part that fits both ways, and
+/// not at a part whose plus or cathode is printed.
+fn wants_dot(p: Part, t: PartType) -> bool {
+    let plain = true
+    for info in pins_of(p) {
+        if info.name == "K" || info.name == "+" { return false }
+        plain = plain && (info.name.is_empty() || info.name == "~" || info.name == info.number)
+    }
+    !(plain && t.pads.len() == 2 && !connector_kind(p.kind)) && !p.kind.starts_with("Button")
 }
 
 /// The ground symbol: its long line at (mx, my), the shorter ones further in
@@ -828,7 +898,7 @@ const LATE_CLEAR: f64 = 1.2
 
 /// True when the pad at `at` is clearly the nearest pad to the box `a`: else
 /// the word reads as the name of another pad.
-fn nearest_is(pads: Vec<board.Pad>, a: Keep, at: geom.Pt) -> bool {
+fn nearest_is(pads: Vec<board.Pad>, a: Keep, at: geom.Pt, clear: f64 = LATE_CLEAR) -> bool {
     let own = 1000000.0
     let other = 1000000.0
     for p in pads {
@@ -839,7 +909,7 @@ fn nearest_is(pads: Vec<board.Pad>, a: Keep, at: geom.Pt) -> bool {
             other = std.f64.min(other, gap)
         }
     }
-    own + LATE_CLEAR <= other
+    own + clear <= other
 }
 
 /// The far search for such a name, after all other print: on both sides of
@@ -1422,8 +1492,8 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
     let h = std.f64.max(1.0, min_height)
     let s = Silk { radii: board.corner_radii(b.shape, b.width, b.height, b.corner_radius), keep: keep, texts: Vec.new<Keep>(), width: b.width, height: b.height, edges: b.edges.clone(), line: line, board_h: b.height, turn: turn }
     let printed = Vec.new<(Part, Keep)>()
-    // The pin and the box of each "+" of a polar part.
-    let pluses = Vec.new<(geom.Pt, Keep)>()
+    // Each "+" of a polar part: its pin, and the place without room outside.
+    let pluses = Vec.new<(geom.Pt, geom.Pt, u64)>()
     for p in f.parts {
         if !p.placed || p.side == "back" {
             continue
@@ -1435,7 +1505,8 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
             continue
         }
         let body = body_of(p, t)
-        frame_strokes(mut s, body)
+        outline_strokes(mut s, p, t, body)
+        let light = t.name.starts_with("LED") || t.element.starts_with("LED")
         let mx = (body.x0 + body.x1) / 2.0
         let my = (body.y0 + body.y1) / 2.0
         let infos = pins_of(p)
@@ -1449,16 +1520,22 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
                 }
             }
             // Pin 1: a mark outside the body, on the side of its pad.
-            if i == 0 {
+            if i == 0 && wants_dot(p, t) {
                 let dx: f64 = if std.f64.abs(at.x - mx) >= std.f64.abs(at.y - my) { if at.x < mx { -1.0 } else { 1.0 } } else { 0.0 }
                 let dy: f64 = if dx != 0.0 { 0.0 } else if at.y < my { -1.0 } else { 1.0 }
                 let cx = if dx < 0.0 { body.x0 - 0.5 } else if dx > 0.0 { body.x1 + 0.5 } else { at.x }
                 let cy = if dy < 0.0 { body.y0 - 0.5 } else if dy > 0.0 { body.y1 + 0.5 } else { at.y }
-                frame_strokes(mut s, Keep { x0: cx - 0.12, y0: cy - 0.12, x1: cx + 0.12, y1: cy + 0.12 })
+                // A full square of 0.6 mm.
+                let half = 0.3 - line / 2.0
+                let rows = std.f64.floor(2.0 * half / (line * 0.8)).to_u64() + 1
+                for k in 0..rows + 1 {
+                    let y = cy - half + 2.0 * half * k.to_f64() / rows.to_f64()
+                    stroke(mut s, cx - half, y, cx + half, y)
+                }
                 s.texts.push(Keep { x0: cx - 0.35, y0: cy - 0.35, x1: cx + 0.35, y1: cy + 0.35 })
             }
             let diode_bar = name == "K"
-            if !diode_bar && name != "+" {
+            if !diode_bar && name != "+" && !(light && name == "A") {
                 continue
             }
             // The mark stands from the pad towards the middle, beside the pad.
@@ -1478,19 +1555,15 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
                     stroke(mut s, c.x + ox - uy / len * half, c.y + oy + ux / len * half, c.x + ox + uy / len * half, c.y + oy - ux / len * half)
                 }
             } else {
-                // A plus outside the body, past the pad, so that it stays
-                // visible beside the part.
-                let q = geom.Pt { x: at.x - ux / len * (d + 0.4), y: at.y - uy / len * (d + 0.4) }
-                let out = Keep { x0: q.x - 0.5, y0: q.y - 0.5, x1: q.x + 0.5, y1: q.y + 0.5 }
-                let w = if free_box(s, out) { q } else { c }
-                stroke(mut s, w.x - 0.45, w.y, w.x + 0.45, w.y)
-                stroke(mut s, w.x, w.y - 0.45, w.x, w.y + 0.45)
-                s.texts.push(Keep { x0: w.x - 0.5, y0: w.y - 0.5, x1: w.x + 0.5, y1: w.y + 0.5 })
-                pluses.push((at, s.texts[s.texts.len() - 1]))
+                pluses.push((at, c, s.bodies.len()))
             }
         }
         printed.push((p.clone(), body))
         s.bodies.push((p.ref.clone(), body))
+    }
+    // When all outlines are known: a plus under another part is not seen.
+    for x in pluses {
+        plus_sign(mut s, x.0, x.1, x.2, pads)
     }
     // Own texts stand where the file says; the part names go around them.
     let none = Vec.new<str>()
@@ -1642,10 +1715,6 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
         if !said && !far_word(mut s, l.0, l.1, l.2, sizes) {
             none.push("${l.0}: the word '${l.2}' is not on the board")
         }
-    }
-    // A "+" under a body is hidden after soldering: a second one outside.
-    for x in pluses {
-        seen_plus(mut s, x.0, x.1, flat)
     }
     // The last look: a name in the outline of another part is a wrong print.
     for n in s.names {
