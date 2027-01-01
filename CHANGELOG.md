@@ -27,6 +27,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Window: "+ Text" beside "Move parts" adds a printed text. A press takes a text: move it with the mouse or the arrow keys, change its words and height, turn it, put it on the other side, or delete it. Undo works for each step.
 - Window: no headline while the tracks are drawn. The list of steps stays in its place and shows which step runs (#100).
 
+- Tests of distances: `"kind": "distance"` between parts, pins and board edges, for example holes that must fit a box. `veins check` and `veins test` tell the wanted and the measured value (#69).
+
 ### Fixed
 
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).

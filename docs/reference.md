@@ -58,18 +58,22 @@ bin/veins parts list                    # a table; --json for machines
 
 ## Tests of a board
 
-The field `tests` of the board file says what the copper must do. `veins test <board>` runs all tests, `veins check` runs them too.
+The field `tests` of the board file says what the copper must do and which distances must stay. `veins test <board>` runs all tests, `veins check` runs them too.
 
 ```json
 "tests": [
   {"id": "no-short", "kind": "open", "a": "net +5V", "b": "net GND", "when": "before_power", "why": "A short overloads the charger", "if_wrong": "Look for solder between the pins of J1"},
   {"id": "power", "kind": "connected", "a": "J1.1", "b": "R1.1"},
-  {"id": "drop", "kind": "drop", "a": "J1.1", "b": "R1.1", "amps": 1, "max_mv": 50}
+  {"id": "drop", "kind": "drop", "a": "J1.1", "b": "R1.1", "amps": 1, "max_mv": 50},
+  {"id": "holes", "kind": "distance", "a": "H1", "b": "H2", "mm": 50, "tol": 0.1, "why": "The holes of the box"},
+  {"id": "plug", "kind": "distance", "a": "J1", "b": "edge left", "max": 5},
+  {"id": "box", "kind": "distance", "a": "edge left", "b": "edge right", "max": 60}
 ]
 ```
 
 - `connected`: copper joins `a` and `b`. `open`: they are in two different nets, and no copper joins these. It does not mean "no current": parts between the nets are not looked at. `drop`: the copper loses at most `max_mv` at `amps`, or have at most `max_mohm`.
-- Each test is passed, failed or not checked. Not checked (a pin that is gone, no tracks, a kind that Veins does not know) never counts as passed.
+- `distance`: a measure that the person gave, for example for a box. `mm` with `tol` (default 0.1), or `min`, `max` or both. `a` and `b` are a part (its `x`, `y`; the centre of a mounting hole), a pin (the middle of its pad) or `edge left`, `edge right`, `edge top`, `edge bottom`: the sides of the rectangle around the board. Straight, or along `"axis": "x"` or `"y"`. It needs places, not tracks. It does not move a part: for this use `near`, `far` and `edge` of the placement.
+- Each test is passed, failed or not checked. Not checked (a pin or part that is gone, no tracks, a kind that Veins does not know) never counts as passed.
 - `veins test`: exit code 0 when there is a test and all passed, else 1. In `veins check` a failed test is an error, a test that is not checked is a warning.
 - The history names each test that was added, changed or removed. A change of a test does not make tracks or factory files old.
 - Lua: `test{id="power", kind="connected", a="J1.1", b="R1.1"}`. A new build keeps the tests of the file when the script has none.
@@ -139,8 +143,8 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |
 | `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
 | `board_export` | `file`, optional `rules`, `kicad` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. `kicad: true`: only the KiCad file (below). |
-| `board_test` | `file`, `format` | Runs the tests of the board on its copper: passed, failed or not checked. |
-| `test_add` | `file`, `tests` or `id`, `kind`, `a`, `b`, `amps`, `max_mv`, `max_mohm`, `when`, `why`, `if_wrong` | Adds tests, or changes one with the same `id`. |
+| `board_test` | `file`, `format` | Runs the tests of the board on its copper and its distances: passed, failed or not checked. |
+| `test_add` | `file`, `tests` or `id`, `kind`, `a`, `b`, `amps`, `max_mv`, `max_mohm`, `mm`, `tol`, `min`, `max`, `axis`, `when`, `why`, `if_wrong` | Adds tests, or changes one with the same `id`. |
 | `test_remove` | `file`, `id`, `reason` | Removes a test; the reason goes into the history. |
 | `board_probe` | `file`, `from`, `to`, optional `amps`, `format` | Two probes on the copper. `from` and `to` are pins (`J1.1`, `U1.VCC`) or whole nets (`net GND`). Two pins of one net: connected or open, the resistance of tracks, vias and ground area, the lost voltage at `amps`. Two nets: not connected or a short. Assumed: copper 35 um, wall of a via 18 um, board 1.6 mm, 20 degrees. GND has the same fill as the factory files. With a fill the value comes from a grid of 0.2 mm squares (larger ones on a very large board); it is within about 5 % of a calculation by hand. |
 | `board_measure` | `file` | Numbers: placed parts, airwires, open connections, vias, copper, errors per rule, change since the last different call, stage and `next`. |
