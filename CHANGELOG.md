@@ -4,6 +4,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ## [Unreleased]
 
+### Added
+
+- The window shows the ID of the project above the row "Parts"; one click (or the menu "...") copies a text for your agent to go on with this project (issue 209).
+
 ### Changed
 
 - The GND choice has only Tracks and Whole back; small and large copper areas are gone, and old boards with them count as Tracks (issue 198).
