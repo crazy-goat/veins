@@ -157,7 +157,14 @@ fn walk(mut d: Drawing, mut sh: Sheet, n: u64, x: f64, y: f64) {
                 continue
             }
             if stack(sh, i, k) is .Some(found) {
-                let px = at - 58.0
+                // Room for the words of the parts, which stand at their right.
+                let wide = 0u64
+                for part in found.0 {
+                    wide = std.num.max(wide, std.num.max(sh.items[part.0].ref.len(), sh.items[part.0].value.len()))
+                }
+                // With a part already at the right, the words need room beside
+                // its body.
+                let px = at - if at < x { std.f64.max(58.0, wide.to_f64() * SIZE * CHAR_W + 22.0) } else { 58.0 }
                 line(mut d, at, y, px, y, INK)
                 dot(mut d, px, y)
                 let down = found.1 == "GND"
@@ -276,9 +283,79 @@ fn plug(mut d: Drawing, it: Item, rows: Vec<(u64, f64)>, dir: f64) {
     }
 }
 
+/// The height that the parts to a supply at the net of a pin take above and
+/// below its wire.
+fn hang_room(sh: Sheet, pin: str) -> (f64, f64) {
+    let up: f64 = 0.0
+    let down: f64 = 0.0
+    let .Some(n) = net_at(sh.nets, pin) else { return (up, down) }
+    if is_power(sh.nets[n]) {
+        return (up, down)
+    }
+    for i in 0..sh.items.len() {
+        if !free(sh, i) || !two_pin(sh.items[i]) {
+            continue
+        }
+        for k in 0..2u64 {
+            if has(sh.nets[n].pins, pin_of(sh, i, k)) && stack(sh, i, k) is .Some(found) {
+                let high = (BODY + 6.0) * found.0.len().to_f64()
+                if found.1 == "GND" {
+                    down = std.f64.max(down, high + 16.0)
+                } else {
+                    // With the name of the supply above.
+                    up = std.f64.max(up, high + 24.0)
+                }
+            }
+        }
+    }
+    (up, down)
+}
+
 /// An output connector with all that leads to its pins. Signals are on top,
 /// then supplies, then open and unused pins, then ground.
 fn output_row(mut sh: Sheet, j: u64) -> Drawing {
+    let kept = sh.done.clone()
+    let d = output_rows(mut sh, j, false)
+    if !crowded(d) {
+        return d
+    }
+    // The rows stand further apart.
+    for i in 0..kept.len() {
+        sh.done[i] = kept[i]
+    }
+    output_rows(mut sh, j, true)
+}
+
+/// True when two symbols or two words overlap or a level wire runs through
+/// a symbol.
+fn crowded(d: Drawing) -> bool {
+    for i in 0..d.texts.len() {
+        let a = text_box(d.texts[i])
+        for k in i + 1..d.texts.len() {
+            let b = text_box(d.texts[k])
+            if !d.texts[i].text.is_empty() && !d.texts[k].text.is_empty() && a.0 < b.2 - 1.0 && b.0 < a.2 - 1.0 && a.1 < b.3 - 1.0 && b.1 < a.3 - 1.0 {
+                return true
+            }
+        }
+    }
+    for i in 0..d.spots.len() {
+        let s = d.spots[i].clone()
+        for k in i + 1..d.spots.len() {
+            let o = d.spots[k].clone()
+            if s.x0 < o.x1 - 0.5 && o.x0 < s.x1 - 0.5 && s.y0 < o.y1 - 0.5 && o.y0 < s.y1 - 0.5 {
+                return true
+            }
+        }
+        for l in d.lines {
+            if l.y0 == l.y1 && l.y0 > s.y0 + 2.5 && l.y0 < s.y1 - 2.5 && std.f64.min(l.x0, l.x1) < s.x0 && std.f64.max(l.x0, l.x1) > s.x0 + 2.5 && !(std.f64.max(l.x0, l.x1) <= s.x1 && l.y0 == (s.y0 + s.y1) / 2.0) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn output_rows(mut sh: Sheet, j: u64, apart: bool) -> Drawing {
     let d = Drawing {}
     let it = sh.items[j].clone()
     sh.done[j] = true
@@ -295,8 +372,16 @@ fn output_row(mut sh: Sheet, j: u64) -> Drawing {
         }
     }
     let rows = Vec.new<(u64, f64)>()
+    // A row has room for the parts that hang below the row above and above it.
+    let y: f64 = 0.0
+    let below: f64 = 0.0
     for r in 0..order.len() {
-        rows.push((order[r], PITCH * r.to_f64()))
+        let (up, down) = hang_room(sh, pin_of(sh, j, order[r]))
+        if r > 0 {
+            y += if apart { std.f64.max(PITCH, below + up) } else { PITCH }
+        }
+        below = down
+        rows.push((order[r], y))
     }
     plug(mut d, it, rows, -1.0)
     for r in rows {

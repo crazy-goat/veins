@@ -947,6 +947,41 @@ fn settle(mut d: Drawing) {
     }
 }
 
+fn inside(s: Spot, x: f64, y: f64) -> bool {
+    x >= s.x0 - 0.6 && x <= s.x1 + 0.6 && y >= s.y0 - 0.6 && y <= s.y1 + 0.6
+}
+
+/// How often a word stands on the symbol of another part, and how often a
+/// wire runs through a symbol.
+fn on_foreign(d: Drawing) -> (u64, u64) {
+    let words = 0u64
+    let through = 0u64
+    for s in d.spots {
+        for i in 0..d.texts.len() {
+            let t = d.texts[i].clone()
+            // Own: inside the symbol, the name, or the value below the name.
+            let own = t.x >= s.x0 && t.x <= s.x1 && t.y >= s.y0 && t.y <= s.y1 + 4.0 || t.text == s.ref || t.text.starts_with("${s.ref} ") || i > 0 && d.texts[i - 1].text == s.ref && near(d.texts[i - 1].x, t.x)
+            let a = text_box(t)
+            if !t.text.is_empty() && !own && a.0 < s.x1 - 1.0 && s.x0 < a.2 - 1.0 && a.1 < s.y1 - 1.0 && s.y0 < a.3 - 1.0 {
+                words += 1
+            }
+        }
+        for l in d.lines {
+            // A lead goes from a pin of the part into its symbol.
+            let lead = false
+            for e in d.ends {
+                if e.pin.starts_with("${s.ref}.") {
+                    lead = lead || near(e.x, l.x0) && near(e.y, l.y0) && inside(s, l.x1, l.y1) || near(e.x, l.x1) && near(e.y, l.y1) && inside(s, l.x0, l.y0)
+                }
+            }
+            if !lead && !l.net.is_empty() && std.f64.min(l.x0, l.x1) < s.x1 - 2.5 && s.x0 + 2.5 < std.f64.max(l.x0, l.x1) && std.f64.min(l.y0, l.y1) < s.y1 - 2.5 && s.y0 + 2.5 < std.f64.max(l.y0, l.y1) {
+                through += 1
+            }
+        }
+    }
+    (words, through)
+}
+
 fn finish(mut d: Drawing, nets: Vec<Wiring>) {
     settle(mut d)
     let (up, live) = groups(d)
@@ -1054,6 +1089,7 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
             }
         }
     }
+    let (words, through) = on_foreign(d)
     let texts = 0u64
     for i in 0..d.texts.len() {
         if d.texts[i].text.is_empty() {
@@ -1072,7 +1108,7 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
     }
     let scale = std.f64.min(PAGE_W / d.width, PAGE_H / d.height)
     let used = d.width * d.height * scale * scale / (PAGE_W * PAGE_H)
-    d.stats = "size=${d.width.to_i64()}x${d.height.to_i64()} used=${(used * 100.0).to_i64()}% title_px=${(TITLE * scale).to_i64()} wired=$wired/$all crossings=$crossings bends=$bends symbol_overlaps=$over free_ends=$free text_overlaps=$texts lost_pins=$lost joined_nets=$shorts$bad"
+    d.stats = "size=${d.width.to_i64()}x${d.height.to_i64()} used=${(used * 100.0).to_i64()}% title_px=${(TITLE * scale).to_i64()} wired=$wired/$all crossings=$crossings bends=$bends symbol_overlaps=$over free_ends=$free text_overlaps=$texts words_on_symbols=$words wires_through=$through lost_pins=$lost joined_nets=$shorts$bad"
     let keep = Vec.new<Text>()
     for t in d.texts {
         if !t.text.is_empty() {
