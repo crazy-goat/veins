@@ -1660,6 +1660,7 @@ fn in_a_row(frames: Vec<Drawing>) -> Drawing {
 
 /// Marks, notes with a place, wires and markup on the placed blocks.
 fn finished(move out: Drawing, given: Vec<Item>, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<Note>, many: Vec<(str, Vec<str>)>, plain: bool) -> Drawing {
+    words_aside(mut out)
     badges(mut out, items)
     // A note with a place from a person stays there.
     for n in notes {
@@ -1753,7 +1754,57 @@ fn markup(mut d: Drawing) {
     }
 }
 
-/// The warning numbers of a part, in a circle left of its ref.
+/// True when nothing of the drawing is in the box. The texts `skip` and the one
+/// after it may be there. The window writes wider letters than the picture.
+fn is_clear(d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64, skip: u64, also: u64) -> bool {
+    for s in d.spots {
+        if x0 < s.x1 && s.x0 < x1 && y0 < s.y1 && s.y0 < y1 { return false }
+    }
+    for l in d.lines {
+        if x0 < std.f64.max(l.x0, l.x1) && std.f64.min(l.x0, l.x1) < x1 && y0 < std.f64.max(l.y0, l.y1) + 0.5 && std.f64.min(l.y0, l.y1) - 0.5 < y1 { return false }
+    }
+    for c in d.circles {
+        if x0 < c.x + c.r && c.x - c.r < x1 && y0 < c.y + c.r && c.y - c.r < y1 { return false }
+    }
+    for i in 0..d.texts.len() {
+        if i == skip || i == also || d.texts[i].text.is_empty() { continue }
+        let b = text_box(d.texts[i])
+        if x0 < b.2 && b.0 < x1 && y0 < b.3 && b.1 < y1 { return false }
+    }
+    true
+}
+
+/// A name or a value that runs on the next symbol goes to the other side of its
+/// own symbol, when there is room.
+fn words_aside(mut d: Drawing) {
+    for s in d.spots.clone() {
+        for i in 0..d.texts.len() {
+            // The name right of its symbol, with the value below it.
+            let t = d.texts[i].clone()
+            if t.text != s.ref || t.anchor != 0 || t.x < s.x1 { continue }
+            let pair = i + 1 < d.texts.len() && near(d.texts[i + 1].x, t.x) && d.texts[i + 1].anchor == 0 && std.f64.abs(d.texts[i + 1].y - t.y) < 2.0 * SIZE
+            let low = if pair { i + 1 } else { i }
+            let a = text_box(d.texts[i])
+            let b = text_box(d.texts[low])
+            let wide = std.f64.max(a.2 - a.0, b.2 - b.0) * 1.12
+            let hit = false
+            for o in d.spots {
+                hit = hit || o.ref != s.ref && t.x < o.x1 && o.x0 < t.x + wide && a.1 < o.y1 && o.y0 < b.3
+            }
+            let gap = std.f64.max(3.0, t.x - s.x1)
+            let right = s.x0 - gap
+            if hit && is_clear(d, right - wide, a.1, right, b.3, i, low) {
+                for k in i..low + 1 {
+                    d.texts[k].x = right
+                    d.texts[k].anchor = 2
+                }
+            }
+        }
+    }
+}
+
+/// The warning numbers of a part, in a circle beside its ref: on the left, or
+/// where no symbol, word or line is.
 fn badges(mut d: Drawing, items: Vec<Item>) {
     for it in items {
         if it.mark.is_empty() {
@@ -1762,11 +1813,20 @@ fn badges(mut d: Drawing, items: Vec<Item>) {
         for i in 0..d.texts.len() {
             let t = d.texts[i].clone()
             if t.text == it.ref || t.text.starts_with("${it.ref} ") || quad125(it) && t.text.starts_with("${it.ref}A ") {
-                let w = t.text.len().to_f64() * t.size * CHAR_W
-                let start = if t.anchor == 0 { t.x } else if t.anchor == 1 { t.x - w / 2.0 } else { t.x - w }
+                let b = text_box(t)
                 let r = std.f64.max(6.5, it.mark.len().to_f64() * SIZE * CHAR_W / 2.0 + 3.0)
-                circle(mut d, start - r - 2.0, t.y - 3.0, r, false, RED)
-                text(mut d, start - r - 2.0, t.y, it.mark, 1, RED)
+                let x = b.0 - r - 2.0
+                let y = t.y - 3.0
+                let middle = (b.0 + b.2) / 2.0
+                for at in [(x, y), (b.2 + (b.2 - b.0) * 0.12 + r + 2.0, y), (b.0 + r, b.1 - r - 2.0), (middle, b.1 - r - 2.0), (b.2 + r, b.1 - r - 2.0), (middle, b.3 + r + 2.0), (middle, b.3 + r + SIZE + 4.0)] {
+                    if is_clear(d, at.0 - r, at.1 - r, at.0 + r, at.1 + r, i, i) {
+                        x = at.0
+                        y = at.1
+                        break
+                    }
+                }
+                circle(mut d, x, y, r, false, RED)
+                text(mut d, x, y + 3.0, it.mark, 1, RED)
                 break
             }
         }

@@ -1,0 +1,442 @@
+namespace model3d
+
+// A STEP file (ISO 10303-21, AP214): an assembly with one product for each body
+// and one closed manifold solid for each solid of it.
+
+/// A number with a point, as STEP asks for.
+fn real(v: f64) -> str {
+    let n = (std.f64.abs(v) * 1000000.0).round().to_u64()
+    let s: str = if v < 0.0 && n > 0 { "-" } else { "" }
+    std.text.push_i64(mut s, (n / 1000000).to_i64())
+    s.push(".")
+    let frac = n % 1000000
+    let digits = ""
+    std.text.push_i64(mut digits, (frac + 1000000).to_i64())
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if end > 1 {
+        s.push(digits[1..end])
+    }
+    s
+}
+
+/// A STEP text: quotes and backslashes doubled, other than ASCII as \X2\.
+pub fn text(t: str) -> str {
+    let out = "'"
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < 128 {
+            if c == '\'' {
+                out.push("''")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c >= 32 {
+                out.push(t[i..i + 1])
+            }
+            i += 1
+            continue
+        }
+        let more: u64 = if c >= 240 { 3 } else if c >= 224 { 2 } else { 1 }
+        let code = c.to_u64() % (if more == 3 { 8u64 } else if more == 2 { 16u64 } else { 32u64 })
+        for k in 1..more + 1 {
+            if i + k < t.len() {
+                code = code * 64 + t.byte(i + k).to_u64() % 64
+            }
+        }
+        i += more + 1
+        if code < 65536 {
+            out.push("\\X2\\")
+            let unit: u64 = 4096
+            for _k in 0..4u64 {
+                let d = (code / unit) % 16
+                out.push(hex[d..d + 1])
+                unit /= 16
+            }
+            out.push("\\X0\\")
+        } else {
+            out.push("?")
+        }
+    }
+    out.push("'")
+    out
+}
+
+struct File {
+    lines: Vec<str> = []
+    /// The styled items for the colours.
+    styled: Vec<str> = []
+    /// The style of each colour: (colour, id).
+    styles: Vec<(u64, u64)> = []
+}
+
+fn add(mut f: File, body: str) -> u64 {
+    let id = f.lines.len() + 1
+    f.lines.push("#${id}=${body};")
+    id
+}
+
+fn list(ids: [u64]) -> str {
+    let s = "("
+    for i in 0..ids.len() {
+        if i > 0 {
+            s.push(",")
+        }
+        s.push("#${ids[i]}")
+    }
+    s.push(")")
+    s
+}
+
+fn point(mut f: File, p: view3d.V3) -> u64 {
+    add(mut f, "CARTESIAN_POINT('',(${real(p.x)},${real(p.y)},${real(p.z)}))")
+}
+
+fn direction(mut f: File, d: view3d.V3) -> u64 {
+    add(mut f, "DIRECTION('',(${real(d.x)},${real(d.y)},${real(d.z)}))")
+}
+
+fn axis(mut f: File, o: view3d.V3, z: view3d.V3, x: view3d.V3) -> u64 {
+    let a = point(mut f, o)
+    let b = direction(mut f, z)
+    let c = direction(mut f, x)
+    add(mut f, "AXIS2_PLACEMENT_3D('',#${a},#${b},#${c})")
+}
+
+fn vertex(mut f: File, p: view3d.V3) -> u64 {
+    let a = point(mut f, p)
+    add(mut f, "VERTEX_POINT('',#${a})")
+}
+
+fn line(mut f: File, va: u64, vb: u64, a: view3d.V3, b: view3d.V3) -> u64 {
+    let d = view3d.v3(b.x - a.x, b.y - a.y, b.z - a.z)
+    let len = std.f64.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    let o = point(mut f, a)
+    let dir = direction(mut f, view3d.v3(d.x / len, d.y / len, d.z / len))
+    let v = add(mut f, "VECTOR('',#${dir},1.)")
+    let l = add(mut f, "LINE('',#${o},#${v})")
+    add(mut f, "EDGE_CURVE('',#${va},#${vb},#${l},.T.)")
+}
+
+/// An edge of a loop, and whether the loop goes along it.
+@derive(Copy)
+struct Use {
+    id: u64
+    along: bool
+}
+
+fn face(mut f: File, surface: u64, loops: Vec<Vec<Use>>, same: bool) -> u64 {
+    let bounds = Vec.new<u64>()
+    for i in 0..loops.len() {
+        let ids = Vec.new<u64>()
+        for u in loops[i] {
+            ids.push(add(mut f, "ORIENTED_EDGE('',*,*,#${u.id},${if u.along { ".T." } else { ".F." }})"))
+        }
+        let l = add(mut f, "EDGE_LOOP('',${list(ids.view_of())})")
+        bounds.push(add(mut f, "${if i == 0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }}('',#${l},.T.)"))
+    }
+    add(mut f, "ADVANCED_FACE('',${list(bounds.view_of())},#${surface},${if same { ".T." } else { ".F." }})")
+}
+
+fn reversed(uses: [Use]) -> Vec<Use> {
+    let out = Vec.new<Use>()
+    for i in 0..uses.len() {
+        let u = uses[uses.len() - 1 - i]
+        out.push(Use { id: u.id, along: !u.along })
+    }
+    out
+}
+
+/// The faces of a prism.
+fn prism_faces(mut f: File, s: Solid) -> Vec<u64> {
+    let faces = Vec.new<u64>()
+    let bottoms = Vec.new<Vec<Use>>()
+    let tops = Vec.new<Vec<Use>>()
+    for ring_of in s.loops {
+        let n = ring_of.len()
+        let low = Vec.new<u64>()
+        let high = Vec.new<u64>()
+        for g in ring_of {
+            low.push(vertex(mut f, at(s, g.x, g.y, 0.0)))
+            high.push(vertex(mut f, at(s, g.x, g.y, s.h)))
+        }
+        let up = Vec.new<u64>()
+        for i in 0..n {
+            up.push(line(mut f, low[i], high[i], at(s, ring_of[i].x, ring_of[i].y, 0.0), at(s, ring_of[i].x, ring_of[i].y, s.h)))
+        }
+        let under = Vec.new<Use>()
+        let over = Vec.new<Use>()
+        for i in 0..n {
+            let j = (i + 1) % n
+            let g = ring_of[i]
+            let to = ring_of[j]
+            for level in [false, true] {
+                let z: f64 = if level { s.h } else { 0.0 }
+                let va = if level { high[i] } else { low[i] }
+                let vb = if level { high[j] } else { low[j] }
+                let u = if g.arc {
+                    let place = axis(mut f, at(s, g.cx, g.cy, z), s.ez, s.ex)
+                    let c = add(mut f, "CIRCLE('',#${place},${real(g.r)})")
+                    // The circle goes counterclockwise about ez.
+                    let (from, end) = if g.ccw { (va, vb) } else { (vb, va) }
+                    Use { id: add(mut f, "EDGE_CURVE('',#${from},#${end},#${c},.T.)"), along: g.ccw }
+                } else {
+                    Use { id: line(mut f, va, vb, at(s, g.x, g.y, z), at(s, to.x, to.y, z)), along: true }
+                }
+                if level {
+                    over.push(u)
+                } else {
+                    under.push(u)
+                }
+            }
+            let surface = if g.arc {
+                let place = axis(mut f, at(s, g.cx, g.cy, 0.0), s.ez, s.ex)
+                add(mut f, "CYLINDRICAL_SURFACE('',#${place},${real(g.r)})")
+            } else {
+                let dx = to.x - g.x
+                let dy = to.y - g.y
+                let len = std.f64.hypot(dx, dy)
+                let along = view3d.v3((s.ex.x * dx + s.ey.x * dy) / len, (s.ex.y * dx + s.ey.y * dy) / len, (s.ex.z * dx + s.ey.z * dy) / len)
+                let out = view3d.v3((s.ex.x * dy - s.ey.x * dx) / len, (s.ex.y * dy - s.ey.y * dx) / len, (s.ex.z * dy - s.ey.z * dx) / len)
+                let place = axis(mut f, at(s, g.x, g.y, 0.0), out, along)
+                add(mut f, "PLANE('',#${place})")
+            }
+            let side = [under[i], Use { id: up[j], along: true }, Use { id: over[i].id, along: !over[i].along }, Use { id: up[i], along: false }].to_vec()
+            faces.push(face(mut f, surface, [side].to_vec(), !g.arc || g.ccw))
+        }
+        bottoms.push(reversed(under.view_of()))
+        tops.push(over)
+    }
+    let low = axis(mut f, at(s, 0.0, 0.0, 0.0), s.ez, s.ex)
+    let low_plane = add(mut f, "PLANE('',#${low})")
+    faces.push(face(mut f, low_plane, bottoms, false))
+    let high = axis(mut f, at(s, 0.0, 0.0, s.h), s.ez, s.ex)
+    let high_plane = add(mut f, "PLANE('',#${high})")
+    faces.push(face(mut f, high_plane, tops, true))
+    faces
+}
+
+/// The faces of a round body with two radii: two halves and two discs.
+fn cone_faces(mut f: File, s: Solid) -> Vec<u64> {
+    let low = [vertex(mut f, at(s, s.r0, 0.0, 0.0)), vertex(mut f, at(s, -s.r0, 0.0, 0.0))].to_vec()
+    let high = [vertex(mut f, at(s, s.r1, 0.0, s.h)), vertex(mut f, at(s, -s.r1, 0.0, s.h))].to_vec()
+    let under = Vec.new<Use>()
+    let over = Vec.new<Use>()
+    for level in [false, true] {
+        let z: f64 = if level { s.h } else { 0.0 }
+        let place = axis(mut f, at(s, 0.0, 0.0, z), s.ez, s.ex)
+        let c = add(mut f, "CIRCLE('',#${place},${real(if level { s.r1 } else { s.r0 })})")
+        for i in 0..2u64 {
+            let va = if level { high[i] } else { low[i] }
+            let vb = if level { high[1 - i] } else { low[1 - i] }
+            let u = Use { id: add(mut f, "EDGE_CURVE('',#${va},#${vb},#${c},.T.)"), along: true }
+            if level {
+                over.push(u)
+            } else {
+                under.push(u)
+            }
+        }
+    }
+    let up = [line(mut f, low[0], high[0], at(s, s.r0, 0.0, 0.0), at(s, s.r1, 0.0, s.h)), line(mut f, low[1], high[1], at(s, -s.r0, 0.0, 0.0), at(s, -s.r1, 0.0, s.h))].to_vec()
+    let angle = std.f64.atan2(std.f64.abs(s.r0 - s.r1), s.h)
+    // The radius of a CONICAL_SURFACE grows along its axis.
+    let surface = if s.r0 > s.r1 {
+        let place = axis(mut f, at(s, 0.0, 0.0, s.h), view3d.v3(-s.ez.x, -s.ez.y, -s.ez.z), s.ex)
+        add(mut f, "CONICAL_SURFACE('',#${place},${real(s.r1)},${real(angle)})")
+    } else {
+        let place = axis(mut f, at(s, 0.0, 0.0, 0.0), s.ez, s.ex)
+        add(mut f, "CONICAL_SURFACE('',#${place},${real(s.r0)},${real(angle)})")
+    }
+    let faces = Vec.new<u64>()
+    for i in 0..2u64 {
+        let side = [under[i], Use { id: up[1 - i], along: true }, Use { id: over[i].id, along: false }, Use { id: up[i], along: false }].to_vec()
+        faces.push(face(mut f, surface, [side].to_vec(), true))
+    }
+    let a = axis(mut f, at(s, 0.0, 0.0, 0.0), s.ez, s.ex)
+    let pa = add(mut f, "PLANE('',#${a})")
+    faces.push(face(mut f, pa, [reversed(under.view_of())].to_vec(), false))
+    let b = axis(mut f, at(s, 0.0, 0.0, s.h), s.ez, s.ex)
+    let pb = add(mut f, "PLANE('',#${b})")
+    faces.push(face(mut f, pb, [over].to_vec(), true))
+    faces
+}
+
+/// The faces of a closed mesh: one flat face for each triangle.
+fn mesh_faces(mut f: File, s: Solid) -> Vec<u64> {
+    let (corners, tris) = welded(s.mesh.view_of())
+    let ids = Vec.new<u64>()
+    for p in corners {
+        ids.push(vertex(mut f, p))
+    }
+    let edges = Map.new<u64, u64>()
+    let faces = Vec.new<u64>()
+    for t in tris {
+        let ring_of = Vec.new<Use>()
+        let tri = [t.0, t.1, t.2]
+        for k in 0..3u64 {
+            let a = tri[k]
+            let b = tri[(k + 1) % 3]
+            let key = std.num.min(a, b) * 4294967296 + std.num.max(a, b)
+            let id = match edges.lookup(key) {
+                .Some(e) => e,
+                .None => {
+                    let e = line(mut f, ids[std.num.min(a, b)], ids[std.num.max(a, b)], corners[std.num.min(a, b)], corners[std.num.max(a, b)])
+                    edges.insert(key, e)
+                    e
+                },
+            }
+            ring_of.push(Use { id: id, along: a < b })
+        }
+        let a = corners[t.0]
+        let b = corners[t.1]
+        let c = corners[t.2]
+        let u = view3d.v3(b.x - a.x, b.y - a.y, b.z - a.z)
+        let v = view3d.v3(c.x - a.x, c.y - a.y, c.z - a.z)
+        let n = view3d.v3(u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x)
+        let nl = std.f64.sqrt(n.x * n.x + n.y * n.y + n.z * n.z)
+        let ul = std.f64.sqrt(u.x * u.x + u.y * u.y + u.z * u.z)
+        let place = axis(mut f, a, view3d.v3(n.x / nl, n.y / nl, n.z / nl), view3d.v3(u.x / ul, u.y / ul, u.z / ul))
+        let plane = add(mut f, "PLANE('',#${place})")
+        faces.push(face(mut f, plane, [ring_of].to_vec(), true))
+    }
+    faces
+}
+
+/// The corners of a mesh, each once, and its triangles with an area.
+pub fn welded(mesh: [view3d.V3]) -> (Vec<view3d.V3>, Vec<(u64, u64, u64)>) {
+    let corners = Vec.new<view3d.V3>()
+    let seen = Map.new<str, u64>()
+    let tris = Vec.new<(u64, u64, u64)>()
+    let i: u64 = 0
+    while i + 3 <= mesh.len() {
+        let t = [0u64, 0, 0]
+        for k in 0..3u64 {
+            let p = mesh[i + k]
+            let key = "${real(p.x)} ${real(p.y)} ${real(p.z)}"
+            t[k] = match seen.lookup(key) {
+                .Some(n) => n,
+                .None => {
+                    let n = corners.len()
+                    corners.push(p)
+                    seen.insert(key, n)
+                    n
+                },
+            }
+        }
+        if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
+            tris.push((t[0], t[1], t[2]))
+        }
+        i += 3
+    }
+    (corners, tris)
+}
+
+/// True when each edge of the mesh is used once in each direction and the
+/// volume is above 0.
+pub fn closed(mesh: [view3d.V3]) -> bool {
+    let (corners, tris) = welded(mesh)
+    let count = Map.new<u64, u64>()
+    let volume: f64 = 0.0
+    for t in tris {
+        for e in [(t.0, t.1), (t.1, t.2), (t.2, t.0)] {
+            let key = e.0 * 4294967296 + e.1
+            if count.lookup(key) is .Some(_) {
+                return false
+            }
+            count.insert(key, 1u64)
+        }
+        let a = corners[t.0]
+        let b = corners[t.1]
+        let c = corners[t.2]
+        volume += a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x)
+    }
+    for t in tris {
+        for e in [(t.1, t.0), (t.2, t.1), (t.0, t.2)] {
+            if count.lookup(e.0 * 4294967296 + e.1) is .None {
+                return false
+            }
+        }
+    }
+    volume > 1e-6 && !tris.is_empty()
+}
+
+fn style(mut f: File, colour: u64) -> u64 {
+    for s in f.styles {
+        if s.0 == colour {
+            return s.1
+        }
+    }
+    let r = (colour / 65536 % 256).to_f64() / 255.0
+    let g = (colour / 256 % 256).to_f64() / 255.0
+    let b = (colour % 256).to_f64() / 255.0
+    let rgb = add(mut f, "COLOUR_RGB('',${real(r)},${real(g)},${real(b)})")
+    let fill = add(mut f, "FILL_AREA_STYLE_COLOUR('',#${rgb})")
+    let area_style = add(mut f, "FILL_AREA_STYLE('',(#${fill}))")
+    let surface = add(mut f, "SURFACE_STYLE_FILL_AREA(#${area_style})")
+    let side = add(mut f, "SURFACE_SIDE_STYLE('',(#${surface}))")
+    let usage = add(mut f, "SURFACE_STYLE_USAGE(.BOTH.,#${side})")
+    let id = add(mut f, "PRESENTATION_STYLE_ASSIGNMENT((#${usage}))")
+    f.styles.push((colour, id))
+    id
+}
+
+/// A product with its shape: returns (product definition, representation).
+fn product(mut f: File, name: str, kind: str, items: [u64], context: u64, part_context: u64) -> (u64, u64) {
+    let t = text(name)
+    let p = add(mut f, "PRODUCT(${t},${t},'',(#${part_context}))")
+    let formation = add(mut f, "PRODUCT_DEFINITION_FORMATION('','',#${p})")
+    let def_context = add(mut f, "PRODUCT_DEFINITION_CONTEXT('part definition',#${part_context - 1},'design')")
+    let definition = add(mut f, "PRODUCT_DEFINITION('design','',#${formation},#${def_context})")
+    let shape = add(mut f, "PRODUCT_DEFINITION_SHAPE('','',#${definition})")
+    let rep = add(mut f, "${kind}(${t},${list(items)},#${context})")
+    let _ = add(mut f, "SHAPE_DEFINITION_REPRESENTATION(#${shape},#${rep})")
+    (definition, rep)
+}
+
+/// The whole STEP file.
+pub fn step(name: str, bodies: Vec<Body>) -> str {
+    let f = File { }
+    let application = add(mut f, "APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
+    let _ = add(mut f, "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#${application})")
+    // The definition context needs the id just before the part context.
+    let part_context = add(mut f, "PRODUCT_CONTEXT('',#${application},'mechanical')")
+    let mm = add(mut f, "(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
+    let radian = add(mut f, "(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))")
+    let steradian = add(mut f, "(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())")
+    let sure = add(mut f, "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.005),#${mm},'distance_accuracy_value','')")
+    let context = add(mut f, "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#${sure})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#${mm},#${radian},#${steradian})) REPRESENTATION_CONTEXT('',''))")
+    let origin = axis(mut f, view3d.v3(0.0, 0.0, 0.0), view3d.v3(0.0, 0.0, 1.0), view3d.v3(1.0, 0.0, 0.0))
+    let spots = Vec.new<u64>()
+    spots.push(origin)
+    for _b in bodies {
+        spots.push(axis(mut f, view3d.v3(0.0, 0.0, 0.0), view3d.v3(0.0, 0.0, 1.0), view3d.v3(1.0, 0.0, 0.0)))
+    }
+    let root = product(mut f, name, "SHAPE_REPRESENTATION", spots.view_of(), context, part_context)
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        let here = axis(mut f, view3d.v3(0.0, 0.0, 0.0), view3d.v3(0.0, 0.0, 1.0), view3d.v3(1.0, 0.0, 0.0))
+        let items = [here].to_vec()
+        for k in 0..b.solids.len() {
+            let s = b.solids[k]
+            let faces = if s.cone { cone_faces(mut f, s) } else if !s.mesh.is_empty() { mesh_faces(mut f, s) } else { prism_faces(mut f, s) }
+            let shell = add(mut f, "CLOSED_SHELL('',${list(faces.view_of())})")
+            let solid = add(mut f, "MANIFOLD_SOLID_BREP(${text(b.name)},#${shell})")
+            items.push(solid)
+            let look = style(mut f, s.colour)
+            let styled = add(mut f, "STYLED_ITEM('',(#${look}),#${solid})")
+            f.styled.push("#${styled}")
+        }
+        let child = product(mut f, b.name, "ADVANCED_BREP_SHAPE_REPRESENTATION", items.view_of(), context, part_context)
+        let use_of = add(mut f, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('${i + 1}',${text(b.name)},'',#${root.0},#${child.0},$)")
+        let shape = add(mut f, "PRODUCT_DEFINITION_SHAPE('','',#${use_of})")
+        let move_it = add(mut f, "ITEM_DEFINED_TRANSFORMATION('','',#${here},#${spots[i + 1]})")
+        let relation = add(mut f, "(REPRESENTATION_RELATIONSHIP('','',#${child.1},#${root.1}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#${move_it}) SHAPE_REPRESENTATION_RELATIONSHIP())")
+        let _ = add(mut f, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#${relation},#${shape})")
+    }
+    let colours = std.text.join(f.styled, ",")
+    let _ = add(mut f, "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(${colours}),#${context})")
+    "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('board with parts'),'2;1');\nFILE_NAME(${text("${name}.step")},'',(''),(''),'Veins','Veins','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n${std.text.join(f.lines, "\n")}\nENDSEC;\nEND-ISO-10303-21;\n"
+}

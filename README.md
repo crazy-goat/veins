@@ -233,6 +233,10 @@ veins export led.board.json
 
 This writes Gerber files, drill files, a parts list and `led-order.txt` to `led-gerber/`, and `led-upload-to-factory.zip` beside it. Upload this one file to the factory. `led-order.txt` gives size, thickness, layers and colours for the order form. `--out dir` writes the files to `dir`; a `led-gerber/` folder of an earlier export stays as it was. Look at the files in a second Gerber viewer before you order.
 
+### A box for the board
+
+`veins export led.board.json --step` writes `led.step`: the board with its holes and parts in 3D, in mm. Open it in a free program such as FreeCAD and draw the box around it. `--stl` writes an STL file for programs that only print. The answer names the highest part, the pins below the board, and the heights that are only estimates. Check those in the data sheet.
+
 You do not need it, but `veins export led.board.json --kicad` also writes a KiCad board file (into `led-kicad/`), for people who want to check the board in KiCad.
 
 If `export` refuses, it gives the reason, for example "First place the parts". Do this:
@@ -284,6 +288,7 @@ veins parts buy led.board.json --lang pl                                  # what
 | `veins component <file.json\|-> [--board <board>] [--user]` | Makes a part that no library has, with a picture |
 | `veins show <board> [--view board\|schematic\|3d] [--out f.png]` | Draws a picture |
 | `veins export <board> [--out dir]` | Factory files |
+| `veins export <board> --step [--stl]` | 3D file of the board, to design a box |
 | `veins manual <board> [--lang en\|pl]` | Assembly manual (HTML) |
 | `veins note <board> <json>` | Adds your texts and `also_buy` things |
 | `veins answer <board> [<id> <text>]` | Lists the notes that the person wrote in the window, or answers one |

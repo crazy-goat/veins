@@ -1,0 +1,153 @@
+/// Closed solids of a board and its parts, for a 3D file. x to the east, y to
+/// the north, z up, in mm.
+namespace model3d
+
+/// One piece of a flat loop: from (x, y) to the start of the next piece, as a
+/// line or as an arc around (cx, cy).
+@derive(Copy)
+pub struct Seg {
+    pub x: f64
+    pub y: f64
+    pub arc: bool = false
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub r: f64 = 0.0
+    /// True: the arc goes counterclockwise.
+    pub ccw: bool = true
+}
+
+/// A solid. `o`, `ex`, `ey`, `ez` are a right-handed frame.
+/// With `loops` it is a prism: the loops (the first is the outside,
+/// counterclockwise; the others are holes, clockwise) pulled along ez by h.
+/// With `cone` it is a round body with radius r0 at o and r1 at o + h ez.
+/// With `mesh` it is a closed mesh of triangles (3 points each).
+pub struct Solid {
+    pub o: view3d.V3
+    pub ex: view3d.V3
+    pub ey: view3d.V3
+    pub ez: view3d.V3
+    pub h: f64
+    pub loops: Vec<Vec<Seg>> = []
+    pub cone: bool = false
+    pub r0: f64 = 0.0
+    pub r1: f64 = 0.0
+    pub mesh: Vec<view3d.V3> = []
+    /// 0xRRGGBB
+    pub colour: u64
+}
+
+pub struct Body {
+    pub name: str
+    pub solids: Vec<Solid> = []
+}
+
+/// A prism that stands upright from z0 to z1.
+pub fn upright(loops: Vec<Vec<Seg>>, z0: f64, z1: f64, colour: u64) -> Solid {
+    Solid { o: view3d.v3(0.0, 0.0, z0), ex: view3d.v3(1.0, 0.0, 0.0), ey: view3d.v3(0.0, 1.0, 0.0), ez: view3d.v3(0.0, 0.0, 1.0), h: z1 - z0, loops: loops.clone(), colour: colour }
+}
+
+/// A round body that stands upright, radius r0 at z0 and r1 at z1.
+pub fn cone(x: f64, y: f64, r0: f64, r1: f64, z0: f64, z1: f64, colour: u64) -> Solid {
+    Solid { o: view3d.v3(x, y, z0), ex: view3d.v3(1.0, 0.0, 0.0), ey: view3d.v3(0.0, 1.0, 0.0), ez: view3d.v3(0.0, 0.0, 1.0), h: z1 - z0, cone: true, r0: r0, r1: r1, colour: colour }
+}
+
+/// A prism that lies: the loops are in the plane across `along` (a unit vector
+/// in the board plane) at the start point, their y is z.
+pub fn lying(x: f64, y: f64, z: f64, ax: f64, ay: f64, length: f64, loops: Vec<Vec<Seg>>, colour: u64) -> Solid {
+    Solid { o: view3d.v3(x, y, z), ex: view3d.v3(-ay, ax, 0.0), ey: view3d.v3(0.0, 0.0, 1.0), ez: view3d.v3(ax, ay, 0.0), h: length, loops: loops.clone(), colour: colour }
+}
+
+/// The area inside a polygon; positive when it goes counterclockwise.
+pub fn area(pts: [geom.Pt]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len()]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum / 2.0
+}
+
+/// A straight-sided loop: counterclockwise for the outside, clockwise for a hole.
+pub fn polygon(pts: [geom.Pt], hole: bool) -> Vec<Seg> {
+    let clean = Vec.new<geom.Pt>()
+    for p in pts {
+        if clean.is_empty() || geom.dist(clean[clean.len() - 1], p) > 1e-4 {
+            clean.push(p)
+        }
+    }
+    if clean.len() > 1 && geom.dist(clean[clean.len() - 1], clean[0]) <= 1e-4 {
+        clean.truncate(clean.len() - 1)
+    }
+    let turn = (area(clean.view_of()) < 0.0) != hole
+    let out = Vec.new<Seg>()
+    for i in 0..clean.len() {
+        let p = if turn { clean[clean.len() - 1 - i] } else { clean[i] }
+        out.push(Seg { x: p.x, y: p.y })
+    }
+    out
+}
+
+/// A round loop, or a slot when the two ends differ.
+pub fn slot(a: geom.Pt, b: geom.Pt, r: f64, hole: bool) -> Vec<Seg> {
+    let len = geom.dist(a, b)
+    let ux: f64 = if len > 1e-6 { (b.x - a.x) / len } else { 1.0 }
+    let uy: f64 = if len > 1e-6 { (b.y - a.y) / len } else { 0.0 }
+    // Right and left of the way from a to b.
+    let nx = uy * r
+    let ny = -ux * r
+    let out = Vec.new<Seg>()
+    if len <= 1e-6 {
+        let right = Seg { x: a.x + r, y: a.y, arc: true, cx: a.x, cy: a.y, r: r, ccw: !hole }
+        let left = Seg { x: a.x - r, y: a.y, arc: true, cx: a.x, cy: a.y, r: r, ccw: !hole }
+        out.push(right)
+        out.push(left)
+    } else if !hole {
+        out.push(Seg { x: a.x + nx, y: a.y + ny })
+        out.push(Seg { x: b.x + nx, y: b.y + ny, arc: true, cx: b.x, cy: b.y, r: r, ccw: true })
+        out.push(Seg { x: b.x - nx, y: b.y - ny })
+        out.push(Seg { x: a.x - nx, y: a.y - ny, arc: true, cx: a.x, cy: a.y, r: r, ccw: true })
+    } else {
+        out.push(Seg { x: a.x - nx, y: a.y - ny })
+        out.push(Seg { x: b.x - nx, y: b.y - ny, arc: true, cx: b.x, cy: b.y, r: r, ccw: false })
+        out.push(Seg { x: b.x + nx, y: b.y + ny })
+        out.push(Seg { x: a.x + nx, y: a.y + ny, arc: true, cx: a.x, cy: a.y, r: r, ccw: false })
+    }
+    out
+}
+
+/// A point of the frame of a solid in the space.
+pub fn at(s: Solid, x: f64, y: f64, z: f64) -> view3d.V3 {
+    view3d.v3(s.o.x + s.ex.x * x + s.ey.x * y + s.ez.x * z, s.o.y + s.ex.y * x + s.ey.y * y + s.ez.y * z, s.o.z + s.ex.z * x + s.ey.z * y + s.ez.z * z)
+}
+
+/// The sweep of an arc from its start to `to`, in radians, always above 0.
+pub fn sweep(s: Seg, to: Seg) -> f64 {
+    let a = std.f64.atan2(s.y - s.cy, s.x - s.cx)
+    let b = std.f64.atan2(to.y - s.cy, to.x - s.cx)
+    let d = if s.ccw { b - a } else { a - b }
+    let turn = 2.0 * std.f64.PI
+    let d = d - turn * std.f64.floor(d / turn)
+    if d < 1e-9 { turn } else { d }
+}
+
+/// The corners of a loop; an arc is cut into straight pieces.
+pub fn points(ring_of: [Seg]) -> Vec<geom.Pt> {
+    let out = Vec.new<geom.Pt>()
+    for i in 0..ring_of.len() {
+        let s = ring_of[i]
+        out.push(geom.Pt { x: s.x, y: s.y })
+        if !s.arc {
+            continue
+        }
+        let all = sweep(s, ring_of[(i + 1) % ring_of.len()])
+        let round: f64 = if s.r >= 1.0 { 32.0 } else { 16.0 }
+        let n = std.num.max(2u64, std.f64.ceil(all / (2.0 * std.f64.PI) * round - 1e-6).to_u64())
+        let a = std.f64.atan2(s.y - s.cy, s.x - s.cx)
+        for k in 1..n {
+            let t = a + (if s.ccw { all } else { -all }) * k.to_f64() / n.to_f64()
+            out.push(geom.Pt { x: s.cx + s.r * std.f64.cos(t), y: s.cy + s.r * std.f64.sin(t) })
+        }
+    }
+    out
+}

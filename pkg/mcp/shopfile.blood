@@ -1,0 +1,92 @@
+namespace mcp
+
+// The order file of one shop: the codes and quantities that the person gives to
+// the page of the shop. No account, no price, no request to the network.
+
+/// The shops that have an order file.
+pub const SHOPS: [str; 2] = ["lcsc", "tme"]
+
+/// A text as a part of a web address.
+fn url_text(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u64()
+        if c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95 {
+            out.push(text[i..i + 1])
+        } else {
+            out.push("%${digits[c / 16..c / 16 + 1]}${digits[c % 16..c % 16 + 1]}")
+        }
+    }
+    out
+}
+
+/// The words that find a part in a shop: the number of the maker, the type, or
+/// the kind with its value and size.
+fn shop_words(r: BuyRow) -> str {
+    if !r.mpn.is_empty() { return r.mpn.clone() }
+    if r.exact_type && !r.value.is_empty() && !r.value.contains(" ") { return r.value.clone() }
+    let words = r.name.clone()
+    for (from, to) in [("Ω", "ohm"), ("µ", "u")] { words = words.replace(from, to) }
+    // The size of a part without legs; the sort of a part with legs.
+    for w in r.footprint.replace("_", "-").split("-") {
+        if ["0402", "0603", "0805", "1206", "1210"].to_vec().contains(w) { words = "${words} ${w}" }
+    }
+    words.split(" (")[0].clone()
+}
+
+/// The page of the shop that searches these words.
+fn shop_link(shop: str, words: str) -> str {
+    if shop == "lcsc" { "https://www.lcsc.com/search?q=${url_text(words)}" } else { "https://www.tme.eu/en/katalog/?search=${url_text(words)}" }
+}
+
+/// The parts to buy for the board, for one shop, as CSV. The names of the
+/// columns of LCSC are those of its BOM page.
+pub fn shop_csv(list: BuyList, shop: str) -> str {
+    let out: str = if shop == "lcsc" { "Quantity,LCSC Part Number,Mfr.#,Description,Search\n" } else { "Symbol,Quantity,Description,Search\n" }
+    for r in list.rows {
+        if r.section != "solder" || to_buy(r) == 0 { continue }
+        let words = shop_words(r)
+        let code: str = if shop == "lcsc" { r.lcsc.clone() } else { r.tme.clone() }
+        let link: str = if code.is_empty() { shop_link(shop, words) } else { "" }
+        let said = csv_cell("${r.name}${if r.line.is_empty() { "" } else { ": ${r.line}" }}")
+        if shop == "lcsc" {
+            let number: str = if !r.mpn.is_empty() { r.mpn.clone() } else if r.exact_type { words.clone() } else { "" }
+            out.push("${to_buy(r)},${csv_cell(code)},${csv_cell(number)},${said},${csv_cell(link)}\n")
+        } else {
+            out.push("${csv_cell(code)},${to_buy(r)},${said},${csv_cell(link)}\n")
+        }
+    }
+    out
+}
+
+/// What the person does with the file, for the terminal.
+pub fn shop_next(list: BuyList, shop: str) -> str {
+    let all: u64 = 0
+    let bare: u64 = 0
+    for r in list.rows {
+        if r.section != "solder" || to_buy(r) == 0 { continue }
+        all += 1
+        if (if shop == "lcsc" { r.lcsc.is_empty() } else { r.tme.is_empty() }) { bare += 1 }
+    }
+    let page: str = if shop == "lcsc" { "Give the file to https://www.lcsc.com/bom and check each part there." } else { "Put the symbols and the quantities into the basket of https://www.tme.eu and check each part there." }
+    "${all - bare} of ${all} rows have a code of ${shop.upper()}. ${if bare > 0 { "For the others open the link in the last column, choose the part and write its code. " } else { "" }}${page} You pay on the page of the shop; Veins does not order."
+}
+
+test "the order file of a shop has codes, quantities and links" {
+    let f = new_file("t", 60.0, 40.0)
+    f.parts.push(Part { ref: "R1", kind: "R-0805", value: "4.7k", x: 5.0, y: 5.0, lcsc: "C17673" })
+    f.parts.push(Part { ref: "R2", kind: "R-0805", value: "4.7k", x: 15.0, y: 5.0 })
+    f.parts.push(Part { ref: "C1", kind: "C-5.0", value: "100nF", x: 25.0, y: 5.0 })
+    f.parts.push(Part { ref: "D1", kind: "D-7.62", value: "1N4001", x: 25.0, y: 25.0, have: HAVE_ALL })
+    let list = buy_list(f, "en")
+    let lcsc = shop_csv(list, "lcsc").split("\n")
+    assert lcsc[0] == "Quantity,LCSC Part Number,Mfr.#,Description,Search"
+    // Two equal resistors are one row; the diode is at home already.
+    assert lcsc.len() == 4 && lcsc[1].starts_with("2,C17673,")
+    assert lcsc[2].starts_with("1,,,") && lcsc[2].contains("https://www.lcsc.com/search?q=Ceramic%20capacitor%20100%20nF")
+    let tme = shop_csv(list, "tme")
+    assert tme.contains("https://www.tme.eu/en/katalog/?search=Resistor%204.7%20kohm%200805")
+    assert shop_next(list, "lcsc").starts_with("1 of 2 rows have a code of LCSC.")
+    assert url_text("a&b=1 µ") == "a%26b%3D1%20%C2%B5"
+}
