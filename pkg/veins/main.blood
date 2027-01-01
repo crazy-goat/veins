@@ -23,7 +23,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
   parts pins NAME ...   the pins of parts by name, many in one call
   check <board> [--json] [--no-hints] [--stage S] [--factory rules.json]   errors, warnings, hints
   review <board>        the circuit in words and questions to answer (no judgement)
-  test <board> [--json]               run the tests of the board (field "tests"): passed, failed or not checked
+  test <board> [--first] [--json]     run the tests of the board (field "tests"): passed, failed or not checked. A board needs one before export and manual; --first writes the first ones
   probe <board> <pin> <pin> [--amps 2] [--json]   the copper between two pins (J1.1, U1.VCC): connected, resistance, lost voltage; "net A" "net B": a short?
   build <script.lua> [--out name.board.json] [--json]   make a board file with a Lua script
   place <board> [--all] [--size 90x55] [--smallest] [--restore] [--json]   place the parts (--all: start new; only places that you wrote stay; --restore: bring back places that a new write of the file dropped)
@@ -274,6 +274,8 @@ fn given(args: Vec<str>) -> Option<Given> {
             // update reads them from the arguments.
         } else if a == "--csv" {
             // parts buy reads it from the arguments.
+        } else if a == "--first" {
+            // test reads it from the arguments.
         } else if a == "--kicad" {
             g.kicad = true
         } else if a == "--step" {
@@ -798,9 +800,6 @@ fn export(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std
         say("${files.len()} files in ${dir}: ${std.text.join(files, ", ")}")
         say(text(v, "order"))
         say(text(v, "tell"))
-        if !text(v, "tests_note").is_empty() {
-            std.sys.Stdio.eprintln(cli_words(path, text(v, "tests_note").replace("\"file\":${std.json.encode(path)},", "")))
-        }
         if !text(v, "missing_texts").is_empty() {
             std.sys.Stdio.eprintln(text(v, "missing_texts"))
         }
@@ -875,9 +874,6 @@ fn manual(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std
         say(answer.0)
     } else {
         say(html)
-        if !text(v, "tests_note").is_empty() {
-            std.sys.Stdio.eprintln(cli_words(path, text(v, "tests_note").replace("\"file\":${std.json.encode(path)},", "")))
-        }
         if !text(v, "missing_texts").is_empty() {
             std.sys.Stdio.eprintln(text(v, "missing_texts"))
         }
@@ -1118,7 +1114,7 @@ fn bad_option(args: Vec<str>) -> str {
             if i + 1 >= args.len() {
                 return "${a} needs a value"
             }
-        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" && a != "--kicad" && a != "--step" && a != "--stl" && a != "--verbose" {
+        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" && a != "--kicad" && a != "--step" && a != "--stl" && a != "--verbose" && a != "--first" {
             return "unknown option ${a}"
         }
     }
@@ -1794,8 +1790,23 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
         return 0
     }
     if name == "test" {
-        if args.is_empty() || args.len() > 2 || args[0].starts_with("-") || args.len() == 2 && args[1] != "--json" {
-            return misuse("veins test <board> [--json]")
+        let first = args.contains("--first")
+        let json = args.contains("--json")
+        let odd = args.len() > 3
+        for i in 1..std.num.max(args.len(), 1) {
+            odd = odd || args[i] != "--json" && args[i] != "--first"
+        }
+        if args.is_empty() || odd || args[0].starts_with("-") {
+            return misuse("veins test <board> [--first] [--json]")
+        }
+        if first {
+            let added = tool("test_add", "\"file\":${std.json.encode(args[0])},\"first\":true")
+            if added.1 {
+                json_refusal(added.0)
+                std.sys.Stdio.eprintln("veins test: ${cli_words(args[0], added.0)}")
+                return 1
+            }
+            if !json { say(cli_words(args[0], added.0)) }
         }
         let answer = tool("board_test", "\"file\":${std.json.encode(args[0])},\"format\":\"json\"")
         if answer.1 {

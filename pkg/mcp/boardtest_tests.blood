@@ -118,13 +118,17 @@ test "export and manual ask for tests, and the manual says what to measure" {
         f.parts.push(Part { ref: "R1", kind: "R-7.62", value: "330R", x: 25.0, y: 15.0 })
         f.nets.push(Net { name: "+5V", pins: ["J1.1", "R1.1"].to_vec() })
         f.nets.push(Net { name: "GND", pins: ["J1.2", "R1.2"].to_vec() })
-        let none = tests_note(f, "no-such.board.json")
-        assert none.contains("no tests") && none.contains("\"a\":\"net +5V\"") && none.contains("\"b\":\"net GND\"")
-        // Only distances can be checked without tracks.
-        f.tests.push("{\"id\": \"size\", \"kind\": \"distance\", \"a\": \"edge left\", \"b\": \"edge right\", \"max\": 60}")
-        assert tests_note(f, "no-such.board.json").is_empty()
+        let none = tests_missing(f, "no-such.board.json")
+        assert none.contains("the board has no tests") && none.contains(FIRST_CALL)
+        // The program can write the first tests, and the manual keeps its own words for them.
+        assert first_tests(f) == ["{\"id\": \"no-short-+5V\", \"kind\": \"open\", \"a\": \"net +5V\", \"b\": \"net GND\", \"when\": \"before_power\"}"].to_vec()
+        f.tests = first_tests(f)
+        assert power_page(f, "pl", items_of(f)).contains("s-+5V") && tests_missing(f, "no-such.board.json").contains("no test of the connections passed")
+        // A measure of the place alone is not enough, and a failed test stops too.
+        f.tests = ["{\"id\": \"size\", \"kind\": \"distance\", \"a\": \"edge left\", \"b\": \"edge right\", \"max\": 60}"].to_vec()
+        assert tests_missing(f, "no-such.board.json").contains("no test of the connections passed")
         f.tests.push("{\"id\": \"small\", \"kind\": \"distance\", \"a\": \"edge left\", \"b\": \"edge right\", \"max\": 10}")
-        assert tests_note(f, "no-such.board.json").contains("1 of 2 tests of the board failed: small")
+        assert tests_missing(f, "no-such.board.json").contains("1 of 2 tests failed: small")
         f.tests = Vec.new<str>()
         f.tests.push("{\"id\": \"no-short\", \"kind\": \"open\", \"a\": \"net +5V\", \"b\": \"net GND\", \"when\": \"before_power\", \"why\": \"A short overloads the charger\", \"if_wrong\": \"Look at <J1>\"}")
         f.tests.push("{\"id\": \"loss\", \"kind\": \"drop\", \"a\": \"J1.1\", \"b\": \"R1.1\", \"amps\": 1, \"max_mv\": 50}")
@@ -134,5 +138,34 @@ test "export and manual ask for tests, and the manual says what to measure" {
             assert page.contains(most) && !page.contains("s-+5V")
         }
     }
+    }
+}
+
+fn result_line(id: str, kind: str, result: str) -> TestLine {
+    TestLine { id: id.clone(), kind: kind.clone(), result: result.clone(), text: "", if_wrong: "" }
+}
+
+test "a board with a supply needs a test of the supply and the ground; a board without one needs any" {
+    let f = new_file("t", 40.0, 30.0)
+    f.nets.push(Net { name: "A", pins: ["R1.1", "R2.1"].to_vec() })
+    assert first_tests(f)[0].contains("\"id\": \"joined-A\"") && first_tests(f)[0].contains("\"b\": \"R2.1\"")
+    f.tests = first_tests(f)
+    assert tests_gap(f, [result_line("joined-A", "connected", "passed")].to_vec()).is_empty()
+    f.nets.push(Net { name: "VIN", pins: ["J1.1", "R1.2"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["J1.2", "R2.2"].to_vec() })
+    assert tests_gap(f, [result_line("joined-A", "connected", "passed")].to_vec()).contains("the supply and the ground are not joined")
+    // The pins of the two nets count as the nets.
+    f.tests.push("{\"id\": \"own\", \"kind\": \"open\", \"a\": \"J1.1\", \"b\": \"R2.2\"}")
+    assert tests_gap(f, [result_line("joined-A", "connected", "passed"), result_line("own", "open", "passed")].to_vec()).is_empty()
+    assert tests_gap(f, [result_line("joined-A", "connected", "not_checked"), result_line("own", "open", "not_checked")].to_vec()).contains("no test of the connections passed")
+    // Nothing is joined: nothing to measure.
+    assert tests_gap(new_file("t", 40.0, 30.0), Vec.new<TestLine>()).is_empty()
+}
+
+test "a distance counts the places that the program gave" {
+    provide { std.sys.Host } {
+        let f = read_text_board("{\"name\":\"t\",\"width\":40,\"height\":30,\"parts\":[{\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\"}],\"overrides\":{\"placement\":[{\"ref\":\"J1\",\"x\":6,\"y\":13,\"rotation\":0}]},\"tests\":[{\"id\":\"plug\",\"kind\":\"distance\",\"a\":\"J1\",\"b\":\"edge left\",\"max\":10}]}", Vec.new<(str, str)>())?
+        let lines = run_tests(f, "no-such.board.json")
+        assert lines.len() == 1 && lines[0].result == "passed"
     }
 }

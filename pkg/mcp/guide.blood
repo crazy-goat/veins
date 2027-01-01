@@ -14,9 +14,9 @@ pub struct GuideProblem {
 }
 
 pub struct Guide {
-    /// 1 parts, 2 schematic, 3 board, 4 tracks, 5 factory files.
+    /// 1 parts, 2 schematic, 3 board, 4 tracks, 5 measurements, 6 factory files.
     stage: u64
-    /// True: stage 5 is complete, nothing is left to do.
+    /// True: stage 6 is complete, nothing is left to do.
     complete: bool
     problems: Vec<GuideProblem>
     /// The one next call. Empty when complete.
@@ -30,7 +30,7 @@ pub struct Guide {
 }
 
 pub fn stage_name(stage: u64) -> str {
-    if stage == 1 { "parts" } else if stage == 2 { "schematic" } else if stage == 3 { "board" } else if stage == 4 { "tracks" } else { "factory files" }
+    if stage == 1 { "parts" } else if stage == 2 { "schematic" } else if stage == 3 { "board" } else if stage == 4 { "tracks" } else if stage == 5 { "measurements" } else { "factory files" }
 }
 
 /// A hash of all that the factory files come from.
@@ -267,8 +267,21 @@ pub fn guide(path: str, after: str) -> Guide needs { std.sys.Fs } {
         g.missing = "better places are not tried yet (or go on with board_factory)"
         return g
     }
-    // 5: factory files.
+    // 5: measurements.
     g.stage = 5
+    let gap = tests_gap(f, run_tests(f, path))
+    if gap.contains(" tests failed: ") {
+        g.problems.push(GuideProblem { text: gap, tool: "board_test", args: only.clone() })
+        return with_first(g)
+    }
+    if !gap.is_empty() {
+        g.tool = "test_add"
+        g.args = "{${file},\"first\":true}"
+        g.missing = "${gap}. The call writes the first tests; then add with test_add what YOUR board must do"
+        return g
+    }
+    // 6: factory files.
+    g.stage = 6
     let checked = read_stamp(path, "checked")
     if checked.0 != now {
         g.tool = "board_factory"
@@ -325,18 +338,18 @@ fn guide_block(path: str, tool: str, before: Option<Guide>, then: str) -> str ne
     if g.tracks_ok && rounding(path) == "straight" {
         lines.push("tracks: connected (finish not done). Optional, when you are content: board_finish")
     }
-    if g.stage == 5 {
+    if g.stage >= 5 {
         let ask = why_ask(path)
         if !ask.is_empty() {
             lines.push(ask)
         }
     }
     if g.complete {
-        lines.push("stage: 5 of 5, factory files - COMPLETE")
+        lines.push("stage: 6 of 6, factory files - COMPLETE")
         lines.push("next: ALL DONE: the factory files are in ${run_base(path)}-gerber. Tell the person; they can check the schematic with: veins open ${path}")
         return std.text.join(lines, "\n")
     }
-    let left = "The work is not finished. ${6 - g.stage} stages are left."
+    let left = "The work is not finished. ${7 - g.stage} stages are left."
     let adding = false
     for t in ["board_new", "part_add", "part_set", "net_add", "pin_nc", "block_set"] {
         adding = adding || t == tool
@@ -345,15 +358,15 @@ fn guide_block(path: str, tool: str, before: Option<Guide>, then: str) -> str ne
         adding = adding && (p.text.ends_with(" has no net") || p.text == "the board has no nets")
     }
     if level > g.stage {
-        lines.push("stage: went back to ${g.stage} of 5, ${stage_name(g.stage)} - NOT COMPLETE. ${left}")
+        lines.push("stage: went back to ${g.stage} of 6, ${stage_name(g.stage)} - NOT COMPLETE. ${left}")
     } else if level > 0 && level < g.stage {
-        lines.push("stage: ${g.stage - 1} of 5, ${stage_name(g.stage - 1)} - COMPLETE. ${left}")
+        lines.push("stage: ${g.stage - 1} of 6, ${stage_name(g.stage - 1)} - COMPLETE. ${left}")
     } else if adding && g.stage <= 2 {
-        lines.push("stage: ${g.stage} of 5, ${stage_name(g.stage)} - NOT COMPLETE, go on: add the parts and nets that are missing, then call board_check. ${left}")
+        lines.push("stage: ${g.stage} of 6, ${stage_name(g.stage)} - NOT COMPLETE, go on: add the parts and nets that are missing, then call board_check. ${left}")
         lines.push("next: call board_check {\"file\":${std.json.encode(path)}}")
         return std.text.join(lines, "\n")
     } else {
-        lines.push("stage: ${g.stage} of 5, ${stage_name(g.stage)} - NOT COMPLETE. ${left}")
+        lines.push("stage: ${g.stage} of 6, ${stage_name(g.stage)} - NOT COMPLETE. ${left}")
     }
     let next_tool = g.tool.clone()
     let next_args = g.args.clone()

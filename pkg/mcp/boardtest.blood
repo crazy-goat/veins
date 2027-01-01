@@ -9,6 +9,8 @@ namespace mcp
 const TOLERANCE_MM: f64 = 0.1
 const NO_LIMIT_MM: f64 = 1.0e30
 const TEST_KEYS: [str; 16] = ["id", "kind", "a", "b", "axis", "mm", "tol", "min", "max", "amps", "max_mv", "max_mohm", "when", "why", "if_wrong", "file"]
+/// How to write the first tests; the command line puts its own words there.
+pub const FIRST_CALL: str = "test_add with first true"
 const TEST_FORM: str = "{\"id\":\"no-short-in\",\"kind\":\"open\",\"a\":\"J1.1\",\"b\":\"J1.2\",\"why\":\"...\",\"if_wrong\":\"...\"}"
 
 fn board_tests_of(root: std.json.Value) -> Vec<str> {
@@ -189,11 +191,13 @@ pub fn run_tests(f: BoardFile, path: str) -> Vec<TestLine> needs { std.sys.Fs } 
     let out = Vec.new<TestLine>()
     if f.tests.is_empty() { return out }
     let copper = copper_now(f, path)
+    // The places that the program gave count as those in the part line.
+    let placed = resolved(f)
     let seen = Vec.new<str>()
     for raw in f.tests {
         let t = json_value(raw)
         let id = text_or(t, "id", "")
-        let got = if !id.is_empty() && seen.contains(id) { ("not_checked", "two tests have this id") } else { test_result(f, copper, t) }
+        let got = if !id.is_empty() && seen.contains(id) { ("not_checked", "two tests have this id") } else { test_result(if text_or(t, "kind", "") == "distance" { placed } else { f }, copper, t) }
         seen.push(id.clone())
         out.push(TestLine { id: if id.is_empty() { "?" } else { id }, kind: text_or(t, "kind", ""), result: got.0, text: got.1, if_wrong: text_or(t, "if_wrong", "") })
     }
@@ -325,7 +329,11 @@ pub fn test_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Pro
     }
     let before = format(f)
     let given = list_of(args, "tests")
-    if given.is_empty() { given.push(merged(args, json_value("{}"), ["tests"].to_vec())) }
+    if flag(args, "first") {
+        for raw in first_tests(f) { given.push(json_value(raw)) }
+        if given.is_empty() { return tool_error("not done: no net joins two parts, so there is nothing to measure") }
+    }
+    if given.is_empty() { given.push(merged(args, json_value("{}"), ["tests", "first"].to_vec())) }
     for t in given {
         let fault = put_test(mut f, t)
         if !fault.is_empty() { return tool_error("not done: ${fault}") }
@@ -336,7 +344,7 @@ pub fn test_add(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Pro
         FileError { message } => return tool_error(message),
     }
     let changes = test_changes(before, format(f))
-    ToolOut { text: "${if changes.is_empty() { "nothing changed" } else { std.text.join(changes, "; ") }}. The board has ${f.tests.len()} tests; run them: board_test", is_error: false, image: "" }
+    ToolOut { text: "${if changes.is_empty() { "nothing changed" } else { std.text.join(changes, "; ") }}. The board has ${f.tests.len()} ${if f.tests.len() == 1 { "test" } else { "tests" }}; run them: board_test", is_error: false, image: "" }
 }
 
 pub fn test_remove(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -369,29 +377,78 @@ pub fn test_remove(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     ToolOut { text: "test ${id} removed: ${reason}. The person sees this in the history.", is_error: false, image: "" }
 }
 
-/// A line for the answers of export and manual: the board has no test, or a test
-/// failed. "" when all is well. The files are written in both cases.
-pub fn tests_note(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
-    let lines = run_tests(f, path)
-    let bad = Vec.new<str>()
-    for l in lines {
-        if l.result == "failed" { bad.push("${l.id}: ${l.text}") }
+/// The net of one side of a test: "net GND", or the net of a pin; "": none.
+fn test_net(f: BoardFile, side: str) -> str {
+    if side.starts_with("net ") { return side[4..side.len()].trim().clone() }
+    for pin in numbered(f, side) {
+        let net = net_of(f, pin)
+        if !net.is_empty() { return net }
     }
-    if !bad.is_empty() {
-        return "warning: ${bad.len()} of ${lines.len()} tests of the board failed: ${std.text.join(bad, "; ")}. Correct the board, not the test, then make the files again."
-    }
-    if !lines.is_empty() { return "" }
-    let supply = "+5V"
-    let ground = "GND"
-    for i in 0..f.nets.len() {
-        let name = f.nets[f.nets.len() - 1 - i].name.clone()
-        if is_ground(name) { ground = name } else if is_supply(name) { supply = name }
-    }
-    "the board has no tests. Write what it must do; Veins checks it after each change, and the manual tells the person what to measure. For example: test_add {\"file\":${std.json.encode(path)},\"id\":\"no-short\",\"kind\":\"open\",\"a\":${std.json.encode("net ${supply}")},\"b\":${std.json.encode("net ${ground}")},\"when\":\"before_power\",\"why\":\"...\",\"if_wrong\":\"...\"}"
+    ""
 }
 
-/// The same line as a field of a JSON answer, "" when there is nothing to say.
-fn tests_field(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
-    let note = tests_note(f, path)
-    if note.is_empty() { "" } else { "\"tests_note\": ${std.json.encode(note)}, " }
+/// True for a test that says: this supply and the ground are not joined.
+fn guards_supply(f: BoardFile, t: std.json.Value) -> bool {
+    if text_or(t, "kind", "") != "open" { return false }
+    let a = test_net(f, text_or(t, "a", ""))
+    let b = test_net(f, text_or(t, "b", ""))
+    is_supply(a) && is_ground(b) || is_supply(b) && is_ground(a)
+}
+
+/// The first tests of a board, made from its nets: no short between each supply
+/// and the ground. A board without them gets one joined pair of pins. Empty when
+/// no net joins two parts.
+pub fn first_tests(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ground = ""
+    for n in f.nets {
+        if is_ground(n.name) && ground.is_empty() && !n.pins.is_empty() { ground = n.name.clone() }
+    }
+    for n in f.nets {
+        if ground.is_empty() || is_ground(n.name) || !is_supply(n.name) || n.pins.is_empty() { continue }
+        out.push("{\"id\": ${std.json.encode("no-short-${n.name}")}, \"kind\": \"open\", \"a\": ${std.json.encode("net ${n.name}")}, \"b\": ${std.json.encode("net ${ground}")}, \"when\": \"before_power\"}")
+    }
+    if !out.is_empty() { return out }
+    for n in f.nets {
+        for pin in n.pins {
+            if pin.split(".")[0] == n.pins[0].split(".")[0] { continue }
+            out.push("{\"id\": ${std.json.encode("joined-${n.name}")}, \"kind\": \"connected\", \"a\": ${std.json.encode(n.pins[0])}, \"b\": ${std.json.encode(pin)}, \"when\": \"before_power\"}")
+            return out
+        }
+    }
+    out
+}
+
+/// Why the stage "measurements" is not complete, or "". The factory files and
+/// the manual wait for it. Pure: `lines` are the results of the tests.
+pub fn tests_gap(f: BoardFile, lines: Vec<TestLine>) -> str {
+    let first = first_tests(f)
+    // A board that joins nothing has nothing to measure.
+    if first.is_empty() && lines.is_empty() { return "" }
+    if lines.is_empty() { return "the board has no tests" }
+    let bad = Vec.new<str>()
+    let good: u64 = 0
+    for l in lines {
+        if l.result == "failed" { bad.push("${l.id}: ${l.text}") }
+        if l.result == "passed" && l.kind != "distance" { good += 1 }
+    }
+    if !bad.is_empty() { return "${bad.len()} of ${lines.len()} tests failed: ${std.text.join(bad, "; ")}. Correct the board, not the test" }
+    if first.is_empty() { return "" }
+    if good == 0 { return "no test of the connections passed (${tests_count(lines)})" }
+    if guards_supply(f, json_value(first[0])) {
+        for i in 0..lines.len() {
+            if lines[i].result == "passed" && i < f.tests.len() && guards_supply(f, json_value(f.tests[i])) { return "" }
+        }
+        return "no test says that the supply and the ground are not joined"
+    }
+    ""
+}
+
+/// The refusal of export and manual, or "". A failed test has no call that
+/// repairs it; for a missing one the program can write the first tests.
+pub fn tests_missing(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
+    let gap = tests_gap(f, run_tests(f, path))
+    if gap.is_empty() { return "" }
+    if gap.contains(" tests failed: ") { return "not done: ${gap}, then run the tests again: board_test" }
+    "not done: ${gap}. A test says what a person measures before the first power on. To write the first tests: ${FIRST_CALL}. Then add what YOUR board must do"
 }

@@ -69,6 +69,15 @@ When a web source does not answer, the JSON of `veins find` and `part_find` has 
 
 The field `tests` of the board file says what the copper must do and which distances must stay. `veins test <board>` runs all tests, `veins check` runs them too.
 
+The factory files and the manual need tests. `veins export` and `veins manual` (also the window and the MCP tools) refuse when:
+
+- the board has no test,
+- a test failed,
+- no test of the connections passed (a distance alone is not enough),
+- the board has a supply and a ground net, and no test says that they are not joined (`open`).
+
+`veins test <board> --first` (tool: `test_add` with `first: true`) writes the first tests: no short between each supply net and the ground, or, without a supply, one pair of pins that must be joined. The manual tells the person to measure them. The 3D file and the KiCad file need no test.
+
 ```json
 "tests": [
   {"id": "no-short", "kind": "open", "a": "net +5V", "b": "net GND", "when": "before_power", "why": "A short overloads the charger", "if_wrong": "Look for solder between the pins of J1"},
@@ -161,7 +170,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
 | `board_export` | `file`, optional `rules`, `kicad`, `step`, `stl` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. `kicad: true`: only the KiCad file (below). |
 | `board_test` | `file`, `format` | Runs the tests of the board on its copper and its distances: passed, failed or not checked. |
-| `test_add` | `file`, `tests` or `id`, `kind`, `a`, `b`, `amps`, `max_mv`, `max_mohm`, `mm`, `tol`, `min`, `max`, `axis`, `when`, `why`, `if_wrong` | Adds tests, or changes one with the same `id`. |
+| `test_add` | `file`, `first` or `tests` or `id`, `kind`, `a`, `b`, `amps`, `max_mv`, `max_mohm`, `mm`, `tol`, `min`, `max`, `axis`, `when`, `why`, `if_wrong` | Adds tests, or changes one with the same `id`. |
 | `test_remove` | `file`, `id`, `reason` | Removes a test; the reason goes into the history. |
 | `board_probe` | `file`, `from`, `to`, optional `amps`, `format` | Two probes on the copper. `from` and `to` are pins (`J1.1`, `U1.VCC`) or whole nets (`net GND`). Two pins of one net: connected or open, the resistance of tracks, vias and ground area, the lost voltage at `amps`. Two nets: not connected or a short. Assumed: copper 35 um, wall of a via 18 um, board 1.6 mm, 20 degrees. GND has the same fill as the factory files. With a fill the value comes from a grid of 0.2 mm squares (larger ones on a very large board); it is within about 5 % of a calculation by hand. |
 | `board_measure` | `file` | Numbers: placed parts, airwires, open connections, vias, copper, errors per rule, change since the last different call, stage and `next`. |
@@ -378,7 +387,8 @@ The stages open in order. The window and the tools use one rule set (`gates` in 
 | Schematic | each part has a symbol and a footprint; each pin is on a net or marked NC; no net has one pin | (always open) |
 | Placement | a size; each part has a place; no errors (overlap, outside the outline) | `board_place` |
 | Tracks | the tracks fit the board, all connected, no rule errors | `board_route`, `board_bend`, `board_optimize` |
-| Outputs | | `board_factory`, `board_export`, `board_manual`, `board_drawing`, `board_show` with `view: "3d"` |
+| Measurements | the board has tests and they passed ([rules](#tests-of-a-board)) | |
+| Outputs | | `board_factory`, `board_drawing`, `board_show` with `view: "3d"` (after the tracks); `board_export`, `board_manual` (after the measurements) |
 
 A later change locks the later stages again. No file is deleted.
 
