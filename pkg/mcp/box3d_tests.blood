@@ -1,0 +1,82 @@
+namespace mcp
+
+/// The least and the most of x, y, z.
+priv fn bounds(pts: [view3d.V3]) -> [f64; 6] {
+    let out = [1e30f64, -1e30, 1e30, -1e30, 1e30, -1e30]
+    for q in pts {
+        let v = [q.x, q.y, q.z]
+        for k in 0..3u64 {
+            out[2 * k] = std.f64.min(out[2 * k], v[k])
+            out[2 * k + 1] = std.f64.max(out[2 * k + 1], v[k])
+        }
+    }
+    out
+}
+
+/// Each part type whose shapes the program makes: the built-in ones, and one
+/// footprint name for each family of shapes3d.blood.
+priv fn made_types() -> Vec<PartType> {
+    let out = Vec.new<PartType>()
+    for name in ["R-7.62", "D-7.62", "CP-6.3", "LED-5mm", "TO92-Wide", "DIP-8", "PinHeader-1x4", "PinSocket-1x4", "Terminal-3.5-1x2"] {
+        out.push(part_type(name) ?? PartType { name: "none" })
+    }
+    let a = TypePad { name: "1", pin: "1", x: 0.0, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+    let b = TypePad { name: "2", pin: "2", x: 10.16, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+    for name in ["DIP-8_W7.62mm", "D_DO-35_Horizontal", "D_DO-41_Horizontal", "D_DO-41_Vertical", "R_Axial_Horizontal", "CP_Radial_D10.0mm", "C_Disc_D5.0mm", "C_Rect_L7.0mm", "LED_D5.0mm", "TO-92_Inline", "TO-92_Horizontal", "TO-220-3_Vertical", "TO-220-3_Horizontal", "PinHeader_1x02_Vertical", "PinSocket_1x02_Vertical", "TerminalBlock_1x02", "Relay_SPDT", "Buzzer_12x9.5", "Button_Switch_6mm", "SW_PUSH_6mm", "SW_Slide_1P2T", "BatteryHolder_18650", "BatteryHolder_AAx3", "BatteryHolder_AAAx2", "BatteryHolder_CR2032", "USB_C_Receptacle", "USB_Micro-B", "USB_A_Female", "BarrelJack_Horizontal", "Potentiometer_3296W", "Potentiometer_RV09", "Crystal_HC49_Vertical", "Crystal_HC49_Horizontal", "R_LDR_5mm"] {
+        out.push(PartType { name: "$name", element: "$name", pads: [a.clone(), b.clone()].to_vec(), x0: -1.0, y0: -6.0, x1: 11.0, y1: 6.0 })
+    }
+    out
+}
+
+test "3D file: each form of a body has the place and size of the 3D view" {
+    let bad = Vec.new<str>()
+    let seen = Vec.new<str>()
+    for t in made_types() {
+        let shapes = picture_shapes(t)
+        assert(!shapes.is_empty())
+        for s in shapes {
+            assert(known_form(s))
+            let form = "${s.shape}${s.size.len()}${if s.rotation_x == 0.0 { "" } else { " lying" }}"
+            if !seen.contains(form) { seen.push(form.clone()) }
+            for (turn, side) in [(0.0f64, "front"), (90.0, "front"), (37.0, "front"), (0.0, "back"), (90.0, "back"), (37.0, "back")] {
+                let p = Part { ref: "X1", kind: t.name.clone(), x: 20.0, y: 30.0, rotation: turn, side: "$side" }
+                let (low, high) = faces(p, s.clone())
+                let view = bounds(low.view_of())
+                let top = bounds(high.view_of())
+                let .Some(solid) = solid_of(p, s.clone(), 0, 60.0) else {
+                    bad.push("${t.name} ${form}: nothing in the file")
+                    continue
+                }
+                let file = bounds(model3d.triangles(solid).view_of())
+                // The view draws a circle with 24 sides: a turn of 37 degrees
+                // can make it smaller than the circle by this much.
+                let slack: f64 = 0.05 + if turn == 37.0 && s.shape != "box" { 0.009 * s.size[0] / 2.0 } else { 0.0 }
+                let shift = [0.0f64, 60.0, BOARD_MM]
+                for i in 0..6u64 {
+                    let want = (if i % 2 == 0 { std.f64.min(view[i], top[i]) } else { std.f64.max(view[i], top[i]) }) + shift[i / 2]
+                    if std.f64.abs(file[i] - want) > slack {
+                        bad.push("${t.name} ${form} ${num(turn)} ${side}: side ${i} is ${num(file[i])}, view ${num(want)}")
+                    }
+                }
+                assert(model3d.closed(model3d.triangles(solid).view_of()))
+            }
+        }
+    }
+    assert(std.text.join(bad, "\n") == "")
+    for form in ["box3", "cylinder2", "cylinder3", "cylinder2 lying", "cone3"] {
+        assert(seen.contains("$form"))
+    }
+}
+
+test "3D file: a form that it does not know is a named box and an estimate" {
+    let pin = TypePad { name: "1", pin: "1", x: 0.0, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+    let ball = parts.Solid { shape: "sphere", x: 0.0, y: 0.0, z: 1.0, size: [4.0f64, 6.0, 3.0].to_vec() }
+    let round = parts.Solid { shape: "box", x: 5.0, y: 0.0, z: 0.0, size: [2.0f64, 2.0, 2.0].to_vec() }
+    let t = PartType { name: "Odd", pads: [pin].to_vec(), model: [ball, round].to_vec() }
+    let p = Part { ref: "U1", kind: "Odd", x: 10.0, y: 10.0 }
+    provide { std.sys.Host } {
+        let m = made_part(p, t, ".", 30.0)
+        assert(m.guess && m.body.name == "U1 Odd (a box for the form sphere)")
+        assert(std.f64.abs(m.x1 - m.x0 - 8.0) < 0.05 && std.f64.abs(m.y1 - m.y0 - 6.0) < 0.05 && std.f64.abs(m.z1 - BOARD_MM - 4.0) < 0.05)
+    }
+}
