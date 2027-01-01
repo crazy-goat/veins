@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- `veins parts buy <board> --shop lcsc --codes`: the order file gets the codes, the stock and the prices of LCSC, without an account. Only where the part is certainly the same (#20).
 - Schematic: a wire between two blocks is at most 600 units long. For a longer way the name of the net stands at both ends, so fewer wires cross the page (#38).
 - The window shows the ID of the project above the row "Parts"; one click (or the menu "...") copies a text for your agent to go on with this project (issue 209).
 
