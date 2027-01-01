@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- The schematic gives blocks without a name a title in plain words: "Timer", "Soil sensor", "Knob 10k" and not "U103 ICM7555" or "J101 soil sensor" (#38).
 - `veins parts find` gives exit code 1 when one need has no result.
 - `veins` command: make, check, place, route, bend, optimize and show a two-layer board.
 - MCP server: an LLM designs a board in stages (parts, schematic, board, placement, tracks, factory files).
