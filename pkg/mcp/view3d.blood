@@ -122,17 +122,18 @@ fn faces(p: Part, s: parts.Solid) -> (Vec<view3d.V3>, Vec<view3d.V3>) {
     (low, high)
 }
 
-/// The mesh of the STL of a part, when it can be read.
-fn add_mesh(mut scene: view3d.Scene, p: Part, stl: parts.Stl, dir: str) -> bool needs { std.sys.Fs } {
+/// The mesh of the STL of a part, 3 corners for each triangle, when it can be
+/// read. The 3D view and the 3D file use it.
+fn mesh_points(p: Part, stl: parts.Stl, dir: str) -> Option<Vec<view3d.V3>> needs { std.sys.Fs } {
     if stl.file.is_empty() || !parts.safe_name(stl.file) {
-        return false
+        return .None
     }
     let data: Option<Vec<u8>> = try std.sys.Fs.read("${dir}/parts/${stl.file}")
     let .Some(bytes) = data else {
-        return false
+        return .None
     }
     let .Ok(t) = parts.stl_triangles(bytes) else {
-        return false
+        return .None
     }
     let off = stl.offset
     let ox = if off.len() > 0 { off[0] } else { 0.0 }
@@ -141,17 +142,28 @@ fn add_mesh(mut scene: view3d.Scene, p: Part, stl: parts.Stl, dir: str) -> bool 
     let a = geom.rad(stl.rotation)
     let ca = std.f64.cos(a)
     let sa = std.f64.sin(a)
+    let out = Vec.new<view3d.V3>()
     let i: u64 = 0
     while i + 9 <= t.len() {
-        let v = Vec.new<view3d.V3>()
         for k: u64 in 0..3 {
             let x = t[i + 3 * k] * stl.scale
             let y = t[i + 3 * k + 1] * stl.scale
             // The mesh has y up on the board plane, the footprint y down.
-            v.push(world(p, ox + x * ca - y * sa, oy - x * sa - y * ca, oz + t[i + 3 * k + 2] * stl.scale))
+            out.push(world(p, ox + x * ca - y * sa, oy - x * sa - y * ca, oz + t[i + 3 * k + 2] * stl.scale))
         }
-        view3d.triangle(mut scene, v[0], v[1], v[2], view3d.colour_of(stl.colour))
         i += 9
+    }
+    .Some(out)
+}
+
+fn add_mesh(mut scene: view3d.Scene, p: Part, stl: parts.Stl, dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(v) = mesh_points(p, stl, dir) else {
+        return false
+    }
+    let i: u64 = 0
+    while i + 3 <= v.len() {
+        view3d.triangle(mut scene, v[i], v[i + 1], v[i + 2], view3d.colour_of(stl.colour))
+        i += 3
     }
     true
 }

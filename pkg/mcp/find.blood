@@ -74,20 +74,13 @@ fn nearness(found: str, asked: str) -> u64 {
 /// (name, from) of the components that Veins has: parts/ beside the board, the
 /// user directory and the index of the part collection.
 fn veins_entries(words: Vec<str>, board: Option<str>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
-    let texts = Vec.new<str>()
-    if board is .Some(path) {
-        search_own("${dir_of(path)}/parts", "file:parts/", words, mut texts)
-    }
-    search_own(parts.user_dir(), "user:", words, mut texts)
     let out = Vec.new<(str, str)>()
-    for t in texts {
-        let value: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(t)?) } catch { _ => .None }
-        if value is .Some(e) {
-            out.push((text_or(e, "name", ""), text_or(e, "from", "")))
-        }
+    let c = providers.context(board_parts(board))
+    for h in providers.search(providers.Provider.Own, c, providers.Query { words: words.clone(), limit: SEARCH_LIMIT }) {
+        out.push((h.name.clone(), h.from.clone()))
     }
-    for e in parts.search_index(parts.default_dir(), words, 500) {
-        out.push((e.name.clone(), "lib:${e.name}"))
+    for h in providers.search(providers.Provider.Kicad, c, providers.Query { words: words.clone(), limit: 500 }) {
+        out.push((h.name.clone(), h.from.clone()))
     }
     out
 }
@@ -130,8 +123,8 @@ pub fn part_find(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.En
     let asked = arg_num(args, "limit") ?? FIND_DEFAULT.to_f64()
     let limit = if asked >= 1.0 && asked <= FIND_MOST.to_f64() { asked.to_u64() } else { FIND_DEFAULT }
     let board = arg_text(args, "file")
-    let dir = "${parts.default_dir()}/.find"
-    let web = partweb.find(partweb.sources(dir), words, package, limit)
+    let query = providers.Query { text: words.clone(), package: package.clone(), limit: limit }
+    let web = providers.search_all(providers.context(.None), query)
     let out = Vec.new<str>()
     let number = is_part_number(words)
     let ordered = Vec.new<partweb.WebPart>()
@@ -178,5 +171,12 @@ pub fn part_find(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.En
     }
     let none = if number && ordered.is_empty() { ", \"nothing_found\": \"no part with this number\"" } else { "" }
     let local = if own.is_empty() { "" } else { ", \"veins_only\": [${std.text.join(own, ", ")}]" }
-    ToolOut { text: "{\"found\": [${std.text.join(out, ", ")}]${none}${local}, \"not_answered\": ${std.json.encode(web.failed)}, \"note\": \"data of the web: check the data sheet; stock is of JLCPCB/LCSC\"}", is_error: false, image: "" }
+    let failed = Vec.new<str>()
+    let reasons = Vec.new<str>()
+    for p in web.problems {
+        failed.push(providers.text_of(p))
+        reasons.push("{\"provider\": \"jlc-community\", \"code\": \"${providers.code_of(p)}\"}")
+    }
+    let why = if reasons.is_empty() { "" } else { ", \"reasons\": [${std.text.join(reasons, ", ")}]" }
+    ToolOut { text: "{\"found\": [${std.text.join(out, ", ")}]${none}${local}, \"not_answered\": ${std.json.encode(failed)}${why}, \"note\": \"data of the web: check the data sheet; stock is of JLCPCB/LCSC\"}", is_error: false, image: "" }
 }

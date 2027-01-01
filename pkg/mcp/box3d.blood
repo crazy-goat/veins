@@ -1,0 +1,422 @@
+namespace mcp
+
+// The 3D file of a board, for the design of a box: STEP and STL. The bodies of
+// the parts are those of the 3D view. The origin is the lower left corner of the
+// board, z = 0 is its lower side, +z is its top.
+
+/// Length of a pin that stays below the board after soldering, as in the view.
+const PIN_MM: f64 = 1.4
+
+/// A part of the board in the 3D file, and what the answer says of it.
+struct Made {
+    ref: str
+    body: model3d.Body
+    back: bool
+    opening: str
+    /// The box around the body, without the pins.
+    x0: f64
+    y0: f64
+    z0: f64
+    x1: f64
+    y1: f64
+    z1: f64
+    /// How far a pin goes past the other side (0: no pin).
+    pin: f64
+    guess: bool
+}
+
+/// What the box needs an opening for; "" for other parts.
+fn opening_of(p: Part, t: PartType) -> str {
+    let key: str = if t.element.is_empty() { t.name.clone() } else { t.element.clone() }
+    for k in [key, p.kind.clone()] {
+        if k.contains("USB") {
+            return "USB socket"
+        }
+        if k.contains("BarrelJack") || k.contains("Barrel_Jack") {
+            return "power jack"
+        }
+        if k.contains("AudioJack") || k.contains("Jack_3.5") || k.contains("Jack_6.35") {
+            return "audio jack"
+        }
+        if k.starts_with("Terminal") {
+            return "screw terminal"
+        }
+        if k.starts_with("Button") || k.starts_with("SW_PUSH") {
+            return "button"
+        }
+        if k.starts_with("SW_") {
+            return "switch"
+        }
+        if k.starts_with("LED") {
+            return "light"
+        }
+        if k.starts_with("Potentiometer") || k.starts_with("RotaryEncoder") {
+            return "knob"
+        }
+    }
+    ""
+}
+
+/// True for the forms of a body that solid_of builds as they are. Each other
+/// form gets a box of the size that the 3D view shows.
+fn known_form(s: parts.Solid) -> bool {
+    let n = s.size.len()
+    let stands = s.rotation_x == 0.0
+    s.shape == "box" && n == 3 || s.shape == "cylinder" && (n == 2 || n == 3 && stands && s.size[2] >= 0.0) || s.shape == "cone" && n == 3 && stands
+}
+
+/// The box around what the 3D view shows of a shape; None when it shows nothing.
+fn view_box(p: Part, s: parts.Solid, colour: u64, high: f64) -> Option<model3d.Solid> {
+    let (low, top) = faces(p, s)
+    if low.is_empty() {
+        return .None
+    }
+    let a = low[0]
+    let b = low[0]
+    for list in [low, top] {
+        for q in list {
+            a = view3d.v3(std.f64.min(a.x, q.x), std.f64.min(a.y, q.y), std.f64.min(a.z, q.z))
+            b = view3d.v3(std.f64.max(b.x, q.x), std.f64.max(b.y, q.y), std.f64.max(b.z, q.z))
+        }
+    }
+    .Some(block_solid(a.x, high + a.y, b.x, high + b.y, BOARD_MM + a.z, BOARD_MM + b.z, colour))
+}
+
+/// A point of the footprint on the plan of the 3D file.
+fn on_plan(p: Part, x: f64, y: f64, high: f64) -> geom.Pt {
+    let q = place(p, x, y)
+    geom.Pt { x: q.x, y: high - q.y }
+}
+
+fn arc_from(from: geom.Pt, c: geom.Pt, r: f64) -> model3d.Seg {
+    model3d.Seg { x: from.x, y: from.y, arc: true, cx: c.x, cy: c.y, r: r }
+}
+
+/// The loop of a round body with a flat side at y + cut of the footprint, as a
+/// TO-92.
+fn cut_round(p: Part, s: parts.Solid, high: f64) -> Vec<model3d.Seg> {
+    let r = s.size[0] / 2.0
+    let cut = s.size[2]
+    let dx = std.f64.sqrt(r * r - cut * cut)
+    let c = on_plan(p, s.x, s.y, high)
+    let a = on_plan(p, s.x - dx, s.y + cut, high)
+    let b = on_plan(p, s.x + dx, s.y + cut, high)
+    let far = on_plan(p, s.x, s.y - r, high)
+    let from_a = arc_from(a, c, r)
+    // The arc goes counterclockwise through the side away from the flat one.
+    let turned = model3d.sweep(from_a, model3d.Seg { x: far.x, y: far.y }) > model3d.sweep(from_a, model3d.Seg { x: b.x, y: b.y })
+    let (from, to) = if turned { (b, a) } else { (a, b) }
+    [arc_from(from, c, r), model3d.Seg { x: to.x, y: to.y }].to_vec()
+}
+
+/// One shape of a part as a solid. `high` is the height of the board.
+fn solid_of(p: Part, s: parts.Solid, colour: u64, high: f64) -> Option<model3d.Solid> {
+    let back = p.side == "back"
+    if !known_form(s) {
+        return view_box(p, s, colour, high)
+    }
+    let round = s.shape != "box"
+    let up: f64 = if back { -s.z } else { BOARD_MM + s.z }
+    if round {
+        let r = s.size[0] / 2.0
+        let h = s.size[1]
+        if r < 0.01 || h < 0.001 {
+            return .None
+        }
+        if s.rotation_x != 0.0 {
+            let along = std.f64.abs(std.f64.cos(geom.rad(s.rotation))) < 0.5
+            let a = if along { place(p, s.x - h / 2.0, s.y) } else { place(p, s.x, s.y - h / 2.0) }
+            let b = if along { place(p, s.x + h / 2.0, s.y) } else { place(p, s.x, s.y + h / 2.0) }
+            let len = geom.dist(a, b)
+            let zero = geom.Pt { x: 0.0, y: 0.0 }
+            return .Some(model3d.lying(a.x, high - a.y, up, (b.x - a.x) / len, (a.y - b.y) / len, len, [model3d.slot(zero, zero, r, false)].to_vec(), colour))
+        }
+        let c = place(p, s.x, s.y)
+        let z0: f64 = if back { up - h } else { up }
+        if s.shape == "cone" {
+            let top = s.size[2] / 2.0
+            return .Some(model3d.cone(c.x, high - c.y, if back { top } else { r }, if back { r } else { top }, z0, z0 + h, colour))
+        }
+        let at = geom.Pt { x: c.x, y: high - c.y }
+        if s.size.len() == 3 && s.size[2] < r - 1e-4 {
+            return .Some(model3d.upright([cut_round(p, s, high)].to_vec(), z0, z0 + h, colour))
+        }
+        return .Some(model3d.upright([model3d.slot(at, at, r, false)].to_vec(), z0, z0 + h, colour))
+    }
+    if s.size[0] < 0.001 || s.size[1] < 0.001 || s.size[2] < 0.001 {
+        return .None
+    }
+    let a = geom.rad(s.rotation)
+    let ca = std.f64.cos(a)
+    let sa = std.f64.sin(a)
+    let pts = Vec.new<geom.Pt>()
+    for corner in [(-0.5f64, -0.5f64), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        let dx = corner.0 * s.size[0]
+        let dy = corner.1 * s.size[1]
+        let q = place(p, s.x + dx * ca + dy * sa, s.y - dx * sa + dy * ca)
+        pts.push(geom.Pt { x: q.x, y: high - q.y })
+    }
+    let z0: f64 = if back { up - s.size[2] } else { up }
+    .Some(model3d.upright([model3d.polygon(pts.view_of(), false)].to_vec(), z0, z0 + s.size[2], colour))
+}
+
+/// A box from corner to corner.
+fn block_solid(x0: f64, y0: f64, x1: f64, y1: f64, z0: f64, z1: f64, colour: u64) -> model3d.Solid {
+    let pts = [geom.Pt { x: x0, y: y0 }, geom.Pt { x: x1, y: y0 }, geom.Pt { x: x1, y: y1 }, geom.Pt { x: x0, y: y1 }]
+    model3d.upright([model3d.polygon(pts, false)].to_vec(), z0, z1, colour)
+}
+
+/// A part with its body and its pins.
+fn made_part(p: Part, t: PartType, dir: str, high: f64) -> Made needs { std.sys.Fs } {
+    let back = p.side == "back"
+    let solids = Vec.new<model3d.Solid>()
+    let guess = t.guessed && t.stl.file.is_empty() && !(t.model.len() > 1) && !t.pads.is_empty()
+    let mesh_done = false
+    // The forms that the 3D file only has as a box.
+    let boxed = Vec.new<str>()
+    if mesh_points(p, t.stl, dir) is .Some(v) && !v.is_empty() {
+        // The mesh is in the space of the view: board top at z = 0, y to the north.
+        let moved = Vec.new<view3d.V3>()
+        for q in v {
+            moved.push(view3d.v3(q.x, high + q.y, q.z + BOARD_MM))
+        }
+        mesh_done = true
+        if model3d.closed(moved.view_of()) {
+            solids.push(model3d.Solid { o: view3d.v3(0.0, 0.0, 0.0), ex: view3d.v3(1.0, 0.0, 0.0), ey: view3d.v3(0.0, 1.0, 0.0), ez: view3d.v3(0.0, 0.0, 1.0), h: 0.0, mesh: moved, colour: view3d.colour_of(t.stl.colour) })
+        } else {
+            // An open mesh is no solid: the box around it keeps the room.
+            let low = moved[0]
+            let top = moved[0]
+            for q in moved {
+                low = view3d.v3(std.f64.min(low.x, q.x), std.f64.min(low.y, q.y), std.f64.min(low.z, q.z))
+                top = view3d.v3(std.f64.max(top.x, q.x), std.f64.max(top.y, q.y), std.f64.max(top.z, q.z))
+            }
+            solids.push(block_solid(low.x, low.y, top.x, top.y, low.z, top.z, view3d.colour_of(t.stl.colour)))
+            guess = true
+        }
+    }
+    if !mesh_done {
+        for s in picture_shapes(t) {
+            let colour = if t.name.starts_with("LED") { led_colour(p.value) } else { view3d.colour_of(s.colour) }
+            let known = known_form(s)
+            let form = s.shape.clone()
+            if solid_of(p, s, colour, high) is .Some(made) {
+                solids.push(made)
+                if !known {
+                    guess = true
+                    if !boxed.contains(form) {
+                        boxed.push(form)
+                    }
+                }
+            }
+        }
+    }
+    if module_box(p, t) is .Some(c) {
+        solids.push(block_solid(c.x0, high - c.y1, c.x1, high - c.y0, if back { -11.5 } else { BOARD_MM + 10.0 }, if back { -10.0 } else { BOARD_MM + 11.5 }, 0x3a5f8a))
+    }
+    let m = Made { ref: p.ref.clone(), body: model3d.Body { name: "" }, back: back, opening: opening_of(p, t), x0: 1e30, y0: 1e30, z0: 1e30, x1: -1e30, y1: -1e30, z1: -1e30, pin: 0.0, guess: guess }
+    for s in solids {
+        for q in model3d.triangles(s) {
+            m.x0 = std.f64.min(m.x0, q.x)
+            m.y0 = std.f64.min(m.y0, q.y)
+            m.z0 = std.f64.min(m.z0, q.z)
+            m.x1 = std.f64.max(m.x1, q.x)
+            m.y1 = std.f64.max(m.y1, q.y)
+            m.z1 = std.f64.max(m.z1, q.z)
+        }
+    }
+    for q in t.pads {
+        if q.drill > 0.0 {
+            let c = place(p, q.x, q.y)
+            let at = geom.Pt { x: c.x, y: high - c.y }
+            solids.push(model3d.upright([model3d.slot(at, at, q.drill * 0.3, false)].to_vec(), if back { -0.1 } else { -PIN_MM }, if back { BOARD_MM + PIN_MM } else { BOARD_MM + 0.1 }, LEAD))
+            m.pin = PIN_MM
+        }
+    }
+    let word: str = if !m.opening.is_empty() { m.opening.clone() } else if !p.value.is_empty() { p.value.clone() } else { p.kind.clone() }
+    let note: str = if boxed.is_empty() { "" } else { " (a box for the form ${std.text.join(boxed, ", ")})" }
+    m.body = model3d.Body { name: "${p.ref} ${word}${note}", solids: solids }
+    m
+}
+
+/// A hole of the board: the two ends of its path and its radius.
+@derive(Copy)
+struct Drill {
+    a: geom.Pt
+    b: geom.Pt
+    r: f64
+}
+
+/// The plate with its outline, cutouts and drilled holes. Returns also the
+/// number of holes and the places of the holes that do not fit.
+fn plate(f: BoardFile, copper: board.Board) -> (model3d.Solid, u64, Vec<str>) {
+    let high = copper.height
+    let rings = Vec.new<Vec<geom.Pt>>()
+    if copper.edges.is_empty() {
+        rings.push(board.outline_points(copper.width, high, radii_of(f)))
+    } else {
+        for e in copper.edges {
+            rings.push(e.clone())
+        }
+    }
+    let loops = Vec.new<Vec<model3d.Seg>>()
+    for i in 0..rings.len() {
+        for k in 0..rings[i].len() {
+            rings[i][k] = geom.Pt { x: rings[i][k].x, y: high - rings[i][k].y }
+        }
+        loops.push(model3d.polygon(rings[i].view_of(), i > 0))
+    }
+    let wanted = Vec.new<Drill>()
+    for h in copper.holes {
+        let e = board.hole_ends(h)
+        wanted.push(Drill { a: e.0, b: e.1, r: h.drill / 2.0 })
+    }
+    for list in [copper.pads.clone(), copper.nonet_pads.clone()] {
+        for p in list {
+            if p.hole > 0.0 {
+                let e = board.drill_ends(p)
+                wanted.push(Drill { a: e.0, b: e.1, r: p.hole / 2.0 })
+            }
+        }
+    }
+    let taken = Vec.new<Drill>()
+    let left = Vec.new<str>()
+    for w in wanted {
+        let d = Drill { a: geom.Pt { x: w.a.x, y: high - w.a.y }, b: geom.Pt { x: w.b.x, y: high - w.b.y }, r: w.r }
+        let fits = board.inside_outline(copper.width, high, radii_of(f), copper.edges.view_of(), w.a.x, w.a.y, w.r + 0.02) && board.inside_outline(copper.width, high, radii_of(f), copper.edges.view_of(), w.b.x, w.b.y, w.r + 0.02)
+        for ring in rings {
+            for k in 0..ring.len() {
+                fits = fits && geom.seg_seg_dist(d.a, d.b, ring[k], ring[(k + 1) % ring.len()]) >= d.r + 0.02
+            }
+        }
+        let twice = false
+        for o in taken {
+            let apart = geom.seg_seg_dist(d.a, d.b, o.a, o.b)
+            if apart < 0.01 && std.f64.abs(d.r - o.r) < 0.01 {
+                twice = true
+            }
+            fits = fits && apart >= d.r + o.r + 0.02
+        }
+        if twice {
+            continue
+        }
+        if !fits {
+            left.push("x ${num(d.a.x)} y ${num(d.a.y)}")
+            continue
+        }
+        taken.push(d)
+        loops.push(model3d.slot(d.a, d.b, d.r, true))
+    }
+    (model3d.upright(loops, 0.0, BOARD_MM, view3d.mask_rgb(f.color).0), taken.len(), left)
+}
+
+fn mm2(v: f64) -> str {
+    let whole = std.f64.floor(v * 100.0 + 0.5) / 100.0
+    num(whole)
+}
+
+fn part_mm(ref: str, field: str, v: f64) -> str {
+    if ref.is_empty() { "null" } else { "{\"part\": ${std.json.encode(ref)}, \"${field}\": ${mm2(v)}}" }
+}
+
+/// board_export with step or stl: <name>.step and <name>.stl beside the board
+/// file, or in "out".
+fn model_export(args: std.json.Value) -> ToolOut needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let source = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let f = resolved(source)
+    if !has_size(f) {
+        return tool_error("no 3D file: the board has no size yet. Do veins place first.")
+    }
+    let copper = to_board(source)
+    if read_routed("${run_base(path)}.routed.json") is .Some(r) && r.1 == input_hash(source) {
+        copper = with_copper(source, r.0)
+    }
+    let dir = dir_of(path)
+    let made = Vec.new<Made>()
+    let unplaced = Vec.new<str>()
+    for p in f.parts {
+        let .Some(t) = type_of(p) else {
+            continue
+        }
+        if !p.placed {
+            unplaced.push(p.ref.clone())
+            continue
+        }
+        // A mounting hole has no body.
+        let m = made_part(p, t, dir, copper.height)
+        if !m.body.solids.is_empty() {
+            made.push(m)
+        }
+    }
+    let (board_solid, holes, left) = plate(f, copper)
+    let bodies = [model3d.Body { name: "board", solids: [board_solid].to_vec() }].to_vec()
+    let guessed = Vec.new<str>()
+    let openings = Vec.new<str>()
+    let top_ref = ""
+    let top: f64 = 0.0
+    let under_ref = ""
+    let under: f64 = 0.0
+    let pin_ref = ""
+    let pin: f64 = 0.0
+    for m in made {
+        bodies.push(model3d.Body { name: m.body.name.clone(), solids: m.body.solids.clone() })
+        if m.guess {
+            guessed.push(m.ref.clone())
+        }
+        let height: f64 = if m.z1 < m.z0 { 0.0 } else if m.back { -m.z0 } else { m.z1 - BOARD_MM }
+        if !m.back && height > top {
+            top = height
+            top_ref = m.body.name.clone()
+        }
+        if m.back && height > under {
+            under = height
+            under_ref = m.body.name.clone()
+        }
+        if !m.back && m.pin > pin {
+            pin = m.pin
+            pin_ref = m.body.name.clone()
+        }
+        if !m.opening.is_empty() && m.x1 >= m.x0 {
+            let near = Vec.new<str>()
+            if m.x0 < 1.5 { near.push("left") }
+            if m.x1 > copper.width - 1.5 { near.push("right") }
+            if m.y0 < 1.5 { near.push("lower") }
+            if m.y1 > copper.height - 1.5 { near.push("upper") }
+            openings.push("{\"part\": ${std.json.encode(m.ref)}, \"what\": ${std.json.encode(m.opening)}, \"side\": ${std.json.encode(if m.back { "under" } else { "top" })}, \"x_mm\": ${mm2((m.x0 + m.x1) / 2.0)}, \"y_mm\": ${mm2((m.y0 + m.y1) / 2.0)}, \"height_mm\": ${mm2(height)}, \"near_edge\": ${std.json.encode(std.text.join(near, " and "))}}")
+        }
+    }
+    let base: str = match arg_text(args, "out") {
+        .Some(out) => {
+            let parts_of_path = std.text.split(run_base(path), "/")
+            "${out}/${parts_of_path[parts_of_path.len() - 1]}"
+        },
+        .None => run_base(path),
+    }
+    let names = std.text.split(base, "/")
+    let name = names[names.len() - 1].clone()
+    let files = Vec.new<str>()
+    try {
+        if arg_text(args, "out") is .Some(out) {
+            std.sys.Fs.make_dir_all(out)?
+        }
+        if flag(args, "step") {
+            std.sys.Fs.write_atomic("${base}.step", std.bytes.of_str(model3d.step(name, bodies.clone())).view_of())?
+            files.push(full_path("${base}.step"))
+        }
+        if flag(args, "stl") {
+            std.sys.Fs.write_atomic("${base}.stl", model3d.stl(bodies.clone()).view_of())?
+            files.push(full_path("${base}.stl"))
+        }
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot write ${base}.step"),
+    }
+    ToolOut { text: "{\"ok\": true, \"files\": ${std.json.encode(files)}, \"board_mm\": {\"width\": ${mm2(copper.width)}, \"height\": ${mm2(copper.height)}, \"thickness\": ${mm2(BOARD_MM)}}, \"parts\": ${made.len()}, \"holes\": ${holes}, \"highest\": ${part_mm(top_ref, "above_board_mm", top)}, \"highest_under\": ${part_mm(under_ref, "below_board_mm", under)}, \"deepest_pin\": ${part_mm(pin_ref, "below_board_mm", pin)}, \"estimated_heights\": ${std.json.encode(guessed)}, \"openings\": [${std.text.join(openings, ", ")}], \"holes_left_out\": ${std.json.encode(left)}, \"not_placed\": ${std.json.encode(unplaced)}, \"origin\": \"x = 0, y = 0: lower left corner of the board; z = 0: lower side of the board; +z: top\"}", is_error: false, image: "" }
+}

@@ -368,3 +368,30 @@ pub fn test_remove(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     let _ = history_record(path, "agent", "test ${id} removed: ${reason}")
     ToolOut { text: "test ${id} removed: ${reason}. The person sees this in the history.", is_error: false, image: "" }
 }
+
+/// A line for the answers of export and manual: the board has no test, or a test
+/// failed. "" when all is well. The files are written in both cases.
+pub fn tests_note(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
+    let lines = run_tests(f, path)
+    let bad = Vec.new<str>()
+    for l in lines {
+        if l.result == "failed" { bad.push("${l.id}: ${l.text}") }
+    }
+    if !bad.is_empty() {
+        return "warning: ${bad.len()} of ${lines.len()} tests of the board failed: ${std.text.join(bad, "; ")}. Correct the board, not the test, then make the files again."
+    }
+    if !lines.is_empty() { return "" }
+    let supply = "+5V"
+    let ground = "GND"
+    for i in 0..f.nets.len() {
+        let name = f.nets[f.nets.len() - 1 - i].name.clone()
+        if is_ground(name) { ground = name } else if is_supply(name) { supply = name }
+    }
+    "the board has no tests. Write what it must do; Veins checks it after each change, and the manual tells the person what to measure. For example: test_add {\"file\":${std.json.encode(path)},\"id\":\"no-short\",\"kind\":\"open\",\"a\":${std.json.encode("net ${supply}")},\"b\":${std.json.encode("net ${ground}")},\"when\":\"before_power\",\"why\":\"...\",\"if_wrong\":\"...\"}"
+}
+
+/// The same line as a field of a JSON answer, "" when there is nothing to say.
+fn tests_field(f: BoardFile, path: str) -> str needs { std.sys.Fs } {
+    let note = tests_note(f, path)
+    if note.is_empty() { "" } else { "\"tests_note\": ${std.json.encode(note)}, " }
+}
