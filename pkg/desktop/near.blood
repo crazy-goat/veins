@@ -1,0 +1,129 @@
+namespace desktop
+
+// The places where tracks are too near: the card lists them, a click shows one
+// on the board with a ring around it.
+
+/// One place, in the words of the person, with its middle in mm.
+@derive(std.Json)
+pub struct NearPlace {
+    words: str
+    x: f64
+    y: f64
+}
+
+/// The card shows so many; the rest is a number.
+const NEAR_SHOWN: u64 = 12
+
+/// The list for the findings of the check. Findings about the same nets at one
+/// place, for example a crossing that is also too near, are one.
+pub fn near_places(found: Vec<verify.Violation>) -> Vec<NearPlace> {
+    let out = Vec.new<NearPlace>()
+    for f in found {
+        if f.at.len() != 2 { continue }
+        let place = NearPlace { words: near_words(f), x: f.at[0], y: f.at[1] }
+        let known = false
+        for i in 0..out.len() {
+            let o = out[i].clone()
+            if nets_in(o.words) == nets_in(place.words) && std.f64.hypot(o.x - place.x, o.y - place.y) < 1.5 {
+                known = true
+                // The worse one stays.
+                if place.words.ends_with("they touch") { out[i] = place.clone() }
+            }
+        }
+        if !known { out.push(place) }
+    }
+    out
+}
+
+priv fn nets_in(words: str) -> str {
+    std.text.split(words, ":")[0].clone()
+}
+
+/// "SDA and GND: 0.12 mm, 0.2 mm is needed" from a finding of pkg/verify, which
+/// writes the nets between quotes.
+priv fn near_words(f: verify.Violation) -> str {
+    let cut = std.text.split(f.detail, "'")
+    let one: str = if cut.len() > 1 { cut[1].clone() } else { "" }
+    let other: str = if cut.len() > 3 { cut[3].clone() } else { "" }
+    if !other.is_empty() && other < one { std.mem.swap(mut one, mut other) }
+    let who: str = if one.is_empty() { "Copper" } else { one }
+    if f.rule == "outside_board" { return "$who: too near to the edge" }
+    if f.rule == "keepout" { return "$who: in a zone that must stay free" }
+    if f.rule == "via_in_pad" { return "$who: a via is in a pad" }
+    let both = if other.is_empty() { if f.detail.contains(" hole ") { "$who and a hole" } else { "$who and a pad without a net" } } else { "$who and $other" }
+    if f.rule == "crossing" { return "$both: they cross" }
+    let gap = between(f.detail, "copper gap ", " mm <")
+    let need = between(f.detail, "clearance ", " mm")
+    if gap.is_empty() || need.is_empty() { return "$both: too near" }
+    if gap.starts_with("-") || (std.num.parse_f64(gap) ?? 1.0) == 0.0 { return "$both: they touch" }
+    "$both: ${short_mm(gap)} mm, ${short_mm(need)} mm is needed"
+}
+
+/// "0.1" for "0.1000": no digit that says something is lost.
+priv fn short_mm(text: str) -> str {
+    let n = text.len()
+    while n > 1 && text[0..n].contains(".") && (text[0..n].ends_with("0") || text[0..n].ends_with(".")) { n -= 1 }
+    text[0..n].clone()
+}
+
+priv fn between(text: str, from: str, to: str) -> str {
+    let a = std.text.split(text, from)
+    if a.len() < 2 { return "" }
+    std.text.split(a[1], to)[0].clone()
+}
+
+/// The list of the card.
+fn draw_near(mut v: ui.View<Msg>, s: Viewer, l: Ink, width: f64) {
+    let all = s.work.places.clone()
+    let n: u64 = if all.len() > NEAR_SHOWN { NEAR_SHOWN } else { all.len() }
+    for i in 0..n {
+        let parts = lines_of(mut v, all[i].words, 13.0, ui.FACE_REGULAR, width - 20.0)
+        v.col("place${i}", ui.Box { gap: 1.0 }) { mut v =>
+            for j in 0..parts.len() {
+                let mark: str = if j > 0 { "   " } else if s.near == i + 1 { "● " } else { "○ " }
+                v.button_box("p${i}-${j}", "$mark${parts[j]}", ui.Sizing.fixed(width.to_f32()), ui.Sizing.Hug, l.note, Msg.GoPlace { at: i })
+            }
+        }
+    }
+    if all.len() > n {
+        lines(mut v, "more", "and ${all.len() - n} more places", l.quiet, width)
+    }
+}
+
+/// A click on a place: the board with the place in the middle.
+fn go_place(mut s: Viewer, at: u64) {
+    if at >= s.work.places.len() { return }
+    stay(mut s)
+    choose_tab(mut s, false)
+    s.three.open = false
+    s.picked = ""
+    s.near = at + 1
+    // The next frame knows the size of the window.
+    s.near_zoom = true
+}
+
+/// Put the place in the middle of a window of w x h points: about 12 mm around
+/// it, and not less than the whole board.
+pub fn zoom_to_place(mut s: Viewer, w: f64, h: f64) {
+    s.near_zoom = false
+    if s.near == 0 || s.near > s.work.places.len() { return }
+    let .Some(m) = s.good else { return }
+    let p = s.work.places[s.near - 1].clone()
+    let (cw, ch) = board_area(s, w, h)
+    let f = fit(m.board.width, m.board.height, cw, ch, MARGIN)
+    let zoom = std.f64.max(1.0, std.f64.min(MAX_ZOOM, std.f64.min(cw, ch) / (12.0 * f.scale)))
+    let x = if seen_from_back(s) { m.board.width - p.x } else { p.x }
+    s.camera = Camera { zoom: zoom, px: cw / 2.0 - zoom * (f.ox + x * f.scale), py: ch / 2.0 - zoom * (f.oy + p.y * f.scale) }
+}
+
+/// The ring around the chosen place.
+fn near_ring(s: Viewer) -> Vec<Prim> {
+    let out = Vec.new<Prim>()
+    if s.near == 0 || s.near > s.work.places.len() || !too_near(s) { return out }
+    let p = s.work.places[s.near - 1].clone()
+    let at = circle_pts(p.x, p.y, 1.2)
+    for i in 0..at.len() {
+        add_line(mut out, at[i], at[(i + 1) % at.len()], 0.12, 3.0, SEL_RGB)
+    }
+    out
+}
