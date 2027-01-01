@@ -286,19 +286,51 @@ fn plain_shapes(t: PartType) -> Vec<parts.Solid> {
     model_of(t)
 }
 
-/// The short line of the window under the 3D view; "" when all heights are known.
-pub fn heights_line(f: BoardFile) -> str {
-    let guessed = guessed_heights(resolved(f))
-    if guessed.is_empty() { "" } else { "In 3D the height of ${guessed} is an estimate." }
+/// The one rule for the window, board_show and the 3D file: a height is known
+/// only from data of the part or from a stored model of it (a mesh, or a model
+/// of more than one shape). A shape of the family does not make it known.
+fn height_is_estimate(t: PartType) -> bool {
+    t.guessed && t.stl.file.is_empty() && !(t.model.len() > 1) && !t.pads.is_empty()
 }
 
-/// The parts whose height in the picture is a guess, as "D1, U2".
+/// The placed parts with an estimated height, as (ref, value or type name).
+fn estimated_parts(f: BoardFile) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for p in f.parts {
+        if type_of(p) is .Some(t) && p.placed && height_is_estimate(t) {
+            out.push((p.ref.clone(), if p.value.is_empty() { p.kind.clone() } else { p.value.clone() }))
+        }
+    }
+    out
+}
+
+/// The short line of the window under the 3D view; "" when all heights are known.
+/// More than 6 equal parts are one entry, as in the answer of the 3D file.
+pub fn heights_line(f: BoardFile) -> str {
+    let list = estimated_parts(resolved(f))
+    let many = Map.new<str, u64>()
+    for (_, kind) in list {
+        many.insert(kind.clone(), (many.lookup(kind) ?? 0) + 1)
+    }
+    let names = Vec.new<str>()
+    let said = Vec.new<str>()
+    for (ref, kind) in list {
+        let n = many.lookup(kind) ?? 0
+        if n <= 6 {
+            names.push(ref.clone())
+        } else if !said.contains(kind) {
+            said.push(kind.clone())
+            names.push("$n x $kind")
+        }
+    }
+    if names.is_empty() { "" } else { "In 3D the height of ${std.text.join(names, ", ")} is an estimate." }
+}
+
+/// The parts with an estimated height, as "D1, U2".
 pub fn guessed_heights(f: BoardFile) -> str {
     let refs = Vec.new<str>()
-    for p in f.parts {
-        if type_of(p) is .Some(t) && p.placed && t.guessed && t.stl.file.is_empty() && !t.pads.is_empty() && !(t.model.len() > 1) && family_shapes(t) is .None {
-            refs.push(p.ref.clone())
-        }
+    for (ref, _) in estimated_parts(f) {
+        refs.push(ref.clone())
     }
     std.text.join(refs, ", ")
 }

@@ -1,0 +1,77 @@
+/// The settings of the sources of parts: one file in the settings directory of
+/// Veins, never in a board. `words` and `own` are the program and stay on.
+namespace parts
+
+/// The sources that a person can switch off.
+pub const SWITCHED: [str; 2] = ["kicad", "jlc-community"]
+
+/// The settings file. VEINS_PROVIDERS overrides it.
+pub fn settings_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    place_of("VEINS_PROVIDERS", "Application Support", "XDG_CONFIG_HOME", ".config", "providers.json")
+}
+
+/// The settings of a file: None when there is no file.
+fn settings_of(path: str) -> Option<Option<std.json.Value>> needs { std.sys.Fs } {
+    let .Some(text) = read_opt(path) else {
+        let there: bool = std.sys.Fs.exists(path) catch { _ => true }
+        return if there { .Some(.None) } else { .None }
+    }
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    .Some(value)
+}
+
+/// True when the file is there but Veins cannot read it.
+pub fn settings_broken(path: str) -> bool needs { std.sys.Fs } {
+    match settings_of(path) {
+        .Some(v) => v.is_none(),
+        .None => false,
+    }
+}
+
+/// True unless the person switched this source off. No file: all are on. A
+/// broken file: off, so that a source that was off gets no request.
+pub fn source_on_in(path: str, name: str) -> bool needs { std.sys.Fs } {
+    if !SWITCHED.to_vec().contains(name) {
+        return true
+    }
+    let .Some(found) = settings_of(path) else {
+        return true
+    }
+    let .Some(v) = found else {
+        return false
+    }
+    if v.get_view("providers") is .Some(all) && all.get_view(name) is .Some(one) && one.get_view("on") is .Some(on) {
+        return on.to_owned().as_bool() ?? false
+    }
+    true
+}
+
+pub fn source_on(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    source_on_in(settings_path(), name)
+}
+
+/// Switch a source of `SWITCHED`. The error: why not, or "".
+pub fn switch_source(path: str, name: str, on: bool) -> str needs { std.sys.Fs } {
+    if !SWITCHED.to_vec().contains(name) {
+        return "the source ${name} is part of Veins; it is always on"
+    }
+    if settings_broken(path) {
+        return "the settings file ${path} is broken; repair or delete it"
+    }
+    let rows = Vec.new<str>()
+    for source in SWITCHED {
+        let state = if source == name { on } else { source_on_in(path, source) }
+        rows.push("${std.json.encode(source)}: {\"on\": ${state}}")
+    }
+    let text = "{\"version\": 1, \"providers\": {${std.text.join(rows, ", ")}}}\n"
+    let cut = path.split("/")
+    try {
+        if cut.len() > 1 {
+            std.sys.Fs.make_dir_all(path[0..path.len() - cut[cut.len() - 1].len() - 1].clone())?
+        }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    } catch {
+        std.sys.IoError { .. } => return "cannot write ${path}",
+    }
+    ""
+}
