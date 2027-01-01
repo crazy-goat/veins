@@ -357,7 +357,7 @@ There is one window. Each project is a tab. `+` or Cmd+T opens a new tab.
 - **2D** and **3D** change the view of the board. The magnifier finds a part. The camera copies a picture. The eraser removes the tracks.
 - **Labels**, **Parts**, **Both sides**, **Front** and **Back** below the board show or hide things.
 - **What changed** (bottom left) is the history of the board. You can go back.
-- The menu **⋯** has **Show the code**, **Save a 3D file**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
+- The menu **⋯** has **Show the code**, **Save a 3D file**, **Drawing with sizes, to print** (the page of `veins drawing`, it opens in the browser), **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
 
 In the schematic, **Go through the schematic** shows one block at a time. **Done** keeps your mark in `<name>.approved.json`. No tool waits for it.
 
