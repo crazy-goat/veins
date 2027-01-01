@@ -109,3 +109,30 @@ test "a distance test with wrong fields is refused" {
         assert test_fault(json_value("{\"id\":\"d\",\"kind\":\"distance\",${c.0}}")).contains(c.1)
     }
 }
+
+test "export and manual ask for tests, and the manual says what to measure" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let f = new_file("t", 40.0, 30.0)
+        f.parts.push(Part { ref: "J1", kind: "Terminal-3.5-1x2", value: "5V", x: 8.0, y: 15.0 })
+        f.parts.push(Part { ref: "R1", kind: "R-7.62", value: "330R", x: 25.0, y: 15.0 })
+        f.nets.push(Net { name: "+5V", pins: ["J1.1", "R1.1"].to_vec() })
+        f.nets.push(Net { name: "GND", pins: ["J1.2", "R1.2"].to_vec() })
+        let none = tests_note(f, "no-such.board.json")
+        assert none.contains("no tests") && none.contains("\"a\":\"net +5V\"") && none.contains("\"b\":\"net GND\"")
+        // Only distances can be checked without tracks.
+        f.tests.push("{\"id\": \"size\", \"kind\": \"distance\", \"a\": \"edge left\", \"b\": \"edge right\", \"max\": 60}")
+        assert tests_note(f, "no-such.board.json").is_empty()
+        f.tests.push("{\"id\": \"small\", \"kind\": \"distance\", \"a\": \"edge left\", \"b\": \"edge right\", \"max\": 10}")
+        assert tests_note(f, "no-such.board.json").contains("1 of 2 tests of the board failed: small")
+        f.tests = Vec.new<str>()
+        f.tests.push("{\"id\": \"no-short\", \"kind\": \"open\", \"a\": \"net +5V\", \"b\": \"net GND\", \"when\": \"before_power\", \"why\": \"A short overloads the charger\", \"if_wrong\": \"Look at <J1>\"}")
+        f.tests.push("{\"id\": \"loss\", \"kind\": \"drop\", \"a\": \"J1.1\", \"b\": \"R1.1\", \"amps\": 1, \"max_mv\": 50}")
+        for (lang, apart, most) in [("en", "must not beep all the time", "At most 50 mV (1 A)"), ("pl", "nie może piszczeć", "Najwyżej 50 mV (1 A)")] {
+            let page = power_page(f, lang, items_of(f))
+            assert page.contains(apart) && page.contains("A short overloads the charger.") && page.contains("Look at &lt;J1&gt;.")
+            assert page.contains(most) && !page.contains("s-+5V")
+        }
+    }
+    }
+}
