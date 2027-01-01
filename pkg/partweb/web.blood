@@ -43,6 +43,8 @@ pub struct Found {
     pub parts: Vec<WebPart>
     /// The sources that did not answer, with the reason.
     pub failed: Vec<str>
+    /// For each of `failed`: "no_network", "limit" or "broken".
+    pub codes: Vec<str>
 }
 
 /// The addresses of VEINS_FIND_SEARCH and VEINS_FIND_DB, else the built-in ones.
@@ -111,10 +113,11 @@ fn fresh(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock } {
     }
 }
 
-/// GET an address into the cache file. The reason of a failure is the error.
-fn get(url: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+/// GET an address into the cache file. The error: the text and its code, both
+/// empty when all is well.
+fn get(url: str, path: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
     if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") {
-        return "the address is not https"
+        return ("the address is not https", "broken")
     }
     let tmp = "${path}.${std.sys.Process.pid()}"
     let proto = if url.starts_with("https://") { "=https" } else { "=http" }
@@ -124,7 +127,7 @@ fn get(url: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
     }
     let done: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
     let .Some(o) = done else {
-        return "cannot run curl"
+        return ("cannot run curl", "broken")
     }
     let good = match o.status {
         std.sys.Exit.Code { code } => code == 0,
@@ -132,14 +135,14 @@ fn get(url: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
     }
     if !good {
         let _ = try std.sys.Fs.remove(tmp)
-        return short(o.stderr.trim(), TEXT_LIMIT)
+        return (short(o.stderr.trim(), TEXT_LIMIT), sqlite_read.curl_reason(o))
     }
     try {
         std.sys.Fs.rename(tmp, path)?
     } catch {
-        std.sys.IoError { .. } => return "cannot write the cache",
+        std.sys.IoError { .. } => return ("cannot write the cache", "broken"),
     }
-    ""
+    ("", "")
 }
 
 fn text_at(v: std.json.Value, key: str) -> str {
@@ -265,12 +268,14 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
     let deadline = std.time.wall_ns() + total
     let none = Vec.new<WebPart>()
     let failed = Vec.new<str>()
+    let codes = Vec.new<str>()
     try {
         std.sys.Fs.make_dir_all(s.dir)?
     } catch {
         std.sys.IoError { .. } => {
             failed.push("cache: cannot make ${s.dir}")
-            return Found { parts: none, failed: failed }
+            codes.push("broken")
+            return Found { parts: none, failed: failed, codes: codes }
         }
     }
     // With a package the list is filtered here, so ask for more.
@@ -281,18 +286,20 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
     let answer = fresh(name)
     if answer is .None {
         let why = get(url, name)
-        if !why.is_empty() {
-            failed.push("jlcsearch (search, stock): ${why}")
+        if !why.0.is_empty() {
+            failed.push("jlcsearch (search, stock): ${why.0}")
+            codes.push(why.1.clone())
         }
         answer = fresh(name)
     }
     let .Some(got) = answer else {
-        return Found { parts: none, failed: failed }
+        return Found { parts: none, failed: failed, codes: codes }
     }
     let .Some(found) = hits(got.0, package, limit) else {
         let _ = try std.sys.Fs.remove(name)
         failed.push("jlcsearch (search, stock): the answer is not the expected JSON")
-        return Found { parts: none, failed: failed }
+        codes.push("broken")
+        return Found { parts: none, failed: failed, codes: codes }
     }
     let db = Vec.new<sqlite_read.Db>()
     let down = false
@@ -308,11 +315,12 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
             found[i].parameters = row.parameters.clone()
             found[i].db_date = row.date.clone()
         } catch {
-            sqlite_read.SqlError { message } => {
+            sqlite_read.SqlError { message, reason } => {
                 down = true
                 failed.push("jlcpcb-parts-database (maker, pdf): ${message}")
+                codes.push(if reason.is_empty() { "broken" } else { reason.clone() })
             }
         }
     }
-    Found { parts: found, failed: failed }
+    Found { parts: found, failed: failed, codes: codes }
 }

@@ -1,0 +1,303 @@
+namespace model3d
+
+// A binary STL file: all solids as triangles, one closed shell after another.
+
+/// The triangles of a flat area with holes, as indexes into `pts`. Holes are
+/// joined to the outline by a bridge, then ears are cut off.
+fn cut(pts: [geom.Pt], outer: Vec<u64>, holes: Vec<Vec<u64>>) -> Vec<(u64, u64, u64)> {
+    let ring = outer.clone()
+    // The holes from right to left, each joined at its rightmost point.
+    let order = Vec.new<(f64, u64, u64)>()
+    for i in 0..holes.len() {
+        let best: u64 = 0
+        for k in 1..holes[i].len() {
+            if pts[holes[i][k]].x > pts[holes[i][best]].x {
+                best = k
+            }
+        }
+        order.push((pts[holes[i][best]].x, i, best))
+        let at = order.len() - 1
+        while at > 0 && order[at - 1].0 < order[at].0 {
+            let keep = order[at - 1]
+            order[at - 1] = order[at]
+            order[at] = keep
+            at -= 1
+        }
+    }
+    for o in order {
+        let hole = holes[o.1].clone()
+        let m = pts[hole[o.2]]
+        // The nearest edge of the ring to the right of m.
+        let n = ring.len()
+        let near: f64 = 1e30
+        let found: u64 = n
+        for i in 0..n {
+            let a = pts[ring[i]]
+            let b = pts[ring[(i + 1) % n]]
+            if a.y <= m.y && b.y >= m.y && b.y > a.y {
+                let x = a.x + (b.x - a.x) * (m.y - a.y) / (b.y - a.y)
+                if x >= m.x - 1e-9 && x < near - 1e-9 {
+                    near = x
+                    found = if a.x > b.x { i } else { (i + 1) % n }
+                }
+            }
+        }
+        if found == n {
+            continue
+        }
+        let hit = geom.Pt { x: near, y: m.y }
+        let p = pts[ring[found]]
+        // A corner inside the triangle m, hit, p hides p: take the one with
+        // the smallest angle to the ray.
+        let flat: f64 = std.f64.abs(p.y - m.y) / std.f64.max(p.x - m.x, 1e-9)
+        for i in 0..n {
+            let q = pts[ring[i]]
+            if q.x < m.x - 1e-9 || geom.dist(q, p) < 1e-9 {
+                continue
+            }
+            let inside = if p.y >= m.y { in_triangle(q, m, hit, p) } else { in_triangle(q, m, p, hit) }
+            if !inside {
+                continue
+            }
+            let t: f64 = std.f64.abs(q.y - m.y) / std.f64.max(q.x - m.x, 1e-9)
+            if t < flat - 1e-12 && reflex(pts, ring.view_of(), i) {
+                flat = t
+                found = i
+            }
+        }
+        // A point that an earlier bridge doubled: take the copy that sees m.
+        for i in 0..n {
+            if ring[i] == ring[found] && in_corner(pts, ring.view_of(), i, m) {
+                found = i
+                break
+            }
+        }
+        let joined = Vec.with_capacity<u64>(n + hole.len() + 2)
+        for i in 0..found + 1 {
+            joined.push(ring[i])
+        }
+        for k in 0..hole.len() + 1 {
+            joined.push(hole[(o.2 + k) % hole.len()])
+        }
+        for i in found..n {
+            joined.push(ring[i])
+        }
+        ring = joined
+    }
+    ears(pts, ring)
+}
+
+fn turn(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Inside or on the edge of a counterclockwise triangle.
+fn in_triangle(p: geom.Pt, a: geom.Pt, b: geom.Pt, c: geom.Pt) -> bool {
+    turn(a, b, p) >= -1e-12 && turn(b, c, p) >= -1e-12 && turn(c, a, p) >= -1e-12
+}
+
+fn reflex(pts: [geom.Pt], ring: [u64], i: u64) -> bool {
+    let n = ring.len()
+    turn(pts[ring[(i + n - 1) % n]], pts[ring[i]], pts[ring[(i + 1) % n]]) <= 0.0
+}
+
+/// True when m lies in the inner angle of the ring at position i.
+fn in_corner(pts: [geom.Pt], ring: [u64], i: u64, m: geom.Pt) -> bool {
+    let n = ring.len()
+    let a = pts[ring[(i + n - 1) % n]]
+    let b = pts[ring[i]]
+    let c = pts[ring[(i + 1) % n]]
+    if turn(a, b, c) >= 0.0 {
+        turn(a, b, m) > 0.0 && turn(b, c, m) > 0.0
+    } else {
+        turn(a, b, m) > 0.0 || turn(b, c, m) > 0.0
+    }
+}
+
+fn ears(pts: [geom.Pt], ring: Vec<u64>) -> Vec<(u64, u64, u64)> {
+    let out = Vec.new<(u64, u64, u64)>()
+    let n = ring.len()
+    let next = Vec.new<u64>()
+    let prev = Vec.new<u64>()
+    for i in 0..n {
+        next.push((i + 1) % n)
+        prev.push((i + n - 1) % n)
+    }
+    let left = n
+    let i: u64 = 0
+    let tried: u64 = 0
+    // Flat corners and touching points only when no better ear is left.
+    let loose = false
+    while left > 3 {
+        let a = ring[prev[i]]
+        let b = ring[i]
+        let c = ring[next[i]]
+        let good = turn(pts[a], pts[b], pts[c]) > 1e-10 || loose
+        if good {
+            let k = next[next[i]]
+            while k != prev[i] {
+                let q = ring[k]
+                if q != a && q != b && q != c {
+                    let p = pts[q]
+                    if turn(pts[ring[prev[k]]], p, pts[ring[next[k]]]) <= 1e-10 && in_triangle(p, pts[a], pts[b], pts[c]) && geom.dist(p, pts[a]) > 1e-9 && geom.dist(p, pts[c]) > 1e-9 && !loose {
+                        good = false
+                        break
+                    }
+                }
+                k = next[k]
+            }
+        }
+        if good {
+            out.push((a, b, c))
+            next[prev[i]] = next[i]
+            prev[next[i]] = prev[i]
+            left -= 1
+            i = prev[i]
+            tried = 0
+            loose = false
+        } else {
+            i = next[i]
+            tried += 1
+            if tried > left {
+                loose = true
+                tried = 0
+            }
+        }
+    }
+    out.push((ring[prev[i]], ring[i], ring[next[i]]))
+    out
+}
+
+/// The triangles of one solid, 3 corners each, outward.
+pub fn triangles(s: Solid) -> Vec<view3d.V3> {
+    if !s.mesh.is_empty() {
+        return s.mesh.clone()
+    }
+    let out = Vec.new<view3d.V3>()
+    let pts = Vec.new<geom.Pt>()
+    let top = Vec.new<geom.Pt>()
+    let rings = Vec.new<Vec<u64>>()
+    let loops = s.loops.clone()
+    if s.cone {
+        loops.push(slot(geom.Pt { x: 0.0, y: 0.0 }, geom.Pt { x: 0.0, y: 0.0 }, 1.0, false))
+    }
+    for ring_of in loops {
+        let ring = Vec.new<u64>()
+        for p in points(ring_of.view_of()) {
+            ring.push(pts.len())
+            if s.cone {
+                pts.push(geom.Pt { x: p.x * s.r0, y: p.y * s.r0 })
+                top.push(geom.Pt { x: p.x * s.r1, y: p.y * s.r1 })
+            } else {
+                pts.push(p)
+                top.push(p)
+            }
+        }
+        rings.push(ring)
+    }
+    if rings.is_empty() {
+        return out
+    }
+    for ring in rings {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            let low_a = at(s, pts[a].x, pts[a].y, 0.0)
+            let low_b = at(s, pts[b].x, pts[b].y, 0.0)
+            let high_a = at(s, top[a].x, top[a].y, s.h)
+            let high_b = at(s, top[b].x, top[b].y, s.h)
+            out.push(low_a)
+            out.push(low_b)
+            out.push(high_b)
+            out.push(low_a)
+            out.push(high_b)
+            out.push(high_a)
+        }
+    }
+    let holes = Vec.new<Vec<u64>>()
+    for i in 1..rings.len() {
+        holes.push(rings[i].clone())
+    }
+    for t in cut(pts.view_of(), rings[0].clone(), holes) {
+        out.push(at(s, pts[t.0].x, pts[t.0].y, 0.0))
+        out.push(at(s, pts[t.2].x, pts[t.2].y, 0.0))
+        out.push(at(s, pts[t.1].x, pts[t.1].y, 0.0))
+        out.push(at(s, top[t.0].x, top[t.0].y, s.h))
+        out.push(at(s, top[t.1].x, top[t.1].y, s.h))
+        out.push(at(s, top[t.2].x, top[t.2].y, s.h))
+    }
+    out
+}
+
+fn push_u32(mut out: Vec<u8>, v: u64) {
+    out.push((v % 256).to_u8())
+    out.push((v / 256 % 256).to_u8())
+    out.push((v / 65536 % 256).to_u8())
+    out.push((v / 16777216 % 256).to_u8())
+}
+
+/// An IEEE single, little endian.
+fn push_float(mut out: Vec<u8>, v: f64) {
+    let a = std.f64.abs(v)
+    if a < 1e-30 {
+        push_u32(mut out, 0)
+        return
+    }
+    let e: u64 = 127
+    while a >= 2.0 {
+        a /= 2.0
+        e += 1
+    }
+    while a < 1.0 {
+        a *= 2.0
+        e -= 1
+    }
+    let m = ((a - 1.0) * 8388608.0).round().to_u64()
+    let bits = e * 8388608 + m + (if v < 0.0 { 2147483648u64 } else { 0u64 })
+    push_u32(mut out, bits)
+}
+
+pub fn stl(bodies: Vec<Body>) -> Vec<u8> {
+    let tris = Vec.new<view3d.V3>()
+    for b in bodies {
+        for s in b.solids {
+            for p in triangles(s) {
+                tris.push(p)
+            }
+        }
+    }
+    let out = Vec.new<u8>()
+    let head = "Veins: board with parts, mm"
+    for i in 0..80u64 {
+        out.push(if i < head.len() { head.byte(i) } else { 32 })
+    }
+    push_u32(mut out, tris.len() / 3)
+    let i: u64 = 0
+    while i + 3 <= tris.len() {
+        let a = tris[i]
+        let b = tris[i + 1]
+        let c = tris[i + 2]
+        let ux = b.x - a.x
+        let uy = b.y - a.y
+        let uz = b.z - a.z
+        let vx = c.x - a.x
+        let vy = c.y - a.y
+        let vz = c.z - a.z
+        let nx = uy * vz - uz * vy
+        let ny = uz * vx - ux * vz
+        let nz = ux * vy - uy * vx
+        let len = std.f64.max(std.f64.sqrt(nx * nx + ny * ny + nz * nz), 1e-30)
+        push_float(mut out, nx / len)
+        push_float(mut out, ny / len)
+        push_float(mut out, nz / len)
+        for p in [a, b, c] {
+            push_float(mut out, p.x)
+            push_float(mut out, p.y)
+            push_float(mut out, p.z)
+        }
+        out.push(0)
+        out.push(0)
+        i += 3
+    }
+    out
+}
