@@ -43,8 +43,29 @@ pub struct Found {
     pub parts: Vec<WebPart>
     /// The sources that did not answer, with the reason.
     pub failed: Vec<str>
-    /// For each of `failed`: "no_network", "limit" or "broken".
+    /// For each of `failed`: "no_network", "limit", "missing", "broken" or
+    /// "local" (this computer could not make the request).
     pub codes: Vec<str>
+}
+
+/// The true cause of a code and what the person can do.
+fn cause(code: str) -> str {
+    if code == "no_network" {
+        "No answer from the server (no network, or the server is too slow). Check the network, then try again."
+    } else if code == "limit" {
+        "The source permits no more requests now. Try again in a few minutes."
+    } else if code == "missing" {
+        "A file is not on the server. Your network is good. Try again later; if it stays so, report it to Veins."
+    } else if code == "broken" {
+        "The server sent an error or a broken answer. Your network is good. Try again later."
+    } else {
+        "This computer could not make the request."
+    }
+}
+
+/// One text of `failed`: the source, the cause and what to do, the detail.
+fn failure(source: str, code: str, detail: str) -> str {
+    "${source}: ${cause(code)} (${detail})"
 }
 
 /// The addresses of VEINS_FIND_SEARCH and VEINS_FIND_DB, else the built-in ones.
@@ -117,7 +138,7 @@ fn fresh(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock } {
 /// empty when all is well.
 fn get(url: str, path: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
     if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") {
-        return ("the address is not https", "broken")
+        return ("the address is not https", "local")
     }
     let tmp = "${path}.${std.sys.Process.pid()}"
     let proto = if url.starts_with("https://") { "=https" } else { "=http" }
@@ -127,7 +148,7 @@ fn get(url: str, path: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } 
     }
     let done: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
     let .Some(o) = done else {
-        return ("cannot run curl", "broken")
+        return ("cannot run curl", "local")
     }
     let good = match o.status {
         std.sys.Exit.Code { code } => code == 0,
@@ -140,7 +161,7 @@ fn get(url: str, path: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } 
     try {
         std.sys.Fs.rename(tmp, path)?
     } catch {
-        std.sys.IoError { .. } => return ("cannot write the cache", "broken"),
+        std.sys.IoError { .. } => return ("cannot write the cache", "local"),
     }
     ("", "")
 }
@@ -273,8 +294,8 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
         std.sys.Fs.make_dir_all(s.dir)?
     } catch {
         std.sys.IoError { .. } => {
-            failed.push("cache: cannot make ${s.dir}")
-            codes.push("broken")
+            failed.push(failure("cache", "local", "cannot make ${s.dir}"))
+            codes.push("local")
             return Found { parts: none, failed: failed, codes: codes }
         }
     }
@@ -287,7 +308,7 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
     if answer is .None {
         let why = get(url, name)
         if !why.0.is_empty() {
-            failed.push("jlcsearch (search, stock): ${why.0}")
+            failed.push(failure("jlcsearch (search, stock)", why.1, why.0))
             codes.push(why.1.clone())
         }
         answer = fresh(name)
@@ -297,7 +318,7 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
     }
     let .Some(found) = hits(got.0, package, limit) else {
         let _ = try std.sys.Fs.remove(name)
-        failed.push("jlcsearch (search, stock): the answer is not the expected JSON")
+        failed.push(failure("jlcsearch (search, stock)", "broken", "the answer is not the expected JSON"))
         codes.push("broken")
         return Found { parts: none, failed: failed, codes: codes }
     }
@@ -317,8 +338,9 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
         } catch {
             sqlite_read.SqlError { message, reason } => {
                 down = true
-                failed.push("jlcpcb-parts-database (maker, pdf): ${message}")
-                codes.push(if reason.is_empty() { "broken" } else { reason.clone() })
+                let code: str = if reason.is_empty() { "broken" } else { reason.clone() }
+                failed.push(failure("jlcpcb-parts-database (maker, pdf)", code, message))
+                codes.push(code)
             }
         }
     }

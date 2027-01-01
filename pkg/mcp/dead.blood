@@ -1,0 +1,183 @@
+namespace mcp
+
+// A run that dies (killed, crash, no power) says nothing and leaves files half
+// written. Before a run the board and the tracks are kept beside the board.
+// The first who looks after a death puts them back, or keeps the best board of
+// an Optimize run, and the history names the program.
+
+@derive(std.Json)
+struct BeforeRun {
+    board: str
+    /// "": there were no tracks.
+    routed: str
+    straight: str
+    /// The change of the history with these files.
+    back: u64
+}
+
+fn before_file(base: str) -> str {
+    "${base}.run-before.json"
+}
+
+/// The board as the run wrote it last: only this board is put back.
+fn run_board_file(base: str) -> str {
+    "${base}.run-board"
+}
+
+fn keep_before(path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = run_base(path)
+    let _ = history_record(path, "person", "")
+    let all = history(path)
+    let kept = BeforeRun {
+        board: read_maybe(path) ?? "",
+        routed: read_maybe("${base}.routed.json") ?? "",
+        straight: read_maybe("${base}.straight.routed.json") ?? "",
+        back: if all.is_empty() { 0u64 } else { all[all.len() - 1].id },
+    }
+    let _ = remove_file(run_board_file(base))
+    let _ = write_whole(before_file(base), std.json.encode(kept))
+}
+
+fn forget_before(base: str) needs { std.sys.Fs } {
+    let _ = remove_file(before_file(base))
+    let _ = remove_file(run_board_file(base))
+}
+
+fn read_before(base: str) -> Option<BeforeRun> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe(before_file(base)) else { return .None }
+    try {
+        .Some(std.json.decode<BeforeRun>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn put_tracks(file: str, text: str) needs { std.sys.Fs, std.sys.Process } {
+    if text.is_empty() {
+        let _ = remove_file(file)
+    } else {
+        let _ = write_whole(file, text)
+    }
+}
+
+/// Clean up after a run that died. Nothing happens for a run that lives or
+/// that ended.
+pub fn settle_dead(path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = run_base(path)
+    if !file_there(before_file(base)) { return }
+    if !(read_status(base) is .Some(first) && first.state == "running") { return }
+    let kept = false
+    try {
+        match std.sys.Fs.try_lock_path("${base}.route")? {
+            .Some(lock) => {
+                // Read again with the lock: the worker writes its end first.
+                if read_status(base) is .Some(s) && s.state == "running" && read_before(base) is .Some(before) {
+                    kept = settle_locked(path, base, mut s.clone(), before)
+                } else {
+                    std.sys.Fs.Lock.release(move lock)
+                    return
+                }
+                std.sys.Fs.Lock.release(move lock)
+            }
+            .None => return,
+        }
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let _ = history_record(path, "program", if kept { "Kept the best board of a run that stopped" } else { "A run stopped: back to the board before it" })
+}
+
+fn status_of_file(file: str) -> Option<RunStatus> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe(file) else { return .None }
+    try {
+        .Some(std.json.decode<RunStatus>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// True: the best board of an Optimize run stays.
+fn settle_locked(path: str, base: str, mut s: RunStatus, before: BeforeRun) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid = s.pid
+    stop_trials(base)
+    sweep_run(base, pid)
+    let routed = "${base}.routed.json"
+    let straight = "${base}.straight.routed.json"
+    let now = read_maybe(routed) ?? ""
+    let hash: str = match try load(path) {
+        .Ok(f) => input_hash(f),
+        .Err(_) => "",
+    }
+    // Optimize writes only complete boards. Tracks that fit the board and are
+    // new are such a board; moved parts without their tracks are not.
+    let kept = !s.stages.is_empty() && s.stages[0] == "optimize" && now != before.routed && read_routed(routed) is .Some(r) && r.1 == hash
+    if kept {
+        if !(read_routed(straight) is .Some(r) && r.1 == hash) {
+            let _ = write_whole(straight, now)
+        }
+        if s.optimize is .Some(o) {
+            let done = o.clone()
+            done.gains = std.num.max(done.gains, 1u64)
+            done.ended = "the program stopped"
+            s.optimize = .Some(done)
+        }
+    } else {
+        let wrote = read_maybe(run_board_file(base)) ?? ""
+        if !wrote.is_empty() && (match try load(path) { .Ok(f) => format(f) == wrote, .Err(_) => false }) {
+            let _ = write_whole(path, before.board)
+        }
+        put_tracks(routed, before.routed)
+        put_tracks(straight, before.straight)
+        s.optimize = .None
+    }
+    for end in [".live.json", ".live.try.json", ".live.board.json", ".progress"] {
+        let _ = remove_file("${base}${end}")
+    }
+    s.state = if kept { "done" } else { "failed" }
+    s.stage = ""
+    s.reason = "the worker process ended without a result; see ${base}.route.log"
+    // The files are those of before: so is what is known about them.
+    if !kept && status_of_file("${base}.route-before.json") is .Some(old) {
+        s = old.clone()
+        s.optimize = .None
+        s.pid = pid
+    }
+    s.died = if kept { "kept" } else { "undone" }
+    s.back = before.back
+    write_status(base, s)
+    forget_before(base)
+    sweep_dead(base)
+    kept
+}
+
+/// What to tell the person about a run that died, "" when there is none or the
+/// person closed it. The next run takes it away.
+pub fn dead_words(path: str) -> str needs { std.sys.Fs } {
+    match read_status(run_base(path)) {
+        .Some(s) => if s.died == "kept" {
+            "The program stopped before the end. It kept the best board so far. Undo brings the old one back."
+        } else if s.died == "undone" {
+            "The program stopped before the end. Your board is as it was before the run. Start it again."
+        } else {
+            ""
+        },
+        .None => "",
+    }
+}
+
+/// The number of the change that Undo goes to after a kept board, else 0.
+pub fn dead_back(path: str) -> u64 needs { std.sys.Fs } {
+    match read_status(run_base(path)) {
+        .Some(s) => if s.died == "kept" { s.back } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+/// The person read the message.
+pub fn dismiss_dead(path: str) needs { std.sys.Fs, std.sys.Process } {
+    let base = run_base(path)
+    if read_status(base) is .Some(s) && (s.died == "kept" || s.died == "undone") {
+        s.died = "seen"
+        write_status(base, s)
+    }
+}

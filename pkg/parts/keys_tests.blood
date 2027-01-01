@@ -1,0 +1,25 @@
+namespace parts
+
+test "a key file that others can read is refused; no state shows a key" {
+    provide { std.sys.Host } {
+    let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-find/keys-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/provider-keys"
+    std.sys.Fs.write(path, std.bytes.of_str("mouser=test-key-123\n"))?
+    let chmod = std.sys.command("chmod")
+    for a in ["600", path.clone()] {
+        std.sys.arg(mut chmod, a)
+    }
+    std.sys.Process.run(chmod)?
+    assert(keys_refused(path).is_empty() && key_state(path, "mouser") == "set (file)")
+    assert(key_state(path, "farnell") == "missing" && key_variable("tme-token") == "VEINS_KEY_TME_TOKEN")
+    let wide = std.sys.command("chmod")
+    for a in ["644", path.clone()] {
+        std.sys.arg(mut wide, a)
+    }
+    std.sys.Process.run(wide)?
+    assert(keys_refused(path).contains("chmod 600") && !keys_refused(path).contains("test-key"))
+    assert(key_state(path, "mouser") == "missing")
+    std.sys.Fs.remove_tree(dir)?
+    }
+}

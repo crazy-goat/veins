@@ -1,0 +1,46 @@
+/// The keys of shops, for the shops that come later. A key is in an
+/// environment variable or in one file that only its person can read. It is
+/// never in a board, a log, an answer or an argument: the shell of the person
+/// reads it from the terminal and writes the file.
+namespace parts
+
+pub const KEY_NAMES: [str; 6] = ["tme-token", "tme-secret", "mouser", "digikey-id", "digikey-secret", "farnell"]
+
+/// The key file, one "name=key" line for each key. VEINS_KEYS overrides it.
+pub fn keys_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    place_of("VEINS_KEYS", "Application Support", "XDG_CONFIG_HOME", ".config", "provider-keys")
+}
+
+/// The variable that wins over the file, for example VEINS_KEY_TME_TOKEN.
+pub fn key_variable(name: str) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        out.push(if c == '-' { '_' } else if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    "VEINS_KEY_${std.text.from_utf8(out) catch { _ => "" }}"
+}
+
+/// Why the key file is not used, with the command that repairs it, or "".
+pub fn keys_refused(path: str) -> str needs { std.sys.Fs } {
+    let mode: Option<u16> = try { .Some(std.sys.Fs.stat(path)?.mode) } catch { std.sys.IoError { .. } => .None }
+    if mode is .Some(m) && (m.to_u64() & 63) != 0 {
+        return "the key file is not used: other users can read or change it. Repair it: chmod 600 '${path}'"
+    }
+    ""
+}
+
+/// "set (environment)", "set (file)" or "missing". Never the key itself.
+pub fn key_state(path: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty(key_variable(name)) is .Some(_) {
+        return "set (environment)"
+    }
+    if keys_refused(path).is_empty() && read_opt(path) is .Some(text) {
+        for line in text.split("\n") {
+            if line.starts_with("${name}=") && line.len() > name.len() + 1 {
+                return "set (file)"
+            }
+        }
+    }
+    "missing"
+}

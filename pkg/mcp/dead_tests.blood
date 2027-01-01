@@ -1,0 +1,35 @@
+namespace mcp
+
+// A dead run leaves the board from before it, or the best board of Optimize.
+
+fn dead_status(base: str, stage: str) needs { std.sys.Fs, std.sys.Process } {
+    write_status(base, RunStatus { state: "running", pid: 0u64, stages: [stage.clone()].to_vec(), stage: stage.clone(), stage_started: 0u64, hash: "", reason: "", results: Vec.new<StageResult>() })
+}
+
+test "a dead run puts the tracks back and the history names the program" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/dead-${std.sys.Process.pid()}"
+        let done = try std.sys.Fs.make_dir_all(dir)
+        assert done.is_ok()
+        let path = "$dir/a.board.json"
+        let base = run_base(path)
+        assert write_whole(path, format(new_file("a", 20.0, 20.0)))
+        assert write_whole("${base}.routed.json", "old")
+        keep_before(path)
+        // The run takes the tracks away and dies.
+        assert remove_file("${base}.routed.json")
+        dead_status(base, "route")
+        let _ = history_record(path, "person", "")
+        assert read_maybe("${base}.routed.json") == .Some("old")
+        assert dead_words(path).contains("as it was before the run")
+        for e in history(path) {
+            assert e.who != "person" || e.id == 1u64
+        }
+        dismiss_dead(path)
+        assert dead_words(path).is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
