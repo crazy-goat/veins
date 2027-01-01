@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 ### Fixed
 
 - Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
+- A slow part search no longer switches off the server of makers and data sheets for 10 minutes: a pause starts only when that server had its full time and did not answer (#182).
 - Three messages now give the next step: a missing library part, a missing element, and `veins finish` on a board with no tracks.
 - A part that `component_create` makes from a template or a built-in type now says that its height is an estimate, unless you give the height. A drawn 3D model alone does not make a guessed height known.
 - A part of a template or of a `base` takes the height of its family from the table with data sheets, also with another name (`base: C-5.0`, template `dip`). A component file from before the mark with the default height of its template gets it too (issue 183).
@@ -25,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- The menu of the window has **Drawing with sizes, to print** (#68).
 - A thin line on the print between the pin words of two plugs that face each other. "GND GND" now reads as two words (#42).
 - The button **I have seen the tests** in the window. When a test changes or goes away later, the window, `veins check` and the manual say so until you look again (#73).
 - The stage **Measurements**: `veins export` and `veins manual` need a test of the board that passed, so that a person knows what to measure before the first power on. `veins test <board> --first`, the MCP call `test_add` with `first: true` and the button **Write the first tests** write the first ones (#50).
