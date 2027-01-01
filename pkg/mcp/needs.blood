@@ -22,10 +22,6 @@ pub struct FindHit {
 /// Most hits of one need.
 const FIND_HITS: u64 = 3
 
-fn plain_words(text: str) -> str {
-    " ${std.text.join(std.text.join(lower(text).split("-"), " ").split("_"), " ")} "
-}
-
 fn hit_of(from: str, value: str, why: str) -> Option<FindHit> needs { std.sys.Fs, std.sys.Env } {
     let builtin = !from.contains(":")
     let c = if builtin {
@@ -93,7 +89,7 @@ fn hit_of(from: str, value: str, why: str) -> Option<FindHit> needs { std.sys.Fs
 /// "with legs" or "SMD" in a need: (by hand wanted, SMD wanted, the need
 /// without these words).
 fn wish(need: str) -> (bool, bool, str) {
-    let text = plain_words(need)
+    let text = providers.plain_words(need)
     let legs = text.contains(" with legs ") || text.contains(" through hole ") || text.contains(" tht ")
     let smd = text.contains(" smd ") || text.contains(" smt ")
     let rest = text
@@ -110,70 +106,12 @@ fn fits(h: FindHit, legs: bool, smd: bool) -> bool {
 /// The rows of the word table that a need matches: the longest words win.
 fn table_hits(need: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
     // "3 mm" is "3mm".
-    let text = std.text.replace(plain_words(need), " mm ", "mm ")
-    let best: u64 = 0
-    let answers = ""
-    let why = ""
-    // "LED with resistor" asks for the LED: what stands before "with" decides.
-    let head: str = text
-    for cut in [" with ", " and "] {
-        let parts_of = head.split(cut)
-        if parts_of.len() > 1 {
-            head = "${parts_of[0]} "
-        }
-    }
-    // The kind first.
-    for rows in [BOARD_WORDS.to_vec(), KIND_WORDS.to_vec()] {
-        for row in rows {
-            let cells = row.split("|")
-            for word in cells[0].split(",") {
-                let w = plain_words(word.trim())
-                if text.contains(w) && w.len() + 1000 > best {
-                    best = w.len() + 1000
-                    answers = cells[1].trim().clone()
-                    why = cells[2].trim().clone()
-                }
-            }
-        }
-    }
-    let named = false
-    for row in FIND_WORDS {
-        for word in row.split("|")[0].split(",") {
-            let all = true
-            for one in plain_words(word.trim()).trim().split(" ") {
-                all = all && head.contains(" ${one} ")
-            }
-            named = named || all
-        }
-    }
-    let asked_text: str = if named { head } else { text }
-    for row in FIND_WORDS {
-        let cells = row.split("|")
-        if cells.len() != 3 {
-            continue
-        }
-        for word in cells[0].split(",") {
-            let w = plain_words(word.trim())
-            // All words of the row are in the need, in any order.
-            let all = true
-            for one in w.trim().split(" ") {
-                all = all && asked_text.contains(" ${one} ")
-            }
-            if all && w.len() > best {
-                best = w.len()
-                answers = cells[1].trim().clone()
-                why = cells[2].trim().clone()
-            }
-        }
-    }
+    let text = std.text.replace(providers.plain_words(need), " mm ", "mm ")
     let out = Vec.new<FindHit>()
-    if answers.is_empty() {
-        return out
-    }
-    for a in answers.split(";") {
-        let pair = a.trim().split("=")
-        let value: str = if pair.len() > 1 { pair[1].clone() } else { "" }
-        let from: str = pair[0].clone()
+    for row in providers.search(providers.Provider.Words, providers.context(.None), providers.Query { text: need.clone() }) {
+        let value: str = row.value.clone()
+        let from: str = row.from.clone()
+        let why: str = row.description.clone()
         // A row of pins: "terminal 3" is Terminal-3.5-1x3.
         for (kind, usual) in [("Terminal-3.5-1x", "2"), ("PinHeader-1x", "4"), ("PinSocket-1x", "4")] {
             if from == "${kind}${usual}" {
@@ -255,7 +193,7 @@ fn unmarked(word: str) -> str {
 
 /// A word that the tables know.
 fn known_word(word: str) -> bool {
-    for rows in [FIND_WORDS.to_vec(), KIND_WORDS.to_vec()] {
+    for rows in [providers.FIND_WORDS.to_vec(), providers.KIND_WORDS.to_vec()] {
         for row in rows {
             for phrase in row.split("|")[0].split(",") {
                 if " ${phrase.trim()} ".contains(" ${word} ") {
@@ -269,7 +207,7 @@ fn known_word(word: str) -> bool {
 
 /// A word that the tables have as a whole phrase.
 fn whole_phrase(word: str) -> bool {
-    for rows in [FIND_WORDS.to_vec(), KIND_WORDS.to_vec()] {
+    for rows in [providers.FIND_WORDS.to_vec(), providers.KIND_WORDS.to_vec()] {
         for row in rows {
             for phrase in row.split("|")[0].split(",") {
                 if phrase.trim() == word {
@@ -387,7 +325,7 @@ fn ranked_hits(need: str, legs: bool, smd_wanted: bool) -> Vec<FindHit> needs { 
             words.push(padded(w))
         }
     }
-    let found = parts.search_index(parts.default_dir(), words, 200)
+    let found = providers.search(providers.Provider.Kicad, providers.context(.None), providers.Query { words: words.clone(), limit: 200 })
     let scored = Vec.new<(u64, str, str)>()
     for e in found {
         let variant: u64 = if e.name.ends_with("_Small") || e.name.ends_with("_US") { 1000 } else { 0 }
@@ -627,11 +565,11 @@ fn named_parts(need: str) -> Vec<str> {
     if need.trim().split(" ").len() < 8 {
         return out
     }
-    let text = std.text.replace(plain_words(need), " mm ", "mm ")
-    for row in FIND_WORDS {
+    let text = std.text.replace(providers.plain_words(need), " mm ", "mm ")
+    for row in providers.FIND_WORDS {
         let longest = ""
         for word in row.split("|")[0].split(",") {
-            let w = plain_words(word.trim())
+            let w = providers.plain_words(word.trim())
             if text.contains(w) && word.trim().len() > longest.len() {
                 longest = word.trim().clone()
             }
@@ -651,7 +589,7 @@ fn named_parts(need: str) -> Vec<str> {
     for a in out {
         let inside = false
         for b in out {
-            inside = inside || b != a && plain_words(b).contains(plain_words(a))
+            inside = inside || b != a && providers.plain_words(b).contains(providers.plain_words(a))
         }
         if !inside {
             kept.push(a.clone())

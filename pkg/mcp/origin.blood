@@ -23,18 +23,6 @@ pub fn type_of(p: Part) -> Option<PartType> {
     }
 }
 
-/// Library and name of "kicad:<Library>:<Name>".
-fn kicad_name(from: str) -> Option<(str, str)> {
-    if !from.starts_with("kicad:") {
-        return .None
-    }
-    let words = from[6..].clone().split(":")
-    if words.len() != 2 || !parts.safe_name(words[0]) || !parts.safe_name(words[1]) {
-        return .None
-    }
-    .Some((words[0].clone(), words[1].clone()))
-}
-
 /// The component file of an origin, relative to the board file.
 pub fn component_path(from: str) -> Option<str> {
     if from.starts_with("file:") {
@@ -52,7 +40,7 @@ pub fn component_path(from: str) -> Option<str> {
         let name = from[5..].clone()
         return if parts.safe_name(name) { .Some("parts/user.${name}.part.json") } else { .None }
     }
-    let .Some(k) = kicad_name(from) else {
+    let .Some(k) = providers.kicad_name(from) else {
         return .None
     }
     .Some("parts/${k.0}.${k.1}.part.json")
@@ -150,80 +138,22 @@ fn missing_element(p: Part) -> (str, str) {
     }
 }
 
-/// The text of a .kicad_sym library of the library directory.
-fn symbol_file(dir: str, library: str) -> Option<kicad.Node> needs { std.sys.Fs } {
-    let .Some(text) = read_maybe("${dir}/${library}.kicad_sym") else {
-        return .None
-    }
-    parts.symbol_library(text)
-}
-
-fn footprint_file(dir: str, library: str, name: str) -> Option<parts.Component> needs { std.sys.Fs } {
-    let .Some(text) = read_maybe("${dir}/${library}.pretty/${name}.kicad_mod") else {
-        return .None
-    }
-    parts.footprint_of(text, library)
-}
-
-/// "kicad:<Library>:<Name>": a footprint or a symbol of a fetched library,
-/// from the collection, else from the unpacked files.
-pub fn from_library(dir: str, from: str) -> Option<parts.Component> needs { std.sys.Fs } {
-    let .Some(k) = kicad_name(from) else {
-        return .None
-    }
-    if parts.footprint_named(dir, k.0, k.1) is .Some(c) {
-        return .Some(c)
-    }
-    if parts.symbol_named(dir, k.0, k.1) is .Some(c) {
-        return .Some(c)
-    }
-    if footprint_file(dir, k.0, k.1) is .Some(c) {
-        return .Some(c)
-    }
-    let .Some(lib) = symbol_file(dir, k.0) else {
-        return .None
-    }
-    let .Some(found) = parts.symbol_of(lib, k.1, k.0) else {
-        return .None
-    }
-    let c = found.component.clone()
-    let words = found.footprint.split(":")
-    if words.len() == 2 && parts.safe_name(words[0]) && parts.safe_name(words[1]) {
-        if footprint_file(dir, words[0], words[1]) is .Some(f) {
-            c.footprint = f.footprint.clone()
-        }
-    }
-    .Some(c)
-}
-
-/// An own component of the user directory.
-pub fn from_user(dir: str, from: str) -> Option<parts.Component> needs { std.sys.Fs } {
-    let name = from[5..].clone()
-    if !parts.safe_name(name) {
-        return .None
-    }
-    let .Some(text) = read_maybe("${dir}/${name}.part.json") else {
-        return .None
-    }
-    parts.decode(text)
-}
-
 /// The element of a user:, lib: or kicad: origin.
 pub fn element_of(from: str) -> Option<parts.Component> needs { std.sys.Fs, std.sys.Env } {
     if from.starts_with("user:") {
-        return from_user(parts.user_dir(), from)
+        return providers.shape(providers.Provider.Own, providers.context(.None), from)
     }
     if from.starts_with("lib:") {
         let name = from[4..].clone()
         if !parts.safe_name(name) {
             return .None
         }
-        let .Some(c) = parts.component_named(parts.default_dir(), name) else {
+        let .Some(c) = providers.shape(providers.Provider.Kicad, providers.context(.None), from) else {
             return .None
         }
         return .Some(unit_names(usual(c)))
     }
-    let .Some(c) = from_library(parts.default_dir(), from) else {
+    let .Some(c) = providers.shape(providers.Provider.Kicad, providers.context(.None), from) else {
         return .None
     }
     .Some(unit_names(c))
@@ -245,7 +175,7 @@ fn usual(c: parts.Component) -> parts.Component needs { std.sys.Fs, std.sys.Env 
     if want.is_empty() {
         return out
     }
-    if from_library(parts.default_dir(), want) is .Some(k) && same_pins(k, c) {
+    if providers.from_library(parts.default_dir(), want) is .Some(k) && same_pins(k, c) {
         out.footprint = k.footprint.clone()
         if !(out.footprint.height > 0.0) {
             out.footprint.height = c.footprint.height

@@ -106,6 +106,7 @@ bin/bench --all --timeout 180
 | `pkg/render` | Static SVG and animated HTML output |
 | `pkg/verify` | Independent verifier in Blood |
 | `pkg/kicad` | KiCad `.kicad_pcb` import |
+| `pkg/providers` | The sources of parts behind one interface: `words`, `own`, `kicad`, `jlc-community` |
 | `pkg/drops` | Optional last step after bending: `blood run drops.main -- <routed.json> <out.json>` adds teardrops at pads, vias and junctions |
 | `pkg/gerber` | Factory files: `blood run gerber.main -- <routed.json> <outdir>` writes Gerber and Excellon |
 | `pkg/fill` | Ground fill, a last step: `blood run fill.main -- <routed.json> <out.json> [--net GND] [--side front\|back\|both] [--size 0..1]` writes the board with `fills` and a picture `<out.json>.svg` |
@@ -115,6 +116,15 @@ bin/bench --all --timeout 180
 | `pkg/relay` | Relay pass: lays the worst connections of a routed board again, keeps a new one only when the score is better. `blood run relay.main -- in.routed.json out.routed.json` |
 
 The helper scripts are `bin/veins` and `bin/bench`. The workspace pins Blood 0.0.25 in `workspace.blood`.
+
+## A new source of parts
+
+1. Add `pkg/providers/<name>.blood`: a search function, and a shape function if the source gives pins.
+2. In `pkg/providers/provider.blood` add the variant to `Provider`. `blood check` names each `match` that needs an arm.
+3. A web source answers `Answer`: its parts and its `Problem`s (`no_key`, `no_network`, `limit`, `broken`). Add it to `search_all`.
+4. A new local source needs its own call in `pkg/mcp` (`needs.blood`, `browse.blood` or `find.blood`), because the order is the rank.
+5. Two web sources need more work first: equal parts are not merged, and `part_find` names `jlc-community` and its two sites.
+6. Take pins only from shape data, never from a shop or a list. Add a test with a local server.
 
 ## Examples
 

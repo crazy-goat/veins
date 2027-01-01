@@ -1,0 +1,80 @@
+namespace providers
+
+// The provider `kicad`: the fetched KiCad libraries. The conversion and the
+// index are in pkg/parts.
+
+/// The components of the collection whose index row has all words.
+fn kicad_search(c: Context, q: Query) -> Vec<Hit> needs { std.sys.Fs } {
+    let out = Vec.new<Hit>()
+    for e in parts.search_index(c.libraries, q.words, q.limit) {
+        out.push(Hit { from: "lib:${e.name}", name: e.name.clone(), description: e.description.clone(), pins: e.pins, choices: e.choices })
+    }
+    out
+}
+
+/// "lib:NAME" or "kicad:<Library>:<Name>".
+fn kicad_shape(c: Context, from: str) -> Option<parts.Component> needs { std.sys.Fs } {
+    if from.starts_with("lib:") {
+        let name = from[4..].clone()
+        return if parts.safe_name(name) { parts.component_named(c.libraries, name) } else { .None }
+    }
+    from_library(c.libraries, from)
+}
+
+/// Library and name of "kicad:<Library>:<Name>".
+pub fn kicad_name(from: str) -> Option<(str, str)> {
+    if !from.starts_with("kicad:") {
+        return .None
+    }
+    let words = from[6..].clone().split(":")
+    if words.len() != 2 || !parts.safe_name(words[0]) || !parts.safe_name(words[1]) {
+        return .None
+    }
+    .Some((words[0].clone(), words[1].clone()))
+}
+
+/// The text of a .kicad_sym library of the library directory.
+pub fn symbol_file(dir: str, library: str) -> Option<kicad.Node> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${dir}/${library}.kicad_sym") else {
+        return .None
+    }
+    parts.symbol_library(text)
+}
+
+pub fn footprint_file(dir: str, library: str, name: str) -> Option<parts.Component> needs { std.sys.Fs } {
+    let .Some(text) = read_maybe("${dir}/${library}.pretty/${name}.kicad_mod") else {
+        return .None
+    }
+    parts.footprint_of(text, library)
+}
+
+/// "kicad:<Library>:<Name>": a footprint or a symbol of a fetched library,
+/// from the collection, else from the unpacked files.
+pub fn from_library(dir: str, from: str) -> Option<parts.Component> needs { std.sys.Fs } {
+    let .Some(k) = kicad_name(from) else {
+        return .None
+    }
+    if parts.footprint_named(dir, k.0, k.1) is .Some(c) {
+        return .Some(c)
+    }
+    if parts.symbol_named(dir, k.0, k.1) is .Some(c) {
+        return .Some(c)
+    }
+    if footprint_file(dir, k.0, k.1) is .Some(c) {
+        return .Some(c)
+    }
+    let .Some(lib) = symbol_file(dir, k.0) else {
+        return .None
+    }
+    let .Some(found) = parts.symbol_of(lib, k.1, k.0) else {
+        return .None
+    }
+    let c = found.component.clone()
+    let words = found.footprint.split(":")
+    if words.len() == 2 && parts.safe_name(words[0]) && parts.safe_name(words[1]) {
+        if footprint_file(dir, words[0], words[1]) is .Some(f) {
+            c.footprint = f.footprint.clone()
+        }
+    }
+    .Some(c)
+}
