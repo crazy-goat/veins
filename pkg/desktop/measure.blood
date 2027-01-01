@@ -9,6 +9,8 @@ const MEASURE: str = "Measurements"
 fn look_tests(mut s: Viewer, f: mcp.BoardFile) needs { std.sys.Fs } {
     s.tests = mcp.run_tests(f, s.file)
     s.tests_gap = mcp.tests_gap(f, s.tests)
+    s.tests_changed = mcp.tests_since_mark(f, s.file)
+    s.tests_marked = mcp.tests_marked(f, s.file)
 }
 
 fn tests_failed(s: Viewer) -> u64 {
@@ -26,7 +28,7 @@ pub fn measure_words(s: Viewer) -> str {
     for t in s.tests {
         if t.result == "passed" { passed += 1 }
     }
-    if bad > 0 { "$bad failed" } else if s.tests.is_empty() { if s.tests_gap.is_empty() { "nothing to test" } else { "no tests" } } else if !s.tests_gap.is_empty() { "not complete" } else if passed < s.tests.len() { "$passed of ${s.tests.len()} passed" } else { "$passed passed" }
+    if bad > 0 { "$bad failed" } else if !s.tests_changed.is_empty() { "${s.tests_changed.len()} changed" } else if s.tests.is_empty() { if s.tests_gap.is_empty() { "nothing to test" } else { "no tests" } } else if !s.tests_gap.is_empty() { "not complete" } else if passed < s.tests.len() { "$passed of ${s.tests.len()} passed" } else { "$passed passed" }
 }
 
 /// The air above the row: the text before it keeps its lower edge.
@@ -70,11 +72,33 @@ fn write_first_tests(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     look(mut s)
 }
 
+/// The button "I have seen the tests". It keeps the tests that the card shows:
+/// a board that changed on the disk a moment ago is shown first.
+fn see_tests(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shown = mcp.since_mark_words(s.tests_changed)
+    look(mut s)
+    if mcp.since_mark_words(s.tests_changed) != shown { return }
+    if (try mcp.load(s.file)) is .Ok(f) {
+        s.notice = if mcp.mark_tests(f, s.file) { "" } else { "cannot write the file beside the board" }
+        s.tests_changed = mcp.tests_since_mark(f, s.file)
+        s.tests_marked = mcp.tests_marked(f, s.file)
+    }
+}
+
 /// The card of the row.
 fn tests_card(mut v: ui.View<Msg>, s: Viewer, l: Ink, width: f64) {
     heading(mut v, l, MEASURE)
     if s.tests.is_empty() {
         lines(mut v, "none", if s.tests_gap.is_empty() { "No connection joins two parts, so there is nothing to measure." } else { "The board has no tests yet. A test says what you measure on the real board before the first power on." }, l.quiet, width)
+    }
+    if !s.tests_changed.is_empty() {
+        lines(mut v, "since", "${mcp.since_mark_words(s.tests_changed)}:", l.head, width)
+        for i in 0..s.tests_changed.len() { lines(mut v, "c$i", s.tests_changed[i], l.text, width) }
+    }
+    if !s.tests_marked && (!s.tests.is_empty() || !s.tests_changed.is_empty()) {
+        wide_button(mut v, "seen", "I have seen the tests", l, width, Msg.SeenTests)
+    } else if s.tests_marked && !s.tests.is_empty() {
+        lines(mut v, "marked", "You have seen these tests.", l.quiet, width)
     }
     for i in 0..s.tests.len() {
         let t = s.tests[i].clone()
