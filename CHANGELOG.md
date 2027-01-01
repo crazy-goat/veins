@@ -26,11 +26,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Printed texts without a part: `turn` (0, 90, 180, 270 degrees), a place such as `"at": "bottom-left"`, and the words `{version}` and `{date}`. The board has a field `version`. In the board JSON, in Lua and in `board_set`.
 - Window: "+ Text" beside "Move parts" adds a printed text. A press takes a text: move it with the mouse or the arrow keys, change its words and height, turn it, put it on the other side, or delete it. Undo works for each step.
 - Window: no headline while the tracks are drawn. The list of steps stays in its place and shows which step runs (#100).
+- Manual: a first test with numbered steps. The field `first_test` has an action, a result and what to check for each light and control; each ready block gives its steps in English and Polish. `veins manual` and `veins export` ask for them when they are missing (#37).
+
+- The small pictures of the start page are in the cache directory (`~/.cache/veins/thumbs`), are smaller, and go away when a project is forgotten (#51).
+- Release candidates (`vX.Y.Z-rc.N`): end to end tests of the packed program, without a language model, run on each one. A version goes out only when its last candidate passed (#72).
 
 - Tests of distances: `"kind": "distance"` between parts, pins and board edges, for example holes that must fit a box. `veins check` and `veins test` tell the wanted and the measured value (#69).
 
 ### Fixed
 
+- `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).
 - `veins show` draws the part names and texts where the factory prints them, those of the back pale (#102).
 - KiCad file: the rule check of KiCad does not warn any more about an unknown library for each part (#47).

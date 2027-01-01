@@ -33,9 +33,9 @@ class Index:
     """Objects by their 1 mm cell."""
     def __init__(self): self.g = {}
     def add(self, p, item): self.g.setdefault((int(p[0]), int(p[1])), []).append((p, item))
-    def around(self, p):
-        for i in (-1, 0, 1):
-            for j in (-1, 0, 1):
+    def around(self, p, far=1):
+        for i in range(-far, far + 1):
+            for j in range(-far, far + 1):
                 yield from self.g.get((int(p[0]) + i, int(p[1]) + j), [])
 
 def flashes(g):
@@ -65,6 +65,38 @@ def route_points(piece, step=0.05):
                 for t in (j / n for j in range(n + 1))]
     n = max(1, int(math.dist(a, b) / step) + 1)
     return [(a[0] + (b[0]-a[0])*i/n, a[1] + (b[1]-a[1])*i/n) for i in range(n + 1)]
+
+# Pin names of the built-in parts that have names: a diode has its cathode at pad 1.
+BUILT_IN = {"K": "1", "A": "2", "+": "1", "-": "2"}
+
+def numbered(pin, parts, pads, parts_dir):
+    """The pad ids of one pin of a net: "D1.A" is pad D1.2, "U1.GND" can be many pads."""
+    if pin in pads: return [pin]
+    ref, name = pin.split(".", 1)
+    part = parts.get(ref, {})
+    path = definition(part, parts_dir)
+    if path:
+        found = [f"{ref}.{d['number']}" for d in json.load(open(path)).get("pins", []) if d.get("name") == name]
+    else: found = [f"{ref}.{BUILT_IN[name]}"] if name in BUILT_IN else []
+    return found or [pin]
+
+def definition(part, parts_dir):
+    """The file of a library part, or None for a built-in part."""
+    if not parts_dir or "type" not in part and "from" not in part: return None
+    path = os.path.join(parts_dir, part.get("type", "").replace(":", ".") + ".part.json")
+    src = part.get("from", "")
+    if src.startswith("lib:"): path = os.path.join(parts_dir, "lib." + src[4:] + ".part.json")
+    elif src.startswith("kicad:"): path = os.path.join(parts_dir, src[6:].replace(":", ".") + ".part.json")
+    elif src.startswith("file:"): path = os.path.join(parts_dir, os.path.basename(src[5:]))
+    return path if os.path.exists(path) else None
+
+def on_flash(p, at, ap):
+    """Is the point on the copper of this pad? A rectangle reaches into its corners."""
+    w, h = size_of(ap)
+    if ap[0] == "R": return abs(p[0] - at[0]) <= w / 2 and abs(p[1] - at[1]) <= h / 2
+    d = min(w, h) / 2
+    half = (max(w - h, 0) / 2, max(h - w, 0) / 2)   # an oval is a line with round ends
+    return seg_dist(p, (at[0] - half[0], at[1] - half[1]), (at[0] + half[0], at[1] + half[1])) <= d
 
 def check(board_file, routed_file, gdir, parts_dir=None, pic=None):
     B, R = json.load(open(board_file)), json.load(open(routed_file))
@@ -121,6 +153,9 @@ def check(board_file, routed_file, gdir, parts_dir=None, pic=None):
     report("inside outline", bad)
 
     # nets come from the BOARD file
+    parts, ids = {p["ref"]: p for p in B.get("parts", [])}, {p["pin"] for p in pads}
+    for n in B["nets"]:
+        n["pins"] = [i for pin in n["pins"] for i in numbered(pin, parts, ids, parts_dir)]
     want = {pin: n["name"] for n in B["nets"] for pin in n["pins"]}
     bad = [f"pin {pin} of net {n} has no pad" for pin, n in want.items() if pin not in {p["pin"] for p in pads}]
     bad += [f"pad {p['id']}: routed net {p['net']!r}, board net {want.get(p['id'], '')!r}" for p in pads if p["net"] != want.get(p["pin"], "")]
@@ -321,10 +356,11 @@ def check(board_file, routed_file, gdir, parts_dir=None, pic=None):
         loose, depth = [], 0.0
         for i, (a, b, w) in enumerate(st):
             for p in (a, b):
-                if any(math.dist(p, q) <= min(size_of(ap)) / 2 for q, ap in fl.around(p)): continue
+                if any(on_flash(p, q, ap) for q, ap in fl.around(p, 4)): continue
                 # distance to the nearest other centre line, and how deep the end is in that copper
+                # (a wide end on a narrow line counts too: the narrow line lies in the wide copper)
                 others = [(seg_dist(p, st[j][0], st[j][1]), st[j][2]) for _, j in sx.around(p) if j != i]
-                if not any(d < ow / 2 for d, ow in others): loose.append(p); continue
+                if not any(d < max(w, ow) / 2 for d, ow in others): loose.append(p); continue
                 depth = max(depth, min(d for d, ow in others))
         if loose: bad.append(f"{s}: {len(loose)} track ends in free copper-less space, e.g. {loose[0]}")
         worst = max(worst, depth)
@@ -353,11 +389,8 @@ def part_check(B, pads, parts_dir, report):
     """Pads of library parts against the part definition: same shape of the group after a turn by n*90, no mirror."""
     by_id, bad, n = {p["id"]: p for p in pads}, [], 0
     for part in B["parts"]:
-        path = os.path.join(parts_dir, part["type"].replace(":", ".") + ".part.json")
-        src = part.get("from", "")
-        if src.startswith("lib:"): path = os.path.join(parts_dir, "lib." + src[4:] + ".part.json")
-        elif src.startswith("file:"): path = os.path.join(parts_dir, os.path.basename(src[5:]))
-        if not os.path.exists(path): continue
+        path = definition(part, parts_dir)
+        if not path: continue
         defs = json.load(open(path))["pads"]
         n += 1
         groups = {}
