@@ -31,6 +31,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - The small pictures of the start page are in the cache directory (`~/.cache/veins/thumbs`), are smaller, and go away when a project is forgotten (#51).
 - Release candidates (`vX.Y.Z-rc.N`): end to end tests of the packed program, without a language model, run on each one. A version goes out only when its last candidate passed (#72).
 
+- Tests of distances: `"kind": "distance"` between parts, pins and board edges, for example holes that must fit a box. `veins check` and `veins test` tell the wanted and the measured value (#69).
+
 ### Fixed
 
 - `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).

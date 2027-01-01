@@ -262,7 +262,7 @@ veins parts buy led.board.json --lang pl                                  # what
 
 ## Check the copper
 
-`veins probe led.board.json J1.1 R1.1 --amps 2` shows if two pins are connected, the resistance and the lost voltage. `veins test led.board.json` runs the [tests](docs/reference.md#tests-of-a-board) that the board file has. It gives exit code 1 if the file has no test.
+`veins probe led.board.json J1.1 R1.1 --amps 2` shows if two pins are connected, the resistance and the lost voltage. `veins test led.board.json` runs the [tests](docs/reference.md#tests-of-a-board) that the board file has: connections, and distances that must stay, for example between the holes for a box. It gives exit code 1 if the file has no test.
 
 ## Commands
 
