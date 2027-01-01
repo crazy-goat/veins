@@ -231,6 +231,28 @@ fn asked_package(need: str) -> str {
     ""
 }
 
+/// The flat package that the need names as the footprint names spell it; "": none.
+fn asked_flat(need: str) -> str {
+    for word in lower(need).split(" ") {
+        for (start, mark) in [("sot-223", "SOT-223-"), ("sot223", "SOT-223-"), ("sot-23", "SOT-23"), ("sot23", "SOT-23"), ("sot-89", "SOT-89-"), ("sot89", "SOT-89-"), ("soic", "SOIC-"), ("so-8", "SOIC-8_"), ("to-252", "TO-252-"), ("dpak", "TO-252-"), ("to-263", "TO-263-"), ("d2pak", "TO-263-")] {
+            if word.starts_with(start) { return mark.clone() }
+        }
+    }
+    ""
+}
+
+/// The footprint of a library part with legs in the asked flat package: its
+/// name, "" when the need asks for none, None when the part has no such one.
+fn flat_footprint(need: str, h: FindHit) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let mark = asked_flat(need)
+    if mark.is_empty() || !h.by_hand || h.builtin { return .Some("") }
+    let .Some(c) = element_of(h.from) else { return .Some("") }
+    for name in c.footprints {
+        if name.contains(":${mark}") { return .Some(name.clone()) }
+    }
+    .None
+}
+
 /// Plain words for what differs between the need and the part; "": nothing.
 fn differs(need: str, h: FindHit) -> str needs { std.sys.Fs, std.sys.Env } {
     let low = lower(need)
@@ -258,6 +280,9 @@ fn differs(need: str, h: FindHit) -> str needs { std.sys.Fs, std.sys.Env } {
     }
     if value_warning(need, h.from, h.value).contains("ceramic capacitor") {
         out.push("a ceramic capacitor of ${h.value} is not a usual part")
+    }
+    if flat_footprint(need, h) is .None {
+        out.push("you asked a flat (SMD) package, this part has legs")
     }
     let package = asked_package(low)
     if package.starts_with("dip-") {
@@ -393,6 +418,9 @@ fn honest(need: str, hits: Vec<FindHit>) -> Vec<FindHit> needs { std.sys.Fs, std
             if h.from.starts_with(word) && asked > free {
                 h.why = "needs a heat sink above ${num(free)} A; ${h.why}"
             }
+        }
+        if flat_footprint(need, h) is .Some(name) && !name.is_empty() {
+            h.why = "for the flat package write also \"footprint\": \"kicad:${name}\"; ${h.why}"
         }
         let what = differs(need, h)
         if what.is_empty() {
