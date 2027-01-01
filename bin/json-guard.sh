@@ -64,7 +64,7 @@ noted() {
     out=$("$bin" "$@" --json 2>/dev/null)
     printf '%s' "$out" | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null || { echo "json-guard: veins $* --json with a note: stdout: ${out:0:200}" >&2; failed=1; }
     case "$out" in *NOTE-WORDS*) shown=yes ;; esac
-    grep -q '"read":true' n.notes.json && state=read
+    grep -q '"read":true' n.notes.json && state="read"
     case "$want $shown $state" in
         "show yes read" | "wait no waits") ;;
         *) echo "json-guard: veins $* --json with a note: shown $shown, note $state, expected to $want" >&2; failed=1 ;;
