@@ -66,20 +66,6 @@ fn search_builtin(words: Vec<str>, mut out: Vec<str>) {
     }
 }
 
-fn search_own(dir: str, prefix: str, words: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
-    for file in names_in(dir) {
-        if !file.ends_with(".part.json") || out.len() >= SEARCH_LIMIT {
-            continue
-        }
-        if read_maybe("${dir}/${file}") is .Some(text) {
-            if parts.decode(text) is .Some(c) && has_words("${file} ${c.name} ${c.description} ${c.keywords}", words) {
-                let from = if prefix == "user:" { "user:${file[0..file.len() - ".part.json".len()]}" } else { "${prefix}${file}" }
-                out.push(entry(c.name, c.description, parts.pin_count(c), from))
-            }
-        }
-    }
-}
-
 fn search_libraries(dir: str, words: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
     for item in names_in(dir) {
         if out.len() >= SEARCH_LIMIT {
@@ -92,13 +78,13 @@ fn search_libraries(dir: str, words: Vec<str>, mut out: Vec<str>) needs { std.sy
                     continue
                 }
                 let name = file[0..file.len() - ".kicad_mod".len()].clone()
-                if has_words("${library} ${name}", words) && footprint_file(dir, library, name) is .Some(c) {
+                if has_words("${library} ${name}", words) && providers.footprint_file(dir, library, name) is .Some(c) {
                     out.push(entry(name, c.description, parts.pin_count(c), "kicad:${library}:${name}"))
                 }
             }
         } else if item.ends_with(".kicad_sym") {
             let library = item[0..item.len() - ".kicad_sym".len()].clone()
-            if symbol_file(dir, library) is .Some(lib) {
+            if providers.symbol_file(dir, library) is .Some(lib) {
                 for s in parts.symbol_names(lib) {
                     if out.len() < SEARCH_LIMIT && has_words("${library} ${s.0} ${s.1}", words) {
                         if parts.symbol_of(lib, s.0, library) is .Some(found) {
@@ -332,14 +318,23 @@ fn search_answer(args: std.json.Value) -> ToolOut needs { std.sys.Process, std.s
     ToolOut { text: "{\"found\": [${std.text.join(out, ", ")}]${more}}", is_error: false, image: "" }
 }
 
+/// parts/ beside the board file.
+fn board_parts(file: Option<str>) -> Option<str> {
+    match file {
+        .Some(path) => .Some("${dir_of(path)}/parts"),
+        .None => .None,
+    }
+}
+
 /// All components with these words.
 fn hits_of(words: Vec<str>, file: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.new<str>()
-    if file is .Some(path) {
-        search_own("${dir_of(path)}/parts", "file:parts/", words, mut out)
+    let c = providers.context(board_parts(file))
+    let query = providers.Query { words: words.clone(), limit: SEARCH_LIMIT }
+    for h in providers.search(providers.Provider.Own, c, query) {
+        out.push(entry(h.name, h.description, h.pins, h.from))
     }
-    search_own(parts.user_dir(), "user:", words, mut out)
-    let found = parts.search_index(parts.default_dir(), words, SEARCH_LIMIT)
+    let found = providers.search(providers.Provider.Kicad, c, query)
     if found.is_empty() {
         search_libraries(parts.default_dir(), words, mut out)
     }
@@ -354,7 +349,7 @@ fn hits_of(words: Vec<str>, file: Option<str>) -> Vec<str> needs { std.sys.Fs, s
             }
             shown += 1
             let more = if e.choices > 1 { " (${e.choices} footprints fit; component_show lists them)" } else { "" }
-            out.push(entry(e.name, "${how}${e.description}$more", e.pins, "lib:${e.name}"))
+            out.push(entry(e.name, "${how}${e.description}$more", e.pins, e.from))
         }
     }
     for f in footprints {

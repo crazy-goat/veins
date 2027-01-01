@@ -1,0 +1,80 @@
+namespace providers
+
+// The provider `words`: plain words to part names (words_table.blood).
+
+/// A need in lower case, with spaces for "-" and "_" and around it.
+pub fn plain_words(text: str) -> str {
+    " ${std.text.join(std.text.join(lower(text).split("-"), " ").split("_"), " ")} "
+}
+
+/// The parts of the row that a need matches, best first: the longest words win.
+/// `from` is the part, `value` the value to paste, `description` the reason.
+fn words_search(q: Query) -> Vec<Hit> {
+    // "3 mm" is "3mm".
+    let text = std.text.replace(plain_words(q.text), " mm ", "mm ")
+    let best: u64 = 0
+    let answers = ""
+    let why = ""
+    // "LED with resistor" asks for the LED: what stands before "with" decides.
+    let head: str = text
+    for cut in [" with ", " and "] {
+        let parts_of = head.split(cut)
+        if parts_of.len() > 1 {
+            head = "${parts_of[0]} "
+        }
+    }
+    // The kind first.
+    for rows in [BOARD_WORDS.to_vec(), KIND_WORDS.to_vec()] {
+        for row in rows {
+            let cells = row.split("|")
+            for word in cells[0].split(",") {
+                let w = plain_words(word.trim())
+                if text.contains(w) && w.len() + 1000 > best {
+                    best = w.len() + 1000
+                    answers = cells[1].trim().clone()
+                    why = cells[2].trim().clone()
+                }
+            }
+        }
+    }
+    let named = false
+    for row in FIND_WORDS {
+        for word in row.split("|")[0].split(",") {
+            let all = true
+            for one in plain_words(word.trim()).trim().split(" ") {
+                all = all && head.contains(" ${one} ")
+            }
+            named = named || all
+        }
+    }
+    let asked_text: str = if named { head } else { text }
+    for row in FIND_WORDS {
+        let cells = row.split("|")
+        if cells.len() != 3 {
+            continue
+        }
+        for word in cells[0].split(",") {
+            let w = plain_words(word.trim())
+            // All words of the row are in the need, in any order.
+            let all = true
+            for one in w.trim().split(" ") {
+                all = all && asked_text.contains(" ${one} ")
+            }
+            if all && w.len() > best {
+                best = w.len()
+                answers = cells[1].trim().clone()
+                why = cells[2].trim().clone()
+            }
+        }
+    }
+    let out = Vec.new<Hit>()
+    if answers.is_empty() {
+        return out
+    }
+    for a in answers.split(";") {
+        let pair = a.trim().split("=")
+        let value: str = if pair.len() > 1 { pair[1].clone() } else { "" }
+        out.push(Hit { from: pair[0].clone(), value: value, description: why.clone() })
+    }
+    out
+}
