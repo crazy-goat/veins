@@ -44,3 +44,43 @@ test "3D: a TO-92 is flat on the side of the print, also turned and on the back"
         assert(on >= 4 && back < -2.3)
     }
 }
+
+/// The body of a part: the highest point of its shapes, as the 3D view and the
+/// 3D file draw them.
+priv fn drawn(t: PartType) -> f64 {
+    let top: f64 = 0.0
+    let p = Part { ref: "X1", kind: t.name.clone(), x: 0.0, y: 0.0 }
+    for s in picture_shapes(t) {
+        let (low, high) = faces(p, s)
+        for list in [low, high] {
+            for q in list {
+                top = std.f64.max(top, q.z)
+            }
+        }
+    }
+    top
+}
+
+test "3D: the body and the text have one height, from the data sheet of the family" {
+    let bad = Vec.new<str>()
+    for (name, high, estimate) in [("R-7.62", 2.5f64, false), ("C-5.0", 8.5, false), ("CP-6.3", 11.0, true), ("D-7.62", 2.7, false), ("LED-5mm", 9.85, false), ("TO92-Wide", 9.34, false), ("DIP-8", 5.08, false), ("PinHeader-1x4", 9.54, false), ("PinSocket-1x4", 8.5, false), ("Terminal-3.5-1x2", 10.35, true), ("Relay-SRD", 15.8, false), ("Button-12mm", 9.5, true), ("R-0603", 0.55, false), ("R-0805", 0.6, false), ("R-1206", 0.65, false), ("C-0603", 0.9, true), ("C-0805", 1.25, true), ("C-1206", 1.25, true), ("LED-0603", 0.8, true), ("LED-0805", 0.8, true), ("LED-1206", 0.8, true), ("D-0603", 0.9, true), ("D-0805", 1.25, true), ("D-1206", 1.25, true)] {
+        let t = part_type(name) ?? PartType { name: "none" }
+        let body = drawn(t)
+        if std.f64.abs(body - body_height(t)) > 0.01 || std.f64.abs(body - high) > 0.01 || height_is_estimate(t) != estimate {
+            bad.push("$name: body ${num(body)}, text ${num(body_height(t))}, wanted ${num(high)}, estimate ${height_is_estimate(t)}")
+        }
+    }
+    for (name, high) in [("D_DO-35_Horizontal", 1.75f64), ("D_DO-41_Horizontal", 2.7), ("LED_D3.0mm", 5.9), ("TO-220-3_Vertical", 19.65), ("TO-220-3_Horizontal", 4.7), ("Crystal_HC49-U_Vertical", 13.46), ("Crystal_HC49-4H_Vertical", 3.5), ("Crystal_HC49-U_Horizontal", 5.0)] {
+        let a = TypePad { name: "1", pin: "1", x: 0.0, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+        let b = TypePad { name: "2", pin: "2", x: 10.16, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+        let t = PartType { name: "$name", element: "$name", guessed: true, pads: [a, b].to_vec(), x0: -1.0, y0: -1.2, x1: 11.0, y1: 1.2 }
+        if std.f64.abs(drawn(t) - high) > 0.01 || std.f64.abs(body_height(t) - high) > 0.01 {
+            bad.push("$name: body ${num(drawn(t))}, wanted ${num(high)}")
+        }
+    }
+    assert(std.text.join(bad, "\n") == "")
+    let pin = TypePad { name: "1", pin: "1", x: 0.0, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+    let other = TypePad { name: "2", pin: "2", x: 10.16, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+    let given = PartType { name: "DIP-8_x", height: 7.0, estimated: true, pads: [pin, other].to_vec(), x0: -1.0, y0: -2.0, x1: 11.0, y1: 2.0 }
+    assert(std.f64.abs(drawn(given) - 7.0) < 0.01 && height_is_estimate(given))
+}

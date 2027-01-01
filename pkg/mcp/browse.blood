@@ -492,7 +492,14 @@ pub fn component_show(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.s
             image = png_base64("${base}.png") catch { _ => "" }
         }
     }
-    ToolOut { text: parts.encode(parts.with_model(c)), is_error: false, image: image }
+    // The height of the answer is that of the body in 3D.
+    let shown = c.clone()
+    let t = if is_builtin(from) { part_type(arg_text(args, "type") ?? "") ?? type_from(c) } else { type_from(c) }
+    if !t.pads.is_empty() {
+        shown.footprint.height = body_height(t)
+        shown.height_estimated = height_is_estimate(t)
+    }
+    ToolOut { text: parts.encode(parts.with_model(shown)), is_error: false, image: image }
 }
 
 /// The libraries that can be fetched, which of them are there, and the open
@@ -518,6 +525,10 @@ pub fn library_list(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
 
 /// Ask the person to fetch a library. The window shows the request.
 pub fn library_request(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env } {
+    // The download of a request would be refused.
+    if !parts.source_on("kicad") {
+        return tool_error("not requested. ${parts.library_advice()}")
+    }
     let name = match arg_text(args, "name") {
         .Some(v) => v,
         .None => return tool_error("missing argument: name (a name of library_list)"),

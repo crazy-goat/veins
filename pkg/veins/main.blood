@@ -1149,10 +1149,13 @@ fn found_table(v: std.json.Value) -> u8 needs { std.sys.Stdio } {
     let found = items(v, "found")
     let own = items(v, "veins_only")
     let failed = mcp.texts(v, "not_answered")
-    for f in failed {
-        std.sys.Stdio.eprintln("veins find: no answer from ${f}")
+    // With parts, the search works: only the database is missing, said after them.
+    if found.is_empty() {
+        for f in failed {
+            std.sys.Stdio.eprintln("veins find: no answer from ${f}")
+        }
     }
-    if !failed.is_empty() {
+    if found.is_empty() && !failed.is_empty() {
         std.sys.Stdio.eprintln("veins find: parts of Veins and saved answers still work")
     }
     if !found.is_empty() {
@@ -1171,6 +1174,9 @@ fn found_table(v: std.json.Value) -> u8 needs { std.sys.Stdio } {
             }
         }
         say("Data from the web: check the data sheet. Stock and price are of JLCPCB/LCSC.")
+        if !failed.is_empty() {
+            say("Maker and data sheet are missing now: try again later. Test: veins providers test jlc-community")
+        }
     }
     for o in own {
         say("in Veins: ${text(o, "name")}  (part from: ${text(o, "component")})")
@@ -1211,7 +1217,20 @@ fn providers_command(words: Vec<str>, json: bool) -> u8 needs { std.tasks.Tasks,
         let v = std.json.Value.parse(answer.0)?
         if trial {
             let good = field(v, "ok") == "true"
-            say(if json { answer.0.clone() } else { "${text(v, "name")}: ${if good { "ok" } else { "FAILED" }}: ${text(v, "result")}" })
+            if json {
+                say(answer.0.clone())
+            } else if items(v, "servers").is_empty() {
+                say("${text(v, "name")}: ${if good { "ok" } else { "FAILED" }}: ${text(v, "result")}")
+            } else {
+                say("${text(v, "name")}: ${if !good { "FAILED" } else if text(v, "state") == "part" { "works in part" } else { "ok" }}")
+                for s in items(v, "servers") {
+                    let gives = text(s, "gives")
+                    for _ in gives.len()..22 {
+                        gives = "${gives} "
+                    }
+                    say("  ${gives} ${text(s, "answer")}")
+                }
+            }
             if good { 0 } else { 1 }
         } else {
             if json { say(answer.0) } else { providers_table(v) }
