@@ -34,6 +34,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
                                       make a finished board better
   export <board> [--out dir] [--rules jlcpcb] [--json]   factory files
   export <board> --kicad [--out dir]   extra: a KiCad board file, to check the board in KiCad
+  export <board> --step [--stl] [--out dir]   3D file of the board with its parts, to design a box (STEP; STL to print). mm; 0,0: lower left corner; z=0: lower side of the board. Small via holes are left out
   manual <board> [--lang en|pl] [--out file] [--open]   assembly manual (HTML)
   note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy (adds; {"text","remove":true} takes one out), first_power, first_test (steps for each light and control: [{"do","see","else"}]), program; a page: title, text, parts, after. "buy" of a plug or terminal: what the person connects there. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
   answer <board> [--json]            all notes of the person with their answers
@@ -236,6 +237,8 @@ struct Given {
     smallest: bool
     size: str
     kicad: bool
+    step: bool
+    stl: bool
     /// The options of optimize, as JSON fields for the tool.
     tune: str
     /// open: the window does not come to the front.
@@ -245,7 +248,7 @@ struct Given {
 }
 
 fn given(args: Vec<str>) -> Option<Given> {
-    let g = Given { words: [], json: false, all: false, fast: false, out: "", view: "board", rules: "", lang: "en", open: false, restore: false, smallest: false, kicad: false, size: "", tune: "", no_focus: false }
+    let g = Given { words: [], json: false, all: false, fast: false, out: "", view: "board", rules: "", lang: "en", open: false, restore: false, smallest: false, kicad: false, step: false, stl: false, size: "", tune: "", no_focus: false }
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -270,6 +273,10 @@ fn given(args: Vec<str>) -> Option<Given> {
             // parts buy reads it from the arguments.
         } else if a == "--kicad" {
             g.kicad = true
+        } else if a == "--step" {
+            g.step = true
+        } else if a == "--stl" {
+            g.stl = true
         } else if a == "--restore" {
             g.restore = true
         } else if a == "--smallest" {
@@ -444,6 +451,9 @@ fn stopped(path: str, stop: std.sys.SignalWatcher) -> bool needs { std.tasks.Tas
         return false
     }
     let _ = tool("route_stop", "\"file\":${std.json.encode(path)}")
+    // With --json: the same answer as after `veins stop` in a second terminal.
+    let why = try { text(std.json.Value.parse(tool("route_status", "\"file\":${std.json.encode(path)}").0)?, "reason") } catch { std.json.Bad { .. } => "" }
+    json_refusal("the run failed: ${step_words(if why.is_empty() { "stopped" } else { why })}")
     std.sys.Stdio.eprintln("stopped")
     true
 }
@@ -627,6 +637,83 @@ fn step_words(said: str) -> str {
     out
 }
 
+/// The answer of export --step and --stl in plain words.
+fn model_words(answer: str) -> str {
+    let got: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(answer)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = got else {
+        return answer.clone()
+    }
+    let out = ""
+    for f in mcp.texts(v, "files") {
+        out.push("3D file: ${f}\n")
+    }
+    if v.get_view("board_mm") is .Some(b) {
+        out.push("Board: ${number(b, "width")} x ${number(b, "height")} mm, ${number(b, "thickness")} mm thick, ${number(v, "parts")} parts, ${number(v, "holes")} holes (small via holes are left out).\n")
+    }
+    for (key, words, field, after) in [("highest", "Highest part above the board", "above_board_mm", ""), ("highest_under", "Highest part under the board", "below_board_mm", ""), ("deepest_pin", "Pins under the board after soldering", "below_board_mm", " (and others as long)")] {
+        if v.get_view(key) is .Some(x) && x.get_view("part") is .Some(name) {
+            out.push("${words}: ${number(x, field)} mm, ${name.as_str() ?? ""}${after}.\n")
+        }
+    }
+    if v.get_view("openings") is .Some(list) && list.len() > 0 {
+        out.push("The box needs an opening for:\n")
+        // Many parts of one kind (a ring of lights) are one line.
+        let kinds = Map.new<str, u64>()
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(o) {
+                let kind = "${text(o, "what")}, ${text(o, "side")} side, ${number(o, "height_mm")} mm high"
+                kinds.insert(kind.clone(), (kinds.lookup(kind) ?? 0) + 1)
+            }
+        }
+        let said = Map.new<str, u64>()
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(o) {
+                let near = text(o, "near_edge")
+                let edge = if near.is_empty() { "" } else { ", at the ${near} edge" }
+                let kind = "${text(o, "what")}, ${text(o, "side")} side, ${number(o, "height_mm")} mm high"
+                let many = kinds.lookup(kind) ?? 0
+                if many <= 6 {
+                    out.push("  ${text(o, "part")} ${text(o, "what")}: ${text(o, "side")} side, x ${number(o, "x_mm")} y ${number(o, "y_mm")} mm, ${number(o, "height_mm")} mm high${edge}\n")
+                } else if said.lookup(kind) is .None {
+                    said.insert(kind.clone(), 1u64)
+                    let refs = Vec.new<str>()
+                    for k in 0..list.len() {
+                        if list.at_view(k) is .Some(q) && "${text(q, "what")}, ${text(q, "side")} side, ${number(q, "height_mm")} mm high" == kind {
+                            refs.push(text(q, "part"))
+                        }
+                    }
+                    out.push("  ${many} x ${kind}: ${std.text.join(refs, ", ")} (each place: --json)\n")
+                }
+            }
+        }
+    }
+    let guessed = mcp.texts(v, "estimated_heights")
+    if !guessed.is_empty() {
+        out.push("The height of these parts is only an estimate, compare it with the data sheet: ${std.text.join(guessed, ", ")}.\n")
+    }
+    let left = mcp.texts(v, "holes_left_out")
+    if !left.is_empty() {
+        out.push("Holes that are not in the file (they touch the edge or another hole): ${std.text.join(left, "; ")}.\n")
+    }
+    let unplaced = mcp.texts(v, "not_placed")
+    if !unplaced.is_empty() {
+        out.push("Parts without a place, not in the file: ${std.text.join(unplaced, ", ")}.\n")
+    }
+    out.push("In the file x = 0, y = 0 is the lower left corner of the board, z = 0 its lower side, +z is its top.")
+    out
+}
+
+fn number(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => std.json.Value.encode(x.to_owned()),
+        .None => "",
+    }
+}
+
 /// The answer of export --kicad as one sentence for a person.
 fn kicad_words(answer: str) -> str {
     "The KiCad board is ${field_words(answer, "file")}. Open it in KiCad to check the board; the factory does not need it."
@@ -634,6 +721,15 @@ fn kicad_words(answer: str) -> str {
 
 fn export(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let rules = if g.rules.is_empty() { "" } else { ",\"rules\":${std.json.encode(g.rules)}" }
+    if g.step || g.stl {
+        let out = if g.out.is_empty() { "" } else { ",\"out\":${std.json.encode(g.out)}" }
+        let answer = tool("board_export", "\"file\":${std.json.encode(path)}${out},\"step\":${g.step},\"stl\":${g.stl}")
+        if answer.1 {
+            return refused(path, answer.0)
+        }
+        say(if g.json { answer.0.clone() } else { model_words(answer.0) })
+        return 0
+    }
     if g.kicad {
         let out = if g.out.is_empty() { "" } else { ",\"out\":${std.json.encode(g.out)}" }
         let answer = tool("board_export", "\"file\":${std.json.encode(path)}${rules}${out},\"kicad\":true")
@@ -982,7 +1078,7 @@ fn bad_option(args: Vec<str>) -> str {
             if i + 1 >= args.len() {
                 return "${a} needs a value"
             }
-        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" && a != "--kicad" && a != "--verbose" {
+        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" && a != "--kicad" && a != "--step" && a != "--stl" && a != "--verbose" {
             return "unknown option ${a}"
         }
     }
@@ -1210,6 +1306,8 @@ fn answer_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.
         if !write_line(if json { mcp.all_json(path, all) } else { mcp.all_words(path, all) }) {
             return 1
         }
+        let lost = mcp.old_name_notes(path)
+        if !lost.is_empty() { std.sys.Stdio.eprintln(lost) }
         mcp.notes_shown(path, mcp.note_ids(all))
         return 0
     }

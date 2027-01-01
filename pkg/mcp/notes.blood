@@ -327,6 +327,31 @@ fn with_notes(o: ToolOut, board: str, due: Due) -> ToolOut {
     ToolOut { text: due_field(o.text, board, due, true), is_error: o.is_error, image: o.image.clone() }
 }
 
+/// Notes beside a board without notes whose own board file is gone: the board
+/// was probably renamed by hand. What to do, or "".
+pub fn old_name_notes(board: str) -> str needs { std.sys.Fs } {
+    if !notes(board).is_empty() { return "" }
+    let dir = dir_of(board)
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let names = Vec.new<str>()
+    for e in entries { names.push(e.name.clone()) }
+    let found = Vec.new<str>()
+    for name in names {
+        if !name.ends_with(".notes.json") { continue }
+        let base = name[0..name.len() - ".notes.json".len()]
+        if names.contains("${base}.board.json") || names.contains("${base}.json") { continue }
+        if !notes("$dir/${base}.board.json").is_empty() { found.push(name.clone()) }
+    }
+    if found.is_empty() { return "" }
+    found.sort()
+    let own = std.text.split(notes_path(board), "/")
+    "the person wrote notes for a board that is not here now: ${std.text.join(found, ", ")}. If this board had that name before, give the notes its new name: in ${dir}, rename ${found[0]} to ${own[own.len() - 1]}"
+}
+
 /// All notes of a board in full, with their answers, for `veins answer <board>`.
 pub fn all_words(board: str, all: Vec<Note>) -> str {
     let rows = Vec.new<str>()
