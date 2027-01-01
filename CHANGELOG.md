@@ -39,6 +39,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- `veins simulate <board>` and the tool `board_simulate` calculate the circuit: lights, sound, supply current, battery hours and volts at points, also with a signal or with pin states that you give. A part without a model is named (#19, #29).
 - The menu of the window has **Drawing with sizes, to print** (#68).
 - A thin line on the print between the pin words of two plugs that face each other. "GND GND" now reads as two words (#42).
 - The button **I have seen the tests** in the window. When a test changes or goes away later, the window, `veins check` and the manual say so until you look again (#73).

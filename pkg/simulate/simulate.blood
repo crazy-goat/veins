@@ -1,0 +1,530 @@
+namespace simulate
+
+// A small circuit simulator: the voltages of all nodes, step by step in time,
+// from the moment the supply comes on. Each step solves the currents of all
+// parts (nodal analysis with Newton steps); the length of a step follows how
+// fast the capacitors change, and a chip that switches gets a short one.
+
+/// Volts per kelvin-room-temperature: kT/q at 27 degrees.
+pub const VT: f64 = 0.02585
+
+pub enum Kind {
+    Resistor,
+    Capacitor,
+    Inductor,
+    Diode,
+    /// A transistor of the NPN or PNP kind: nodes C, B, E.
+    Bipolar,
+    /// A MOSFET: nodes D, G, S.
+    Mosfet,
+    /// A voltage source with a small resistance: nodes plus, minus.
+    Source,
+    /// A voltage regulator: nodes in, ground, out.
+    Regulator,
+}
+
+pub struct Device {
+    kind: Kind
+    n: Vec<u64>
+    /// Ohms, farads, henries, or the ohms of a source.
+    value: f64 = 0.0
+    /// Diode: saturation current, n*VT. Bipolar: saturation current, forward
+    /// and reverse gain, 1 or -1 (PNP). Mosfet: amperes per square volt,
+    /// threshold, 1 or -1 (P). Regulator: volts, smallest drop.
+    p: Vec<f64> = []
+    wave: Wave = Wave { }
+}
+
+/// The voltage of a source over time.
+pub struct Wave {
+    /// "steady", "square", "sine" or "steps".
+    shape: str = "steady"
+    low: f64 = 0.0
+    high: f64 = 0.0
+    hz: f64 = 0.0
+    /// Part of a period that a square wave is high.
+    duty: f64 = 0.5
+    /// For "steps": (seconds, volts from then on).
+    steps: Vec<(f64, f64)> = []
+}
+
+/// What to write down: the volts between two nodes, or the amperes through a
+/// device (from its first node to its second one).
+pub struct Meter {
+    device: Option<u64> = .None
+    a: u64 = 0
+    b: u64 = 0
+}
+
+/// Node 0 is the ground of the whole circuit.
+pub struct Circuit {
+    nodes: u64
+    devices: Vec<Device> = []
+    chips: Vec<Chip> = []
+    meters: Vec<Meter> = []
+}
+
+pub struct Run {
+    /// Seconds, and for each meter its value at each of them.
+    t: Vec<f64> = []
+    values: Vec<Vec<f64>> = []
+    /// Why the run ended too early, or "".
+    fault: str = ""
+}
+
+/// The shortest step, in seconds, and the most solved steps of one run.
+const FINE: f64 = 1e-6
+const MOST_STEPS: u64 = 600000
+/// A source comes on in this time, so that the first step has a start.
+const COMES_ON: f64 = 2e-5
+/// A capacitor may bend away from a straight line by so many volts per step.
+const BEND: f64 = 0.02
+
+/// The volts of a wave at a time. At an edge: the value before it.
+pub fn wave_at(w: Wave, time: f64) -> f64 {
+    let t = std.f64.max(0.0, time - 1e-10)
+    if w.shape == "square" {
+        let k = t * w.hz
+        return if k - std.f64.floor(k) < w.duty { w.high } else { w.low }
+    }
+    if w.shape == "sine" {
+        return (w.high + w.low) / 2.0 + (w.high - w.low) / 2.0 * std.f64.sin(2.0 * std.f64.PI * w.hz * t)
+    }
+    if w.shape == "steps" {
+        let now: f64 = 0.0
+        for s in w.steps {
+            if s.0 <= t { now = s.1 }
+        }
+        return now
+    }
+    w.high
+}
+
+/// The time of the next edge of a wave after `t`, or a very large number.
+fn next_edge(w: Wave, t: f64) -> f64 {
+    let soon = 1e30
+    if w.shape == "square" && w.hz > 0.0 {
+        let k = std.f64.floor(t * w.hz)
+        for at in [(k + w.duty) / w.hz, (k + 1.0) / w.hz, (k + 1.0 + w.duty) / w.hz] {
+            if at > t + 1e-9 { soon = std.f64.min(soon, at) }
+        }
+    } else if w.shape == "steps" {
+        for s in w.steps {
+            if s.0 > t + 1e-9 { soon = std.f64.min(soon, s.0) }
+        }
+    }
+    soon
+}
+
+/// One solved step: the matrix, the right side and the junctions, kept between
+/// the steps so that no memory is taken again.
+struct Work {
+    size: u64
+    m: Vec<f64>
+    r: Vec<f64>
+    junction: Vec<f64>
+}
+
+fn put(mut w: Work, a: u64, b: u64, g: f64) {
+    let n = w.size
+    w.m[a * n + a] = w.m[a * n + a] + g
+    w.m[b * n + b] = w.m[b * n + b] + g
+    w.m[a * n + b] = w.m[a * n + b] - g
+    w.m[b * n + a] = w.m[b * n + a] - g
+}
+
+/// A current of `g` times the volts from c to d, that goes from a to b.
+fn put_driven(mut w: Work, a: u64, b: u64, c: u64, d: u64, g: f64) {
+    let n = w.size
+    w.m[a * n + c] = w.m[a * n + c] + g
+    w.m[a * n + d] = w.m[a * n + d] - g
+    w.m[b * n + c] = w.m[b * n + c] - g
+    w.m[b * n + d] = w.m[b * n + d] + g
+}
+
+/// A steady current from a to b.
+fn put_current(mut w: Work, a: u64, b: u64, i: f64) {
+    w.r[a] = w.r[a] - i
+    w.r[b] = w.r[b] + i
+}
+
+/// The junction voltage of the next Newton step: not so far that the current
+/// of the exponential leaves the numbers.
+fn held_back(new: f64, old: f64, nvt: f64, leak: f64) -> f64 {
+    let knee = nvt * std.f64.ln(nvt / (1.414 * leak))
+    if new <= knee || std.f64.abs(new - old) <= 2.0 * nvt {
+        return new
+    }
+    if old > 0.0 {
+        let k = 1.0 + (new - old) / nvt
+        return if k > 0.0 { old + nvt * std.f64.ln(k) } else { knee }
+    }
+    nvt * std.f64.ln(new / nvt)
+}
+
+/// Current and slope of a junction.
+fn junction(v: f64, leak: f64, nvt: f64) -> (f64, f64) {
+    let e = std.f64.exp(std.f64.min(v / nvt, 80.0))
+    (leak * (e - 1.0), leak * e / nvt + 1e-12)
+}
+
+/// Current from drain to source, and its slopes by gate and drain voltage, for
+/// volts that are not negative between drain and source.
+fn channel(k: f64, threshold: f64, vgs: f64, vds: f64) -> (f64, f64, f64) {
+    let over = vgs - threshold
+    if over <= 0.0 {
+        (0.0, 0.0, 1e-12)
+    } else if vds < over {
+        (k * (over - vds / 2.0) * vds, k * vds, k * (over - vds) + 1e-12)
+    } else {
+        (k / 2.0 * over * over, k * over, 1e-12)
+    }
+}
+
+/// log(1 + e^x) and its slope.
+fn soft(x: f64) -> (f64, f64) {
+    if x > 40.0 {
+        return (x, 1.0)
+    }
+    let e = std.f64.exp(std.f64.max(x, -80.0))
+    (std.f64.ln(1.0 + e), e / (1.0 + e))
+}
+
+/// Current from in to out of a regulator, its slope by the input and by the
+/// output. All volts against its ground pin.
+fn regulated(volts: f64, drop: f64, vin: f64, vout: f64) -> (f64, f64, f64) {
+    let g: f64 = 5.0
+    let (bent, by_in) = soft((volts - vin + drop) / 0.02)
+    let wanted = volts - 0.02 * bent
+    let (push, slope) = soft((wanted - vout) / 0.002)
+    (g * 0.002 * push, g * slope * by_in, 0.0 - g * slope)
+}
+
+/// Gauss with the diagonal first: the nodes stand in a good order already, so
+/// most zeros stay. The answer is in `w.r`. False: no answer.
+fn solve(mut w: Work) -> bool {
+    let n = w.size
+    for k in 1..n {
+        let best = k
+        let most = std.f64.abs(w.m[k * n + k])
+        let largest = most
+        for i in (k + 1)..n {
+            let a = std.f64.abs(w.m[i * n + k])
+            if a > largest {
+                largest = a
+                best = i
+            }
+        }
+        if !(largest > 1e-18) {
+            return false
+        }
+        if best != k && most < 0.001 * largest {
+            for j in k..n {
+                let x = w.m[k * n + j]
+                w.m[k * n + j] = w.m[best * n + j]
+                w.m[best * n + j] = x
+            }
+            let x = w.r[k]
+            w.r[k] = w.r[best]
+            w.r[best] = x
+        }
+        let d = w.m[k * n + k]
+        for i in (k + 1)..n {
+            let f = w.m[i * n + k] / d
+            if f != 0.0 {
+                for j in (k + 1)..n {
+                    let x = w.m[k * n + j]
+                    if x != 0.0 {
+                        w.m[i * n + j] = w.m[i * n + j] - f * x
+                    }
+                }
+                w.r[i] = w.r[i] - f * w.r[k]
+            }
+        }
+    }
+    for back in 1..n {
+        let k = n - back
+        let sum = w.r[k]
+        for j in (k + 1)..n {
+            sum -= w.m[k * n + j] * w.r[j]
+        }
+        w.r[k] = sum / w.m[k * n + k]
+    }
+    true
+}
+
+/// The times that a step needs: its end, its length, and the weights of the
+/// voltages now, one step ago and two steps ago in the slope of a capacitor.
+@derive(Copy) struct Step {
+    t: f64
+    now: f64
+    one: f64
+    two: f64
+}
+
+/// Fill the matrix for the voltages `v` of this Newton step. True when a
+/// junction was held back.
+fn fill(c: Circuit, mut w: Work, v: [f64], one: [f64], two: [f64], coils: [f64], s: Step) -> bool {
+    let n = w.size
+    for i in 0..n * n { w.m[i] = 0.0 }
+    for i in 0..n {
+        w.r[i] = 0.0
+        w.m[i * n + i] = 1e-11
+    }
+    let held = false
+    for i in 0..c.devices.len() {
+        let d = c.devices[i]
+        match d.kind {
+            .Resistor => put(mut w, d.n[0], d.n[1], 1.0 / d.value),
+            .Capacitor => {
+                put(mut w, d.n[0], d.n[1], d.value * s.now)
+                put_current(mut w, d.n[0], d.n[1], d.value * (s.one * (one[d.n[0]] - one[d.n[1]]) + s.two * (two[d.n[0]] - two[d.n[1]])))
+            }
+            .Inductor => {
+                put(mut w, d.n[0], d.n[1], 1.0 / (d.value * s.now))
+                put_current(mut w, d.n[0], d.n[1], coils[i])
+            }
+            .Diode => {
+                let old = w.junction[2 * i]
+                let x = held_back(v[d.n[0]] - v[d.n[1]], old, d.p[1], d.p[0])
+                held = held || std.f64.abs(x - v[d.n[0]] + v[d.n[1]]) > 1e-4
+                w.junction[2 * i] = x
+                let (a, g) = junction(x, d.p[0], d.p[1])
+                put(mut w, d.n[0], d.n[1], g)
+                put_current(mut w, d.n[0], d.n[1], a - g * x)
+            }
+            .Bipolar => {
+                let way = d.p[3]
+                let be = way * (v[d.n[1]] - v[d.n[2]])
+                let bc = way * (v[d.n[1]] - v[d.n[0]])
+                let x = held_back(be, w.junction[2 * i], VT, d.p[0])
+                let y = held_back(bc, w.junction[2 * i + 1], VT, d.p[0])
+                held = held || std.f64.abs(x - be) > 1e-4 || std.f64.abs(y - bc) > 1e-4
+                w.junction[2 * i] = x
+                w.junction[2 * i + 1] = y
+                let (f, gf) = junction(x, d.p[0], VT)
+                let (r, gr) = junction(y, d.p[0], VT)
+                // Base to emitter and base to collector, and the current that
+                // goes from the collector to the emitter.
+                put(mut w, d.n[1], d.n[2], gf / d.p[1])
+                put_current(mut w, d.n[1], d.n[2], way * (f - gf * x) / d.p[1])
+                put(mut w, d.n[1], d.n[0], gr / d.p[2])
+                put_current(mut w, d.n[1], d.n[0], way * (r - gr * y) / d.p[2])
+                put_driven(mut w, d.n[0], d.n[2], d.n[1], d.n[2], gf)
+                put_driven(mut w, d.n[0], d.n[2], d.n[1], d.n[0], 0.0 - gr)
+                put_current(mut w, d.n[0], d.n[2], way * (f - gf * x - r + gr * y))
+            }
+            .Mosfet => {
+                let way = d.p[2]
+                let back = way * (v[d.n[0]] - v[d.n[2]]) < 0.0
+                let (drain, source) = if back { (d.n[2], d.n[0]) } else { (d.n[0], d.n[2]) }
+                let gs = way * (v[d.n[1]] - v[source])
+                let ds = way * (v[drain] - v[source])
+                let (a, by_gate, by_drain) = channel(d.p[0], d.p[1], gs, ds)
+                put(mut w, drain, source, by_drain)
+                put_driven(mut w, drain, source, d.n[1], source, by_gate)
+                put_current(mut w, drain, source, way * (a - by_gate * gs - by_drain * ds))
+            }
+            .Source => {
+                let e = wave_at(d.wave, s.t) * std.f64.min(1.0, s.t / COMES_ON)
+                put(mut w, d.n[0], d.n[1], 1.0 / d.value)
+                put_current(mut w, d.n[0], d.n[1], 0.0 - e / d.value)
+            }
+            .Regulator => {
+                let vin = v[d.n[0]] - v[d.n[1]]
+                let vout = v[d.n[2]] - v[d.n[1]]
+                let (a, by_in, by_out) = regulated(d.p[0], d.p[1], vin, vout)
+                put_driven(mut w, d.n[0], d.n[2], d.n[0], d.n[1], by_in)
+                put_driven(mut w, d.n[0], d.n[2], d.n[2], d.n[1], by_out)
+                put_current(mut w, d.n[0], d.n[2], a - by_in * vin - by_out * vout)
+            }
+        }
+    }
+    for c in c.chips {
+        for i in 0..c.outs.len() {
+            if c.level[i] == LOW {
+                put(mut w, c.outs[i], c.gnd, 1.0 / c.low_ohms)
+            } else if c.level[i] == HIGH {
+                put(mut w, c.vcc, c.outs[i], 1.0 / c.high_ohms)
+                put_current(mut w, c.vcc, c.outs[i], 0.0 - c.drop / c.high_ohms)
+            }
+        }
+    }
+    held
+}
+
+fn reading(c: Circuit, m: Meter, v: [f64], t: f64) -> f64 {
+    let i = match m.device {
+        .Some(i) => i,
+        .None => return v[m.a] - v[m.b],
+    }
+    let d = c.devices[i]
+    let x = v[d.n[0]] - v[d.n[1]]
+    match d.kind {
+        .Resistor => x / d.value,
+        .Diode => junction(x, d.p[0], d.p[1]).0,
+        // What the source gives.
+        .Source => (wave_at(d.wave, t) * std.f64.min(1.0, t / COMES_ON) - x) / d.value,
+        _ => 0.0,
+    }
+}
+
+/// The nodes in the order of their number of parts, the fewest first and the
+/// ground in front: then the matrix keeps its zeros.
+fn ordered(c: Circuit) -> Circuit {
+    let count = Vec.new<u64>()
+    for _ in 0..c.nodes { count.push(0) }
+    for d in c.devices {
+        for x in d.n { count[x] = count[x] + 1 }
+    }
+    for h in c.chips {
+        for x in h.outs { count[x] = count[x] + 1 }
+        count[h.vcc] = count[h.vcc] + h.outs.len()
+    }
+    let order = Vec.new<u64>()
+    for i in 1..c.nodes { order.push(count[i] * c.nodes + i) }
+    order.sort()
+    let to = Vec.new<u64>()
+    for _ in 0..c.nodes { to.push(0) }
+    for i in 0..order.len() { to[order[i] % c.nodes] = i + 1 }
+    let out = c.clone()
+    for i in 0..out.devices.len() {
+        for k in 0..out.devices[i].n.len() { out.devices[i].n[k] = to[out.devices[i].n[k]] }
+    }
+    for i in 0..out.chips.len() {
+        out.chips[i].vcc = to[out.chips[i].vcc]
+        out.chips[i].gnd = to[out.chips[i].gnd]
+        for k in 0..out.chips[i].ins.len() { out.chips[i].ins[k] = to[out.chips[i].ins[k]] }
+        for k in 0..out.chips[i].outs.len() { out.chips[i].outs[k] = to[out.chips[i].outs[k]] }
+    }
+    for i in 0..out.meters.len() {
+        out.meters[i].a = to[out.meters[i].a]
+        out.meters[i].b = to[out.meters[i].b]
+    }
+    out
+}
+
+/// The circuit from the moment its sources come on, for so many seconds. The
+/// capacitors are empty at the start.
+pub fn run(given: Circuit, seconds: f64) -> Run {
+    let c = ordered(given)
+    let out = Run { }
+    for _ in c.meters { out.values.push(Vec.new<f64>()) }
+    let n = c.nodes
+    let zero = Vec.new<f64>()
+    for _ in 0..n { zero.push(0.0) }
+    let m = Vec.new<f64>()
+    for _ in 0..n * n { m.push(0.0) }
+    let pairs = Vec.new<f64>()
+    for _ in 0..2 * c.devices.len() { pairs.push(0.0) }
+    let w = Work { size: n, m: m, r: zero.clone(), junction: pairs.clone() }
+    let one = zero.clone()
+    let two = zero.clone()
+    // Amperes in the coils, one and two steps ago, and what they give now.
+    let coils = pairs.clone()
+    let older = pairs.clone()
+    let past = pairs.clone()
+    let fine = std.f64.max(FINE, seconds * 1e-7)
+    let longest = seconds / 200.0
+    for d in c.devices {
+        if d.wave.hz > 0.0 { longest = std.f64.min(longest, 1.0 / d.wave.hz / 40.0) }
+    }
+    let t: f64 = 0.0
+    let h = fine
+    let before: f64 = 0.0
+    let solved: u64 = 0
+    while t < seconds - 1e-12 {
+        h = std.f64.max(std.f64.min(h, longest), fine / 64.0)
+        let edge = seconds
+        for d in c.devices { edge = std.f64.min(edge, next_edge(d.wave, t)) }
+        let at_edge = t + h >= edge - 1e-9
+        if at_edge { h = edge - t }
+        // The first step after a jump knows one older voltage only.
+        let s = if before > 0.0 {
+            let r = h / before
+            Step { t: t + h, now: (1.0 + 2.0 * r) / (1.0 + r) / h, one: 0.0 - (1.0 + r) / h, two: r * r / (1.0 + r) / h }
+        } else {
+            Step { t: t + h, now: 1.0 / h, one: -1.0 / h, two: 0.0 }
+        }
+        for i in 0..coils.len() { past[i] = 0.0 - (s.one * coils[i] + s.two * older[i]) / s.now }
+        let v = one.clone()
+        let kept = w.junction.clone()
+        let fits = false
+        for _ in 0..60u64 {
+            solved += 1
+            let held = fill(c, mut w, v, one, two, past, s)
+            if !solve(mut w) { break }
+            let far: f64 = 0.0
+            for i in 1..n {
+                far = std.f64.max(far, std.f64.abs(w.r[i] - v[i]) / (1.0 + 0.1 * std.f64.abs(v[i])))
+                v[i] = w.r[i]
+            }
+            if !held && far < 1e-5 {
+                fits = true
+                break
+            }
+        }
+        if solved > MOST_STEPS {
+            out.fault = "too many steps"
+            return out
+        }
+        if !fits {
+            w.junction = kept
+            if h <= fine / 60.0 {
+                out.fault = "no answer for the currents"
+                return out
+            }
+            h = h / 8.0
+            before = 0.0
+            continue
+        }
+        // How far the capacitors bend away from a straight line.
+        let bend: f64 = 0.0
+        if before > 0.0 {
+            for d in c.devices {
+                if d.kind is .Capacitor {
+                    let x = one[d.n[0]] - one[d.n[1]]
+                    let straight = x + (x - two[d.n[0]] + two[d.n[1]]) * h / before
+                    bend = std.f64.max(bend, std.f64.abs(v[d.n[0]] - v[d.n[1]] - straight))
+                }
+            }
+        }
+        let switches = false
+        let states = Vec.new<(Vec<u64>, Vec<u64>)>()
+        for x in c.chips {
+            let (level, memory) = next_state(x, v)
+            switches = switches || level != x.level || memory != x.memory
+            states.push((level, memory))
+        }
+        if h > 1.01 * fine && (bend > 4.0 * BEND || switches) {
+            w.junction = kept
+            h = std.f64.max(fine, h / 4.0)
+            continue
+        }
+        older = coils.clone()
+        for i in 0..c.devices.len() {
+            if c.devices[i].kind is .Inductor {
+                coils[i] = past[i] + (v[c.devices[i].n[0]] - v[c.devices[i].n[1]]) / (c.devices[i].value * s.now)
+            }
+        }
+        t = s.t
+        out.t.push(t)
+        for i in 0..c.meters.len() {
+            out.values[i].push(reading(c, c.meters[i], v, t))
+        }
+        two = one
+        one = v
+        if switches || at_edge {
+            for i in 0..c.chips.len() {
+                c.chips[i].level = states[i].0.clone()
+                c.chips[i].memory = states[i].1.clone()
+            }
+            before = 0.0
+            h = fine
+        } else {
+            before = h
+            h = h * std.f64.min(2.0, std.f64.max(0.3, std.f64.sqrt(BEND / std.f64.max(bend, 1e-9))))
+        }
+    }
+    out
+}
