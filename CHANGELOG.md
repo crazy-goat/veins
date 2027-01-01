@@ -36,6 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- The window names an electrical error of the schematic, for example an LED without a resistor, before the parts that wait for a place (#135).
 - Shopping list: "Also needed" does not repeat the parts of the board, a voltage in the note of a capacitor counts as its voltage, and "5 volt charger" is not five chargers (#134).
 - Notes of the person are not lost when the board file gets a new name by hand: `veins check` and `veins answer` name the notes file of the old name and say how to keep it (#122).
 - `veins route --json` and the other runs: after Ctrl+C or a stop signal they print one JSON value, the same as after `veins stop` (#124).
