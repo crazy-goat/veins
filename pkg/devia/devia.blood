@@ -228,9 +228,10 @@ fn with_vias(b: board.Board, tried: [str]) -> u64 {
 const BATCH: u64 = 8
 
 /// The next connections to try: the most vias first, not tried in this pass.
-fn pick_next(b: board.Board, tried: [str], most: u64) -> Vec<relay.Unit> {
+fn pick_next(b: board.Board, tried: [str], most: u64, only: Option<Vec<str>>) -> Vec<relay.Unit> {
     let all = Vec.new<(u64, relay.Unit)>()
     for net in b.nets {
+        if only is .Some(nets) && !nets.contains(net) { continue }
         for u in relay.units_of(b, net) {
             if u.vias.len() > 0 && !contains_str(tried, u.sig) { all.push((u.vias.len(), u.clone())) }
         }
@@ -420,18 +421,18 @@ pub fn devia_board(b: board.Board, config: Config) -> Outcome needs { std.tasks.
 }
 
 /// devia_board that keeps the time limits of the config.
-pub fn devia_board_until(b: board.Board, config: Config) -> Outcome needs { std.tasks.Tasks, route.Timer } {
+pub fn devia_board_until(b: board.Board, config: Config, only: Option<Vec<str>> = .None) -> Outcome needs { std.tasks.Tasks, route.Timer } {
     if config.blockers_first is .Some(first) {
-        return devia_run(b, config, first)
+        return devia_run(b, config, first, only)
     }
-    let runs = std.tasks.par_map([false, true], { (first: bool) -> Outcome => devia_run(b, config, first) })
+    let runs = std.tasks.par_map([false, true], { (first: bool) -> Outcome => devia_run(b, config, first, only.clone()) })
     let best: u64 = if better(runs[1].after, runs[0].after, config.mm_per_via) { 1 } else { 0 }
     runs[best].clone()
 }
 
 /// One run with one laying order: passes over the connections with vias, most vias
 /// first, until a pass gives no gain or max_passes is reached.
-fn devia_run(b: board.Board, config: Config, blockers_first: bool) -> Outcome needs { std.tasks.Tasks, route.Timer } {
+fn devia_run(b: board.Board, config: Config, blockers_first: bool, only: Option<Vec<str>>) -> Outcome needs { std.tasks.Tasks, route.Timer } {
     let cur = b.clone()
     let cur_sc = router.score(cur, "")
     let before = cur_sc
@@ -452,7 +453,7 @@ fn devia_run(b: board.Board, config: Config, blockers_first: bool) -> Outcome ne
             if config.max_units > 0 && n_units >= config.max_units { break }
             if relay.stop(config.until_ms, config.idle_ms, last_gain) { break }
             let most = if config.max_units > 0 { std.num.min(BATCH, config.max_units - n_units) } else { BATCH }
-            let batch = pick_next(cur, tried.view_of(), most)
+            let batch = pick_next(cur, tried.view_of(), most, only.clone())
             if batch.is_empty() { break }
             // One of the two orders shows its tracks, not both in turn.
             if !blockers_first && route.Timer.watching() {

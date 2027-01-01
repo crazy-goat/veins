@@ -6,6 +6,8 @@ namespace desktop
 /// Width of the column in a wide and in a narrow window, in points.
 pub const COLUMN_W: f64 = 344.0
 pub const COLUMN_NARROW: f64 = 288.0
+/// Height of the line with the ID of the project, above the column.
+const ID_H: f64 = 18.0
 /// Height of one step row.
 /// Width of the canvas of the vein.
 const VEIN_W: f64 = 34.0
@@ -59,8 +61,34 @@ priv fn who_color(k: Colors, kind: u8) -> u32 {
     if kind == WHO_AGENT { k.agent } else if kind == WHO_YOU { k.you_mark } else if kind == WHO_DONE { k.ok } else if kind == WHO_PROBLEM { k.problem } else { k.text }
 }
 
-/// Draw the column; `h` is its height.
-pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64) {
+/// The quiet line at the top: the ID of the project (the file name without a
+/// project) and a copy sign. The whole line is the button.
+priv fn draw_id(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, left: f64) {
+    let said: str = if s.page.id_copied != 0 {
+        if s.page.copy_failed { "Copying did not work. Click again." } else { "Copied. Paste it to your agent." }
+    } else if s.page.pid.is_empty() { file_name(s.file) } else { s.page.pid.clone() }
+    let color = if s.page.id_copied == 0 { k.muted } else if s.page.copy_failed { k.problem } else { k.text }
+    let sign = if s.page.id_copied != 0 && !s.page.copy_failed { ICON_TICK } else { ICON_TWO }
+    let text = font_look(mut v, 12.0, ui.FACE_REGULAR, color)
+    let wide = std.f64.min(v.measure_text(said, ui.Font.sized(12.0, ui.FACE_REGULAR)).to_f64() + 34.0, width - left)
+    let look = v.style(ui.Style.plain().with_radius(6.0).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)))
+    let press: Msg = .Page { act: "agenttext" }
+    v.row("id-line", ui.Box { h: ui.Sizing.fixed(ID_H.to_f32()), pad: ui.Insets { left: (left - 6.0).to_f32() } }) { mut v =>
+        v.stack("id", ui.Box { w: ui.Sizing.fixed(wide.to_f32()), h: ui.Sizing.fixed(18.0) }) { mut v =>
+            v.button_box("press", "", ui.Sizing.fixed(wide.to_f32()), ui.Sizing.fixed(18.0), look, press.clone())
+            v.row("face", ui.Box { w: ui.Sizing.fixed(wide.to_f32()), h: ui.Sizing.fixed(18.0), gap: 6.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+                v.col("t", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 2.0 } }) { mut v => v.text("t", said, text) }
+                v.canvas_static("id-sign-$color-$sign", ui.Size { w: 16.0, h: 18.0 }, { ctx => stroke_path(mut ctx, sign, 0.0, 1.0, 1.0, 1.2, color) })
+            }
+            v.on_input({ move e => if e.kind is .Down { .. } { ui.Reply.Send(press.clone()) } else { ui.Reply.Pass } })
+        }
+    }
+}
+
+/// Draw the column; `high` is its height.
+pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, high: f64) {
+    // All below the line with the ID has this height.
+    let h = high - ID_H
     let st = status_of(s)
     let blocks = approving(s)
     // One yellow button: that of the view block by block.
@@ -97,6 +125,8 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     let g = geo(width, 0)
     for size in 0..7u64 {
         g = geo(width, size)
+        // The line with the ID takes its room from the free space above "Parts".
+        g.free = std.f64.max(g.free - ID_H, 4.0)
         let text = lines_of(mut v, st.sub, 14.0, ui.FACE_REGULAR, width - g.name - g.edge).len().to_f64() * 21.0
         let second = if st.other.is_empty() { 0.0 } else { 8.0 + g.stop }
         // The offer does not touch the bottom of the window.
@@ -123,13 +153,15 @@ pub fn draw_column(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     // A chosen part or net: the left side is about it, and nothing else.
     if s.panel.starts_with("part:") || s.panel.starts_with("net:") {
         let quiet = v.style(ui.Style.plain().with_pad_xy(8.0, 6.0).with_radius(8.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_hover_bg(ui.Color.from_rgb(k.card, 1.0)).with_color(ui.Color.from_rgb(k.muted, 1.0)))
-        v.col("side", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(h.to_f32()), gap: 10.0, pad: ui.Insets { left: SIDE.to_f32(), top: 14.0, right: SIDE.to_f32() } }) { mut v =>
+        v.col("side", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(high.to_f32()), gap: 10.0, pad: ui.Insets { left: SIDE.to_f32(), right: SIDE.to_f32() } }) { mut v =>
+            draw_id(mut v, s, k, width - 2.0 * SIDE, 6.0)
             v.button_styled("back", "← Back", quiet, Msg.Panel { what: "" })
             draw_card(mut v, s, k, s.panel, width - 2.0 * SIDE, std.f64.max(h - 70.0, 160.0))
         }
         return
     }
-    v.col("side", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(h.to_f32()), gap: 0.0 }) { mut v =>
+    v.col("side", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(high.to_f32()), gap: 0.0 }) { mut v =>
+    draw_id(mut v, s, k, width, if staged { g.name } else { SIDE })
     let edges = if staged { 0.0 } else { SIDE }
     v.scroll("column", ui.Box { style: back, w: ui.Sizing.fixed(width.to_f32()), h: ui.Sizing.fixed(tall.to_f32()), gap: if staged { 0.0 } else { 8.0 }, pad: ui.Insets { left: edges.to_f32(), top: if staged { 0.0 } else { 16.0 }, right: edges.to_f32() } }) { mut v =>
         if staged {

@@ -11,6 +11,14 @@ priv fn tiny_file() -> BoardFile {
     f
 }
 
+priv fn copper_of(b: board.Board, net: str) -> str {
+    let out = ""
+    for r in b.routes {
+        if r.net == net { out.push(std.json.encode(r)) }
+    }
+    out
+}
+
 priv fn file_args(path: str) -> std.json.Value {
     let out = try {
         std.json.Value.parse("{\"file\":${std.json.encode(path)}}")?
@@ -257,6 +265,35 @@ test "after a part moved only the tracks that no longer fit are laid again" {
         }
         assert s.results[4].copper_mm > 0.0 && s.results[4].copper_mm == s.results[3].copper_mm
         assert st.contains("\"state\": \"done\"") && !st.contains("\"out_of_date\": true")
+    }
+}
+
+test "after a part moved the rounded tracks and drops of the other nets stay as they are" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = scratch_dir("quickmove")?
+        let path = "${dir}/two.board.json"
+        let f = new_file("two", 180.0, 45.0)
+        f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 10.0, y: 8.0, rotation: 0.0, side: "both" })
+        f.parts.push(Part { ref: "R2", kind: "R-7.62", x: 35.0, y: 13.0, rotation: 0.0, side: "both" })
+        f.parts.push(Part { ref: "R3", kind: "R-7.62", x: 10.0, y: 28.0, rotation: 0.0, side: "both" })
+        f.parts.push(Part { ref: "R4", kind: "R-7.62", x: 35.0, y: 34.0, rotation: 0.0, side: "both" })
+        f.nets.push(Net { name: "A", pins: ["R1.2", "R2.1"].to_vec() })
+        f.nets.push(Net { name: "B", pins: ["R3.2", "R4.1"].to_vec() })
+        // Parts without a net: the quick way is for boards with more than 200 pads.
+        for i: u64 in 0..100 {
+            f.parts.push(Part { ref: "R${i + 5}", kind: "R-7.62", x: 60.0 + (i % 10).to_f64() * 12.0, y: 4.0 + (i / 10).to_f64() * 4.0, rotation: 0.0, side: "both" })
+        }
+        save(path, f)?
+        assert run_worker(path, "finish") == 0
+        let before = copper_of(board.parse(std.sys.Fs.read_text("${dir}/two.routed.json")?)?, "B")
+        assert before.contains("bezier") && before.contains("\"drop\"")
+        f.parts[0].y = 11.0
+        save(path, f)?
+        assert run_worker(path, "partial") == 0
+        assert ran_stages(path, input_hash(f)).contains("drops")
+        let after = board.parse(std.sys.Fs.read_text("${dir}/two.routed.json")?)?
+        assert copper_of(after, "B") == before
+        assert router.net_complete(after, "A") && verify.verify_board(after).violations.is_empty()
     }
 }
 

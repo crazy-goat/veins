@@ -4,14 +4,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ## [Unreleased]
 
+### Added
+
+- The window shows the ID of the project above the row "Parts"; one click (or the menu "...") copies a text for your agent to go on with this project (issue 209).
+
 ### Changed
 
+- A 3.5 mm screw terminal counts as 7 A again, the lowest rating in the data sheets of three usual cheap parts; for more, Veins says which mark to buy (issue 213).
+- `simulate` is easier to read: a slow blink is calculated longer and does not read as off; a light over 30 mA "burns"; a light that is off says why (wrong way round, not connected); the current says which plugged-in parts are not in it; a scenario `{}` is accepted (issue 214).
+- `simulate` names a part of an unknown type first, with the same advice as `check`.
+- On a board with more than 200 pads and GND as tracks, `veins route` after a moved part removes vias, shortens, rounds tracks and makes pad drops only on the nets that changed; the other nets keep their tracks, and a small move is several times faster (issue 194).
 - The GND choice has only Tracks and Whole back; small and large copper areas are gone, and old boards with them count as Tracks (issue 198).
 - The program writes the first tests of a board itself, so export and the manual never stop for a missing test; only a failed test stops them. Test results are in plain words, and `veins test` has `--add` and `--remove` (issue 188).
 - `veins probe` uses the words of the tests; the manual says "first try"; removed first tests and a supply that no test checks are said plainly; the window shows the sentence of a test in bold and its name small (issue 196).
 
 ### Fixed
 
+- An unknown type such as Screw-5.08-2 or Header-4 gets a part of the same kind, or the search to run; never a part of another kind for similar letters (issue 215).
 - A search for a built-in type name asks no shop, says so when the shop does not understand the text, shows its pins and size in the long list, and says "NO 5 mm found" only when no part has that size (issue 201).
 - `veins test` and other messages at the command line show a command that runs, or the part of the board file, and no longer a piece of the agent tool's JSON call (issue 203).
 - With the source `kicad` off, its parts are not used for anything new, also when the library is on the computer: no pins and no new part. The help and the library dialog say that it is off (#176).
@@ -83,6 +92,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- A screw terminal with 3.5 mm pitch takes 10 A, as the data sheet of Wurth says. Veins said 7 A, which no data sheet confirmed (#132).
 - Schematic: a part with a wrong pin name in a connection keeps its symbol, and a numbered note names the wrong pin (#121).
 - The history names a person, and not the agent, when a person types `veins history <board> --back <n>` at a terminal. A command during a run does not record the half-done tracks of the run (#158).
 - The current and power values of the part search are compared with the data sheets. An L78 regulator without a heat sink is good for 0.28 A, not 0.3 A (#132).
