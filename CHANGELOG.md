@@ -28,9 +28,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Window: no headline while the tracks are drawn. The list of steps stays in its place and shows which step runs (#100).
 
 - The small pictures of the start page are in the cache directory (`~/.cache/veins/thumbs`), are smaller, and go away when a project is forgotten (#51).
+- Release candidates (`vX.Y.Z-rc.N`): end to end tests of the packed program, without a language model, run on each one. A version goes out only when its last candidate passed (#72).
 
 ### Fixed
 
+- `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).
 - `veins show` draws the part names and texts where the factory prints them, those of the back pale (#102).
 - KiCad file: the rule check of KiCad does not warn any more about an unknown library for each part (#47).

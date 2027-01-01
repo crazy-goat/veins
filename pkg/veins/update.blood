@@ -23,12 +23,16 @@ struct Refused {
     message: str
 }
 
-/// (major, minor, patch, dev number); empty when the text is no version. The
-/// dev number only grows, so it decides between dev builds.
+/// The number of a version that is no candidate: it comes after each candidate.
+const NO_CANDIDATE: u64 = 1000000
+
+/// (major, minor, patch, candidate) of a version, (number, major, minor, patch)
+/// of a dev build; empty when the text is no version. The dev number only grows,
+/// so it decides between dev builds.
 fn version_order(tag: str, dev: bool) -> Vec<u64> {
     let text: str = if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag.clone() }
-    let halves = text.split("-dev.")
-    let is_dev: bool = halves.len() == 2
+    let is_dev: bool = text.contains("-dev.")
+    let halves = text.split(if is_dev { "-dev." } else { "-rc." })
     if is_dev != dev || halves.len() > 2 {
         return Vec.new<u64>()
     }
@@ -41,15 +45,16 @@ fn version_order(tag: str, dev: bool) -> Vec<u64> {
     if numbers.len() != 3 {
         return Vec.new<u64>()
     }
+    let n: Option<u64> = if halves.len() == 2 { try { .Some(std.num.parse_u64(halves[1].clone())?) } catch { _ => .None } } else { .Some(NO_CANDIDATE) }
+    let .Some(n) = n else { return Vec.new<u64>() }
     if is_dev {
-        let n: Option<u64> = try { .Some(std.num.parse_u64(halves[1].clone())?) } catch { _ => .None }
-        let .Some(n) = n else { return Vec.new<u64>() }
         let all = [n].to_vec()
         for x in numbers {
             all.push(x)
         }
         return all
     }
+    numbers.push(n)
     numbers
 }
 
@@ -96,14 +101,15 @@ fn text_of(v: std.json.Value, key: str) -> str {
 }
 
 /// The newest release of the channel that has the archive and its checksums.
-fn newest(list: str, dev: bool) -> Option<Release> {
+/// Only a person who already has a candidate gets the next one.
+fn newest(list: str, dev: bool, candidate: bool) -> Option<Release> {
     let all: std.json.Value = std.json.Value.parse(list) catch { _ => std.json.Value.Null }
     let best: Option<Release> = .None
     for i in 0..all.len() {
         let one: std.json.Value = all.at(i) catch { _ => std.json.Value.Null }
         let tag = text_of(one.clone(), "tag_name")
         let order = version_order(tag, dev)
-        if order.is_empty() {
+        if order.is_empty() || (tag.contains("-rc.") && !candidate) {
             continue
         }
         let archive = ""
@@ -217,7 +223,7 @@ fn update_run(current: str, dir: str, url: str, check: bool) -> str needs { std.
     }
     download(url, "${work}/releases.json")?
     let list: str = try { std.sys.Fs.read_text("${work}/releases.json")? } catch { _ => "" }
-    let .Some(found) = newest(list, dev) else {
+    let .Some(found) = newest(list, dev, current.contains("-rc.")) else {
         fail Refused { message: "no published build was found" }
     }
     let same: bool = found.order == mine

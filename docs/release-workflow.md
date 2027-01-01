@@ -29,7 +29,30 @@ gh api repos/{owner}/{repo}/milestones --jq '.[] | select(.title=="vX.Y.Z") | {t
 Before `1.0.0`, breaking changes bump the minor version. The milestone title
 already holds the planned version. Change the milestone title if the plan changed.
 
-## 3. Prepare the CHANGELOG (pull request)
+## 3. Candidates
+
+A version starts as a **release candidate**, a version to try before the real one:
+
+```bash
+git switch main && git pull --ff-only
+git tag -a vX.Y.Z-rc.1 -m "Candidate vX.Y.Z-rc.1"
+git push origin vX.Y.Z-rc.1
+```
+
+The release workflow builds the archive and runs the end to end tests on it
+(`.github/workflows/e2e.yaml`, [tools/e2e](../tools/e2e/README.md)). They use no language model.
+Only a candidate that passes gets a GitHub Release (a pre-release, with the `[Unreleased]` section as notes).
+
+- **A test fails:** the candidate is not published. Download the artifact `e2e` of the run: it holds the board,
+  the output and the pictures of each test. Write an issue for the fault.
+- **From the first candidate until the version, only repairs of faults go into `main`.** No new functions.
+- After the repairs, tag the next candidate (`rc.2`, `rc.3`). All tests run again. Do not move an old tag.
+- The owner decides whether a fault that a person found may wait for a later version. A failed test may not wait.
+- A person gets a candidate only when they install one. `veins update` then offers them the next candidate, or the version.
+
+To try the tests without a candidate: start the workflow "End to end" by hand, or push to the branch `e2e`.
+
+## 4. Prepare the CHANGELOG (pull request)
 
 ```bash
 git switch -c chore/release-vX.Y.Z
@@ -47,7 +70,7 @@ In `CHANGELOG.md`:
 Open a PR titled `chore: release vX.Y.Z`, wait for `ci-ok`, squash merge
 (`gh pr merge --squash --delete-branch`).
 
-## 4. Tag
+## 5. Tag
 
 Tag the merge commit on the default branch with an **annotated** tag:
 
@@ -57,7 +80,10 @@ git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-## 5. GitHub Release
+## 6. GitHub Release
+
+`bin/release-gate.sh` runs first. It stops a version when the last candidate has no GitHub Release, or when
+anything but `CHANGELOG.md`, `README.md`, `docs/` and `pkg/mcp/version.blood` changed after that candidate.
 
 Pushing the tag starts `.github/workflows/release.yaml`. It builds with `blood build --release`
 two archives: `veins_macos_arm64.tar.gz` (`veins`, `veins-mcp`, `veins-desktop`) and
@@ -73,7 +99,7 @@ gh run watch
 gh release view vX.Y.Z
 ```
 
-## 6. Close the milestone
+## 7. Close the milestone
 
 ```bash
 gh api -X PATCH repos/{owner}/{repo}/milestones/<number> -f state=closed
@@ -81,7 +107,7 @@ gh api -X PATCH repos/{owner}/{repo}/milestones/<number> -f state=closed
 
 Make sure the next milestone `vX.Y.(Z+1)` (or the next minor) exists.
 
-## 7. After the release
+## 8. After the release
 
 - Check that install instructions work with the new version (release binaries, `checksums.txt`, README).
 - If something is wrong, do not move the tag. Fix forward with a patch release.
@@ -89,6 +115,7 @@ Make sure the next milestone `vX.Y.(Z+1)` (or the next minor) exists.
 ## Checklist
 
 - [ ] Milestone has no open issues, CI is green
+- [ ] The last candidate `vX.Y.Z-rc.N` is published: its end to end tests passed
 - [ ] CHANGELOG section `[X.Y.Z] - date` written, `[Unreleased]` is empty
 - [ ] Release PR merged
 - [ ] Annotated tag `vX.Y.Z` pushed
