@@ -7,12 +7,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 ### Fixed
 
 - In the text fields of the window two clicks mark a word, three mark all and a drag marks a part. The line "The text is long" goes away at the end of the text (#129).
+- A board that has all its library parts in `parts/` no longer says `error: The part library is not on this computer yet`. When a part is missing, the message names the part and the way to get it.
 - The schematic of a large board is drawn about 3 times faster.
 - After a run that died, each command puts your files right first (also `veins export` and `veins show`) and says it in one line. Before, `veins export` refused good tracks or used half-done ones.
+- With the KiCad source off, the search says that the source is off and gives `veins providers on kicad`. It no longer tells you to download the libraries.
 - `veins find` names the true cause when a source does not answer (no network, limit, missing file, broken answer) and what to do. It no longer says "check the network" for each cause.
 
 ### Added
 
+- The window lists the places where tracks touch or are too near. A click on one shows it on the board with a ring around it (#133).
 - A place for the keys of shops that come later: `veins providers key <shop>`. Only you type the key, in your terminal, and it does not show. It is in a file that only you can read, never in a board, a log or an answer.
 - `veins providers`: the sources of parts, with what each gives, on or off, official or community data, and what it needs. `veins providers on|off <name>` and `veins providers test <name>`. A source that is off gets no request. The MCP tool `providers` lists and tests them.
 - The schematic gives blocks without a name a title in plain words: "Timer", "Soil sensor", "Knob 10k" and not "U103 ICM7555" or "J101 soil sensor" (#38).
@@ -48,6 +51,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- Schematic: a part with a wrong pin name in a connection keeps its symbol, and a numbered note names the wrong pin (#121).
+- The history names a person, and not the agent, when a person types `veins history <board> --back <n>` at a terminal. A command during a run does not record the half-done tracks of the run (#158).
 - The current and power values of the part search are compared with the data sheets. An L78 regulator without a heat sink is good for 0.28 A, not 0.3 A (#132).
 - Linux window: without `zenity` and `kdialog`, the button that opens a file or a folder says what to install (#129).
 - Schematic: the red numbers and the names of parts stand beside the symbols, not on them (#128).
