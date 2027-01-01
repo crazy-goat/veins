@@ -410,7 +410,7 @@ fn any_by_hand(hits: Vec<FindHit>) -> bool {
 
 /// The best parts for one need, at most three. Scripts and check use it too.
 pub fn find_parts(asked: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
-    let found = named_type_first(asked.trim(), honest(english(asked), matches(asked)))
+    let found = true_size_notes(english(asked), named_type_first(asked.trim(), honest(english(asked), matches(asked))))
     if parts.source_on("kicad") {
         return found.clone()
     }
@@ -441,8 +441,25 @@ fn named_type_first(asked: str, found: Vec<FindHit>) -> Vec<FindHit> needs { std
     }
     let out = [first].to_vec()
     for h in found {
-        if h.from == name || out.len() >= FIND_HITS { continue }
-        // The first result fits: no "NO 5 mm found" below it.
+        if h.from != name && out.len() < FIND_HITS { out.push(h.clone()) }
+    }
+    out
+}
+
+/// "NO 5 mm found" is true only when no result has 5 mm.
+fn true_size_notes(need: str, found: Vec<FindHit>) -> Vec<FindHit> {
+    let .Some(mm) = wanted_size(need) else {
+        return found.clone()
+    }
+    let has = false
+    for h in found {
+        has = has || sizes_in(h.from).contains(mm)
+    }
+    if !has {
+        return found.clone()
+    }
+    let out = Vec.new<FindHit>()
+    for h in found {
         let notes = Vec.new<str>()
         for note in h.why.split("; ") {
             if !(note.starts_with("NO ") && note.contains(" mm found")) { notes.push(note.clone()) }
@@ -452,6 +469,15 @@ fn named_type_first(asked: str, found: Vec<FindHit>) -> Vec<FindHit> needs { std
         out.push(other)
     }
     out
+}
+
+/// What stands after a built-in name in the short list.
+pub fn type_words(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match hit_of(name, "", "") {
+        .Some(h) => "${pin_words(h)}, ${if h.by_hand { "by hand" } else { "SMD" }}${if h.size.is_empty() { "" } else { ", ${h.size}" }}",
+        // A family: N is not a number yet.
+        .None => "N pins",
+    }
 }
 
 /// "3 pins"; a part that is not on this computer has no count.

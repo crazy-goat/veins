@@ -29,6 +29,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/wait/"):
             _, _, late, self.path = self.path.split("/", 3)
             time.sleep(float(late))
+        if self.path.startswith("/bad"):
+            self.send_error(400)
+            return
         path = base + "/" + self.path.split("?")[0].strip("/")
         if not os.path.isfile(path):
             self.send_error(404)
@@ -101,7 +104,9 @@ test "search, data sheet link from a remote SQLite file, and a source that fails
     let _ = try std.sys.Fs.write("${base}/slowfind/pause-jlcpcb-parts-database", std.bytes.of_str("${std.time.wall_ns() + PAUSE_NS} limit"))
     assert(pause_of("${base}/slowfind", DB_SERVER) is .None)
     let both = check_servers(Sources { search: s.search.clone(), db: s.db.clone(), dir: "${base}/both" }, "AB1")
+    let refused = find_within(Sources { search: "${at}/bad", db: s.db.clone(), dir: "${base}/bad" }, "AB1", "", 5, 120000000000)
     std.sys.IoChild.abort(move server)
+    assert(refused.codes[0] == "broken" && refused.failed[0].contains("use other words") && !refused.failed[0].contains("later"))
     assert(slow.len() == 2 && slow[0].ok && !slow[1].ok && slow[1].gives == "maker, data sheet" && slow[1].code == "no_network" && slow[1].ms >= 3000)
     assert(kept.parts.len() == 2 && kept.failed.len() == 1 && kept.failed[0].contains("maker"))
     assert(both[0].ok && both[1].ok)

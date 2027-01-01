@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- A search for a built-in type name asks no shop, says so when the shop does not understand the text, shows its pins and size in the long list, and says "NO 5 mm found" only when no part has that size (issue 201).
+- `veins test` and other messages at the command line show a command that runs, or the part of the board file, and no longer a piece of the agent tool's JSON call (issue 203).
 - A search for a built-in type takes small letters too, keeps the notes of the part, and `veins find` says it in one line (issue 199).
 - The part search gives a built-in type first when you write its exact name, and every place gives the same advice for a short type (issue 195).
 - A short unknown type such as `R` or `LED` gets real parts of that kind, never a screw hole, and one error names all parts with it (issue 191).
