@@ -38,6 +38,8 @@ pub struct Sheet {
     first: u64 = 0
     /// The lines that carry a net, for the light of a whole net.
     wires: Vec<(str, geom.Pt, geom.Pt)> = []
+    /// The notes of the selection, the most telling first: they get room first.
+    own: Vec<u64> = []
 }
 
 /// The frame of each block: the lines that start at the corner above its title.
@@ -178,7 +180,7 @@ priv fn names_part(spots: Vec<(str, Area)>, text: str) -> bool {
 
 /// The words to draw. Where the sheet is so small that the letters cannot
 /// shrink with it, a word that would lie on another is left out: first come
-/// the titles, then the names of parts, then the rest. A title may first get
+/// the words of the selection, then the titles, the names of parts and the rest. A title may first get
 /// smaller. Zoomed in, all words are there.
 fn words_at(s: Sheet, f: Fit) -> Vec<Placed> {
     let out = Vec.new<Placed>()
@@ -191,33 +193,39 @@ fn words_at(s: Sheet, f: Fit) -> Vec<Placed> {
             big.push((i, ink_box(n, placed_at(n, i, f, std.f64.max(n.size * f.scale, MIN_TITLE)))))
         }
     }
+    // The notes in the order in which they get room.
+    let order = s.own.clone()
     for turn in 0..3u64 {
         for i in 0..s.notes.len() {
             let n = s.notes[i].clone()
             let title = n.size == TITLE_SIZE
-            let size = if title { std.f64.max(n.size * f.scale, MIN_TITLE) } else { n.size * f.scale }
-            if size < MIN_TEXT || title != (turn == 0) {
-                continue
+            if title == (turn == 0) && (title || names_part(s.spots, n.text) == (turn == 1)) && !s.own.contains(i) {
+                order.push(i)
             }
-            if !title && names_part(s.spots, n.text) != (turn == 1) {
-                continue
-            }
-            let p = placed_at(n, i, f, size)
-            if title {
-                // Two titles that would meet both get smaller.
-                let mine = ink_box(n, p)
-                for other in big {
-                    if other.0 != i && covered([other.1].to_vec(), mine) {
-                        p = placed_at(n, i, f, n.size * f.scale)
-                        break
-                    }
+        }
+    }
+    for i in order {
+        let n = s.notes[i].clone()
+        let title = n.size == TITLE_SIZE
+        let size = if title { std.f64.max(n.size * f.scale, MIN_TITLE) } else { n.size * f.scale }
+        if size < MIN_TEXT {
+            continue
+        }
+        let p = placed_at(n, i, f, size)
+        if title {
+            // Two titles that would meet both get smaller.
+            let mine = ink_box(n, p)
+            for other in big {
+                if other.0 != i && covered([other.1].to_vec(), mine) {
+                    p = placed_at(n, i, f, n.size * f.scale)
+                    break
                 }
             }
-            // Where the letters shrink with the sheet, the drawing has the room.
-            if !title && n.size * f.scale >= FONT_FLOOR || !covered(taken, ink_box(n, p)) {
-                taken.push(ink_box(n, p))
-                out.push(p)
-            }
+        }
+        // Where the letters shrink with the sheet, the drawing has the room.
+        if !title && n.size * f.scale >= FONT_FLOOR || !covered(taken, ink_box(n, p)) {
+            taken.push(ink_box(n, p))
+            out.push(p)
         }
     }
     out
@@ -337,18 +345,41 @@ pub fn lit_sheet(s: Sheet, b: board.Board, picked: str, panel: str) -> Sheet {
         }
     }
     let notes = s.notes.clone()
+    // The words of the selection: the name and value of the part, then the
+    // names of the nets, then the words in its symbol.
+    let names = Vec.new<u64>()
+    let lines = Vec.new<u64>()
+    let inside = Vec.new<u64>()
     for i in 0..notes.len() {
         let n = notes[i].clone()
-        let mine = in_list(nets, n.text) || n.text == part || n.text.starts_with("$part ")
+        let named = !part.is_empty() && (n.text == part || n.text.starts_with("$part "))
+        for spot in boxes {
+            named = named || value_of(s.notes, spot, part, n)
+        }
+        let mine = named || in_list(nets, n.text)
+        if named {
+            names.push(i)
+        } else if mine {
+            lines.push(i)
+        }
         for a in boxes {
-            mine = mine || within(a, n.x, n.y, 2.0)
+            if !mine && within(a, n.x, n.y, 2.0) {
+                inside.push(i)
+                mine = true
+            }
         }
         if !mine {
             notes[i].rgb = pale(n.rgb, paper)
         }
     }
+    for i in lines {
+        names.push(i)
+    }
+    for i in inside {
+        names.push(i)
+    }
     let pages = page_starts(prims)
-    Sheet { width: s.width, height: s.height, prims: prims, pages: pages, notes: notes, blocks: s.blocks.clone(), spots: s.spots.clone(), first: s.first }
+    Sheet { width: s.width, height: s.height, prims: prims, pages: pages, notes: notes, blocks: s.blocks.clone(), spots: s.spots.clone(), first: s.first, own: names }
 }
 
 /// The area of one text of the drawing; its letters have one width.
@@ -363,6 +394,16 @@ priv fn text_area(n: Note) -> Area {
     let wide = letters.to_f64() * n.size * 0.6
     let left = n.x - wide * n.anchor.to_f64() / 2.0
     Area { x0: left, y0: n.y - n.size, x1: left + wide, y1: n.y + n.size * 0.2 }
+}
+
+/// True when the note is the value of `part`: the line below its name.
+priv fn value_of(notes: Vec<Note>, spot: Area, part: str, m: Note) -> bool {
+    for n in notes {
+        if n.text == part && within(spot, n.x, n.y, 40.0) && std.f64.abs(m.x - n.x) < 0.5 && m.anchor == n.anchor && m.y >= n.y + 0.5 && m.y - n.y <= n.size * 1.6 {
+            return true
+        }
+    }
+    false
 }
 
 /// The area of the symbol of `part` together with its label: the line with its

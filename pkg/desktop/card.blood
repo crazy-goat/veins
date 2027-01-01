@@ -131,6 +131,42 @@ priv fn others(m: Model, net: str, ref: str) -> str {
     if refs.len() > 3 { "${refs.len()} parts" } else { std.text.join(refs, ", ") }
 }
 
+/// A pin number as letters and digits: "7" is ("", 7), "A12" is ("A", 12) and
+/// "VBUS" is ("VBUS", 0).
+priv fn pin_rank(number: str) -> (str, u64) {
+    let at = number.len()
+    while at > 0 && number.byte(at - 1) >= '0' && number.byte(at - 1) <= '9' {
+        at -= 1
+    }
+    (number[0..at].clone(), (std.num.parse_f64(number[at..number.len()]) ?? 0.0).to_u64())
+}
+
+/// The pins of a part that are in a net, as (pin, net): first the plain numbers,
+/// then the others by their letters and numbers. A pin may have a name for its
+/// number (A5, VBUS) or be written by a name that no part data resolves.
+fn pins_on(m: Model, ref: str) -> Vec<(str, str)> {
+    let found = Vec.new<(str, str)>()
+    for n in m.nets {
+        for pin in n.pins {
+            if pin.starts_with("${ref}.") {
+                found.push((pin[ref.len() + 1..].clone(), n.name.clone()))
+            }
+        }
+    }
+    found.sort_by { a, b =>
+        let x = pin_rank(a.0)
+        let y = pin_rank(b.0)
+        if x.0 < y.0 || x.0 == y.0 && x.1 < y.1 {
+            Ordering.Less
+        } else if x.0 > y.0 || x.1 > y.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    found
+}
+
 priv fn part_card(mut v: ui.View<Msg>, m: Model, ref: str, l: Ink, width: f64, on: str) {
     name_line(mut v, l, ref, on, width)
     let value = ""
@@ -148,49 +184,27 @@ priv fn part_card(mut v: ui.View<Msg>, m: Model, ref: str, l: Ink, width: f64, o
     }
     wide_button(mut v, "sch", "Show in the schematic", l, width, Msg.Tab { schematic: true })
     v.text("pins", "Pins", l.head)
-    // The pins in the order of their numbers.
-    let found = Vec.new<(u64, str, str)>()
-    for n in m.nets {
-        for pin in n.pins {
-            if pin.starts_with("${ref}.") {
-                let number: str = pin[ref.len() + 1..].clone()
-                let order = (std.num.parse_f64(number) ?? 0.0).to_u64()
-                found.push((order, number, n.name.clone()))
-            }
-        }
-    }
-    let last: u64 = 0
+    let found = pins_on(m, ref)
     for at in 0..found.len() {
-        let best: u64 = 1000000
-        for f in found {
-            if f.0 > last && f.0 < best {
-                best = f.0
+        let number: str = found[at].0.clone()
+        let net: str = found[at].1.clone()
+        let rest = others(m, net, ref)
+        // The room of the net name between the number and the parts.
+        let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+        let room = width - 56.0 - 24.0 - v.measure_text(rest, font).to_f64()
+        let cut = v.measure_text(net, font).to_f64() + 8.0 > room
+        let full = net.clone()
+        v.row("pin${at}", ui.Box { gap: 8.0 }) { mut v =>
+            v.col("n", ui.Box { w: ui.Sizing.fixed(56.0), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", "pin ${number}", l.quiet) }
+            v.button_styled("net", net.clone(), l.row, Msg.Panel { what: "net:${net}" })
+            if cut {
+                watch_name(mut v, net, on)
             }
+            v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
+            v.col("o", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", rest, l.quiet) }
         }
-        last = best
-        for f in found {
-            if f.0 == best {
-                let net = f.2.clone()
-                let number = f.1.clone()
-                let rest = others(m, net, ref)
-                // The room of the net name between the number and the parts.
-                let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
-                let room = width - 56.0 - 24.0 - v.measure_text(rest, font).to_f64()
-                let cut = v.measure_text(net, font).to_f64() + 8.0 > room
-                let full = net.clone()
-                v.row("pin${at}", ui.Box { gap: 8.0 }) { mut v =>
-                    v.col("n", ui.Box { w: ui.Sizing.fixed(56.0), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", "pin ${number}", l.quiet) }
-                    v.button_styled("net", net.clone(), l.row, Msg.Panel { what: "net:${net}" })
-                    if cut {
-                        watch_name(mut v, net, on)
-                    }
-                    v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
-                    v.col("o", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", rest, l.quiet) }
-                }
-                if cut && on == full {
-                    name_tip(mut v, l, full, width)
-                }
-            }
+        if cut && on == full {
+            name_tip(mut v, l, full, width)
         }
     }
     if !sheet_link(m, ref).is_empty() {

@@ -57,3 +57,36 @@ test "on a small sheet no word lies on another; zoomed in all words are there" {
     assert small.len() == 1 && small[0].i == 1
     assert words_at(s, Fit { scale: 1.0, ox: 0.0, oy: 0.0 }).len() == 2
 }
+
+priv fn card_pins(m: Model, ref: str) -> str {
+    let out = Vec.new<str>()
+    for p in pins_on(m, ref) {
+        out.push("${p.0} ${p.1}")
+    }
+    std.text.join(out, ", ")
+}
+
+test "the card of a part lists its pins when they are numbers, names or both" {
+    // A socket with named pads, an LED whose nets use the names K and A, and a
+    // chip with a pin name that no part data resolves.
+    let socket = "{\"name\":\"S\",\"pads\":[{\"number\":\"2\",\"x\":0,\"y\":0,\"w\":1.6,\"h\":1.6,\"drill\":0.8},{\"number\":\"A12\",\"x\":0,\"y\":2.54,\"w\":1.6,\"h\":1.6,\"drill\":0.8},{\"number\":\"A5\",\"x\":0,\"y\":5.08,\"w\":1.6,\"h\":1.6,\"drill\":0.8},{\"number\":\"VBUS\",\"x\":0,\"y\":7.62,\"w\":1.6,\"h\":1.6,\"drill\":0.8}]}"
+    let text = "{\"name\":\"k\",\"width\":40,\"height\":40,\"parts\":[{\"ref\":\"J1\",\"from\":\"file:parts/s.part.json\",\"x\":5,\"y\":5},{\"ref\":\"D1\",\"type\":\"LED-5mm\",\"x\":20,\"y\":5},{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":20,\"y\":20}],\"nets\":[{\"name\":\"P\",\"pins\":[\"J1.VBUS\",\"D1.A\"]},{\"name\":\"Q\",\"pins\":[\"J1.A12\",\"D1.K\"]},{\"name\":\"S\",\"pins\":[\"J1.A5\",\"R1.1\"]},{\"name\":\"T\",\"pins\":[\"J1.2\",\"R1.2\"]},{\"name\":\"U\",\"pins\":[\"R1.1IN+\",\"R9.1\"]}]}"
+    try {
+        let m = from_files("k.board.json", text, 1, Routing { routed: "", status: "", components: [("parts/s.part.json", socket)].to_vec() })?
+        assert card_pins(m, "J1") == "2 T, A5 S, A12 Q, VBUS P"
+        assert card_pins(m, "D1") == "1 Q, 2 P"
+        assert card_pins(m, "R1") == "1 S, 2 T, 1IN+ U"
+    } catch {
+        LoadError { .. } => assert false,
+    }
+}
+
+test "the words of a selection get room before all others" {
+    let notes = [Note { x: 0.0, y: 20.0, size: 8.0, text: "R1", anchor: 0u8, rgb: 0u32 }, Note { x: 4.0, y: 20.0, size: 8.0, text: "OUT", anchor: 0u8, rgb: 0u32 }].to_vec()
+    let s = Sheet { notes: notes, spots: [("R1", Area { x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0 })].to_vec() }
+    let f = Fit { scale: 0.4, ox: 0.0, oy: 0.0 }
+    assert words_at(s, f)[0].i == 0
+    s.own = [1u64].to_vec()
+    let small = words_at(s, f)
+    assert small.len() == 1 && small[0].i == 1
+}
