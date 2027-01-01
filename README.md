@@ -271,7 +271,7 @@ veins parts buy led.board.json --lang pl                                  # what
 | `veins projects` | Lists, renames or forgets projects |
 | `veins check <board>` | Errors, warnings, hints and the next step |
 | `veins review <board>` | The circuit in words, with questions to answer |
-| `veins build <script.lua>` | Makes a board file from a Lua script |
+| `veins build <script.lua> [--json]` | Makes a board file from a Lua script |
 | `veins place <board> [--all]` | Places the parts |
 | `veins route <board> [--again] [--full]` | Connects the pins (enough to make the board) and waits. After a change of a routed board it lays only the tracks that no longer fit; `--full` routes everything with all steps |
 | `veins try <board> [moves]` | Tries other places for parts. Keeps a move only if the board gets better |

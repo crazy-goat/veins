@@ -25,7 +25,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
   review <board>        the circuit in words and questions to answer (no judgement)
   test <board> [--json]               run the tests of the board (field "tests"): passed, failed or not checked
   probe <board> <pin> <pin> [--amps 2] [--json]   the copper between two pins (J1.1, U1.VCC): connected, resistance, lost voltage; "net A" "net B": a short?
-  build <script.lua> [--out name.board.json]   make a board file with a Lua script
+  build <script.lua> [--out name.board.json] [--json]   make a board file with a Lua script
   place <board> [--all] [--size 90x55] [--smallest] [--restore] [--json]   place the parts (--all: start new; only places that you wrote stay; --restore: bring back places that a new write of the file dropped)
   route <board> [--fast] [--again] [--full] [--json]   connect the pins (enough to make the board); --full: all steps
   finish <board> [--json]             when content: remove vias, shorten and round tracks, round pads; then check
@@ -196,7 +196,7 @@ fn shell_words(args: str, words: str) -> str {
 
 /// Call one MCP tool: the text of its answer and the error flag.
 fn tool(name: str, args: str) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let line = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":{${args}}}}")
+    let line = mcp.handle_quiet_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":{${args}}}}")
     try {
         let root = std.json.Value.parse(line)?
         if root.get_view("result") is .Some(result) {
@@ -318,7 +318,13 @@ fn given(args: Vec<str>) -> Option<Given> {
 }
 
 fn say(s: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out("${s}\n")
+    let _ = write_line(s)
+}
+
+/// False when stdout took nothing (a closed pipe).
+fn write_line(s: str) -> bool needs { std.sys.Stdio } {
+    let done = try std.sys.Stdio.write_out("${s}\n")
+    done.is_ok()
 }
 
 /// The refusal or error of a tool as one JSON object. The answer is words, a
@@ -355,8 +361,13 @@ fn json_refusal(answer: str) needs { std.sys.Stdio, std.sys.Env } {
 }
 
 /// A refusal or an error of a tool, for a person, on stderr.
-fn refused(path: str, answer: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    json_refusal(answer)
+fn refused(path: str, answer: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    if args.contains("--json") && !args.is_empty() && SHOWS_NOTES.to_vec().contains(args[0]) {
+        say_answer(path, error_json(answer))
+    } else {
+        json_refusal(answer)
+    }
     std.sys.Stdio.eprintln("${path}:1: error: ${cli_words(path, answer)}")
     if answer.starts_with("{") {
         std.sys.Stdio.eprintln("see: veins check ${path}")
@@ -489,7 +500,7 @@ fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8
         return refused(path, started.0)
     }
     if started.0.starts_with("Nothing changed") {
-        say(started.0)
+        if g.json { say_answer(path, words_json(started.0, "text")) } else { say(started.0) }
         return 1
     }
     let places = try {
@@ -556,7 +567,7 @@ fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8
             say(text(v, "optimize_says"))
         }
         if g.json {
-            say(now.0)
+            say_answer(path, now.0)
         } else if open {
             if !unjoined.is_empty() {
                 let few = Vec.new<str>()
@@ -728,7 +739,7 @@ fn show(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.s
             _ => return refused(path, "cannot write ${g.out}"),
         }
     }
-    say(if g.json { answer.0.clone() } else { made })
+    if g.json { say_answer(path, answer.0) } else { say(made) }
     for note in [text(v, "names"), text(v, "heights")] {
         if !g.json && !note.is_empty() {
             say(note)
@@ -1251,7 +1262,57 @@ fn component_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
     0
 }
 
+/// The commands that show the waiting notes of the person. All others leave
+/// them waiting.
+const SHOWS_NOTES: [str; 8] = ["check", "place", "route", "finish", "bend", "optimize", "show", "build"]
+
+/// A command, and after its output the notes of the person in plain words.
+/// With --json they are a field of the answer (say_answer).
 fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
+    let code = run_command(name, words)
+    if SHOWS_NOTES.to_vec().contains(name) && !words.contains("--json") && !words.contains("--help") && !words.contains("-h") && code != STOPPED {
+        let board = board_of(name, words)
+        let got = mcp.notes_waiting(board)
+        // Read only when the words are written.
+        if !got.is_empty() && write_line(mcp.notes_words(got)) {
+            mcp.notes_shown(board, mcp.note_ids(got))
+        }
+    }
+    code
+}
+
+/// The board file that the words of a command mean, or "".
+fn board_of(name: str, words: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if name == "build" {
+        if words.is_empty() || !words[0].ends_with(".lua") {
+            return ""
+        }
+        return if words.len() == 3 && words[1] == "--out" { words[2].clone() } else { "${words[0][0..words[0].len() - 4]}.board.json" }
+    }
+    let skip = false
+    for w in words {
+        if !skip && !w.starts_with("-") {
+            let path: str = mcp.resolve_board(w)
+            if path.ends_with(".json") && mcp.file_there(path) {
+                return path
+            }
+        }
+        // Their value is not the board.
+        skip = w == "--factory" || w == "--rules" || w == "--out"
+    }
+    ""
+}
+
+/// One JSON answer on stdout, with the waiting notes of the board.
+fn say_answer(board: str, answer: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let got = mcp.notes_waiting(board)
+    let whole: str = if got.is_empty() { answer.clone() } else { mcp.notes_json(words_json(answer, "text"), got, "new notes, shown one time: act on them and tell the person what you did") }
+    if write_line(whole) {
+        mcp.notes_shown(board, mcp.note_ids(got))
+    }
+}
+
+fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
     let args = words.clone()
     if name == "--help" || name == "-h" {
         say(HELP)
@@ -1644,6 +1705,10 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
         }
         if name == "place" && !g.json {
             return placed_said(path, answer.0)
+        }
+        if name == "place" && g.json {
+            say_answer(path, answer.0)
+            return 0
         }
         say(if g.json { answer.0.clone() } else if name == "new" { "made ${path}" } else { "placed; see: veins check ${path}" })
         return 0

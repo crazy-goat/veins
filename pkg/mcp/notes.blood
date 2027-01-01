@@ -43,7 +43,7 @@ pub fn notes(board_path: str) -> Vec<Note> needs { std.sys.Fs } {
 
 enum Change {
     Add(str, str)
-    Take
+    Seen(Vec<u64>)
     Answer(u64, str)
 }
 
@@ -85,9 +85,9 @@ fn changed(path: str, c: Change) -> Option<Vec<Note>> needs { std.sys.Fs, std.sy
             all.push(n.clone())
             out.push(n)
         }
-        Change.Take => {
+        Change.Seen(ids) => {
             for i in 0..all.len() {
-                if !all[i].read {
+                if !all[i].read && ids.contains(all[i].id) {
                     all[i].read = true
                     out.push(all[i].clone())
                 }
@@ -117,13 +117,65 @@ pub fn note_add(board_path: str, block: str, text: str) -> bool needs { std.sys.
     change(board_path, Change.Add(block.clone(), text.clone())).is_some()
 }
 
-/// The unread notes of a board; they are read now.
-fn notes_take(board_path: str) -> Vec<Note> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let fs: bool = read_maybe(notes_path(board_path)).is_some()
-    if !fs {
-        return Vec.new<Note>()
+/// The notes of a board that wait. Reading them here marks nothing: call
+/// notes_shown after the answer with their words is with the caller.
+pub fn notes_waiting(board_path: str) -> Vec<Note> needs { std.sys.Fs } {
+    let out = Vec.new<Note>()
+    if !board_path.is_empty() {
+        for n in notes(board_path) {
+            if !n.read {
+                out.push(n.clone())
+            }
+        }
     }
-    change(board_path, Change.Take) ?? Vec.new<Note>()
+    out
+}
+
+/// These notes reached the caller: they are read now. A note that came later
+/// still waits.
+pub fn notes_shown(board_path: str, ids: Vec<u64>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !ids.is_empty() {
+        let _ = change(board_path, Change.Seen(ids.clone()))
+    }
+}
+
+pub fn note_ids(got: Vec<Note>) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for n in got {
+        ids.push(n.id)
+    }
+    ids
+}
+
+/// The waiting notes in plain words, for a person or an agent at the command
+/// line.
+pub fn notes_words(got: Vec<Note>) -> str {
+    let rows = Vec.new<str>()
+    for n in got {
+        let about: str = if n.block.is_empty() { "" } else { "[${n.block}] " }
+        rows.push("  note ${n.id}: ${about}${n.text}")
+    }
+    "New notes from the person in the window (shown one time: act on them and tell the person what you did):\n${std.text.join(rows, "\n")}"
+}
+
+/// The same in a JSON answer, in the field that the MCP answers use. `hint`
+/// says what to do with them.
+pub fn notes_json(answer: str, got: Vec<Note>, hint: str) -> str {
+    if got.is_empty() {
+        return answer.clone()
+    }
+    let rows = Vec.new<str>()
+    for n in got {
+        rows.push("{\"id\": ${n.id}, \"block\": ${std.json.encode(n.block)}, \"words_of_the_person\": ${std.json.encode(n.text)}}")
+    }
+    let block = "\"notes_from_the_person\": [${std.text.join(rows, ", ")}], \"notes_hint\": ${std.json.encode(hint)}"
+    if answer.starts_with("{") && answer.len() > 2 {
+        "{${block}, ${answer[1..answer.len()]}"
+    } else if answer == "{}" {
+        "{${block}}"
+    } else {
+        "{${block}}\n${answer}"
+    }
 }
 
 fn note_answer(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -145,18 +197,5 @@ fn note_answer(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Proc
 
 /// Put the notes at the top of an answer, marked as words of the person.
 fn with_notes(o: ToolOut, got: Vec<Note>) -> ToolOut {
-    if got.is_empty() {
-        return o.clone()
-    }
-    let rows = Vec.new<str>()
-    for n in got {
-        rows.push("{\"id\": ${n.id}, \"block\": ${std.json.encode(n.block)}, \"words_of_the_person\": ${std.json.encode(n.text)}}")
-    }
-    let block = "\"notes_from_the_person\": [${std.text.join(rows, ", ")}], \"notes_hint\": \"new notes, shown one time: act on them and answer each with note_answer\""
-    let text = if o.text.starts_with("{") && o.text.len() > 2 {
-        "{${block}, ${o.text[1..o.text.len()]}"
-    } else {
-        "{${block}}\n${o.text}"
-    }
-    ToolOut { text: text, is_error: o.is_error, image: o.image.clone() }
+    ToolOut { text: notes_json(o.text, got, "new notes, shown one time: act on them and answer each with note_answer"), is_error: o.is_error, image: o.image.clone() }
 }

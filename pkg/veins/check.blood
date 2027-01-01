@@ -199,7 +199,7 @@ fn from_answer(mut r: Report, a: std.json.Value) {
 
 /// Ask the MCP tool board_check. The text of its answer and the error flag.
 fn ask(path: str) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let line = mcp.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board_check\",\"arguments\":{\"file\":${std.json.encode(path)}}}}")
+    let line = mcp.handle_quiet_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"board_check\",\"arguments\":{\"file\":${std.json.encode(path)}}}}")
     try {
         let root = std.json.Value.parse(line)?
         if root.get_view("result") is .Some(result) {
@@ -535,7 +535,7 @@ fn grouped_lines(shown: Vec<Finding>, path: str, at_path: str, color: bool) -> s
     out
 }
 
-fn print_report(mut r: Report, target: u64, chosen: bool, json: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+fn print_report(mut r: Report, target: u64, chosen: bool, json: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let at_path = short_path(r.path)
     let color = !json && std.sys.Stdio.is_tty(1)
     let shown = Vec.new<Finding>()
@@ -648,7 +648,12 @@ fn print_report(mut r: Report, target: u64, chosen: bool, json: bool) -> u8 need
             out.push("Next: veins review ${at_path}${then}\n")
         }
     }
-    let _ = try std.sys.Stdio.write_out(out)
+    // With --json the notes are a field; the plain ones come after the command.
+    let got = if json { mcp.notes_waiting(r.path) } else { Vec.new<mcp.Note>() }
+    let written = try std.sys.Stdio.write_out(mcp.notes_json(out, got, "new notes, shown one time: act on them and tell the person what you did"))
+    if written.is_ok() {
+        mcp.notes_shown(r.path, mcp.note_ids(got))
+    }
     code
 }
 

@@ -6,7 +6,7 @@ namespace veins
 // runs the same tool that MCP uses, so pin names and type names are checked
 // by the library.
 
-const BUILD_USAGE: str = "usage: veins build <script.lua> [--out name.board.json]"
+const BUILD_USAGE: str = "usage: veins build <script.lua> [--out name.board.json] [--json]"
 const HOSTS: [str; 15] = ["rule", "board", "part", "net", "nc", "circle", "chain", "text", "panel", "buy", "pin_labels", "zone", "track", "test", "also_buy"]
 
 const PRELUDE: str = """
@@ -266,14 +266,23 @@ fn run_script(source: str) -> Ran {
     Ran { calls: calls, error: error }
 }
 
-fn build_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn build_command(words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    // With --json stdout is one JSON value: the check of the made board, or
+    // the error.
+    let json = words.contains("--json")
+    let args = Vec.new<str>()
+    for w in words {
+        if w != "--json" { args.push(w.clone()) }
+    }
     if !(args.len() == 1 || args.len() == 3 && args[1] == "--out") || !args[0].ends_with(".lua") {
+        json_refusal(BUILD_USAGE)
         std.sys.Stdio.eprintln(BUILD_USAGE)
         return 2
     }
     let script = args[0].clone()
     let out: str = if args.len() == 3 { args[2].clone() } else { "${script[0..script.len() - 4]}.board.json" }
     if !out.ends_with(".board.json") {
+        json_refusal(BUILD_USAGE)
         std.sys.Stdio.eprintln(BUILD_USAGE)
         return 2
     }
@@ -281,6 +290,7 @@ fn build_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, s
         std.sys.Fs.read_text(script)?
     } catch {
         _ => {
+            json_refusal("cannot read ${script}")
             std.sys.Stdio.eprintln("veins build: cannot read ${script}")
             return 2
         },
@@ -309,10 +319,19 @@ fn build_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, s
     if !ran.error.is_empty() {
         std.sys.Stdio.eprintln("${script}:${ran.error}")
     } else if !boards {
+        json_refusal("${script}:1: the first board call must be board{name=..., width=..., height=...}")
         std.sys.Stdio.eprintln("${script}:1: the first board call must be board{name=..., width=..., height=...}")
         return 1
     }
     if !faults.is_empty() || !ran.error.is_empty() {
+        let said = Vec.new<str>()
+        for x in faults {
+            said.push("${script}:${x.0}: ${x.1}")
+        }
+        if !ran.error.is_empty() {
+            said.push("${script}:${ran.error}")
+        }
+        json_refusal(std.text.join(said, "\n"))
         std.sys.Stdio.eprintln("veins build: ${if ran.error.is_empty() { "" } else { "the script stopped; " }}nothing written")
         let _ = try std.sys.Fs.remove(work)
         return 1
@@ -322,9 +341,13 @@ fn build_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, s
         std.sys.Fs.rename(work, out)?
     } catch {
         _ => {
+            json_refusal("cannot write ${out}")
             std.sys.Stdio.eprintln("veins build: cannot write ${out}")
             return 2
         },
+    }
+    if json {
+        return check_command([out.clone(), "--json"].to_vec())
     }
     say("made ${out} (${ran.calls.len()} calls${if kept > 0 { ", ${kept} places kept" } else { "" }})")
     let code = check_command([out.clone()].to_vec())

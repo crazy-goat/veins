@@ -276,7 +276,7 @@ fn library_said(o: ToolOut) -> ToolOut {
     ToolOut { text: text, is_error: o.is_error, image: o.image.clone() }
 }
 
-fn call_tool(id_json: str, params: std.json.Value, last_file: str, who: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn call_tool(id_json: str, params: std.json.Value, last_file: str, who: str, mut seen: Shown) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let asked = text_or(params, "name", "")
     // board_bend is the old word for board_finish.
     let name: str = if asked == "board_finish" { "board_bend" } else { asked }
@@ -364,7 +364,10 @@ fn call_tool(id_json: str, params: std.json.Value, last_file: str, who: str) -> 
     }
     // The person's notes go with the next answer, also of a tool without a file.
     let board = if arg_path(args).is_empty() { last_file.clone() } else { arg_path(args).clone() }
-    let answer = if board.is_empty() { out.clone() } else { with_notes(out, if clean_list(name, args.clone()) { Vec.new<Note>() } else { notes_take(board) }) }
+    let got = if last_file == "-" || clean_list(name, args.clone()) { Vec.new<Note>() } else { notes_waiting(board) }
+    seen.board = board.clone()
+    seen.ids = note_ids(got)
+    let answer = with_notes(out, got)
     let exists: bool = !at.is_empty() && read_maybe(at).is_some()
     // The shopping list ends with its own next call, and a list that was
     // asked for in one format (json, csv) stays clean.
@@ -423,15 +426,31 @@ fn call_tool(id_json: str, params: std.json.Value, last_file: str, who: str) -> 
 /// Answer one JSON-RPC message. Returns the reply as one line of text,
 /// or "" when no reply is due (a notification).
 pub fn handle_line(line: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    handle_from(line, "", "person")
+    let seen = Shown {}
+    let reply = handle_from(line, "", "person", mut seen)
+    notes_shown(seen.board, seen.ids)
+    reply
+}
+
+/// The same for the command line, which prints only parts of a reply: no
+/// notes in it, and they stay waiting. The command shows them itself.
+pub fn handle_quiet_line(line: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let seen = Shown {}
+    handle_from(line, "-", "person", mut seen)
+}
+
+/// The notes that a reply holds. They are read when the reply is written.
+pub struct Shown {
+    pub board: str = ""
+    pub ids: Vec<u64> = []
 }
 
 /// The same, with the board of the earlier calls of this session.
-pub fn handle_session_line(line: str, last_file: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    handle_from(line, last_file, "agent")
+pub fn handle_session_line(line: str, last_file: str, mut seen: Shown) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    handle_from(line, last_file, "agent", mut seen)
 }
 
-fn handle_from(line: str, last_file: str, who: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+fn handle_from(line: str, last_file: str, who: str, mut seen: Shown) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let msg = try {
         std.json.Value.parse(line)?
     } catch {
@@ -467,7 +486,7 @@ fn handle_from(line: str, last_file: str, who: str) -> str needs { std.tasks.Tas
         return result_reply(id_json, tools_list_json())
     }
     if method == "tools/call" {
-        return call_tool(id_json, params, last_file, who)
+        return call_tool(id_json, params, last_file, who, mut seen)
     }
     error_reply(id_json, -32601, "method not found: ${method}")
 }
