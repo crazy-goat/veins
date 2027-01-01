@@ -98,8 +98,8 @@ def board(run, b):
     last = done["finished"][-1]
     need(done["state"] == "done" and not last["missing"] and not last["verify_errors"], f"finish: {done['says'][:300]}")
     clean(run.json("check", file))
-    # Without a test there are no factory files: the program writes the first ones.
-    run.cmd("veins", "test", file, *([] if json.load(open(os.path.join(run.dir, file))).get("tests") else ["--first"]))
+    # The program wrote the first tests when it connected the pins.
+    run.cmd("veins", "test", file)
     run.cmd("veins", "export", file, "--out", "gerber")
     factory_files(run, name, os.path.join(run.dir, "gerber"))
     run.cmd("veins", "export", file, "--kicad", "--out", "kicad")

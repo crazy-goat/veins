@@ -16,7 +16,7 @@ test "tests of a board: passed, failed, not checked, and a broken board fails" {
         // The tests do not make the tracks old. By hand 21.35 mOhm: 42.7 mV at 2 A.
         let _ = told(path, "test_add", ",\"id\":\"drop\",\"kind\":\"drop\",\"a\":\"R1.2\",\"b\":\"R2.1\",\"amps\":2,\"max_mv\":40,\"if_wrong\":\"wider track\"")
         let said = told(path, "board_test", "")
-        assert said.contains("expected at most 40 mV at 2 A, calculated 42.7 mV") && said.contains("if wrong: wider track") && said.contains("2 passed, 1 failed")
+        assert said.contains("loses 42.7 mV at 2 A. At most 40 mV is allowed") && said.contains("if wrong: wider track") && said.contains("2 passed, 1 failed")
         // A track is gone, and two nets touch.
         let base = run_base(path)
         let .Some(r) = read_routed("${base}.routed.json") else { assert false; return }
@@ -30,7 +30,7 @@ test "tests of a board: passed, failed, not checked, and a broken board fails" {
         cut.routes = kept
         assert write_whole("${base}.routed.json", routed_text(cut, r.1))
         let broken = told(path, "board_test", ",\"format\":\"json\"")
-        assert broken.contains("OPEN: no copper path") && broken.contains("SHORT: copper of the nets A and GND touches") && broken.contains("0 passed, 3 failed")
+        assert broken.contains("a track is missing") && broken.contains("Connection A and ground (GND) touch: that is a short circuit") && broken.contains("0 passed, 3 failed")
         // A renamed part: not checked, never passed.
         let _ = told(path, "part_remove", ",\"ref\":\"R4\"")
         assert told(path, "test_add", ",\"id\":\"gone\",\"kind\":\"connected\",\"a\":\"R3.2\",\"b\":\"R4.1\"").contains("test gone added")
@@ -44,8 +44,8 @@ test "a test that is changed or removed is named in the history, also by hand" {
     provide { std.sys.Host } {
         let path = lock_board(test_dir("test-history"), "")
         let _ = told(path, "test_add", ",\"id\":\"drop\",\"kind\":\"drop\",\"a\":\"R1.2\",\"b\":\"R2.1\",\"amps\":2,\"max_mv\":100")
-        assert told(path, "test_add", ",\"id\":\"drop\",\"kind\":\"drop\",\"a\":\"R1.2\",\"b\":\"R2.1\",\"amps\":2,\"max_mv\":500").contains("test drop: max_mv 100 -> 500")
-        assert told(path, "board_history", "").contains("test drop: max_mv 100 -> 500")
+        assert told(path, "test_add", ",\"id\":\"drop\",\"kind\":\"drop\",\"a\":\"R1.2\",\"b\":\"R2.1\",\"amps\":2,\"max_mv\":500").contains("test drop: allowed voltage loss in mV was 100, now 500")
+        assert told(path, "board_history", "").contains("test drop: allowed voltage loss in mV was 100, now 500")
         assert told(path, "test_remove", ",\"id\":\"drop\"").contains("give file, id and reason")
         assert told(path, "test_remove", ",\"id\":\"drop\",\"reason\":\"no load here\"").contains("no load here")
         assert told(path, "board_history", "").contains("test drop removed: no load here")
@@ -89,17 +89,17 @@ test "a distance test finds a hole, a pin and an edge that moved by 0.5 mm" {
         f.parts[0].x = 5.5
         save(path, f)?
         let moved = told(path, "board_test", "")
-        assert moved.contains("R1.2 -> edge left expected 12.62 mm, at most 0.05 more or less, measured 13.12 mm")
-        assert moved.contains("R1 -> R4 along x expected 19.8 to 20.2 mm, measured 19.5 mm") && moved.contains("3 passed, 2 failed")
+        assert moved.contains("from R1 pin 2 to the left edge is 13.12 mm. It must be 12.62 mm, at most 0.05 more or less")
+        assert moved.contains("from R1 to R4, from left to right, is 19.5 mm. It must be 19.8 to 20.2 mm") && moved.contains("3 passed, 2 failed")
         f.parts[2].y = 20.5
         save(path, f)?
-        assert told(path, "board_test", "").contains("R3 -> edge bottom expected at least 10 mm, measured 9.5 mm")
+        assert told(path, "board_test", "").contains("from R3 to the bottom edge is 9.5 mm. It must be at least 10 mm")
         f.width = 40.5
         save(path, f)?
-        assert told(path, "board_test", "").contains("edge left -> edge right expected at most 40 mm, measured 40.5 mm")
+        assert told(path, "board_test", "").contains("from the left edge to the right edge is 40.5 mm. It must be at most 40 mm")
         // A part that is not there: never passed.
         assert told(path, "test_add", ",\"id\":\"gone\",\"kind\":\"distance\",\"a\":\"H1\",\"b\":\"R1\",\"mm\":5").contains("added")
-        assert told(path, "board_test", "").contains("gone: H1 -> R1: there is no part H1")
+        assert told(path, "board_test", "").contains("gone: The distance from H1 to R1 is not checked: there is no part H1")
     }
     }
 }
@@ -110,7 +110,7 @@ test "a distance test with wrong fields is refused" {
     }
 }
 
-test "export and manual ask for tests, and the manual says what to measure" {
+test "only a failed test stops export and manual, and the manual says what to measure" {
     provide { std.tasks.PoolTasks } {
     provide { std.sys.Host } {
         let f = new_file("t", 40.0, 30.0)
@@ -118,17 +118,14 @@ test "export and manual ask for tests, and the manual says what to measure" {
         f.parts.push(Part { ref: "R1", kind: "R-7.62", value: "330R", x: 25.0, y: 15.0 })
         f.nets.push(Net { name: "+5V", pins: ["J1.1", "R1.1"].to_vec() })
         f.nets.push(Net { name: "GND", pins: ["J1.2", "R1.2"].to_vec() })
-        let none = tests_missing(f, "no-such.board.json")
-        assert none.contains("the board has no tests") && none.contains(FIRST_CALL)
-        // The program can write the first tests, and the manual keeps its own words for them.
+        assert tests_missing(f, "no-such.board.json").is_empty()
         assert first_tests(f) == ["{\"id\": \"no-short-+5V\", \"kind\": \"open\", \"a\": \"net +5V\", \"b\": \"net GND\", \"when\": \"before_power\"}"].to_vec()
+        // The manual has one line for the first test, not two.
         f.tests = first_tests(f)
-        assert power_page(f, "pl", items_of(f)).contains("s-+5V") && tests_missing(f, "no-such.board.json").contains("no test of the connections passed")
-        // A measure of the place alone is not enough, and a failed test stops too.
-        f.tests = ["{\"id\": \"size\", \"kind\": \"distance\", \"a\": \"edge left\", \"b\": \"edge right\", \"max\": 60}"].to_vec()
-        assert tests_missing(f, "no-such.board.json").contains("no test of the connections passed")
-        f.tests.push("{\"id\": \"small\", \"kind\": \"distance\", \"a\": \"edge left\", \"b\": \"edge right\", \"max\": 10}")
-        assert tests_missing(f, "no-such.board.json").contains("1 of 2 tests failed: small")
+        let first = power_page(f, "pl", items_of(f))
+        assert first.contains("s-+5V") && !first.contains("t-no-short")
+        f.tests = ["{\"id\": \"small\", \"kind\": \"distance\", \"a\": \"edge left\", \"b\": \"edge right\", \"max\": 10}"].to_vec()
+        assert tests_missing(f, "no-such.board.json").contains("1 of 1 tests failed: small")
         f.tests = Vec.new<str>()
         f.tests.push("{\"id\": \"no-short\", \"kind\": \"open\", \"a\": \"net +5V\", \"b\": \"net GND\", \"when\": \"before_power\", \"why\": \"A short overloads the charger\", \"if_wrong\": \"Look at <J1>\"}")
         f.tests.push("{\"id\": \"loss\", \"kind\": \"drop\", \"a\": \"J1.1\", \"b\": \"R1.1\", \"amps\": 1, \"max_mv\": 50}")
@@ -139,27 +136,6 @@ test "export and manual ask for tests, and the manual says what to measure" {
         }
     }
     }
-}
-
-fn result_line(id: str, kind: str, result: str) -> TestLine {
-    TestLine { id: id.clone(), kind: kind.clone(), result: result.clone(), text: "", if_wrong: "" }
-}
-
-test "a board with a supply needs a test of the supply and the ground; a board without one needs any" {
-    let f = new_file("t", 40.0, 30.0)
-    f.nets.push(Net { name: "A", pins: ["R1.1", "R2.1"].to_vec() })
-    assert first_tests(f)[0].contains("\"id\": \"joined-A\"") && first_tests(f)[0].contains("\"b\": \"R2.1\"")
-    f.tests = first_tests(f)
-    assert tests_gap(f, [result_line("joined-A", "connected", "passed")].to_vec()).is_empty()
-    f.nets.push(Net { name: "VIN", pins: ["J1.1", "R1.2"].to_vec() })
-    f.nets.push(Net { name: "GND", pins: ["J1.2", "R2.2"].to_vec() })
-    assert tests_gap(f, [result_line("joined-A", "connected", "passed")].to_vec()).contains("the supply and the ground are not joined")
-    // The pins of the two nets count as the nets.
-    f.tests.push("{\"id\": \"own\", \"kind\": \"open\", \"a\": \"J1.1\", \"b\": \"R2.2\"}")
-    assert tests_gap(f, [result_line("joined-A", "connected", "passed"), result_line("own", "open", "passed")].to_vec()).is_empty()
-    assert tests_gap(f, [result_line("joined-A", "connected", "not_checked"), result_line("own", "open", "not_checked")].to_vec()).contains("no test of the connections passed")
-    // Nothing is joined: nothing to measure.
-    assert tests_gap(new_file("t", 40.0, 30.0), Vec.new<TestLine>()).is_empty()
 }
 
 test "a distance counts the places that the program gave" {

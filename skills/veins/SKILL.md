@@ -15,7 +15,7 @@ Use the command line program `veins`. Run `veins help` first; when the person ga
 2. `veins new <name>` for a new project. The answer says its ID and the path of the board file.
 3. Write the whole design as JSON into that path (`veins help json start`).
 4. `veins check <name>`. Repair the file until it says OK.
-5. `veins review`, `veins place`, `veins route`, (`veins finish` when content, optional), `veins test`, `veins export`, `veins manual`.
+5. `veins review`, `veins place`, `veins route`, (`veins finish` when content, optional), `veins test` (the program wrote the first tests; add one with `veins test <board> --add <id> <kind> <a> <b>`), `veins export`, `veins manual`.
 
 ## Example: a lamp
 

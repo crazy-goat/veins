@@ -69,14 +69,18 @@ When a web source does not answer, the JSON of `veins find` and `part_find` has 
 
 The field `tests` of the board file says what the copper must do and which distances must stay. `veins test <board>` runs all tests, `veins check` runs them too.
 
-The factory files and the manual need tests. `veins export` and `veins manual` (also the window and the MCP tools) refuse when:
+You do not need to write a test. The program writes the first tests itself: no short between each supply net and the ground, or, without a supply, one pair of pins that must be joined. It does this when a run connects all pins, and inside `veins export` and `veins manual` (also the window and the MCP tools), when the board has no test of its connections. The history names `program`. It does not change a test of yours, also with the same name. A test that you removed with `test_remove` (`veins test <board> --remove <id>`) is not written again (`<name>.removed-tests` keeps the names).
 
-- the board has no test,
-- a test failed,
-- no test of the connections passed (a distance alone is not enough),
-- the board has a supply and a ground net, and no test says that they are not joined (`open`).
+Only a failed test stops `veins export` and `veins manual`. When no connection joins two parts, there is nothing to measure, and the answer says so.
 
-`veins test <board> --first` (tool: `test_add` with `first: true`) writes the first tests: no short between each supply net and the ground, or, without a supply, one pair of pins that must be joined. The manual tells the person to measure them. The 3D file and the KiCad file need no test.
+Change the tests on the command line:
+
+```sh
+veins test led.board.json --add wide distance "edge left" "edge right" max=60
+veins test led.board.json --remove wide
+```
+
+`veins test <board> --first` (tool: `test_add` with `first: true`) writes the first tests again, also removed ones. The manual tells the person to measure them. The 3D file and the KiCad file need no test.
 
 In the window the row **Measurements** opens the tests with their results. **I have seen the tests** keeps them in `<name>.seen-tests.json`. When a test is later changed or removed, the window, `veins check` (`tests-changed`) and the manual say so until you mark the tests again. A new test, or other words in `why` and `if_wrong`, give no message. No tool of an agent sets the mark.
 
@@ -166,7 +170,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `erc_accept` | `file`, `rule`, `where`, `reason` | Accepts one electrical warning. `board_check` and `schematic_show` list the findings in `electrical`; an error stops placing, routing and the factory files. |
 | `schematic_list` | `file` | The netlist as text. |
 | `net_set` | `file`, `name`, `width`, `track`, `priority` | Changes the track width, type or priority of a net. `priority`: `first`, `normal` or `last` (also on a track type, `""`: from the type); a first net is laid earlier, pushed away last and changes side by a via 5 times dearer. Locked tracks stay above all. |
-| `board_route` | `ground_fill` | `lines` (default), `small`, `medium`, `full`; `auto` removes the choice. `board_factory` and `board_export` add the GND fill; the choice in the window wins. |
+| `board_route` | `ground_fill` | `lines` (default) or `full`; `auto` removes the choice. `board_factory` and `board_export` add the GND fill; the choice in the window wins. |
 | `part_move` | `file`, `ref`, `x`, `y`, optional `rotation`, `side` | Writes the position in `parts` and deletes the generated position of the part. |
 | `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |
 | `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
@@ -353,7 +357,7 @@ There is one window. Each project is a tab. `+` or Cmd+T opens a new tab.
 - The yellow button does your next step: **Draw the tracks**, **Finish and optimize**, **Make the factory files** or **Show the files**. **Make the manual** is below it.
 - **Optimize more…** searches longer for a better board.
 - **Parts** shows **What to buy**, with **Copy list** and **Save CSV**.
-- The gear beside **Tracks** sets how GND is connected: tracks (normal), small areas, large areas or the whole back.
+- The gear beside **Tracks** sets how GND is connected: tracks (normal) or the whole back.
 - **2D** and **3D** change the view of the board. The magnifier finds a part. The camera copies a picture. The eraser removes the tracks.
 - **Labels**, **Parts**, **Both sides**, **Front** and **Back** below the board show or hide things.
 - **What changed** (bottom left) is the history of the board. You can go back.

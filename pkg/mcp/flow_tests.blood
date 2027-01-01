@@ -23,12 +23,23 @@ test "schematic to factory files without an approval, also with an old one; open
         assert !flow_call(path, "board_place", "").contains("\"isError\":true")
         // The route without the worker process, then the factory files.
         assert run_worker(path, "fast") == 0
-        for name in ["board_export", "board_manual"] {
-            assert flow_call(path, name, "").contains("not done: the board has no tests")
-        }
-        assert flow_call(path, "test_add", ",\"first\":true").contains("test joined-A added")
+        // The run connected all pins, so the program wrote the first test.
+        assert load(path)?.tests.len() == 1 && flow_call(path, "board_history", "").contains("program")
+        // Without a test, export writes it and nothing is refused.
+        let bare = load(path)?
+        bare.tests = Vec.new<str>()
+        save(path, bare)?
         let out = flow_call(path, "board_export", "")
-        assert out.contains("\\\"files\\\":") && out.contains(UNCHECKED)
+        assert out.contains("\\\"files\\\":") && out.contains(UNCHECKED) && out.contains("The program wrote the first tests: R1 pin 1 and R2 pin 1 are connected.")
+        // A removed test is not written again.
+        let _ = flow_call(path, "test_remove", ",\"id\":\"joined-A\",\"reason\":\"no\"")
+        assert flow_call(path, "board_manual", "").contains("were removed") && load(path)?.tests.is_empty()
+        // A test of the person with the same name stays as it is.
+        let _ = try std.sys.Fs.remove("${dir}/a.removed-tests")
+        let _ = flow_call(path, "test_add", ",\"id\":\"joined-A\",\"kind\":\"distance\",\"a\":\"R1\",\"b\":\"R2\",\"min\":1")
+        let own = load(path)?.tests.clone()
+        let _ = flow_call(path, "board_export", "")
+        assert load(path)?.tests == own
         std.sys.Fs.write("${dir}/a.approved.json", bytes_of("{\"hash\":\"x\",\"time\":1,\"by\":\"chat\",\"said\":\"yes\",\"lines\":[\"net Z: R9.1\"]}"))?
         let again = flow_call(path, "board_export", "")
         assert again.contains("\\\"files\\\":") && again.contains(UNCHECKED)

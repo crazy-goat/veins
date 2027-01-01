@@ -172,7 +172,14 @@ pub fn guide(path: str, after: str) -> Guide needs { std.sys.Fs } {
         if !found { lacking.push((word.clone(), [x.0.clone()].to_vec())) }
     }
     for l in lacking {
-        g.problems.push(GuideProblem { text: "${std.text.join(l.1, ", ")} ${if l.1.len() == 1 { "has" } else { "have" }} no complete component", tool: "part_search", args: "{\"words\":${std.json.encode(l.0)}}" })
+        let problem = GuideProblem { text: "${std.text.join(l.1, ", ")} ${if l.1.len() == 1 { "has" } else { "have" }} no complete component", tool: "part_search", args: "{\"words\":${std.json.encode(l.0)}}" }
+        // A short type needs no search: the advice is the repair.
+        for p in f.parts {
+            if p.ref == l.1[0] && is_short_type(p) {
+                problem = GuideProblem { text: "${std.text.join(l.1, ", ")}: ${kind_unknown(p.kind)}", tool: "", args: type_advice(p.kind) }
+            }
+        }
+        g.problems.push(problem)
     }
     let seen = Vec.new<str>()
     for p in f.parts {
@@ -277,16 +284,10 @@ pub fn guide(path: str, after: str) -> Guide needs { std.sys.Fs } {
     }
     // 5: measurements.
     g.stage = 5
-    let gap = tests_gap(f, run_tests(f, path))
-    if gap.contains(" tests failed: ") {
+    let gap = tests_gap(run_tests(f, path))
+    if !gap.is_empty() {
         g.problems.push(GuideProblem { text: gap, tool: "board_test", args: only.clone() })
         return with_first(g)
-    }
-    if !gap.is_empty() {
-        g.tool = "test_add"
-        g.args = "{${file},\"first\":true}"
-        g.missing = "${gap}. The call writes the first tests; then add with test_add what YOUR board must do"
-        return g
     }
     // 6: factory files.
     g.stage = 6

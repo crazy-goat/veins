@@ -89,6 +89,8 @@ const START_WAIT_MS: u64 = 10000
     died: str = ""
     /// The change of the history before a run that died.
     back: u64 = 0
+    /// The line about the first tests that the run wrote.
+    wrote: str = ""
 }
 
 /// What a new run on the same input keeps of the status before it.
@@ -1109,6 +1111,15 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
             write_live(base, "optimize", k.board)
         }
     }
+    let connected = !status.results.is_empty() && status.results[status.results.len() - 1].missing.is_empty()
+    if kind != "trial" && connected {
+        // The tracks and the first tests are one change of the history: one
+        // undo takes both back.
+        status.wrote = write_first(path, true)
+        let words = run_words(status.optimize)
+        let said: str = if words.is_empty() && !status.wrote.is_empty() { "Drew the tracks" } else { words }
+        let _ = history_record(path, "program", said)
+    }
     status.state = "done"
     status.stage = ""
     write_status(base, status)
@@ -1342,9 +1353,9 @@ pub fn board_route(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     }
     let path = arg_path(args)
     if arg_text(args, "ground_fill") is .Some(v) {
-        let ok = v == "auto" || v == "lines" || v == "small" || v == "medium" || v == "full"
+        let ok = v == "auto" || v == "lines" || v == "full"
         if !ok {
-            return tool_error("ground_fill must be auto, lines, small, medium or full")
+            return tool_error("ground_fill must be auto, lines or full (small and medium are gone): leave it out for GND as tracks; for the whole back use board_set ground_plane yes")
         }
         if owner_chose(path) {
             return tool_error("the person chose the GND fill in the window; it stays. Call board_route without ground_fill.")
@@ -1514,7 +1525,7 @@ fn status_of(args: std.json.Value, full: bool) -> ToolOut needs { std.sys.Fs, st
     }
     let out = "{\"state\": ${std.json.encode(state)}"
     if full {
-        out = "{\"says\": ${std.json.encode(said_of_run(path, s, state))}, \"state\": ${std.json.encode(state)}"
+        out = "{\"says\": ${std.json.encode(said_of_run(path, s, state))}, \"state\": ${std.json.encode(state)}${if s.wrote.is_empty() { "" } else { ", \"wrote\": ${std.json.encode(s.wrote)}" }}"
     }
     if state == "running" {
         let now = now_s()
@@ -1625,6 +1636,11 @@ pub fn clean_line(path: str) -> str needs { std.sys.Fs } {
 
 /// The state of a run in plain words, with the same words as the window.
 fn said_of_run(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let said = said_of_state(path, s, state)
+    if state == "running" || s.wrote.is_empty() { said } else { "${said} ${s.wrote}" }
+}
+
+fn said_of_state(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let last_open: u64 = 0
     if !s.results.is_empty() {
         let r = s.results[s.results.len() - 1].clone()
