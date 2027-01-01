@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- With the source `kicad` off, its parts are not used for anything new, also when the library is on the computer: no pins and no new part. The help and the library dialog say that it is off (#176).
 - A short unknown type such as `R` or `LED` gets real parts of that kind, never a screw hole, and one error names all parts with it (issue 191).
 - Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
 - Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
