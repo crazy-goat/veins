@@ -464,6 +464,9 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
     let db = Vec.new<sqlite_read.Db>()
     let down = false
     let pause = pause_of(s.dir, DB_SERVER)
+    // The search comes first and can leave little time. The database had its
+    // full time with four fifths of it, 4 s of the 5 s.
+    let full = (deadline - std.time.wall_ns()) * 5 >= total * 4
     // A database that gave one row answers, so it gets no pause.
     let asked: u64 = 0
     for i in 0..found.len() {
@@ -495,7 +498,9 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
             sqlite_read.SqlError { message, reason } => {
                 down = true
                 let code: str = if reason.is_empty() { "broken" } else { reason.clone() }
-                let wait = if asked == 0 { start_pause(s.dir, DB_SERVER, code) } else { 0 }
+                // A short time that ran out says nothing about the server.
+                let cut = !full && deadline - std.time.wall_ns() < 200000000
+                let wait = if asked == 0 && !cut { start_pause(s.dir, DB_SERVER, code) } else { 0 }
                 failed.push(failure("jlcpcb-parts-database (maker, pdf)", code, message, wait))
                 codes.push(code)
             }
