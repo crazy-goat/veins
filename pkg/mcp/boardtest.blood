@@ -1,10 +1,14 @@
 namespace mcp
 
 // Tests that the board must pass: the field "tests" of the board file. The
-// copper tests are measured with the probe. A result is passed, failed or not
-// checked; not checked never counts as passed.
+// copper tests are measured with the probe, a distance with the places of the
+// parts. A result is passed, failed or not checked; not checked never counts as
+// passed.
 
-const TEST_KEYS: [str; 11] = ["id", "kind", "a", "b", "amps", "max_mv", "max_mohm", "when", "why", "if_wrong", "file"]
+/// How far a distance may be from "mm" when the test gives no "tol".
+const TOLERANCE_MM: f64 = 0.1
+const NO_LIMIT_MM: f64 = 1.0e30
+const TEST_KEYS: [str; 16] = ["id", "kind", "a", "b", "axis", "mm", "tol", "min", "max", "amps", "max_mv", "max_mohm", "when", "why", "if_wrong", "file"]
 const TEST_FORM: str = "{\"id\":\"no-short-in\",\"kind\":\"open\",\"a\":\"J1.1\",\"b\":\"J1.2\",\"why\":\"...\",\"if_wrong\":\"...\"}"
 
 fn board_tests_of(root: std.json.Value) -> Vec<str> {
@@ -20,8 +24,8 @@ fn test_fault(t: std.json.Value) -> str {
     let id = text_or(t, "id", "")
     if id.trim().is_empty() { return "a test needs an id: ${TEST_FORM}" }
     let kind = text_or(t, "kind", "")
-    if kind != "connected" && kind != "open" && kind != "drop" {
-        return "test ${id}: kind is connected, open or drop, not '${kind}'"
+    if kind != "connected" && kind != "open" && kind != "drop" && kind != "distance" {
+        return "test ${id}: kind is connected, open, drop or distance, not '${kind}'"
     }
     if text_or(t, "a", "").trim().is_empty() || text_or(t, "b", "").trim().is_empty() {
         return "test ${id}: give the two points a and b, for example \"a\":\"J1.1\",\"b\":\"R1.1\""
@@ -32,9 +36,114 @@ fn test_fault(t: std.json.Value) -> str {
     if kind == "drop" && num_or(t, "max_mohm", 0.0) <= 0.0 && (num_or(t, "max_mv", 0.0) <= 0.0 || num_or(t, "amps", 0.0) <= 0.0) {
         return "test ${id}: drop needs amps and max_mv, or max_mohm"
     }
+    if kind == "distance" {
+        let fault = distance_fault(t)
+        if !fault.is_empty() { return "test ${id}: ${fault}" }
+    }
     let when = text_or(t, "when", "before_power")
     if when != "before_power" && when != "powered" { return "test ${id}: when is before_power or powered" }
     ""
+}
+
+/// The edge that a word names: "edge left" is "left"; "" for a part or a pin.
+fn edge_word(word: str) -> str {
+    if word.starts_with("edge ") { word[5..word.len()].trim().clone() } else { "" }
+}
+
+/// True for the edges left and right: a distance to them is along x.
+fn across(edge: str) -> bool {
+    edge == "left" || edge == "right"
+}
+
+/// What is wrong with the fields of a distance, or "".
+fn distance_fault(t: std.json.Value) -> str {
+    for key in ["mm", "tol", "min", "max"] {
+        if t.get_view(key) is .Some(v) && !((v.as_f64() ?? -1.0) >= 0.0) { return "${key} is a number of mm, 0 or more" }
+    }
+    let exact = t.get_view("mm").is_some()
+    let limits = t.get_view("min").is_some() || t.get_view("max").is_some()
+    if exact == limits { return "give mm (the exact distance, with tol), or min, max or both" }
+    if !exact && t.get_view("tol").is_some() { return "tol belongs to mm, not to min and max" }
+    let axis = text_or(t, "axis", "straight")
+    if axis != "straight" && axis != "x" && axis != "y" { return "axis is straight, x or y" }
+    let ends = [edge_word(text_or(t, "a", "")), edge_word(text_or(t, "b", ""))]
+    for i in 0..2 {
+        let e = ends[i].clone()
+        if text_or(t, if i == 0 { "a" } else { "b" }, "").starts_with("net ") { return "a distance is between parts, pins and edges, not nets" }
+        if e.is_empty() { continue }
+        if e != "left" && e != "right" && e != "top" && e != "bottom" { return "an edge is edge left, edge right, edge top or edge bottom" }
+        let own: str = if across(e) { "x" } else { "y" }
+        if axis != "straight" && axis != own { return "the distance to edge ${e} is along ${own}: leave axis out" }
+    }
+    if !ends[0].is_empty() && !ends[1].is_empty() && (ends[0] == ends[1] || across(ends[0]) != across(ends[1])) { return "take two edges that are opposite: left and right, or top and bottom" }
+    ""
+}
+
+/// The place of a part (its x, y) or of a pin (the middle of its pad), or why
+/// there is none.
+fn distance_point(f: BoardFile, word: str) -> Result<geom.Pt, str> {
+    if !word.contains(".") {
+        for p in f.parts {
+            if p.ref == word { return if p.placed { .Ok(geom.Pt { x: p.x, y: p.y }) } else { .Err("${word} has no place yet") } }
+        }
+        return .Err("there is no part ${word}")
+    }
+    let pin = numbered(f, word)[0].clone()
+    for p in placed_pads(f) {
+        if p.id == pin { return .Ok(p.at) }
+    }
+    if pin_exists(f, pin) { return .Err("${word} has no place yet") }
+    .Err(missing_pin(f, word))
+}
+
+/// The distance in mm of a test without a fault, or why it cannot be measured.
+fn measured_distance(f: BoardFile, t: std.json.Value) -> Result<f64, str> {
+    let a = text_or(t, "a", "")
+    let b = text_or(t, "b", "")
+    let (left, right) = (edge_word(a), edge_word(b))
+    if (!left.is_empty() || !right.is_empty()) && (f.width <= 0.0 || f.height <= 0.0) { return .Err("the board has no size yet") }
+    if !left.is_empty() && !right.is_empty() { return .Ok(if across(left) { f.width } else { f.height }) }
+    if !left.is_empty() || !right.is_empty() {
+        let e = if left.is_empty() { right } else { left.clone() }
+        return match distance_point(f, if left.is_empty() { a } else { b }) {
+            .Err(why) => .Err(why),
+            .Ok(p) => .Ok(std.f64.abs(if e == "left" { p.x } else if e == "right" { f.width - p.x } else if e == "top" { p.y } else { f.height - p.y })),
+        }
+    }
+    let p = match distance_point(f, a) {
+        .Ok(x) => x,
+        .Err(why) => return .Err(why),
+    }
+    let q = match distance_point(f, b) {
+        .Ok(x) => x,
+        .Err(why) => return .Err(why),
+    }
+    let axis = text_or(t, "axis", "straight")
+    .Ok(if axis == "x" { std.f64.abs(p.x - q.x) } else if axis == "y" { std.f64.abs(p.y - q.y) } else { geom.dist(p, q) })
+}
+
+fn distance_result(f: BoardFile, t: std.json.Value) -> (str, str) {
+    let axis = text_or(t, "axis", "straight")
+    let pair = "${text_or(t, "a", "")} -> ${text_or(t, "b", "")}${if axis == "straight" { "" } else { " along ${axis}" }}"
+    let mm = match measured_distance(f, t) {
+        .Ok(x) => x,
+        .Err(why) => return ("not_checked", "${pair}: ${why}"),
+    }
+    let (least, most, wanted) = if t.get_view("mm").is_some() {
+        let want = num_or(t, "mm", 0.0)
+        let tol = num_or(t, "tol", TOLERANCE_MM)
+        (want - tol, want + tol, "${num(want)} mm, at most ${num(tol)} more or less")
+    } else if t.get_view("max") is .None {
+        let least = num_or(t, "min", 0.0)
+        (least, NO_LIMIT_MM, "at least ${num(least)} mm")
+    } else {
+        let least = num_or(t, "min", 0.0)
+        let most = num_or(t, "max", 0.0)
+        (least, most, if t.get_view("min").is_some() { "${num(least)} to ${num(most)} mm" } else { "at most ${num(most)} mm" })
+    }
+    // The places are kept in steps of 0.001 mm.
+    let fits = mm >= least - 0.0005 && mm <= most + 0.0005
+    (if fits { "passed" } else { "failed" }, "${pair} expected ${wanted}, measured ${two(mm)} mm")
 }
 
 /// One test: ("passed" | "failed" | "not_checked", the reason in words).
@@ -43,6 +152,7 @@ fn test_result(f: BoardFile, copper: Result<board.Board, str>, t: std.json.Value
     if kind == "voltage" || kind == "current" { return ("not_checked", "a ${kind} needs a simulation, which Veins does not have") }
     let fault = test_fault(t)
     if !fault.is_empty() { return ("not_checked", fault) }
+    if kind == "distance" { return distance_result(f, t) }
     let amps = num_or(t, "amps", 0.0)
     let got = json_value(probe_said(f, copper, text_or(t, "a", ""), text_or(t, "b", ""), amps))
     let result = text_or(got, "result", "")
@@ -128,7 +238,7 @@ pub fn board_test(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
     if lines.is_empty() {
         said.push("there are no tests. Write what the board must do, for example with test_add ${TEST_FORM}")
     } else {
-        said.push("${tests_count(lines)} (copper only, no test of the function)")
+        said.push("${tests_count(lines)} (copper and distances only, no test of the function)")
     }
     let text = std.text.join(said, "\n")
     if text_or(args, "format", "") == "json" {
