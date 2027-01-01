@@ -147,34 +147,148 @@ pub fn note_ids(got: Vec<Note>) -> Vec<u64> {
     ids
 }
 
-/// The waiting notes in plain words, for a person or an agent at the command
-/// line.
-pub fn notes_words(got: Vec<Note>) -> str {
-    let rows = Vec.new<str>()
-    for n in got {
-        let about: str = if n.block.is_empty() { "" } else { "[${n.block}] " }
-        rows.push("  note ${n.id}: ${about}${n.text}")
-    }
-    "New notes from the person in the window (shown one time: act on them and tell the person what you did):\n${std.text.join(rows, "\n")}"
+/// Notes that a command line answer names: the waiting ones, and the newest
+/// of those that were shown but have no answer (`head -1` can cut a note).
+pub struct Due {
+    pub fresh: Vec<Note>
+    pub again: Vec<Note>
+    /// Older notes without an answer that are not named.
+    pub more: u64
 }
 
-/// The same in a JSON answer, in the field that the MCP answers use. `hint`
-/// says what to do with them.
-pub fn notes_json(answer: str, got: Vec<Note>, hint: str) -> str {
-    if got.is_empty() {
+const AGAIN_MOST: u64 = 3
+const AGAIN_LONG: u64 = 100
+
+pub fn notes_due(board_path: str) -> Due needs { std.sys.Fs } {
+    let fresh = Vec.new<Note>()
+    let old = Vec.new<Note>()
+    if !board_path.is_empty() {
+        for n in notes(board_path) {
+            if !n.read {
+                fresh.push(n.clone())
+            } else if n.answer.is_empty() {
+                old.push(n.clone())
+            }
+        }
+    }
+    let more: u64 = if old.len() > AGAIN_MOST { old.len() - AGAIN_MOST } else { 0 }
+    let again = Vec.new<Note>()
+    for i in more..old.len() {
+        again.push(old[i].clone())
+    }
+    Due { fresh: fresh, again: again, more: more }
+}
+
+/// The command that answers a note, ready for a shell.
+fn answer_command(board: str, id: u64) -> str {
+    let plain = true
+    for i in 0..board.len() {
+        let b = board.byte(i).to_u64()
+        plain = plain && (b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 46 || b == 45 || b == 95 || b == 47)
+    }
+    let word: str = if plain { board.clone() } else { "'${std.text.replace(board, "'", "'\\''")}'" }
+    "veins answer ${word} ${id} \"your answer\""
+}
+
+/// A long text on one line, cut.
+fn short_text(s: str) -> str {
+    let one = std.text.replace(std.text.replace(s, "\r", " "), "\n", " ")
+    let end: u64 = 0
+    let n: u64 = 0
+    while end < one.len() && n < AGAIN_LONG {
+        end += 1
+        while end < one.len() && one.byte(end).to_u64() >= 128 && one.byte(end).to_u64() < 192 {
+            end += 1
+        }
+        n += 1
+    }
+    if end >= one.len() { one.clone() } else { "${one[0..end]}..." }
+}
+
+/// The notes in plain words, for a person or an agent at the command line.
+pub fn due_words(board: str, due: Due) -> str {
+    let rows = Vec.new<str>()
+    if !due.fresh.is_empty() {
+        rows.push("New notes from the person in the window (act on them, then answer each):")
+        for n in due.fresh {
+            let about: str = if n.block.is_empty() { "" } else { "[${n.block}] " }
+            rows.push("  note ${n.id}: ${about}${n.text}")
+            rows.push("    answer: ${answer_command(board, n.id)}")
+        }
+    }
+    if !due.again.is_empty() {
+        rows.push("Notes of the person that have no answer yet (shown before):")
+        for n in due.again {
+            let text = short_text(n.text)
+            let all: str = if text == n.text { "" } else { " (all of it: ${notes_path(board)})" }
+            rows.push("  note ${n.id}: ${text}${all} | answer: ${answer_command(board, n.id)}")
+        }
+        if due.more > 0 {
+            rows.push("  and ${due.more} more")
+        }
+    }
+    std.text.join(rows, "\n")
+}
+
+/// The same in a JSON answer of the command line.
+pub fn due_json(answer: str, board: str, due: Due) -> str {
+    if due.fresh.is_empty() && due.again.is_empty() {
         return answer.clone()
     }
     let rows = Vec.new<str>()
-    for n in got {
-        rows.push("{\"id\": ${n.id}, \"block\": ${std.json.encode(n.block)}, \"words_of_the_person\": ${std.json.encode(n.text)}}")
+    for n in due.fresh {
+        rows.push(note_row(n, n.text, ", \"shown_before\": false, \"answer_with\": ${std.json.encode(answer_command(board, n.id))}"))
     }
-    let block = "\"notes_from_the_person\": [${std.text.join(rows, ", ")}], \"notes_hint\": ${std.json.encode(hint)}"
+    for n in due.again {
+        rows.push(note_row(n, short_text(n.text), ", \"shown_before\": true, \"answer_with\": ${std.json.encode(answer_command(board, n.id))}"))
+    }
+    let more: str = if due.more > 0 { ", \"notes_without_answer_not_listed\": ${due.more}" } else { "" }
+    with_rows(answer, rows, "act on the new notes; answer each note with its answer_with command", more)
+}
+
+fn note_row(n: Note, text: str, extra: str) -> str {
+    "{\"id\": ${n.id}, \"block\": ${std.json.encode(n.block)}, \"words_of_the_person\": ${std.json.encode(text)}${extra}}"
+}
+
+fn with_rows(answer: str, rows: Vec<str>, hint: str, more: str) -> str {
+    let block = "\"notes_from_the_person\": [${std.text.join(rows, ", ")}], \"notes_hint\": ${std.json.encode(hint)}${more}"
     if answer.starts_with("{") && answer.len() > 2 {
         "{${block}, ${answer[1..answer.len()]}"
     } else if answer == "{}" {
         "{${block}}"
     } else {
         "{${block}}\n${answer}"
+    }
+}
+
+/// Why an answer was not stored.
+pub enum NoAnswer {
+    /// The request is wrong: no text.
+    Empty
+    /// The board has no such note, or the file cannot be written.
+    Refused(str)
+}
+
+/// Keep the answer to a note: the one way of note_answer and `veins answer`.
+pub fn note_reply(board_path: str, id: u64, text: str) -> Result<(), NoAnswer> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let said: str = text.trim().clone()
+    if said.is_empty() {
+        return .Err(NoAnswer.Empty)
+    }
+    let all = notes(board_path)
+    let ids = Vec.new<str>()
+    let there = false
+    for n in all {
+        ids.push("${n.id}")
+        there = there || n.id == id
+    }
+    if !there {
+        let has: str = if ids.is_empty() { "this board has no notes (or the notes file cannot be read)" } else { "notes of this board: ${std.text.join(ids, ", ")}" }
+        return .Err(NoAnswer.Refused("there is no note ${id} for ${board_path}; ${has}"))
+    }
+    match change(board_path, Change.Answer(id, said)) {
+        .Some(done) => if done.is_empty() { .Err(NoAnswer.Refused("there is no note ${id} for ${board_path}")) } else { .Ok(()) },
+        .None => .Err(NoAnswer.Refused("cannot write the notes file of this board")),
     }
 }
 
@@ -185,17 +299,23 @@ fn note_answer(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Proc
     if path.is_empty() || text.is_empty() || !(id >= 1.0 && id < 1000000.0) {
         return tool_error("give file, id (the number of the note) and text")
     }
-    match change(path, Change.Answer(id.to_u64(), text)) {
-        .Some(done) => if done.is_empty() {
-            tool_error("there is no note with this id")
-        } else {
-            ToolOut { text: "{\"answered\": true}", is_error: false, image: "" }
+    match note_reply(path, id.to_u64(), text) {
+        .Ok(_) => ToolOut { text: "{\"answered\": true}", is_error: false, image: "" },
+        .Err(why) => match why {
+            NoAnswer.Empty => tool_error("the text of the answer is empty"),
+            NoAnswer.Refused(said) => tool_error(said),
         },
-        .None => tool_error("cannot write the notes file of this board"),
     }
 }
 
 /// Put the notes at the top of an answer, marked as words of the person.
 fn with_notes(o: ToolOut, got: Vec<Note>) -> ToolOut {
-    ToolOut { text: notes_json(o.text, got, "new notes, shown one time: act on them and answer each with note_answer"), is_error: o.is_error, image: o.image.clone() }
+    if got.is_empty() {
+        return o.clone()
+    }
+    let rows = Vec.new<str>()
+    for n in got {
+        rows.push(note_row(n, n.text, ""))
+    }
+    ToolOut { text: with_rows(o.text, rows, "new notes, shown one time: act on them and answer each with note_answer", ""), is_error: o.is_error, image: o.image.clone() }
 }

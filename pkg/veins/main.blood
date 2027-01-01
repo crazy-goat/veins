@@ -3,7 +3,7 @@ namespace veins
 // The one command of Veins. Each subcommand calls the same tool that MCP and
 // the window call; there is no second logic here.
 
-const NAMES: [str; 31] = ["test", "probe", "update", "clear", "stop", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects"]
+const NAMES: [str; 32] = ["test", "probe", "update", "clear", "stop", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects", "answer"]
 
 const HELP: str = """
 usage: veins <command> [arguments]      veins <board file>   route with the live view
@@ -36,6 +36,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
   export <board> --kicad [--out dir]   extra: a KiCad board file, to check the board in KiCad
   manual <board> [--lang en|pl] [--out file] [--open]   assembly manual (HTML)
   note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy (adds; {"text","remove":true} takes one out), first_power, program; a page: title, text, parts, after. "buy" of a plug or terminal: what the person connects there. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
+  answer <board> <id> <text> [--json]   answer a note of the person (other commands name the note and this line); the person reads it in the window
   lock <board> <net> | <pin> <pin>    keep these tracks: no command moves or changes them [--json]
   unlock <board> <net> | <pin> <pin>  the tracks may move again [--json]
   stop <board>                        end the run of this board, as Ctrl+C or the button Stop [--json]
@@ -1180,6 +1181,43 @@ fn note_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, st
     0
 }
 
+/// "veins answer": what note_answer does. Words without quotes are one text.
+fn answer_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let usage = "usage: veins answer <board> <id> \"your answer\" [--json]"
+    let words = Vec.new<str>()
+    let json = false
+    for a in args {
+        if a == "--json" { json = true } else { words.push(a.clone()) }
+    }
+    if words.len() < 2 {
+        return misuse(usage)
+    }
+    let path = words[0].clone()
+    let why = not_a_board(path)
+    if !why.is_empty() {
+        return no_board("answer", why)
+    }
+    let id = std.num.parse_u64(words[1]) ?? 0
+    if id == 0 {
+        return misuse("'${words[1]}' is not the number of a note. ${usage}")
+    }
+    let text = std.text.join(words.slice(2, words.len()), " ")
+    match mcp.note_reply(path, id, text) {
+        .Ok(_) => {
+            say(if json { "{\"answered\": true, \"id\": ${id}}" } else { "answered note ${id}; the person reads it in the window" })
+            0
+        }
+        .Err(no) => match no {
+            mcp.NoAnswer.Empty => misuse("the text of the answer is empty. ${usage}"),
+            mcp.NoAnswer.Refused(said) => {
+                json_refusal(said)
+                std.sys.Stdio.eprintln("veins answer: ${said}")
+                1
+            }
+        },
+    }
+}
+
 const COMPONENT_USAGE: str = "veins component <file.json|-> [--board <board>] [--user] [--replace]"
 
 /// The whole standard input as one text.
@@ -1272,10 +1310,10 @@ fn command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.St
     let code = run_command(name, words)
     if SHOWS_NOTES.to_vec().contains(name) && !words.contains("--json") && !words.contains("--help") && !words.contains("-h") && code != STOPPED {
         let board = board_of(name, words)
-        let got = mcp.notes_waiting(board)
+        let due = mcp.notes_due(board)
         // Read only when the words are written.
-        if !got.is_empty() && write_line(mcp.notes_words(got)) {
-            mcp.notes_shown(board, mcp.note_ids(got))
+        if (!due.fresh.is_empty() || !due.again.is_empty()) && write_line(mcp.due_words(board, due)) {
+            mcp.notes_shown(board, mcp.note_ids(due.fresh))
         }
     }
     code
@@ -1305,10 +1343,10 @@ fn board_of(name: str, words: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env }
 
 /// One JSON answer on stdout, with the waiting notes of the board.
 fn say_answer(board: str, answer: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let got = mcp.notes_waiting(board)
-    let whole: str = if got.is_empty() { answer.clone() } else { mcp.notes_json(words_json(answer, "text"), got, "new notes, shown one time: act on them and tell the person what you did") }
+    let due = mcp.notes_due(board)
+    let whole: str = if due.fresh.is_empty() && due.again.is_empty() { answer.clone() } else { mcp.due_json(words_json(answer, "text"), board, due) }
     if write_line(whole) {
-        mcp.notes_shown(board, mcp.note_ids(got))
+        mcp.notes_shown(board, mcp.note_ids(due.fresh))
     }
 }
 
@@ -1325,7 +1363,7 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
         return projects_command(args)
     }
     // Another process may make the part library now.
-    if !["help", "open", "stop", "mcp", "lock", "unlock"].to_vec().contains(name) && !mcp.library_ready() {
+    if !["help", "open", "stop", "mcp", "lock", "unlock", "answer"].to_vec().contains(name) && !mcp.library_ready() {
         std.sys.Stdio.eprintln(mcp.LIBRARY_BUSY)
         return 2
     }
@@ -1346,6 +1384,9 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
         return note_command(args)
     }
     let json = args.contains("--json")
+    if name == "answer" {
+        return answer_command(args)
+    }
     if name == "clear" || name == "stop" || name == "history" || name == "lock" || name == "unlock" {
         let kept = Vec.new<str>()
         for a in args {
@@ -1691,7 +1732,8 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
         }
         if name == "finish" {
             let code = run_tracks(path, "board_bend", g)
-            return if code != 0 || g.json { code } else { command("check", [path.clone()].to_vec()) }
+            // run_command: the notes come once, after finish.
+            return if code != 0 || g.json { code } else { run_command("check", [path.clone()].to_vec()) }
         }
         let answer = if name == "place" {
             tool("board_place", "\"file\":${std.json.encode(path)},\"all\":${if g.all { "true" } else { "false" }}${if g.restore { ",\"restore\":true" } else { "" }}${if g.smallest { ",\"smallest\":true" } else { "" }}${if g.size.is_empty() { "" } else { ",\"size\":${std.json.encode(g.size)}" }}")
@@ -1823,7 +1865,7 @@ fn probe_command(args: std.Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
 }
 
 fn takes_board(name: str) -> bool {
-    ["test", "probe", "clear", "stop", "history", "finish", "lock", "unlock", "check", "review", "place", "route", "bend", "optimize", "export", "manual", "note", "show", "try", "open", "new"].to_vec().contains(name)
+    ["answer", "test", "probe", "clear", "stop", "history", "finish", "lock", "unlock", "check", "review", "place", "route", "bend", "optimize", "export", "manual", "note", "show", "try", "open", "new"].to_vec().contains(name)
 }
 
 /// A word that means no file and no project.

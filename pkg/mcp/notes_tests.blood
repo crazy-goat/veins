@@ -47,3 +47,28 @@ test "two writers of notes lose nothing" {
     }
     }
 }
+
+test "notes without an answer come again, at most 3; an answer ends it" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/again-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        for i in 0..5 {
+            assert note_add(path, "", "words ${i}")
+        }
+        let first = notes_due(path)
+        assert first.fresh.len() == 5 && first.again.is_empty()
+        notes_shown(path, note_ids(first.fresh))
+        let next = notes_due(path)
+        assert next.fresh.is_empty() && next.again.len() == 3 && next.more == 2
+        assert due_words(path, next).contains("and 2 more")
+        assert note_reply(path, 5, "done").is_ok()
+        assert note_reply(path, 9, "done").is_err() && note_reply(path, 1, "  ").is_err()
+        assert notes_due(path).more == 1
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+    }

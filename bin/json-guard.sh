@@ -81,6 +81,14 @@ noted wait probe n.board.json R1.1 R2.1
 noted wait lock n.board.json A
 noted wait unlock n.board.json A
 noted wait parts buy n.board.json
+# A shown note without an answer comes again; with an answer it does not.
+noted show check n.board.json
+case "$("$bin" check n.board.json 2>/dev/null)" in *"veins answer n.board.json 1"*) ;; *) echo "json-guard: a note without an answer is not named again" >&2; failed=1 ;; esac
+refused answer n.board.json 9 words
+refused answer n.board.json 1 ""
+refused answer no-such.board.json 1 words
+"$bin" answer n.board.json 1 "done" --json | python3 -I -c 'import json,sys; assert json.load(sys.stdin)["answered"]' || { echo "json-guard: veins answer --json failed" >&2; failed=1; }
+case "$("$bin" check n.board.json 2>/dev/null)" in *NOTE-WORDS*) echo "json-guard: an answered note is named again" >&2; failed=1 ;; esac
 echo 'junk(' >bad.lua
 refused build bad.lua
 refused build no-such.lua

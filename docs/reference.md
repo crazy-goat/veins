@@ -40,6 +40,7 @@ bin/veins optimize mine.board.json --moves vias,length,parts --minutes 2
 bin/veins try mine.board.json             # picture and the parts that may move
 bin/veins try mine.board.json '[{"ref":"R1","dx":-5,"dy":2}]'   # kept only if better
 bin/veins export mine.board.json --out gerber
+bin/veins answer mine.board.json 1 "Done: the LED is at the edge now."   # answer a note from the window
 bin/veins probe mine.board.json J1.1 R1.1 --amps 2   # the copper between two pins
 bin/veins show mine.board.json --view 3d
 bin/veins open mine.board.json          # the board window
@@ -49,6 +50,8 @@ bin/veins parts list                    # a table; --json for machines
 ```
 
 `veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
+
+`check`, `place`, `route`, `finish`, `bend`, `optimize`, `show` and `build` show the notes that the person wrote in the window, each with its `veins answer` command. A note that was shown and has no answer is named again (at most the 3 newest, then "and N more"); with `--json` it has `"shown_before": true`.
 
 `place`, `route`, `bend` and `export` need no approval. Incomplete parts, open pins and electrical errors stop them. You can check the schematic in the window; the commands that write refuse when an agent holds the file.
 
@@ -121,7 +124,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `board_new` | `file`, `name`, `width`, `height` | Creates a board file. It does not overwrite an existing file. Returns the error list. |
 | `board_design` | `file` and the whole design | Writes parts, nets and the other fields in one call. |
 | `review` | `file` | The circuit in words, with questions to answer. |
-| `note_answer` | `file`, `id`, `done`, `said` | Answers a note of the person: what you did, or why not. |
+| `note_answer` | `file`, `id`, `text` | Answers a note of the person: what you did, or why not. Shell: `veins answer <board> <id> "text"`. |
 | `board_history`, `board_back` | `file`, `change` | Lists the changes and goes back to one. |
 | `part_add` | `file`, `ref`, `type`, optional `x`, `y`, `rotation`, `value` | Adds a part. Without `x` and `y` the part is not placed. An invalid part is still written. Returns the error list. |
 | `part_set` | `file`, `ref`, optional `value`, `corner`, `inset`, `edge`, `fixed`, `autoplace` | Changes settings of a part. `autoplace`: the routing may move or turn the part (default: only parts that `board_place` put; not connectors, holes or groups). `false`: it stays. `corner` keeps a mounting hole in a corner when the board size changes. |
