@@ -1400,9 +1400,12 @@ pub fn draw_noted(given: Vec<Item>, wiring: Vec<Wiring>, nc: Vec<str>, blocks: V
         if missed(mut sh, frames) is .Some(rest) {
             frames.push(framed("Other", rest))
         }
+        if missed_units(mut sh, frames) is .Some(rest) {
+            frames.push(framed("Buffer gates", rest))
+        }
         let out = in_a_row(frames)
         out.named = named
-        return finished(out, items, nets, notes, many, true)
+        return finished(out, given, items, nets, notes, many, true)
     }
     let spare: Option<Drawing> = .None
     for c in 0..list.len() {
@@ -1461,7 +1464,11 @@ pub fn draw_noted(given: Vec<Item>, wiring: Vec<Wiring>, nc: Vec<str>, blocks: V
         }
     }
     if missed(mut sh, drawn) is .Some(rest) {
+        drawn.push(rest.clone())
         left.push(framed("Other", rest))
+    }
+    if missed_units(mut sh, drawn) is .Some(rest) {
+        left.push(framed("Buffer gates", rest))
     }
     for b in left {
         supply.push(b.clone())
@@ -1477,7 +1484,7 @@ pub fn draw_noted(given: Vec<Item>, wiring: Vec<Wiring>, nc: Vec<str>, blocks: V
         }
     }
     let out = arrange(supply, middle, right, nets)
-    finished(out, items, nets, notes, many, blocks.is_empty())
+    finished(out, given, items, nets, notes, many, blocks.is_empty())
 }
 
 /// The parts that have no symbol in any of the drawings, as one block body.
@@ -1496,6 +1503,48 @@ fn missed(mut sh: Sheet, drawn: Vec<Drawing>) -> Option<Drawing> {
         lost = lost || !there && !sh.items[i].pins.is_empty()
     }
     if lost { block_left(mut sh) } else { .None }
+}
+
+/// The gates and power units of the 74x125 that none of the drawings has. A
+/// gate with a signal is drawn only where a walk reaches its output, so one
+/// can be left over. Call after `missed`, which marks what is drawn.
+fn missed_units(mut sh: Sheet, drawn: Vec<Drawing>) -> Option<Drawing> {
+    let shown = Vec.new<str>()
+    for d in drawn {
+        for e in d.ends {
+            shown.push(e.pin.clone())
+        }
+    }
+    let out = Drawing {}
+    let y: f64 = 0.0
+    for i in 0..sh.items.len() {
+        let it = sh.items[i].clone()
+        if !quad125(it) {
+            continue
+        }
+        let x: f64 = 0.0
+        let high: f64 = 0.0
+        for g in 0..4u64 {
+            let pins: [u64; 4] = [2, 5, 7, 10]
+            if !has(shown, pin_of(sh, i, pins[g])) {
+                let gate = gate_block(it, sh.nets, sh.nc, g, "")
+                let b = bounds(gate)
+                put(mut out, gate, x - b.0, y - b.1)
+                x += b.2 - b.0 + 24.0
+                high = std.f64.max(high, b.3 - b.1)
+            }
+        }
+        if high > 0.0 {
+            y += high + 24.0
+        }
+        if !has(shown, pin_of(sh, i, 6)) && !has(shown, pin_of(sh, i, 13)) {
+            let power = power_block(sh.items, sh.nets, sh.nc, mut sh.done, i)
+            let b = bounds(power)
+            put(mut out, power, 0.0 - b.0, y - b.1)
+            y += b.3 - b.1 + 24.0
+        }
+    }
+    if out.lines.is_empty() { .None } else { .Some(out) }
 }
 
 /// The parts that are not drawn yet, as one block body.
@@ -1538,7 +1587,7 @@ fn in_a_row(frames: Vec<Drawing>) -> Drawing {
 }
 
 /// Marks, notes with a place, wires and markup on the placed blocks.
-fn finished(move out: Drawing, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<Note>, many: Vec<(str, Vec<str>)>, plain: bool) -> Drawing {
+fn finished(move out: Drawing, given: Vec<Item>, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<Note>, many: Vec<(str, Vec<str>)>, plain: bool) -> Drawing {
     badges(mut out, items)
     // A note with a place from a person stays there.
     for n in notes {
@@ -1565,6 +1614,9 @@ fn finished(move out: Drawing, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<N
     }
     // Without blocks of the author the drawing keeps only easy wires.
     out.cap = if plain { 6 } else { 0 }
+    for it in given {
+        out.parts.push(it.ref.clone())
+    }
     wire_up(mut out, nets)
     markup(mut out)
     out
