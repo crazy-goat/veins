@@ -27,6 +27,8 @@ File and parts
 `buzzer_kind`: write "active" or "passive" in the value of the buzzer.
 `capacitor_kind`: the value and the footprint are of two sorts: correct one.
 `pins_by_hand`, `own_component`: compare the pins with the data sheet.
+`notes_of_old_name`: the board file got a new name: give <old>.notes.json the
+  new name too, then read the notes: `veins answer <board>`.
 `manual_text_missing`: `veins note <board> '{"first_power": "..."}'`.
 
 Schematic

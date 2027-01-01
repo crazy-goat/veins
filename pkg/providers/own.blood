@@ -1,0 +1,42 @@
+namespace providers
+
+// The provider `own`: parts/ beside the board and the user directory.
+
+/// The components with all words: the board's first, then the user's.
+fn own_search(c: Context, q: Query) -> Vec<Hit> needs { std.sys.Fs } {
+    let out = Vec.new<Hit>()
+    if c.board_parts is .Some(dir) {
+        own_dir(dir, "file:parts/", q, mut out)
+    }
+    own_dir(c.user, "user:", q, mut out)
+    out
+}
+
+fn own_dir(dir: str, prefix: str, q: Query, mut out: Vec<Hit>) needs { std.sys.Fs } {
+    for file in names_in(dir) {
+        if !file.ends_with(".part.json") || out.len() >= q.limit {
+            continue
+        }
+        if read_maybe("${dir}/${file}") is .Some(text) {
+            if parts.decode(text) is .Some(c) && has_words("${file} ${c.name} ${c.description} ${c.keywords}", q.words) {
+                let from = if prefix == "user:" { "user:${file[0..file.len() - ".part.json".len()]}" } else { "${prefix}${file}" }
+                out.push(Hit { from: from, name: c.name.clone(), description: c.description.clone(), pins: parts.pin_count(c) })
+            }
+        }
+    }
+}
+
+/// The component of "user:NAME".
+fn own_shape(c: Context, from: str) -> Option<parts.Component> needs { std.sys.Fs } {
+    if !from.starts_with("user:") {
+        return .None
+    }
+    let name = from[5..].clone()
+    if !parts.safe_name(name) {
+        return .None
+    }
+    let .Some(text) = read_maybe("${c.user}/${name}.part.json") else {
+        return .None
+    }
+    parts.decode(text)
+}

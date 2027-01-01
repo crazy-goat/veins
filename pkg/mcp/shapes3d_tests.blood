@@ -22,3 +22,25 @@ test "3D: a glass diode is not drawn as a resistor" {
     let shapes = picture_shapes(diode)
     assert(shapes[0].colour == "#d2501e" && shapes[2].colour == "#101010")
 }
+
+test "3D: a TO-92 is flat on the side of the print, also turned and on the back" {
+    let t = part_type("TO92-Wide") ?? PartType { name: "none" }
+    let shapes = picture_shapes(t)
+    assert(shapes.len() == 1 && shapes[0].size.len() == 3)
+    for (turn, side) in [(0.0f64, "front"), (90.0, "front"), (180.0, "front"), (270.0, "front"), (90.0, "back")] {
+        let p = Part { ref: "Q1", kind: "TO92-Wide", x: 20.0, y: 30.0, rotation: turn, side: "$side" }
+        let (low, _) = faces(p, shapes[0].clone())
+        // In the direction of the flat side no point is past it, and some are on it.
+        let mid = world(p, shapes[0].x, 0.0, 0.0)
+        let flat = world(p, shapes[0].x, t.y1, 0.0)
+        let on: u64 = 0
+        let back = 0.0
+        for v in low {
+            let along = ((v.x - mid.x) * (flat.x - mid.x) + (v.y - mid.y) * (flat.y - mid.y)) / t.y1
+            assert(along < t.y1 + 0.1)
+            if along > t.y1 - 0.1 { on += 1 }
+            back = std.f64.min(back, along)
+        }
+        assert(on >= 4 && back < -2.3)
+    }
+}
