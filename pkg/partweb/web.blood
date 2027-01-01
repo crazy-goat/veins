@@ -419,9 +419,8 @@ pub fn find(s: Sources, words: str, package: str, limit: u64) -> Found needs { s
     find_within(s, words, package, limit, TOTAL_NS)
 }
 
-/// As find, with another time for all sources together, in ns.
-pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let deadline = std.time.wall_ns() + total
+/// The search server alone: number, package, stock and price, with no data sheet.
+pub fn listed(s: Sources, words: str, package: str, limit: u64) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let none = Vec.new<WebPart>()
     let failed = Vec.new<str>()
     let codes = Vec.new<str>()
@@ -465,6 +464,17 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
         codes.push("broken")
         return Found { parts: none, failed: failed, codes: codes }
     }
+    for i in 0..found.len() { found[i].search_date = got.1.clone() }
+    Found { parts: found, failed: failed, codes: codes }
+}
+
+/// As find, with another time for all sources together, in ns.
+pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = std.time.wall_ns() + total
+    let first = listed(s, words, package, limit)
+    let found = first.parts.clone()
+    let failed = first.failed.clone()
+    let codes = first.codes.clone()
     let db = Vec.new<sqlite_read.Db>()
     let down = false
     let pause = pause_of(s.dir, DB_SERVER)
@@ -474,7 +484,6 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
     // A database that gave one row answers, so it gets no pause.
     let asked: u64 = 0
     for i in 0..found.len() {
-        found[i].search_date = got.1.clone()
         // A kept row needs no server.
         let old = kept_sheet(s, found[i].lcsc)
         if old is .None {

@@ -1,7 +1,8 @@
 namespace mcp
 
 // The order file of one shop: the codes and quantities that the person gives to
-// the page of the shop. No account, no price, no request to the network.
+// the page of the shop. No account. Only `codes` asks the network: for codes,
+// stock and prices of LCSC from the source jlc-community.
 
 /// The shops that have an order file.
 pub const SHOPS: [str; 2] = ["lcsc", "tme"]
@@ -38,6 +39,205 @@ fn shop_words(r: BuyRow) -> str {
 /// The page of the shop that searches these words.
 fn shop_link(shop: str, words: str) -> str {
     if shop == "lcsc" { "https://www.lcsc.com/search?q=${url_text(words)}" } else { "https://www.tme.eu/en/katalog/?search=${url_text(words)}" }
+}
+
+/// The number of a value in Ω or µF: "4.7k" and "4.7kΩ", "100n" and "100nF".
+fn plain_amount(text: str, capacitor: bool) -> Option<f64> {
+    let t = text.replace("Ω", "").replace("µ", "u").replace("ohm", "").trim().clone()
+    if capacitor && t.ends_with("F") { t = t[0..t.len() - 1].clone() }
+    if t.is_empty() { return .None }
+    let last: str = t[t.len() - 1..t.len()].clone()
+    let scales = if capacitor { [("p", 0.000001f64), ("n", 0.001f64), ("u", 1.0f64)].to_vec() } else { [("m", 0.001f64), ("k", 1000.0f64), ("K", 1000.0f64), ("M", 1000000.0f64)].to_vec() }
+    for (unit, scale) in scales {
+        if last == unit {
+            let n: f64 = std.num.parse_f64(t[0..t.len() - 1].clone()) ?? -1.0
+            return if n < 0.0 { .None } else { .Some(n * scale) }
+        }
+    }
+    let n: f64 = std.num.parse_f64(t) ?? -1.0
+    if capacitor || n < 0.0 { .None } else { .Some(n) }
+}
+
+fn same_amount(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 0.0001 * b
+}
+
+/// The size of a part without legs in the name of its footprint; "" for others.
+fn chip_size(footprint: str) -> str {
+    for w in footprint.replace("_", "-").split("-") {
+        if ["0402", "0603", "0805", "1206", "1210"].to_vec().contains(w) { return w.clone() }
+    }
+    ""
+}
+
+/// The type of a named part: "NE555P", "1N5817"; "" for a value such as "10k".
+fn order_type(r: BuyRow) -> str {
+    if !r.mpn.is_empty() { return r.mpn.clone() }
+    let v: str = r.value.split(" ")[0].clone()
+    if r.exact_type { return if v.is_empty() { shop_words(r) } else { v } }
+    if (r.kind == "D" || r.kind == "Q") && v.len() > 3 && has_digit(v) { v } else { "" }
+}
+
+fn has_digit(t: str) -> bool {
+    for i in 0..t.len() { if t.byte(i) >= 48 && t.byte(i) <= 57 { return true } }
+    false
+}
+
+/// The mm after a mark in the name of a body: D in "D6.3xL11mm" is 6.3.
+fn mm_after(body: str, mark: str) -> f64 {
+    let parts = body.split(mark)
+    if parts.len() < 2 { return 0.0 }
+    let digits = ""
+    for i in 0..parts[1].len() {
+        let c = parts[1].byte(i)
+        if (c < 48 || c > 57) && c != 46 { break }
+        digits.push(parts[1][i..i + 1])
+    }
+    std.num.parse_f64(digits) ?? 0.0
+}
+
+/// True when the body of an offer fits the row: the size of a part without
+/// legs, or the body and the legs of a resistor of 1/4 W or a capacitor.
+fn body_fits(r: BuyRow, p: partweb.WebPart) -> bool {
+    let size = chip_size(r.footprint)
+    if !size.is_empty() { return p.package == size }
+    if r.footprint == "R-7.62" {
+        let d = mm_after(p.package, ",D")
+        let l = mm_after(p.package, "xL")
+        return d > 0.0 && d <= 2.8 && l > 0.0 && l <= 6.8 && p.description.contains(" 250mW ")
+    }
+    if r.footprint.starts_with("C-") { return r.pitch > 0.0 && std.f64.abs(mm_after(p.package, ",P=") - r.pitch) < 0.1 }
+    if r.footprint.starts_with("CP-") { return std.f64.abs(mm_after(p.package, ",D") - mm_after(r.footprint, "CP-")) < 0.05 && p.package.contains("xL") }
+    false
+}
+
+/// What the shopping list asks of the row, for example voltage: "50 V or more".
+fn asks(r: BuyRow, name: str) -> str {
+    for (key, value) in r.buy_with { if key == name { return value.clone() } }
+    ""
+}
+
+/// The words of the source that name the sort of the part.
+fn sort_words(r: BuyRow) -> str {
+    let flat = !chip_size(r.footprint).is_empty()
+    if r.kind == "R" { return if flat { "Chip Resistor" } else { "Through Hole Resistors" } }
+    if r.kind == "C" && asks(r, "type") == "film" { return "" }
+    if r.kind == "C" { return if flat { "Multilayer Ceramic Capacitors MLCC - SMD" } else { "Multilayer Ceramic Capacitors MLCC - Leaded" } }
+    if r.kind == "CP" { "Aluminum Electrolytic Capacitors - Leaded" } else { "" }
+}
+
+/// True when the offer is the part of the row for certain: the exact type in a
+/// body of the same sort, or a resistor or capacitor with the same value and
+/// body. A wrong part is worse than no code.
+fn is_the_part(r: BuyRow, p: partweb.WebPart) -> bool {
+    if p.stock < to_buy(r) { return false }
+    let kind = order_type(r)
+    if !kind.is_empty() {
+        let legs = false
+        for w in ["DIP", "TO-92", "TO-220", "TO-126", "TO-247", "DO-41", "DO-35", "DO-201", "DO-15", "Plugin", "插件", "Through"] {
+            legs = legs || p.package.contains(w)
+        }
+        // PBF: the same part without lead in the solder.
+        return (p.number.upper() == kind.upper() || p.number.upper() == "${kind.upper()}PBF") && legs != r.smd
+    }
+    let sort = sort_words(r)
+    if sort.is_empty() || !p.description.contains(sort) || !body_fits(r, p) { return false }
+    let c: bool = r.kind != "R"
+    let asked = r.value.split(" ")
+    let .Some(want) = plain_amount(asked[0].clone(), c) else { return false }
+    let volts: f64 = if asked.len() > 1 { rated(asked[1], "v") ?? 0.0 } else if c { first_rating(asks(r, "voltage"), "v") ?? 0.0 } else { 0.0 }
+    let right = false
+    let strong = volts == 0.0
+    let firm = r.kind != "C"
+    for w in p.description.split(" ") {
+        if w.ends_with("Ω") && !c || w.ends_with("F") && c {
+            if plain_amount(w.clone(), c) is .Some(n) { right = right || same_amount(n, want) }
+        }
+        if rated(w, "v") is .Some(v) { strong = strong || v >= volts }
+        // Y5V loses most of its capacitance.
+        firm = firm || ["X7R", "X5R", "X7S", "X6S", "C0G", "NP0"].to_vec().contains(w)
+    }
+    right && strong && firm
+}
+
+/// The words for the search of a row; "": no certain code is possible.
+fn offer_words(r: BuyRow) -> str {
+    let kind = order_type(r)
+    if !kind.is_empty() { return kind }
+    if r.value.is_empty() || sort_words(r).is_empty() { return "" }
+    let size = chip_size(r.footprint)
+    if !size.is_empty() { return "${r.value} ${size}" }
+    if r.footprint == "R-7.62" { return "${r.value} through hole resistor" }
+    if r.footprint.starts_with("C-") { return "${r.value} P=${num(r.pitch)}mm" }
+    if r.footprint.starts_with("CP-") { "${r.value} D${r.footprint[3..r.footprint.len()]}" } else { "" }
+}
+
+/// A code, its stock and the price of one, for the row with this id.
+pub struct ShopCode {
+    pub row: str
+    pub code: u64
+    pub number: str
+    pub stock: u64
+    pub price: f64
+    pub day: str
+}
+
+/// The codes of LCSC for the rows that have none, and why some were not asked.
+pub fn shop_offers(list: BuyList) -> (Vec<ShopCode>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out = Vec.new<ShopCode>()
+    for r in list.rows {
+        if r.section != "solder" || to_buy(r) == 0 || !r.lcsc.is_empty() { continue }
+        let words = offer_words(r)
+        if words.is_empty() { continue }
+        let answer = providers.offers(providers.context(.None), providers.Query { text: words, limit: 100 })
+        for p in answer.parts {
+            if is_the_part(r, p) {
+                out.push(ShopCode { row: r.id.clone(), code: p.lcsc, number: p.number.clone(), stock: p.stock, price: p.price, day: p.search_date.clone() })
+                break
+            }
+        }
+        // The next row would get the same problem.
+        if !answer.problems.is_empty() { return (out, providers.text_of(answer.problems[0])) }
+    }
+    (out, "")
+}
+
+/// The list with the codes that were found.
+pub fn with_offers(list: BuyList, offers: Vec<ShopCode>) -> BuyList {
+    let out = list.clone()
+    for i in 0..out.rows.len() {
+        for o in offers {
+            if o.row == out.rows[i].id {
+                out.rows[i].lcsc = "C${o.code}"
+                if out.rows[i].mpn.is_empty() { out.rows[i].mpn = o.number.clone() }
+            }
+        }
+    }
+    out
+}
+
+/// The order file of LCSC with the stock and the price of one in US dollars.
+pub fn offers_csv(list: BuyList, offers: Vec<ShopCode>) -> str {
+    let out = "Quantity,LCSC Part Number,Mfr.#,Description,Search,Stock,Price USD,Day\n"
+    let lines = shop_csv(with_offers(list, offers), "lcsc").split("\n")
+    let k: u64 = 1
+    for r in list.rows {
+        if r.section != "solder" || to_buy(r) == 0 { continue }
+        let more: str = ",,,"
+        for o in offers {
+            if o.row == r.id { more = ",${o.stock},${o.price},${csv_cell(o.day)}" }
+        }
+        out.push("${lines[k]}${more}\n")
+        k += 1
+    }
+    out
+}
+
+/// What the person checks after `codes`.
+pub fn offers_next(list: BuyList, offers: Vec<ShopCode>, problem: str) -> str {
+    let found: str = if offers.is_empty() { "" } else { "${offers.len()} codes come from community data, not from LCSC: compare the name and the body of each part on the page before you pay. " }
+    let why: str = if problem.is_empty() { "" } else { "The search stopped: ${problem}. " }
+    "${why}${found}${shop_next(with_offers(list, offers), "lcsc")}"
 }
 
 /// The parts to buy for the board, for one shop, as CSV. The names of the
@@ -89,4 +289,45 @@ test "the order file of a shop has codes, quantities and links" {
     assert tme.contains("https://www.tme.eu/en/katalog/?search=Resistor%204.7%20kohm%200805")
     assert shop_next(list, "lcsc").starts_with("1 of 2 rows have a code of LCSC.")
     assert url_text("a&b=1 µ") == "a%26b%3D1%20%C2%B5"
+}
+
+fn offered(number: str, package: str, description: str, stock: u64) -> partweb.WebPart {
+    partweb.WebPart { lcsc: 7, number: number.clone(), package: package.clone(), description: description.clone(), stock: stock }
+}
+
+test "a code is taken only for a part that is certainly the same" {
+    let chip = BuyRow { id: "a", section: "solder", qty: 1, name: "LM339N", kind: "IC", exact_type: true, value: "LM339N", footprint: "DIP-14" }
+    assert is_the_part(chip, offered("LM339N", "DIP-14", "", 9))
+    assert !is_the_part(chip, offered("LM339N", "DIP-14", "", 0))
+    assert !is_the_part(chip, offered("LM339NSR", "SOIC-14", "", 9))
+    assert !is_the_part(chip, offered("LM339N", "SOIC-14", "", 9))
+    let r = BuyRow { id: "b", section: "solder", qty: 2, name: "Resistor", kind: "R", smd: true, value: "4.7k", footprint: "R-0805" }
+    assert is_the_part(r, offered("X", "0805", "125mW 150V 4.7kΩ Thick Film Resistor 0805 Chip Resistor - Surface Mount", 9))
+    assert !is_the_part(r, offered("X", "0805", "125mW 150V 47kΩ Thick Film Resistor 0805 Chip Resistor - Surface Mount", 9))
+    assert !is_the_part(r, offered("X", "0603", "100mW 4.7kΩ Thick Film Resistor 0603 Chip Resistor - Surface Mount", 9))
+    assert !is_the_part(r, offered("X", "0805", "4.7kΩ@100MHz 0805 Ferrite Beads", 9))
+    let c = BuyRow { id: "c", section: "solder", qty: 1, name: "Capacitor", kind: "C", smd: true, value: "10u 25V", footprint: "C-0805" }
+    assert is_the_part(c, offered("X", "0805", "10uF 25V X5R 0805 Multilayer Ceramic Capacitors MLCC - SMD/SMT ROHS", 9))
+    assert !is_the_part(c, offered("X", "0805", "10uF 16V X5R 0805 Multilayer Ceramic Capacitors MLCC - SMD/SMT ROHS", 9))
+    assert !is_the_part(c, offered("X", "0805", "10uF 25V Y5V 0805 Multilayer Ceramic Capacitors MLCC - SMD/SMT ROHS", 9))
+    assert plain_amount("220", false) == .Some(220.0) && plain_amount("red", false) is .None
+    // A resistor with legs: value, body and power must fit.
+    let q = BuyRow { id: "d", section: "solder", qty: 1, name: "Resistor", kind: "R", value: "4.7k", footprint: "R-7.62" }
+    assert is_the_part(q, offered("X", "插件,D2.4xL6.3mm", "-55℃~+155℃ 250mW 4.7kΩ Metal Film Resistor ±1% Through Hole Resistors ROHS", 9))
+    assert !is_the_part(q, offered("X", "插件,D3.5xL9mm", "-55℃~+155℃ 250mW 4.7kΩ Metal Film Resistor ±1% Through Hole Resistors ROHS", 9))
+    assert !is_the_part(q, offered("X", "插件-3P,7x6.8mm", "4.7kΩ 500mW Potentiometers, Variable Resistors ROHS", 9))
+    let e = BuyRow { id: "e", section: "solder", qty: 1, name: "Capacitor", kind: "CP", value: "100u 16V", footprint: "CP-6.3" }
+    assert is_the_part(e, offered("X", "插件,D6.3xL11mm", "100uF 11mm 16V 6.3mm Aluminum Electrolytic Capacitors - Leaded ROHS", 9))
+    assert !is_the_part(e, offered("X", "插件,D5xL11mm", "100uF 11mm 16V 5mm Aluminum Electrolytic Capacitors - Leaded ROHS", 9))
+    assert !is_the_part(e, offered("X", "插件,D6.3xL11mm", "100uF 11mm 10V 6.3mm Aluminum Electrolytic Capacitors - Leaded ROHS", 9))
+    // The second row has no code: it keeps its link.
+    let f = new_file("t", 60.0, 40.0)
+    f.parts.push(Part { ref: "R1", kind: "R-0805", value: "4.7k", x: 5.0, y: 5.0 })
+    f.parts.push(Part { ref: "R2", kind: "R-7.62", value: "10k", x: 15.0, y: 5.0 })
+    let list = buy_list(f, "en")
+    let found = [ShopCode { row: list.rows[0].id.clone(), code: 17673, number: "0805W8F4701T5E", stock: 4238999, price: 0.0051, day: "2027-01-01" }].to_vec()
+    let lines = offers_csv(list, found).split("\n")
+    assert lines[1].starts_with("1,C17673,0805W8F4701T5E,") && lines[1].ends_with(",4238999,0.0051,2027-01-01")
+    assert lines[2].starts_with("1,,,") && lines[2].ends_with(",,,")
+    assert offers_next(list, found, "").contains("1 of 2 rows have a code of LCSC.")
 }
