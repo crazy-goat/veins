@@ -346,9 +346,10 @@ fn area(b: board.Board, u: Unit) -> route.Box {
 
 /// The next connections to try at one time: the largest keys not tried yet in
 /// this pass with areas that do not touch.
-fn pick(b: board.Board, tried: [str]) -> Vec<Unit> {
+fn pick(b: board.Board, tried: [str], only: Option<Vec<str>>) -> Vec<Unit> {
     let all = Vec.new<(f64, Unit)>()
     for net in b.nets {
+        if only is .Some(nets) && !nets.contains(net) { continue }
         for u in units_of(b, net) {
             if !contains_str(tried, u.sig) { all.push((u.key, u.clone())) }
         }
@@ -438,7 +439,7 @@ pub fn relay_board_until(b: board.Board, until_ms: u64, idle_ms: u64) -> Outcome
 }
 
 /// relay_board_until with its own price of a via.
-pub fn relay_board_priced(b: board.Board, until_ms: u64, idle_ms: u64, w: router.Weights) -> Outcome needs { std.tasks.Tasks, route.Timer } {
+pub fn relay_board_priced(b: board.Board, until_ms: u64, idle_ms: u64, w: router.Weights, only: Option<Vec<str>> = .None) -> Outcome needs { std.tasks.Tasks, route.Timer } {
     provide { route.Sink.Null } {
         let cur = b.clone()
         let cur_sc = router.score(cur, "")
@@ -466,7 +467,7 @@ pub fn relay_board_priced(b: board.Board, until_ms: u64, idle_ms: u64, w: router
             let tried = Vec.new<str>()
             let tries: u64 = 0
             while tries < MAX_TRIES && !stalled && !stop(until_ms, idle_ms, last_gain) {
-                let batch = pick(cur, tried.view_of())
+                let batch = pick(cur, tried.view_of(), only.clone())
                 if batch.is_empty() { break }
                 let jobs = Vec.new<Try>()
                 for u in batch {

@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Changed
 
+- `simulate` names a part of an unknown type first, with the same advice as `check`.
+- On a board with more than 200 pads and GND as tracks, `veins route` after a moved part removes vias, shortens, rounds tracks and makes pad drops only on the nets that changed; the other nets keep their tracks, and a small move is several times faster (issue 194).
 - The GND choice has only Tracks and Whole back; small and large copper areas are gone, and old boards with them count as Tracks (issue 198).
 - The program writes the first tests of a board itself, so export and the manual never stop for a missing test; only a failed test stops them. Test results are in plain words, and `veins test` has `--add` and `--remove` (issue 188).
 - `veins probe` uses the words of the tests; the manual says "first try"; removed first tests and a supply that no test checks are said plainly; the window shows the sentence of a test in bold and its name small (issue 196).
