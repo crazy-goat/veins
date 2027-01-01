@@ -418,6 +418,7 @@ priv fn foot(mut v: ui.View<Msg>, s: Viewer, t: Tone, width: f64) {
     if s.remark {
         v.text("q", "What is wrong?", t.head)
         v.text_field("note", "Write it here", s.note, ui.FieldSpec { w: wide, h: ui.Sizing.fixed(34.0), style: t.input }, { move change => Msg.NoteEdit { change: change } })
+        field_mouse(mut v, s.note, FIELD_NOTE, s.field_held, ui.Font.sized(13.0, ui.FACE_REGULAR), 10.0, width)
         para(mut v, "hint", "The agent gets your text with its next answer from Veins.", t.quiet, width)
         v.button_box("send", "Send to the agent", wide, ui.Sizing.Hug, t.yellow, Msg.NoteSend)
         v.button_box("cancel", "Cancel", wide, ui.Sizing.Hug, t.quiet_button, Msg.Remark { on: false })
@@ -441,6 +442,35 @@ priv fn foot(mut v: ui.View<Msg>, s: Viewer, t: Tone, width: f64) {
 /// Height of the foot of the column.
 const FOOT_H: f64 = 150.0
 
+/// A new note or answer starts the text at its top again, where it is.
+priv fn block_key(s: Viewer, m: Model) -> str {
+    let news: u64 = 0
+    for n in notes_of(s, m) {
+        news += 1 + n.answer.len()
+    }
+    "block${block_now(s)}-${news}"
+}
+
+/// See if the end of the text of the block is in sight. Only the library knows
+/// how far a text is scrolled.
+fn see_block_end(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) {
+    let at = a.active
+    if !approving(a.views[at]) { return }
+    let .Some(m) = a.views[at].good else { return }
+    let id = ui.Id.child(ui.Id.root(), "root").child("main").child("mid").child("side").child("column").child(block_key(a.views[at], m))
+    let end = a.views[at].block_end
+    if r.find_slot(ui.app.MAIN) is .Some(ix) && r.take_slot(ix) is .Some(slot) {
+        if slot.session.scene.rect_of(id) is .Some(area) && slot.session.scene.rect_of(id.child("end")) is .Some(last) {
+            end = last.y <= area.y + area.h + 1.0
+        }
+        r.restore_slot(ix, slot)
+    }
+    if end != a.views[at].block_end {
+        a.views[at].block_end = end
+        r.invalidate(ui.app.MAIN)
+    }
+}
+
 /// The approval in the column, under its sentence; `h` is the free height.
 pub fn draw_blocks(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64) {
     let .Some(m) = s.good else { return }
@@ -452,14 +482,13 @@ pub fn draw_blocks(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     if more {
         body -= 24.0
     }
-    // A new note or answer starts the text at its top again, where it is.
-    let news: u64 = 0
-    for n in notes_of(s, m) {
-        news += 1 + n.answer.len()
+    v.scroll(block_key(s, m), ui.Box { h: ui.Sizing.fixed(body.to_f32()), gap: 7.0 }) { mut v =>
+        block_text(mut v, s, m, t, width)
+        v.spacer("end", ui.Sizing.fixed(1.0), ui.Sizing.fixed(1.0))
     }
-    v.scroll("block${block_now(s)}-${news}", ui.Box { h: ui.Sizing.fixed(body.to_f32()), gap: 7.0 }) { mut v => block_text(mut v, s, m, t, width) }
     if more {
-        v.text("more", "↕ The text is long: turn the wheel over it.", t.quiet)
+        // At the end of the text the line says nothing, and its place stays.
+        v.text("more", if s.block_end { " " } else { "↕ The text is long: turn the wheel over it." }, t.quiet)
     }
     v.col("foot", ui.Box { gap: 6.0 }) { mut v => foot(mut v, s, t, width) }
 }
