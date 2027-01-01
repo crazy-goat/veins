@@ -423,6 +423,156 @@ fn loose(d: Drawing, l: Line) -> bool {
     std.f64.abs(l.x1 - l.x0) + std.f64.abs(l.y1 - l.y0) >= 15.0 && conducts(d, l)
 }
 
+/// True when the two lines join: one ends on the other.
+fn touch(a: Line, b: Line) -> bool {
+    on_line(a.x0, a.y0, b) || on_line(a.x1, a.y1, b) || on_line(b.x0, b.y0, a) || on_line(b.x1, b.y1, a)
+}
+
+/// True when a new wire of the groups `mine` would join a line or a dot that
+/// is not of these groups.
+fn meets_foreign(d: Drawing, fresh: Vec<Line>, mine: Vec<u64>, mut up: Vec<u64>, live: Vec<bool>) -> bool {
+    let other = Vec.new<u64>()
+    for i in 0..d.lines.len() {
+        if live[i] && !holds(mine, root(mut up, i)) {
+            other.push(i)
+        }
+    }
+    for a in fresh {
+        for i in other {
+            if touch(a, d.lines[i]) {
+                return true
+            }
+        }
+        for c in d.circles {
+            if c.filled && c.r == 2.5 && on_line(c.x, c.y, a) {
+                for i in other {
+                    if on_line(c.x, c.y, d.lines[i]) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn holds(list: Vec<u64>, v: u64) -> bool {
+    for x in list {
+        if x == v {
+            return true
+        }
+    }
+    false
+}
+
+/// The nets that a group of lines has at its names and pin ends: (group, net).
+fn claims_of(d: Drawing, nets: Vec<Wiring>, mut up: Vec<u64>, live: Vec<bool>) -> Vec<(u64, str)> {
+    let claims = Vec.new<(u64, str)>()
+    for t in d.tags {
+        if group_at(d, mut up, live, t.x, t.y) is .Some(q) {
+            claims.push((q, t.net.clone()))
+        }
+    }
+    for n in nets {
+        for p in n.pins {
+            for e in d.ends {
+                if e.pin == p && group_at(d, mut up, live, e.x, e.y) is .Some(q) {
+                    claims.push((q, n.name.clone()))
+                    break
+                }
+            }
+        }
+    }
+    claims
+}
+
+/// The groups that show two nets as joined: by their lines, or by a dot where
+/// they cross.
+fn joined_groups(d: Drawing, nets: Vec<Wiring>, mut up: Vec<u64>, live: Vec<bool>) -> Vec<u64> {
+    let owner = Vec.new<str>()
+    for _ in d.lines {
+        owner.push("")
+    }
+    let bad = Vec.new<u64>()
+    for c in claims_of(d, nets, mut up, live) {
+        if owner[c.0].is_empty() {
+            owner[c.0] = c.1.clone()
+        } else if owner[c.0] != c.1 {
+            bad.push(c.0)
+        }
+    }
+    for c in d.circles {
+        if !c.filled || c.r != 2.5 {
+            continue
+        }
+        let first: Option<u64> = .None
+        for i in 0..d.lines.len() {
+            if !live[i] || !on_line(c.x, c.y, d.lines[i]) {
+                continue
+            }
+            let q = root(mut up, i)
+            if first is .Some(f) {
+                if f != q && !owner[f].is_empty() && !owner[q].is_empty() && owner[f] != owner[q] {
+                    bad.push(f)
+                    bad.push(q)
+                }
+            } else {
+                first = .Some(q)
+            }
+        }
+    }
+    bad
+}
+
+/// The safe end: a wire that still joins two nets goes away; `name_the_rest`
+/// then names the pins. First only the long wires, then all lines of the group.
+fn cut_joins(mut d: Drawing, nets: Vec<Wiring>) {
+    for step in 0..2u64 {
+        let (up, live) = groups(d)
+        let bad = joined_groups(d, nets, mut up, live)
+        if bad.is_empty() {
+            return
+        }
+        let keep = Vec.new<Line>()
+        let gone = Vec.new<Line>()
+        for i in 0..d.lines.len() {
+            let l = d.lines[i].clone()
+            if live[i] && holds(bad, root(mut up, i)) && (step == 1 || loose(d, l)) {
+                gone.push(l)
+            } else {
+                keep.push(l)
+            }
+        }
+        d.lines = keep
+        // The name written on a wire goes with it.
+        for i in 0..d.texts.len() {
+            let t = d.texts[i].clone()
+            if t.ink != NAME {
+                continue
+            }
+            for l in gone {
+                if near(l.y0, l.y1) && near(t.y, l.y0 - 2.0) && t.x >= std.f64.min(l.x0, l.x1) - 5.0 && t.x <= std.f64.max(l.x0, l.x1) + 1.0 {
+                    d.texts[i].text = ""
+                }
+            }
+        }
+        if step == 1 {
+            // A sign whose lines are gone names nothing.
+            let tags = Vec.new<Tag>()
+            for t in d.tags {
+                let lost = false
+                for l in gone {
+                    lost = lost || t.text < 0 && on_line(t.x, t.y, l)
+                }
+                if !lost {
+                    tags.push(t.clone())
+                }
+            }
+            d.tags = tags
+        }
+    }
+}
+
 /// Cut away the wire ends that lead nowhere, then the dots that are no joint.
 fn prune(mut d: Drawing) {
     for _ in 0..6u64 {
@@ -585,6 +735,27 @@ fn bundle(mut d: Drawing, names: Vec<str>) -> bool {
             }
         }
     }
+    // No wire touches a wire of another net, of the sheet or of the family.
+    let (up, live) = groups(d)
+    for k in 0..list.len() {
+        let one = Vec.new<u64>()
+        for p in [(list[k].2, list[k].0), (list[k].3, list[k].1)] {
+            if group_at(d, mut up, live, p.0, p.1) is .Some(q) {
+                one.push(q)
+            }
+        }
+        let own = [lines[3 * k].clone(), lines[3 * k + 1].clone(), lines[3 * k + 2].clone()].to_vec()
+        if meets_foreign(d, own, one, mut up, live) {
+            return false
+        }
+        for j in 3 * k + 3..lines.len() {
+            for a in own {
+                if touch(a, lines[j]) {
+                    return false
+                }
+            }
+        }
+    }
     for k in 0..list.len() {
         d.texts[list[k].4].text = ""
         d.texts[list[k].5].text = ""
@@ -672,11 +843,10 @@ fn wire_net(mut d: Drawing, name: str, mut up: Vec<u64>, live: Vec<bool>) -> boo
         for l in found {
             drawn.push(l.clone())
         }
-        for i in 1..path.len() {
-            goal[path[i]] = true
-        }
-        for i in 0..path.len() - 1 {
-            goal[path[i]] = true
+        for i in 0..path.len() {
+            if (g.cell[path[i]] & 6u8) == 0u8 {
+                goal[path[i]] = true
+            }
         }
     }
     // A wire that crosses too much is harder to follow than its name.
@@ -689,7 +859,7 @@ fn wire_net(mut d: Drawing, name: str, mut up: Vec<u64>, live: Vec<bool>) -> boo
             }
         }
     }
-    if d.cap > 0 && crossed > d.cap {
+    if d.cap > 0 && crossed > d.cap || meets_foreign(d, drawn, seen, mut up, live) {
         return false
     }
     let total = 0.0
@@ -877,6 +1047,7 @@ fn wire_up(mut d: Drawing, nets: Vec<Wiring>) {
         }
     }
     unname(mut d, nets)
+    cut_joins(mut d, nets)
     prune(mut d)
     finish(mut d, nets)
 }
@@ -1063,10 +1234,10 @@ fn name_the_rest(mut d: Drawing, nets: Vec<Wiring>) {
     while more {
         more = false
         for (net, pin) in pins_without_sign(d, nets) {
-            if has(done, pin) {
+            if has(done, "$net $pin") {
                 continue
             }
-            done.push(pin.clone())
+            done.push("$net $pin")
             for e in d.ends {
                 if e.pin != pin {
                     continue
@@ -1074,11 +1245,21 @@ fn name_the_rest(mut d: Drawing, nets: Vec<Wiring>) {
                 let i = d.texts.len()
                 label(mut d, net, e.x, e.y, 1.0, e.x + 3.0, e.y - 3.0, 0)
                 let t = d.texts[i].clone()
-                for p in [(e.x + 3.0, e.y - 3.0, 0u8), (e.x - 3.0, e.y - 3.0, 2u8), (e.x + 3.0, e.y + 10.0, 0u8), (e.x - 3.0, e.y + 10.0, 2u8)] {
-                    let moved = moved_text(t, p.0, p.1, p.2)
-                    if clear_at(d, moved, i, i) {
+                let places: [(f64, f64, u8); 8] = [(3.0, -3.0, 0), (-3.0, -3.0, 2), (3.0, 10.0, 0), (-3.0, 10.0, 2), (3.0, -12.0, 0), (-3.0, -12.0, 2), (3.0, 19.0, 0), (-3.0, 19.0, 2)]
+                let found = false
+                for p in places {
+                    let moved = moved_text(t, e.x + p.0, e.y + p.1, p.2)
+                    if !found && clear_at(d, moved, i, i) {
                         d.texts[i] = moved
-                        break
+                        found = true
+                    }
+                }
+                // No free place: at least not on a symbol.
+                for p in places {
+                    let moved = moved_text(t, e.x + p.0, e.y + p.1, p.2)
+                    if !found && !on_symbol(d, moved) {
+                        d.texts[i] = moved
+                        found = true
                     }
                 }
                 more = true
@@ -1101,12 +1282,7 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
     }
     let shorts = 0u64
     let bad = ""
-    let claims = Vec.new<(u64, str)>()
-    for t in d.tags {
-        if group_at(d, mut up, live, t.x, t.y) is .Some(q) {
-            claims.push((q, t.net.clone()))
-        }
-    }
+    let claims = claims_of(d, nets, mut up, live)
     let wired = 0u64
     let all = 0u64
     for n in nets {
@@ -1115,9 +1291,6 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
             let seen = false
             for e in d.ends {
                 if e.pin == p && group_at(d, mut up, live, e.x, e.y) is .Some(q) {
-                    if !seen {
-                        claims.push((q, n.name.clone()))
-                    }
                     seen = true
                     let old = false
                     for f in found {
@@ -1238,4 +1411,34 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
     }
     d.tags = tags
     d.texts = keep
+}
+
+test "a wire that still joins two nets gives way to the names at the pins" {
+    // A hand-made drawing: the wire of net B ends on the wire of net A.
+    let d = Drawing {}
+    let pins: [(str, f64, f64); 4] = [("R1.1", 0.0, 0.0), ("R2.1", 100.0, 0.0), ("R3.1", 50.0, 60.0), ("R4.1", 100.0, 60.0)]
+    for e in pins {
+        end_of(mut d, e.0, e.1, e.2)
+    }
+    line(mut d, 0.0, 0.0, 100.0, 0.0, INK)
+    line(mut d, 50.0, 60.0, 50.0, 0.0, INK)
+    line(mut d, 50.0, 60.0, 100.0, 60.0, INK)
+    let nets = [Wiring { name: "A", pins: ["R1.1", "R2.1"].to_vec() }, Wiring { name: "B", pins: ["R3.1", "R4.1"].to_vec() }].to_vec()
+    let (up, live) = groups(d)
+    assert !joined_groups(d, nets, mut up, live).is_empty()
+    cut_joins(mut d, nets)
+    name_the_rest(mut d, nets)
+    let (after, alive) = groups(d)
+    assert joined_groups(d, nets, mut after, alive).is_empty()
+    assert d.lines.is_empty()
+    assert pins_without_sign(d, nets).is_empty()
+    for pin in [("A", "R1.1"), ("B", "R4.1")] {
+        let named = false
+        for e in d.ends {
+            for t in d.tags {
+                named = named || e.pin == pin.1 && t.net == pin.0 && near(t.x, e.x) && near(t.y, e.y)
+            }
+        }
+        assert named
+    }
 }
