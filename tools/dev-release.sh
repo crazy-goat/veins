@@ -19,7 +19,7 @@ notes="$DIST/notes.md"
     echo
     echo '```sh'
     echo "tar xzf veins_linux_amd64.tar.gz"
-    echo "mkdir -p ~/.local/bin && cp veins_linux_amd64/bin/* ~/.local/bin/"
+    echo "mkdir -p ~/.local/bin && cp --remove-destination veins_linux_amd64/bin/* ~/.local/bin/"
     echo "~/.local/bin/veins version"
     echo '```'
     echo

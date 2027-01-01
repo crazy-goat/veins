@@ -16,7 +16,7 @@ case "$version$commit" in *[!A-Za-z0-9.+-]*) echo "build: bad version or commit"
 # The old file comes back with its old time, so nothing looks changed.
 cp -p "$file" "$file.orig"
 trap 'mv -f "$file.orig" "$file"' EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' HUP INT TERM
 sed -e "s/^pub const BUILD_VERSION: str = .*/pub const BUILD_VERSION: str = \"$version\"/" \
     -e "s/^pub const BUILD_COMMIT: str = .*/pub const BUILD_COMMIT: str = \"$commit\"/" "$file.orig" > "$file"
 blood build --release "$1" -o "$out"

@@ -20,7 +20,7 @@ Linux (x86_64): every change of `main` that passes the tests makes a `dev` build
 
 ```sh
 tar xzf veins_linux_amd64.tar.gz
-mkdir -p ~/.local/bin && cp veins_linux_amd64/bin/* ~/.local/bin/
+mkdir -p ~/.local/bin && cp --remove-destination veins_linux_amd64/bin/* ~/.local/bin/
 ~/.local/bin/veins version
 veins_linux_amd64/tools/linux-menu.sh   # optional: Veins in the menu of your desktop
 ```
@@ -41,7 +41,9 @@ Mac: there is no download; build it from the source, see [On a Mac](#on-a-mac).
 
 ### On a Mac
 
-There is no download for a Mac: you build it. Copy this into Terminal. The build takes some minutes.
+There is no download for a Mac: you build it. On a new Mac, first run `xcode-select --install`. It gives `git` and the C compiler.
+
+Then copy this into Terminal. The build takes some minutes.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh | sh -s -- --version 0.0.25
@@ -57,6 +59,14 @@ A downloaded build updates itself with `veins update` (`veins update --check` on
 ```sh
 cd veins && git pull && bin/install.sh
 ```
+
+If `git pull` stops because you changed files, run `git stash` and then the command again. `git stash` keeps your changes aside.
+
+### Remove Veins
+
+Run `rm -f ~/.local/bin/veins{,-mcp,-desktop}{,.old} ~/.local/bin/libwgpu_native.so{,.old}`, then delete your copy of the source. Your boards stay in `~/Documents/Veins`.
+
+Veins also keeps lists and caches in `~/.local/state/veins`, `~/.config/veins`, `~/.cache/veins` and (Mac) `~/Library/Caches/veins`; your own parts are in `~/Library/Application Support/veins` (Linux: `~/.local/share/veins`). On Linux, also delete `~/.local/share/applications/veins-desktop.desktop`.
 
 ### On Linux
 

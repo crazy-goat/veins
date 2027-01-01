@@ -6,6 +6,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
+# A new Mac has no C compiler and no git until the Apple tools are there.
+if [ "$(uname -s)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then
+    echo "install: the Apple command line tools are missing. Install them with:" >&2
+    echo "  xcode-select --install" >&2
+    echo "Then run bin/install.sh again." >&2
+    exit 1
+fi
 command -v blood >/dev/null || {
     echo "install: the Blood compiler is missing. Install it with:" >&2
     echo "  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh | sh -s -- --version 0.0.25" >&2

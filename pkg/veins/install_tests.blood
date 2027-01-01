@@ -1,0 +1,23 @@
+namespace veins
+
+test "bin/install.sh on a Mac without the Apple tools says how to get them" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let root = "${home}/tmp/veins-tests/install-${std.sys.Process.pid()}"
+        try {
+            std.sys.Fs.make_dir_all(root)?
+            // A Mac on each system, and an Apple tool that is not there.
+            let fake = "printf '#!/bin/sh\\necho Darwin\\n' > ${root}/uname; printf '#!/bin/sh\\nexit 2\\n' > ${root}/xcode-select; chmod +x ${root}/uname ${root}/xcode-select"
+            let _ = run_program(["sh", "-c", fake.clone()].to_vec())?
+            let cmd = std.sys.command("env")
+            for word in ["HOME=${root}", "PATH=${root}:/usr/bin:/bin", "sh", "bin/install.sh"] {
+                std.sys.arg(mut cmd, word.clone())
+            }
+            let out = std.sys.Process.run_status(cmd)?
+            assert out.stderr.contains("xcode-select --install")
+            std.sys.Fs.remove_tree(root)?
+        } catch {
+            _ => assert false,
+        }
+    }
+}
