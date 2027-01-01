@@ -271,7 +271,7 @@ A zone, a text (`texts`), a hole part (M2, M3, ...) or a cutout (`{"of": "U3", "
 
 `board_export` also writes `<name>-F_Silkscreen.gto` (front side only) and `<name>-parts.csv` (ref, value, footprint, quantity, LCSC number, data sheet).
 
-`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. Like the other output files, it needs the tracks (the step before is complete).
+`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. Like the other output files, it needs the tracks (the step before is complete).
 
 - Units are mm. x = 0, y = 0 is the lower left corner of the board. z = 0 is the lower side of the board, +z is its top.
 - The board has its outline, cutouts, thickness (1.6 mm), mounting holes and pin holes. Small via holes are left out. There is no copper and no print.
@@ -330,7 +330,7 @@ There is one window. Each project is a tab. `+` or Cmd+T opens a new tab.
 - **2D** and **3D** change the view of the board. The magnifier finds a part. The camera copies a picture. The eraser removes the tracks.
 - **Labels**, **Parts**, **Both sides**, **Front** and **Back** below the board show or hide things.
 - **What changed** (bottom left) is the history of the board. You can go back.
-- The menu **⋯** has **Show the code**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
+- The menu **⋯** has **Show the code**, **Save a 3D file**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
 
 In the schematic, **Go through the schematic** shows one block at a time. **Done** keeps your mark in `<name>.approved.json`. No tool waits for it.
 
