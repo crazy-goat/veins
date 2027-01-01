@@ -126,6 +126,14 @@ It writes one self-contained HTML file (default `<name>.manual.html`) in English
 
 The optional field `assembly` of the board file sets the steps: `[{"title", "parts": [...], "note"}]`. Without it, equal parts make one step: low parts first, modules last, and the block order decides between equal ones. The texts of the owner are in `overrides.manual`: `{"parts": {"U1": {"text", "own_page": true}}, "pages": [{"title", "text", "parts", "after"}]}`.
 
+## Drawing with sizes
+
+```sh
+veins drawing <board> [--out file.html] [--open]
+```
+
+It writes one HTML file (default `<name>.drawing.html`) to print on A4: the board from the front with dimension lines for its size, the screw holes and the plugs at the edges, and a table with the places of holes, plugs, buttons and lights. The scale is 1:1 when the paper is large enough, else 1:2, 1:5 or smaller; the page says which. Print at 100 % and measure the line of 50 mm. An own dimension is a test of the kind `distance` in the board file: it is blue in the drawing. A side with more than 6 lines shows none of them; the table has all places.
+
 ## MCP server
 
 The MCP server lets a model create and check a board. It uses MCP over stdio. It keeps no board state. Each call reads the board file, changes it and writes it back. A routing run is a separate process.
@@ -288,7 +296,7 @@ A zone, a text (`texts`), a hole part (M2, M3, ...) or a cutout (`{"of": "U3", "
 
 `board_export` also writes `<name>-F_Silkscreen.gto` (front side only) and `<name>-parts.csv` (ref, value, footprint, quantity, LCSC number, data sheet).
 
-`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. Like the other output files, it needs the tracks (the step before is complete).
+`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. It needs the places of the parts, not the tracks: you can design the box first. While the tracks are not complete, the answer says that the places can still change. Save the file again when the board is ready.
 
 - Units are mm. x = 0, y = 0 is the lower left corner of the board. z = 0 is the lower side of the board, +z is its top.
 - The board has its outline, cutouts, thickness (1.6 mm), mounting holes and pin holes. Small via holes are left out. There is no copper and no print.
@@ -380,7 +388,7 @@ The stages open in order. The window and the tools use one rule set (`gates` in 
 | Placement | a size; each part has a place; no errors (overlap, outside the outline) | `board_place` |
 | Tracks | the tracks fit the board, all connected, no rule errors | `board_route`, `board_bend`, `board_optimize` |
 | Measurements | the board has tests and they passed ([rules](#tests-of-a-board)) | |
-| Outputs | | `board_factory`, `board_show` with `view: "3d"` (after the tracks); `board_export`, `board_manual` (after the measurements) |
+| Outputs | | `board_factory`, `board_drawing`, `board_show` with `view: "3d"` (after the tracks); `board_export`, `board_manual` (after the measurements) |
 
 A later change locks the later stages again. No file is deleted.
 

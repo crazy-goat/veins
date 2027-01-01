@@ -70,9 +70,9 @@ priv fn names_are_right(name: str, json: str) -> bool {
     }
 }
 
-priv fn empty_dir(n: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+priv fn empty_dir(group: str, n: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let home = std.sys.Env.var_non_empty("HOME") ?? "."
-    let dir = "${home}/tmp/veins-mcp/howto/${std.sys.Process.pid()}-${n}"
+    let dir = "${home}/tmp/veins-mcp/howto/${std.sys.Process.pid()}-${group}-${n}"
     if std.sys.Fs.exists(dir)? {
         std.sys.Fs.remove_tree(dir)?
     }
@@ -111,7 +111,80 @@ const LAMP: str = r##"
   board_manual {"file":"led.board.json","lang":"en"}
 "##
 
-test "each call of the lamp example and of the help topics is right and runs" {
+/// The example on a fresh copy of the board for each topic, then the calls of
+/// the topic. The text of each failure.
+priv fn run_topics(group: str, topics: Vec<str>) -> Vec<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, route.Timer } fails { std.sys.IoError, std.Malformed, FileError } {
+    let example = calls_of(LAMP)
+    let number: u64 = 0
+    let bad = Vec.new<str>()
+    // The example first, then each topic on a fresh copy of it.
+    // The placement is slow and the same for each copy: run it once.
+    let placed = ""
+    let routed = ""
+    for c in example {
+        if !names_are_right(c.0, c.1) { bad.push("lamp: ${c.0} ${c.1}") }
+    }
+    for topic in topics {
+        number += 1
+        let file = "${empty_dir(group, number)?}/led.board.json"
+        for c in example {
+            // The short way makes a board of its own: once is enough.
+            if c.0 == "board_design" {
+                if group != "page" { continue }
+                let failed = run_call(c.0, c.1, "${file}.short.board.json")
+                if !failed.is_empty() { bad.push(failed) }
+                continue
+            }
+            // The topic of the schematic starts from an empty board.
+            if topic == "schematic" && c.0 != "board_new" { continue }
+            if c.0 == "board_place" && !placed.is_empty() {
+                std.sys.Fs.write_atomic(file, std.bytes.of_str(placed).view_of())?
+            } else if !not_run(c.0) {
+                let failed = run_call(c.0, c.1, file)
+                if !failed.is_empty() { bad.push(failed) }
+            }
+            if c.0 == "board_place" && placed.is_empty() {
+                placed = std.sys.Fs.read_text(file)?
+            }
+            if c.0 == "board_route" {
+                let f = load(file)?
+                // The same board for each copy: route it once.
+                if routed.is_empty() {
+                    routed = routed_text(router.route_parallel(to_board(f), ""), input_hash(f))
+                }
+                std.sys.Fs.write_atomic("${run_base(file)}.routed.json", std.bytes.of_str(routed).view_of())?
+            }
+        }
+        let text = howto(topic) ?? ""
+        if text.is_empty() || !topic.is_empty() && text.split("\n").len() > 15 { bad.push("too long: ${topic}") }
+        for c in calls_of(text) {
+            if !names_are_right(c.0, c.1) { bad.push("${topic}: ${c.0} ${c.1}") }
+            // These two make the board and its parts, which exist already.
+            let again = topic.is_empty() && c.0 != "board_place" || topic == "schematic" && c.0 == "board_new"
+            if !not_run(c.0) && !again {
+                let failed = run_call(c.0, c.1, file)
+                if !failed.is_empty() { bad.push(failed) }
+            }
+        }
+    }
+    // Each copy is some MB: the test leaves nothing behind.
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    for n in 1..number + 1 {
+        std.sys.Fs.remove_tree("${home}/tmp/veins-mcp/howto/${std.sys.Process.pid()}-${group}-${n}")?
+    }
+    bad
+}
+
+priv fn third(k: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = HOWTO_TOPICS.len()
+    for i in n * k / 3..n * (k + 1) / 3 { out.push(HOWTO_TOPICS[i].clone()) }
+    out
+}
+
+// Four tests: all the topics in one are too slow. Each places and routes its
+// own board once.
+test "each call of the lamp example and of the first help page is right and runs" {
     provide { std.tasks.PoolTasks, route.Timer.Null } {
     provide { std.sys.Host } {
         try {
@@ -119,65 +192,49 @@ test "each call of the lamp example and of the help topics is right and runs" {
             assert skill.split("\n").len() <= 61
             let example = calls_of(LAMP)
             assert example.len() > 10
-            let topics = [""].to_vec()
-            for t in HOWTO_TOPICS { topics.push(t.clone()) }
-            let number: u64 = 0
-            let bad = Vec.new<str>()
-            // The example first, then each topic on a fresh copy of it.
-            // The placement is slow and the same for each copy: run it once.
-            let placed = ""
-            let routed = ""
-            for c in example {
-                if !names_are_right(c.0, c.1) { bad.push("lamp: ${c.0} ${c.1}") }
-            }
-            for topic in topics {
-                number += 1
-                let file = "${empty_dir(number)?}/led.board.json"
-                for c in example {
-                    // The short way makes a board of its own.
-                    if c.0 == "board_design" {
-                        if number > 1 { continue }
-                        let failed = run_call(c.0, c.1, "${file}.short.board.json")
-                        if !failed.is_empty() { bad.push(failed) }
-                        continue
-                    }
-                    // The topic of the schematic starts from an empty board.
-                    if topic == "schematic" && c.0 != "board_new" { continue }
-                    if c.0 == "board_place" && !placed.is_empty() {
-                        std.sys.Fs.write_atomic(file, std.bytes.of_str(placed).view_of())?
-                    } else if !not_run(c.0) {
-                        let failed = run_call(c.0, c.1, file)
-                        if !failed.is_empty() { bad.push(failed) }
-                    }
-                    if c.0 == "board_place" && placed.is_empty() {
-                        placed = std.sys.Fs.read_text(file)?
-                    }
-                    if c.0 == "board_route" {
-                        let f = load(file)?
-                        // The same board for each copy: route it once.
-                        if routed.is_empty() {
-                            routed = routed_text(router.route_parallel(to_board(f), ""), input_hash(f))
-                        }
-                        std.sys.Fs.write_atomic("${run_base(file)}.routed.json", std.bytes.of_str(routed).view_of())?
-                    }
-                }
-                let text = howto(topic) ?? ""
-                if text.is_empty() || !topic.is_empty() && text.split("\n").len() > 15 { bad.push("too long: ${topic}") }
-                for c in calls_of(text) {
-                    if !names_are_right(c.0, c.1) { bad.push("${topic}: ${c.0} ${c.1}") }
-                    // These two make the board and its parts, which exist already.
-                    let again = topic.is_empty() && c.0 != "board_place" || topic == "schematic" && c.0 == "board_new"
-                    if !not_run(c.0) && !again {
-                        let failed = run_call(c.0, c.1, file)
-                        if !failed.is_empty() { bad.push(failed) }
-                    }
-                }
-            }
-            // Each copy is some MB: the test leaves nothing behind.
-            let home = std.sys.Env.var_non_empty("HOME") ?? "."
-            for n in 1..number + 1 {
-                std.sys.Fs.remove_tree("${home}/tmp/veins-mcp/howto/${std.sys.Process.pid()}-${n}")?
-            }
+            let bad = run_topics("page", [""].to_vec())?
+            for x in bad { std.sys.Stdio.eprintln(x) }
+            assert bad.is_empty()
+        } catch {
+            _ => assert false,
+        }
+    }
+    }
+}
+
+test "each call of the help topics, the first third, is right and runs" {
+    provide { std.tasks.PoolTasks, route.Timer.Null } {
+    provide { std.sys.Host } {
+        try {
+            let bad = run_topics("first", third(0))?
+            for x in bad { std.sys.Stdio.eprintln(x) }
+            assert bad.is_empty()
+        } catch {
+            _ => assert false,
+        }
+    }
+    }
+}
+
+test "each call of the help topics, the second third, is right and runs" {
+    provide { std.tasks.PoolTasks, route.Timer.Null } {
+    provide { std.sys.Host } {
+        try {
+            let bad = run_topics("second", third(1))?
+            for x in bad { std.sys.Stdio.eprintln(x) }
+            assert bad.is_empty()
+        } catch {
+            _ => assert false,
+        }
+    }
+    }
+}
+
+test "each call of the help topics, the last third, is right and runs" {
+    provide { std.tasks.PoolTasks, route.Timer.Null } {
+    provide { std.sys.Host } {
+        try {
+            let bad = run_topics("last", third(2))?
             for x in bad { std.sys.Stdio.eprintln(x) }
             assert bad.is_empty()
         } catch {

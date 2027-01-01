@@ -293,6 +293,7 @@ veins parts buy led.board.json --lang pl                                  # what
 | `veins export <board> [--out dir]` | Factory files |
 | `veins export <board> --step [--stl]` | 3D file of the board, to design a box |
 | `veins manual <board> [--lang en\|pl]` | Assembly manual (HTML) |
+| `veins drawing <board>` | The board with its sizes, to print at true size (HTML) |
 | `veins note <board> <json>` | Adds your texts and `also_buy` things |
 | `veins answer <board> [<id> <text>]` | Lists the notes that the person wrote in the window, or answers one |
 | `veins parts buy <board> [--lang en\|pl]` | The shopping list |

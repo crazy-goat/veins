@@ -7,8 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 ### Fixed
 
 - A `distance` test also works for a part that the program placed. Before, it said that the part has no place (#50).
+- `veins providers test jlc-community` gives one line for each of its two servers, with the answer and the time. It says "works in part" and not FAILED when only the maker and data sheet server does not answer. `veins find` then shows the parts first and one short line.
+- With the KiCad source off, a library request is refused, the window fetches nothing and the search offers no KiCad part; a KiCad part without known pins says how to get them (issue 168).
 - In the text fields of the window two clicks mark a word, three mark all and a drag marks a part. The line "The text is long" goes away at the end of the text (#129).
 - A board that has all its library parts in `parts/` no longer says `error: The part library is not on this computer yet`. When a part is missing, the message names the part and the way to get it.
+- 3D heights: one height for each part in the 3D view, the 3D file and the texts. Common families take the largest height of a data sheet; the others are in the list of estimates.
 - The schematic of a large board is drawn about 3 times faster.
 - After a run that died, each command puts your files right first (also `veins export` and `veins show`) and says it in one line. Before, `veins export` refused good tracks or used half-done ones.
 - With the KiCad source off, the search says that the source is off and gives `veins providers on kicad`. It no longer tells you to download the libraries.
@@ -17,6 +20,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 ### Added
 
 - The stage **Measurements**: `veins export` and `veins manual` need a test of the board that passed, so that a person knows what to measure before the first power on. `veins test <board> --first`, the MCP call `test_add` with `first: true` and the button **Write the first tests** write the first ones (#50).
+- `veins drawing <board>` writes a page to print with the sizes of the board in mm: size, screw holes, plugs at the edges, and the distances of the tests. It prints at true size when it fits on A4 (#68).
+- The 3D file for a box (`veins export <board> --step`, **Save a 3D file** in the window) works as soon as the parts have their places. The answer says while the places can still change (#163).
 - The 3D view starts with a sharp picture that stands still; the button Turn starts and stops the turn. Its buttons look like those of the 2D view (#130).
 - The window lists the places where tracks touch or are too near. A click on one shows it on the board with a ring around it (#133).
 - A place for the keys of shops that come later: `veins providers key <shop>`. Only you type the key, in your terminal, and it does not show. It is in a file that only you can read, never in a board, a log or an answer.
