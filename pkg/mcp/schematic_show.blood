@@ -21,8 +21,8 @@ fn named_pins(f: BoardFile, r: str) -> Vec<str> {
 }
 
 /// The schematic of a board file as drawing data. Positions are not used.
-/// A part has also the pins that the nets name and it does not have, so that a
-/// wrong name is seen. Only mounting holes are left out.
+/// A wrong pin name is seen: as a pin of a box, or as a note at a small symbol.
+/// Only mounting holes are left out.
 pub fn schematic_of(f: BoardFile) -> schematic.Drawing {
     let items = Vec.new<schematic.Item>()
     let notes = schematic_notes(f)
@@ -35,9 +35,11 @@ pub fn schematic_of(f: BoardFile) -> schematic.Drawing {
             names.push(info.name.clone())
             roles.push(info.kind.clone())
         }
-        // A pin that the nets name and the part does not have is also shown.
+        // A pin that the nets name and the part does not have is also shown. A part
+        // with two or three pins keeps its symbol: a numbered note names the pin.
+        let symbol = pins.len() == 2 || pins.len() == 3
         for name in named_pins(f, p.ref) {
-            if !has_ref(pins, name) {
+            if !symbol && !has_ref(pins, name) {
                 pins.push(name.clone())
                 names.push(name.clone())
                 roles.push("")
@@ -129,6 +131,14 @@ pub fn device_of(p: Part, names: Vec<str>) -> str {
 /// is the part, or a part of the net, or empty.
 pub fn schematic_notes(f: BoardFile) -> Vec<(str, str)> {
     let out = Vec.new<(str, str)>()
+    for p in f.parts {
+        let have = Vec.new<str>()
+        for info in pins_of(p) { have.push(info.number.clone()) }
+        if have.len() != 2 && have.len() != 3 { continue }
+        for name in named_pins(f, p.ref) {
+            if !has_ref(have, name) { out.push((p.ref.clone(), "part ${p.ref}: it has no pin ${name}; its pins are ${std.text.join(have, ", ")}")) }
+        }
+    }
     for x in electrical(f) {
         let part = ""
         if x.at.starts_with("part ") {
@@ -369,4 +379,28 @@ pub fn schematic_show(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.s
     }
     let text = "{${report_fields(f)}, ${electrical_fields(f)}, \"svg\": ${std.json.encode(svg_path)}, \"png\": ${std.json.encode(png_shown)}, \"message\": ${std.json.encode(why)}, \"estimated\": ${std.json.encode(estimated(f))}, \"no_datasheet\": ${std.json.encode(no_datasheet(f))}, \"datasheet_notes\": ${std.json.encode(sheet_notes(f))}}"
     ToolOut { text: text, is_error: false, image: image }
+}
+
+/// How many texts of the drawing are `word`.
+fn texts_that_are(d: schematic.Drawing, word: str) -> u64 {
+    let n: u64 = 0
+    for t in d.texts {
+        if t.text == word { n += 1 }
+    }
+    n
+}
+
+test "a resistor with a wrong pin name keeps its symbol and gets a note" {
+    let f = new_file("t", 40.0, 30.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", value: "330", x: 5.0, y: 5.0 })
+    f.parts.push(Part { ref: "U1", kind: "DIP-8", value: "555", x: 20.0, y: 15.0 })
+    f.nets.push(Net { name: "A", pins: ["R1.1", "U1.1"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["R1.2", "U1.Q"].to_vec() })
+    // The box of U1 shows its wrong pin.
+    let in_box = texts_that_are(schematic_of(f), "Q")
+    assert in_box > 0
+    // The resistor does not become a box with a pin Q.
+    f.nets[1].pins = ["R1.Q", "U1.Q"].to_vec()
+    assert texts_that_are(schematic_of(f), "Q") == in_box
+    assert schematic_notes(f)[0].0 == "R1" && schematic_notes(f)[0].1.contains("no pin Q")
 }
