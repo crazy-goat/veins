@@ -148,8 +148,10 @@ Run these commands from the `veins` directory with Blood in `PATH`:
 blood check
 bin/test.sh
 blood lint
-blood build cli.main -o out/veins
+tools/build.sh veins.main out/veins
 ```
+
+The last command makes the program that a person gets; `out/veins version` and `out/veins help` must work. `cli.main` is another program: only the router for the commands of the table above. It has no `version` and no `help`.
 
 `bin/test.sh` runs `blood test` and gives 120 s to the MCP tests that route a whole board. They need about 30 s alone, and the default limit is 30 s.
 

@@ -1,0 +1,22 @@
+namespace providers
+
+test "a source that is off gets no request" {
+    provide { std.sys.Host } {
+    let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-find/sources-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/providers.json"
+    assert(parts.source_on_in(path, "jlc-community") && parts.source_on_in(path, "kicad"))
+    assert(parts.switch_source(path, "jlc-community", false).is_empty())
+    assert(!parts.source_on_in(path, "jlc-community") && parts.source_on_in(path, "kicad"))
+    assert(!parts.switch_source(path, "words", false).is_empty())
+    let c = Context { libraries: "${dir}/lib", user: "${dir}/user", board_parts: .None, settings: path.clone() }
+    let web = search_web(Provider.JlcCommunity, c, Query { text: "NE555" })
+    assert(web.problems.len() == 1 && code_of(web.problems[0].clone()) == "off" && web.parts.is_empty())
+    // No cache directory: nothing was asked and nothing saved was read.
+    assert(!std.sys.Fs.exists("${dir}/lib")?)
+    // A broken file switches the web source off.
+    std.sys.Fs.write(path, std.bytes.of_str("{oops"))?
+    assert(parts.settings_broken(path) && !parts.source_on_in(path, "jlc-community"))
+    std.sys.Fs.remove_tree(dir)?
+    }
+}

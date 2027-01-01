@@ -25,6 +25,8 @@ pub struct Context {
     pub user: str
     /// parts/ beside the board, when there is a board.
     pub board_parts: Option<str>
+    /// The settings file: which sources are on.
+    pub settings: str
 }
 
 pub struct Query {
@@ -52,30 +54,42 @@ pub struct Hit {
 
 /// Why a provider did not answer, with the text for the person.
 pub enum Problem {
+    /// The person switched the source off.
+    Off(str)
     /// The person must set a key. No provider of today needs one.
     NoKey(str)
     NoNetwork(str)
     LimitReached(str)
+    /// A file is not on the server.
+    Missing(str)
     /// The answer has an unknown form, or the server failed.
     Broken(str)
+    /// This computer could not make the request.
+    Local(str)
 }
 
 /// The code for a program.
 pub fn code_of(p: Problem) -> str {
     match p {
+        .Off(_) => "off",
         .NoKey(_) => "no_key",
         .NoNetwork(_) => "no_network",
         .LimitReached(_) => "limit",
+        .Missing(_) => "missing",
         .Broken(_) => "broken",
+        .Local(_) => "local",
     }
 }
 
 pub fn text_of(p: Problem) -> str {
     match p {
+        .Off(t) => t.clone(),
         .NoKey(t) => t.clone(),
         .NoNetwork(t) => t.clone(),
         .LimitReached(t) => t.clone(),
+        .Missing(t) => t.clone(),
         .Broken(t) => t.clone(),
+        .Local(t) => t.clone(),
     }
 }
 
@@ -86,7 +100,7 @@ pub struct Answer {
 }
 
 pub fn context(board_parts: Option<str>) -> Context needs { std.sys.Fs, std.sys.Env } {
-    Context { libraries: parts.default_dir(), user: parts.user_dir(), board_parts: board_parts.clone() }
+    Context { libraries: parts.default_dir(), user: parts.user_dir(), board_parts: board_parts.clone(), settings: parts.settings_path() }
 }
 
 pub fn name_of(p: Provider) -> str {
@@ -109,7 +123,10 @@ pub fn jobs(p: Provider) -> Jobs {
 
 /// Job catalogue of the local providers. An empty list: nothing found. A web
 /// provider gives nothing here: ask it with `search_web`.
-pub fn search(p: Provider, c: Context, q: Query) -> Vec<Hit> needs { std.sys.Fs } {
+pub fn search(p: Provider, c: Context, q: Query) -> Vec<Hit> needs { std.sys.Fs, std.sys.Env } {
+    if !parts.source_on_in(c.settings, name_of(p)) {
+        return Vec.new<Hit>()
+    }
     match p {
         .Words => words_search(q),
         .Own => own_search(c, q),
@@ -131,6 +148,10 @@ pub fn shape(p: Provider, c: Context, from: str) -> Option<parts.Component> need
 
 /// Job catalogue and offer of one web provider. A local provider: empty.
 pub fn search_web(p: Provider, c: Context, q: Query) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if jobs(p).offer && !parts.source_on_in(c.settings, name_of(p)) {
+        let text = "${name_of(p)}: this source is off, so it got no request. To switch it on: veins providers on ${name_of(p)}"
+        return Answer { problems: [Problem.Off(text)].to_vec() }
+    }
     match p {
         .Words => Answer { },
         .Own => Answer { },

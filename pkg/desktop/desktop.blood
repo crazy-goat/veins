@@ -161,6 +161,7 @@ pub enum Msg {
     OptStop
     OptBack
     OptClose
+    DeadClose
     /// Go through the schematic block by block, or close it.
     Walk { on: bool }
     /// The turntable of the 3D view: a picture tick, the button and the keys.
@@ -269,6 +270,8 @@ pub struct Viewer {
     run: RunView = RunView {}
     /// Why the last click did nothing.
     notice: str = ""
+    /// A run died: what it left, until the person closes it.
+    dead: str = ""
     /// The process that places the parts, 0 when there is none.
     placing: u64 = 0
     /// The agent that works on this board, "" when the owner may edit.
@@ -448,6 +451,7 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
         s.editor = Editor {}
         s.message = ""
         s.notice = ""
+        s.dead = ""
         s.picked = ""
         s.run = RunView {}
         s.agent = ""
@@ -486,6 +490,7 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
         s.notice = said
         record(s.file, "program")
     }
+    let _ = mcp.settle_dead(path)
     match stamp_of(path) {
         .None => {
             s.message = "cannot read ${path}"
@@ -500,10 +505,10 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
                     s.run = look_run(path)
                     if !s.run.running {
                         record(path, "program")
-                        // The files did not change: the worker died.
-                        if mcp.route_state(file_args(path)).text.contains("ended without a result") {
-                            s.notice = "The program stopped before the end. Your board is not changed. Start it again."
-                        }
+                        // The files did not change: the worker died. Settle
+                        // it now; the next look shows the files.
+                        let _ = mcp.settle_dead(path)
+                        s.dead = mcp.dead_words(path)
                     }
                 }
                 return
@@ -511,6 +516,7 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
             // Without a status file there is no run: do not touch its lock.
             let was = s.run.running
             s.run = if status.len == 0 { RunView {} } else { look_run(path) }
+            s.dead = if s.run.running || status.len == 0 { "" } else { mcp.dead_words(path) }
             // While a run goes on and the board is the same, its files change
             // often: the live tracks show them, so the board is not read again.
             // Optimize is different: the board shows its best tracks so far.
@@ -1881,6 +1887,10 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         Msg.OptStop => s.opt.stop = 1,
         Msg.OptBack => optimize_back(mut s),
         Msg.OptClose => s.opt.closed = s.opt.pid,
+        Msg.DeadClose => {
+            mcp.dismiss_dead(s.file)
+            s.dead = ""
+        }
         Msg.GndAuto => {
             s.menu = ""
             record(s.file, "person")
