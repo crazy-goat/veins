@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- The window lists the places where tracks touch or are too near. A click on one shows it on the board with a ring around it (#133).
 - `veins export` and `veins manual` say when a board has no tests, with an example to write, or when a test failed. The manual lists the tests that a person can do with a meter, with why and what to do when the result is wrong (#50).
 - `veins parts find` gives exit code 1 when one need has no result.
 - `veins` command: make, check, place, route, bend, optimize and show a two-layer board.
