@@ -25,6 +25,10 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/slow"):
             time.sleep(8)
             return
+        # /wait/1.5/db: the same file, 1.5 s late.
+        if self.path.startswith("/wait/"):
+            _, _, late, self.path = self.path.split("/", 3)
+            time.sleep(float(late))
         path = base + "/" + self.path.split("?")[0].strip("/")
         if not os.path.isfile(path):
             self.send_error(404)
@@ -83,6 +87,14 @@ test "search, data sheet link from a remote SQLite file, and a source that fails
     let again = std.time.wall_ns()
     let waits = find_within(Sources { search: s.search.clone(), db: "${at}/slow", dir: "${base}/slowfind" }, "AB1", "", 5, 2000000000)
     let quick = std.time.wall_ns() - again < 1000000000
+    // The search took most of the time: a database that is a little slow gets
+    // no pause for it. With the time for itself it gets one.
+    let tight = find_within(Sources { search: "${at}/wait/1.5/api", db: "${at}/wait/1/db", dir: "${base}/tight" }, "AB1", "", 5, 2000000000)
+    assert(tight.parts.len() == 2 && tight.codes.len() == 1 && tight.codes[0] == "no_network")
+    assert(pause_of("${base}/tight", DB_SERVER) is .None && !tight.failed[0].contains("tries again in"))
+    // A closed port answers at once: that is no matter of time.
+    let shut = find_within(Sources { search: "${at}/wait/1.5/api", db: "http://127.0.0.1:1/db", dir: "${base}/shut" }, "AB1", "", 5, 3000000000)
+    assert(shut.codes[0] == "no_network" && pause_of("${base}/shut", DB_SERVER) is .Some(_))
     // A broken and a future file are no pause.
     let _ = try std.sys.Fs.write("${base}/slowfind/pause-jlcpcb-parts-database", std.bytes.of_str("x no_network"))
     assert(pause_of("${base}/slowfind", DB_SERVER) is .None)
