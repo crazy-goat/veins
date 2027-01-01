@@ -263,18 +263,77 @@ fn level_of(name: str, args: std.json.Value) -> u64 {
     }
 }
 
-/// True when a text names a part of a library.
-pub fn uses_library(text: str) -> bool {
-    text.contains("\"lib:") || text.contains("\"kicad:") || text.contains("'lib:") || text.contains("'kicad:")
+/// With the kicad source off a download is refused. The hints of the checks
+/// (they read no settings) then name the command that switches the source on.
+fn with_source_off(o: ToolOut) -> ToolOut needs { std.sys.Fs, std.sys.Env } {
+    if parts.source_on("kicad") {
+        return ToolOut { text: o.text.clone(), is_error: o.is_error, image: o.image.clone() }
+    }
+    let on = parts.library_command()
+    let text = o.text.replace("veins parts fetch all-footprints all-symbols", on).replace("call library_request", "ask the person to run: ${on}").replace("ask the person with library_request", "ask the person to run: ${on}").replace("ask the person to fetch the library (library_request)", "ask the person to run: ${on}")
+    ToolOut { text: text, is_error: o.is_error, image: o.image.clone() }
+}
+
+/// The library parts of the board and of a text (arguments, a script) that the
+/// board cannot use without the library, as one line that names them and the
+/// way to get them. "" when each has its file in parts/ beside the board, or
+/// when the library can be searched.
+pub fn library_lack(path: str, text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let advice = parts.library_notice(parts.default_dir())
+    if advice.is_empty() {
+        return ""
+    }
+    let named = Vec.new<(str, str)>()
+    if !path.is_empty() {
+        try {
+            for p in load(path)?.parts {
+                named.push((p.origin.clone(), "part ${p.ref} (${p.origin})"))
+            }
+        } catch {
+            FileError { .. } => (),
+        }
+    }
+    for quote in ["\"", "'"] {
+        for word in text.split(quote) {
+            named.push((word.clone(), word.clone()))
+        }
+    }
+    let dir: str = if path.is_empty() { "." } else { dir_of(path) }
+    let seen = Vec.new<str>()
+    let lost = Vec.new<str>()
+    for n in named {
+        if !n.0.starts_with("lib:") && !n.0.starts_with("kicad:") || seen.contains(n.0) {
+            continue
+        }
+        let there = match component_path(n.0) {
+            .Some(rel) => read_maybe("${dir}/${rel}") is .Some(words) && parts.decode(words) is .Some(_),
+            .None => false,
+        }
+        if !there {
+            lost.push(n.1.clone())
+        }
+        seen.push(n.0.clone())
+    }
+    if lost.is_empty() {
+        return ""
+    }
+    let more: str = if lost.len() > 5 { " and ${lost.len() - 5} more" } else { "" }
+    let first = Vec.new<str>()
+    for i in 0..lost.len() {
+        if i < 5 {
+            first.push(lost[i].clone())
+        }
+    }
+    "Not found in parts/ beside the board: ${std.text.join(first, ", ")}${more}. ${advice}"
 }
 
 /// The notice about the library on top of an answer. A JSON answer gets it as
 /// a field: it stays one JSON object, also with notes and a project name.
-fn library_said(o: ToolOut) -> ToolOut {
+fn library_said(o: ToolOut, notice: str) -> ToolOut {
     let text = if o.text.starts_with("{") && o.text.len() > 2 {
-        "{\"library_missing\": ${std.json.encode(parts.LIBRARY_GET)}, ${o.text[1..o.text.len()]}"
+        "{\"library_missing\": ${std.json.encode(notice)}, ${o.text[1..o.text.len()]}"
     } else {
-        "${parts.LIBRARY_GET}\n${o.text}"
+        "${notice}\n${o.text}"
     }
     ToolOut { text: text, is_error: o.is_error, image: o.image.clone() }
 }
@@ -363,10 +422,13 @@ fn call_tool(id_json: str, params: std.json.Value, last_file: str, who: str, mut
     let .Some(first_out) = done else {
         return error_reply(id_json, -32602, "unknown tool: ${name}; call tools/list for the names, or the tool help")
     }
-    let out = first_out
-    // A library part was asked for and the library is not there: say that first.
-    if name != "part_search" && !out.text.starts_with(parts.LIBRARY_GET) && (uses_library(std.json.Value.encode(args.clone())) || !at.is_empty() && uses_library(read_maybe(at) ?? "")) && parts.library_missing(parts.default_dir()) {
-        out = library_said(out)
+    let out = with_source_off(first_out)
+    // A library part was asked for and it cannot be had: say that first.
+    if name != "part_search" && !out.text.starts_with(parts.LIBRARY_GET) {
+        let notice = library_lack(at, std.json.Value.encode(args.clone()))
+        if !notice.is_empty() {
+            out = library_said(out, notice)
+        }
     }
     // A short run is over before the agent asks: answer with its end.
     let quick = who == "agent" && (name == "board_route" || name == "board_bend") && !out.is_error && !out.text.starts_with("NOT BENT")
