@@ -9,6 +9,16 @@ namespace desktop
 // has 2 pixels for each point, so halve its pixel numbers. A name is one
 // character or enter, esc, tab, space, backspace, delete, up, down, left, right,
 // home, end; cmd+, shift+, alt+ and ctrl+ may stand before it (cmd+shift+z).
+// The mouse, with the events the system sends (the pointer goes there first and
+// a frame is drawn between two events):
+// - drag=x1,y1,x2,y2 presses, moves in 8 steps and lets go;
+// - press=x,y, move=x,y and release=x,y are the parts of a drag, for a key in
+//   the middle of it;
+// - double=x,y is two clicks at once;
+// - wheel=x,y,dx,dy is a mouse wheel, in notches; dy above 0 scrolls down;
+// - pad=x,y,dx,dy is a trackpad, in points, with the same signs.
+// cmd+, shift+, alt+ and ctrl+ may stand before a mouse step (cmd+wheel=...).
+// text=words types into the field that has the focus, one letter after another.
 // Warning: the step manual opens the browser of the person.
 
 pub const SHOT_ARG: str = "shot"
@@ -258,8 +268,8 @@ pub fn run_shot(args: Vec<str>) -> u8 needs { ObjcData, std.sys.Stdio, std.sys.E
         } else if step.starts_with("open-ref=") {
             let id: str = if a.views[a.active].good is .Some(m) { find_row(m.buy, step[9..]) ?? "" } else { "" }
             .Some(Msg.PartsRow { id: id })
-        } else if step.starts_with("wheel=") {
-            .Some(Msg.PartsScroll { top: std.num.parse_f64(step[6..]) ?? 0.0, held: false })
+        } else if step.starts_with("partstop=") {
+            .Some(Msg.PartsScroll { top: std.num.parse_f64(step[9..]) ?? 0.0, held: false })
         } else if step.starts_with("find=") {
             ui.TextField.set(mut a.views[a.active].find, step[5..].clone())
             find_part(mut a.views[a.active])
@@ -284,19 +294,20 @@ pub fn run_shot(args: Vec<str>) -> u8 needs { ObjcData, std.sys.Stdio, std.sys.E
             .None
         }
         let t = std.perf.now_ns()
-        if step.starts_with("click=") || step.starts_with("key=") {
+        if is_input(step) {
             // The steps before sent messages: draw their result first, or the
-            // click meets the buttons of an old frame.
+            // input meets the buttons of an old frame.
             r.invalidate_all()
             let _ = turns(mut r, mut a, 100)
-            // A click: first the pointer goes there, as a hand does; the window
-            // draws its hover before the button goes down.
-            if step.starts_with("click=") {
-                let _ = send_input(mut r, step, true)
-                let _ = turns(mut r, mut a, 100)
+            let sent = false
+            let slowest: u64 = 0
+            if input_events(step) is .Some(groups) {
+                sent = true
+                for i in 0..groups.len() {
+                    sent = post(mut r, groups[i]) && sent
+                    slowest = std.num.max(slowest, turns(mut r, mut a, if i + 1 < groups.len() { 30 } else { 400 }))
+                }
             }
-            let sent = send_input(mut r, step, false)
-            let slowest = turns(mut r, mut a, 400)
             if a.views[a.active].want_picture {
                 copy_picture(mut r, mut a)
             }
@@ -338,35 +349,96 @@ pub fn run_shot(args: Vec<str>) -> u8 needs { ObjcData, std.sys.Stdio, std.sys.E
     if done { 0u8 } else { 1u8 }
 }
 
-/// The steps click=x,y and key=name; false when the step cannot be read.
-priv fn send_input(mut r: ui.app.Runner<ui.app.Main, Msg>, step: str, only_move: bool) -> bool needs { ui.WindowHost } {
-    let events: Vec<(u32, u32, i32, i32)> = []
-    if step.starts_with("click=") {
-        let xy = std.text.split(step[6..].clone(), ",")
-        if xy.len() != 2 { return false }
-        let (.Some(x), .Some(y)) = (host_unit(xy[0]), host_unit(xy[1])) else { return false }
-        if only_move {
-            events.push((ui.engine.EV_MOVE, 0u32, x, y))
-        } else {
-            events.push((ui.engine.EV_DOWN, 0u32, x, y))
-            events.push((ui.engine.EV_UP, 0u32, x, y))
-        }
-    } else {
-        let name: str = step[4..].clone()
-        let mods: u32 = 0
-        for (word, bit) in [("cmd+", 1u32), ("shift+", 2u32), ("alt+", 4u32), ("ctrl+", 8u32)] {
-            if name.starts_with(word) {
-                name = name[word.len()..].clone()
-                mods += bit
-            }
-        }
-        let code: i32 = if name.len() == 1 { name.byte(0).to_i32() } else { 0 }
-        for (word, number) in [("enter", 13i32), ("esc", 27), ("tab", 9), ("space", 32), ("backspace", 127), ("delete", 63272), ("up", 63232), ("down", 63233), ("left", 63234), ("right", 63235), ("home", 63273), ("end", 63275)] {
-            if name == word { code = number }
-        }
-        if code == 0 { return false }
-        events.push((ui.engine.EV_KEY, mods, code, 0))
+priv fn is_input(step: str) -> bool {
+    let (_, name) = modifiers(step)
+    for word in ["click=", "key=", "drag=", "press=", "move=", "release=", "double=", "wheel=", "pad=", "text="] {
+        if name.starts_with(word) { return true }
     }
+    false
+}
+
+/// The modifier keys before a step, and the rest of it.
+priv fn modifiers(step: str) -> (u32, str) {
+    let name: str = step.clone()
+    let mods: u32 = 0
+    for (word, bit) in [("cmd+", 1u32), ("shift+", 2u32), ("alt+", 4u32), ("ctrl+", 8u32)] {
+        if name.starts_with(word) {
+            name = name[word.len()..].clone()
+            mods += bit
+        }
+    }
+    (mods, name)
+}
+
+/// The events of an input step, in groups: a frame is drawn between two groups.
+/// None when the step cannot be read.
+priv fn input_events(step: str) -> Option<Vec<Vec<(u32, u32, i32, i32)>>> {
+    let (mods, name) = modifiers(step)
+    // A key has its modifiers after "key=".
+    if name.starts_with("key=") {
+        let (keys, key) = modifiers(name[4..].clone())
+        let code: i32 = if key.len() == 1 { key.byte(0).to_i32() } else { 0 }
+        for (word, number) in [("enter", 13i32), ("esc", 27), ("tab", 9), ("space", 32), ("backspace", 127), ("delete", 63272), ("up", 63232), ("down", 63233), ("left", 63234), ("right", 63235), ("home", 63273), ("end", 63275)] {
+            if key == word { code = number }
+        }
+        if code == 0 { return .None }
+        return .Some([one(ui.engine.EV_KEY, mods | keys, code, 0i32)].to_vec())
+    }
+    let groups: Vec<Vec<(u32, u32, i32, i32)>> = []
+    if name.starts_with("text=") {
+        for ch in name[5..].chars() {
+            groups.push([(ui.engine.EV_TEXT, 0u32, 0i32, (ch + 0u32).to_i32())].to_vec())
+        }
+        return .Some(groups)
+    }
+    let named = std.text.split(name.clone(), "=")
+    if named.len() != 2 { return .None }
+    let at = std.text.split(named[1].clone(), ",")
+    let n: Vec<i32> = []
+    for i in 0..at.len() {
+        n.push(host_unit(at[i])?)
+    }
+    let wanted: u64 = if name.starts_with("drag=") || name.starts_with("wheel=") || name.starts_with("pad=") { 4 } else { 2 }
+    if n.len() != wanted { return .None }
+    let (x, y) = (n[0], n[1])
+    if name.starts_with("release=") {
+        groups.push(one(ui.engine.EV_MOVE, mods, x, y))
+        groups.push(one(ui.engine.EV_UP, mods, x, y))
+        return .Some(groups)
+    }
+    // The pointer goes there first, as a hand does.
+    groups.push(one(ui.engine.EV_MOVE, mods, x, y))
+    if name.starts_with("click=") {
+        groups.push([(ui.engine.EV_DOWN, mods, x, y), (ui.engine.EV_UP, mods, x, y)].to_vec())
+    } else if name.starts_with("press=") {
+        groups.push(one(ui.engine.EV_DOWN, mods, x, y))
+    } else if name.starts_with("double=") {
+        for _ in 0..2 {
+            groups.push(one(ui.engine.EV_DOWN, mods, x, y))
+            groups.push(one(ui.engine.EV_UP, mods, x, y))
+        }
+    } else if name.starts_with("drag=") {
+        groups.push(one(ui.engine.EV_DOWN, mods, x, y))
+        for i in 1..9 {
+            let k = i.to_i32()
+            groups.push(one(ui.engine.EV_MOVE, mods, x + (n[2] - x) * k / 8, y + (n[3] - y) * k / 8))
+        }
+        groups.push(one(ui.engine.EV_UP, mods, n[2], n[3]))
+    } else if name.starts_with("wheel=") || name.starts_with("pad=") {
+        // The system counts the motion of the content: 40 points for a notch.
+        let precise = name.starts_with("pad=")
+        let times: i32 = if precise { 1 } else { 40 }
+        let packed = mods | (if precise { ui.engine.WHEEL_PRECISE } else { 0u32 })
+        groups.push(one(ui.engine.EV_SCROLL, packed, 0 - n[2] * times, 0 - n[3] * times))
+    }
+    .Some(groups)
+}
+
+priv fn one(kind: u32, mods: u32, a: i32, b: i32) -> Vec<(u32, u32, i32, i32)> {
+    [(kind, mods, a, b)].to_vec()
+}
+
+priv fn post(mut r: ui.app.Runner<ui.app.Main, Msg>, events: Vec<(u32, u32, i32, i32)>) -> bool needs { ui.WindowHost } {
     let sent = true
     let found = r.with_window(ui.app.MAIN, { win =>
         for (kind, mods, a, b) in events {
