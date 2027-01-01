@@ -105,7 +105,8 @@ def board(run, b):
     need(any(f.endswith(".kicad_pcb") for f in os.listdir(os.path.join(run.dir, "kicad"))), "no KiCad file")
     run.cmd("veins", "manual", file)
     page = open(os.path.join(run.dir, name + ".manual.html")).read()
-    lost = [p["ref"] for p in json.load(open(os.path.join(run.dir, file)))["parts"] if not p["ref"].startswith("H") and not re.search(rf"\b{re.escape(p['ref'])}\b", page)]
+    # A mounting hole (type M3) is nothing to solder.
+    lost = [p["ref"] for p in json.load(open(os.path.join(run.dir, file)))["parts"] if not re.fullmatch(r"M\d+(\.\d+)?", p.get("type", "")) and not re.search(rf"\b{re.escape(p['ref'])}\b", page)]
     need(not lost, f"the manual does not name {', '.join(lost)}")
     for view in ("board", "schematic"): run.cmd("veins", "show", file, "--view", view, "--out", view + ".svg")
     got = {"vias": last["vias"], "copper_mm": round(last["copper_mm"]), "seconds": round(time.time() - start)}
