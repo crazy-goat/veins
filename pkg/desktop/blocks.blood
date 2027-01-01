@@ -272,6 +272,42 @@ fn notes_of(s: Viewer, m: Model) -> Vec<mcp.Note> {
     out
 }
 
+/// The lines of a note as the window shows them. An answered note has at most
+/// 3: its answer must be in view.
+pub fn note_lines(lines: Vec<str>, answered: bool) -> Vec<str> {
+    if !answered || lines.len() <= 3 {
+        return lines.clone()
+    }
+    [lines[0].clone(), lines[1].clone(), "${lines[2]} …"].to_vec()
+}
+
+/// The words of a note, ready to draw.
+priv fn note_words(mut v: ui.View<Msg>, n: mcp.Note, width: f64) -> Vec<str> {
+    // Room for the "…" at the end of the third line.
+    note_lines(lines_of(mut v, n.text, 13.0, ui.FACE_REGULAR, width - 40.0), !n.answer.is_empty())
+}
+
+/// One note with its state or its answer. `here` is the block of the page.
+priv fn one_note(mut v: ui.View<Msg>, n: mcp.Note, i: u64, here: str, t: Tone, width: f64) {
+    let words = note_words(mut v, n, width)
+    v.row("note${i}", ui.Box { gap: 6.0 }) { mut v =>
+        v.col("m", ui.Box { w: ui.Sizing.fixed(16.0) }) { mut v => v.text("t", "●", t.dot) }
+        v.col("p", ui.Box { gap: 2.0 }) { mut v =>
+            for j in 0..words.len() {
+                v.text("l${j}", words[j].clone(), t.text)
+            }
+        }
+    }
+    if !here.is_empty() && n.block != here {
+        para(mut v, "where${i}", if n.block.is_empty() { "About the whole board." } else { "About \"${n.block}\", a block that is not there now." }, t.quiet, width)
+    }
+    if n.answer.is_empty() {
+        v.text("state${i}", if n.read { "Your note. The agent read it." } else { "Your note. The agent did not read it yet." }, t.quiet)
+    } else {
+        marked(mut v, "answer${i}", "↳", t.ok, "The agent answered: ${n.answer}", t.text, width)
+    }
+}
+
 priv fn your_notes(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone, width: f64) {
     let notes = notes_of(s, m)
     if notes.is_empty() {
@@ -280,42 +316,63 @@ priv fn your_notes(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone, width: f64
     let here = m.blocks[block_now(s)].name.clone()
     v.text("yn", "Your notes", t.head)
     for i in 0..notes.len() {
-        let n = notes[i].clone()
-        marked(mut v, "note${i}", "●", t.dot, n.text.clone(), t.text, width)
-        if n.block != here {
-            para(mut v, "where${i}", if n.block.is_empty() { "About the whole board." } else { "About \"${n.block}\", a block that is not there now." }, t.quiet, width)
-        }
-        if n.answer.is_empty() {
-            v.text("state${i}", if n.read { "Your note. The agent read it." } else { "Your note. The agent did not read it yet." }, t.quiet)
-        } else {
-            marked(mut v, "answer${i}", "↳", t.ok, "The agent answered: ${n.answer}", t.text, width)
+        one_note(mut v, notes[i].clone(), i, here, t, width)
+    }
+}
+
+/// The notes on a board without blocks, newest first: no page of a block shows
+/// them.
+pub fn board_notes(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64) {
+    if s.notes.is_empty() {
+        return
+    }
+    let t = tones(mut v, k, s.light)
+    v.col("notes", ui.Box { gap: 7.0 }) { mut v =>
+        v.text("yn", "Your notes", t.head)
+        for i in 0..s.notes.len() {
+            one_note(mut v, s.notes[s.notes.len() - 1 - i].clone(), i, "", t, width)
         }
     }
 }
 
-/// About the height of the text part, a little too large rather than too small.
+/// About the height of the text part, close to the real one: too large shows
+/// "More text" with nothing below.
 priv fn text_height(mut v: ui.View<Msg>, s: Viewer, m: Model, width: f64) -> f64 {
     let b = m.blocks[block_now(s)].clone()
-    let texts = [(b.about.clone(), width)].to_vec()
+    let here = b.name.clone()
+    // The lines of 13 point and the parts of the page with a gap of 7.
+    let lines: u64 = 0
+    let blocks: u64 = 0
+    let add = [(if b.about.is_empty() { "-" } else { b.about.clone() }, width)].to_vec()
     for a in b.ask {
-        texts.push((a.clone(), width - 24.0))
+        add.push((a.clone(), width - 24.0))
     }
     for x in b.warnings {
-        texts.push((x.clone(), width - 24.0))
+        add.push((x.clone(), width - 24.0))
     }
-    let notes = notes_of(s, m)
-    for n in notes {
-        texts.push((n.text.clone(), width - 24.0))
-        texts.push((if n.answer.is_empty() { "-" } else { "The agent answered: ${n.answer}" }, width - 24.0))
+    for n in notes_of(s, m) {
+        lines += note_words(mut v, n, width).len()
+        blocks += 2
+        if n.block != here {
+            add.push(("-", width))
+        }
+        if n.answer.is_empty() {
+            lines += 1
+        } else {
+            add.push(("The agent answered: ${n.answer}", width - 24.0))
+        }
     }
-    let h: f64 = 130.0 + b.wires.len().to_f64() * 24.0
-    if !b.ask.is_empty() {
-        h += 24.0
+    for x in add {
+        lines += lines_of(mut v, x.0, 13.0, ui.FACE_REGULAR, x.1).len()
+        blocks += 1
     }
-    for x in texts {
-        h += lines_of(mut v, x.0, 13.0, ui.FACE_REGULAR, x.1).len().to_f64() * 18.0 + 7.0
-    }
-    h
+    // The headings, "connected" and "No warnings".
+    let heads: u64 = 1 + if b.ask.is_empty() { 0u64 } else { 1u64 } + if b.wires.is_empty() { 0u64 } else { 1u64 } + if notes_of(s, m).is_empty() { 0u64 } else { 1u64 }
+    lines += heads + b.wires.len() + 1 + if b.warnings.is_empty() { 1u64 } else { 0u64 }
+    blocks += heads + b.wires.len() + 1 + if b.warnings.is_empty() { 1u64 } else { 0u64 }
+    let title = lines_of(mut v, b.name, 20.0, ui.FACE_SEMIBOLD, width).len()
+    let button: f64 = if b.about.is_empty() { 44.0 } else { 0.0 }
+    title.to_f64() * 26.0 + lines.to_f64() * 17.0 + blocks.to_f64() * 7.0 + button
 }
 
 priv fn block_text(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone, width: f64) {
@@ -402,7 +459,7 @@ pub fn draw_blocks(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     }
     v.scroll("block${block_now(s)}-${news}", ui.Box { h: ui.Sizing.fixed(body.to_f32()), gap: 7.0 }) { mut v => block_text(mut v, s, m, t, width) }
     if more {
-        v.text("more", "↓ More text: turn the wheel over it.", t.quiet)
+        v.text("more", "↕ The text is long: turn the wheel over it.", t.quiet)
     }
     v.col("foot", ui.Box { gap: 6.0 }) { mut v => foot(mut v, s, t, width) }
 }
