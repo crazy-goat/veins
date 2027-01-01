@@ -45,3 +45,30 @@ test "also_buy leaves out parts of the board" {
     let split = not_on_board(f, [AlsoBuy { text: "13 resistors 330R" }, AlsoBuy { text: "USB cable" }, AlsoBuy { text: "programmer for the chip" }].to_vec())
     assert split.0.len() == 2 && split.1.len() == 1
 }
+
+test "a hand-written also_buy does not repeat the parts of the board" {
+    let f = new_file("t", 80.0, 60.0)
+    for (ref, kind, value) in [("R1", "R-7.62", "10k"), ("R2", "R-7.62", "4k7"), ("R4", "R-7.62", "330R"), ("C1", "C-5.0", "22pF"), ("C3", "C-5.0", "100nF"), ("C5", "CP-6.3", "100uF"), ("D1", "D-7.62", "1N4001"), ("SW1", "Button-12mm", "SET"), ("H1", "LED-5mm", "red")] {
+        f.parts.push(Part { ref: "$ref", kind: "$kind", value: "$value", x: 5.0, y: 5.0 })
+    }
+    for text in ["12 red LEDs, 5 mm, with legs", "13 resistors of 330 ohm", "1 resistor of 10 k ohm", "2 resistors of 4.7 k ohm", "2 push buttons, 12 mm, with 4 legs", "1 diode 1N4001", "2 capacitors of 22 pF and 2 capacitors of 100 nF and 1 capacitor of 100 uF 16 V"] {
+        assert names_board_part(f, text)
+    }
+    for text in ["5 volt phone charger, at least 2 amps", "1 resistor of 33 ohm", "2 capacitors of 22 pF and 1 battery", "a green LED", "6-pin programming cable", "1 resistor of 10 k ohm for the sensor", "CR2032 coin cell"] {
+        assert !names_board_part(f, text)
+    }
+    f.manual_buy = [AlsoBuy { text: "1 diode 1N4001" }, AlsoBuy { text: "5 volt phone charger" }].to_vec()
+    let also = Vec.new<str>()
+    for r in buy_list(f, "en").rows {
+        if r.section == "also" { also.push("${r.qty} ${r.name}") }
+    }
+    assert std.text.join(also, "; ") == "1 5 volt phone charger"
+    // One row, one voltage.
+    f.manual_parts = [ManualPart { ref: "C5", buy: "100 uF, 16 V or more" }].to_vec()
+    for r in buy_list(f, "en").rows {
+        if !r.refs.contains("C5") { continue }
+        for (key, value) in r.buy_with {
+            if key == "voltage" { assert value == "16 V" }
+        }
+    }
+}

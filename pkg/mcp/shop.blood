@@ -536,6 +536,61 @@ fn plain_part(lang: str, x: Item) -> str {
     ""
 }
 
+/// A value as a number: "4k7", "4.7k" and "4.7 k ohm" are the same.
+fn sold_size(value: str) -> f64 {
+    for letter in ["k", "K", "M", "R"] {
+        let sides = value.split(letter)
+        if sides.len() == 2 && value_size(sides[0]) > 0.0 && !sides[1].is_empty() && sides[1].byte(0) >= 48 && sides[1].byte(0) <= 57 {
+            return value_size("${sides[0]}.${sides[1]}${if letter == "R" { "" } else { letter }}")
+        }
+    }
+    value_size(value)
+}
+
+/// True when the text names a thing that is soldered on the board: its kind and
+/// its value, or the name of its type. "2 capacitors of 22 pF and 1 crystal
+/// 16 MHz" is true only when the board has both.
+fn names_board_part(f: BoardFile, entry: str) -> bool {
+    for piece in entry.split(" and ") {
+        let (_, said) = count_in(piece.trim())
+        let low = said.lower()
+        for other in [" for ", "cable", "programmer", "spare", "socket", "holder", "battery", "module"] {
+            if low.contains(other) { return false }
+        }
+        let words = said.replace(",", "").split(" ")
+        let here = false
+        for p in f.parts {
+            if here || p.have > 0 { continue }
+            let value = p.value.trim()
+            let kind = p.kind.lower()
+            let named = false
+            for (start, word) in [("r-", "resistor"), ("c-", "capacitor"), ("cp-", "capacitor"), ("crystal", "crystal")] {
+                named = named || kind.starts_with(start) && low.contains(word)
+            }
+            if named {
+                let size = sold_size(value)
+                for i in 0..words.len() {
+                    let next: str = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+                    for text in [words[i].clone(), "${words[i]}${next}"] {
+                        let sold = sold_size(text)
+                        here = here || size > 0.0 && std.f64.abs(sold - size) < size * 0.001
+                    }
+                }
+            } else if kind.starts_with("led") {
+                for word in low.replace(",", "").split(" ") {
+                    here = here || (word == "led" || word == "leds") && !value.is_empty() && low.contains(value.lower())
+                }
+            } else if kind.starts_with("button") {
+                here = here || low.starts_with("push button") || low.starts_with("button")
+            } else if value.len() >= 5 && !kind.starts_with("pin") && !kind.starts_with("terminal") {
+                for i in 0..std.num.min(words.len(), 2) { here = here || words[i].lower() == value.lower() }
+            }
+        }
+        if !here { return false }
+    }
+    true
+}
+
 /// Entries of also_buy that name a part of the board again: (kept, left out).
 fn not_on_board(f: BoardFile, wanted: Vec<AlsoBuy>) -> (Vec<AlsoBuy>, Vec<str>) {
     let kept = Vec.new<AlsoBuy>()
@@ -551,7 +606,7 @@ fn not_on_board(f: BoardFile, wanted: Vec<AlsoBuy>) -> (Vec<AlsoBuy>, Vec<str>) 
             at += 2
         }
         let head: str = text[at..text.len()].clone()
-        let repeat = false
+        let repeat = names_board_part(f, entry.text)
         for part in f.parts {
             let v = part.value.lower()
             repeat = repeat || v.len() >= 3 && (text.starts_with(v) || head.starts_with(v))
