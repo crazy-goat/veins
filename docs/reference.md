@@ -52,7 +52,7 @@ bin/veins parts list                    # a table; --json for machines
 
 When a web source does not answer, the JSON of `veins find` and `part_find` has `not_answered` (the text) and `reasons` (`provider`, `code`: `no_network`, `limit`, `broken` or `no_key`). To add a source, see "A new source of parts" in [developer.md](developer.md).
 
-`veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
+`veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual, `--shop lcsc|tme`: an order file for this shop, with its codes (the field `lcsc` of a part, or `tme` of an own component), the quantities and a search link for each part without a code) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
 
 `check`, `place`, `route`, `finish`, `bend`, `optimize`, `show` and `build` show the notes that the person wrote in the window, each with its `veins answer` command. A note that was shown and has no answer is named again (at most the 3 newest, then "and N more"); with `--json` it has `"shown_before": true`. The MCP tools that work on the board do the same. `veins answer <board> [--json]`, without number and text, lists all notes in full.
 
@@ -271,7 +271,7 @@ A zone, a text (`texts`), a hole part (M2, M3, ...) or a cutout (`{"of": "U3", "
 
 `board_export` also writes `<name>-F_Silkscreen.gto` (front side only) and `<name>-parts.csv` (ref, value, footprint, quantity, LCSC number, data sheet).
 
-`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. Like the other output files, it needs the tracks (the step before is complete).
+`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. Like the other output files, it needs the tracks (the step before is complete).
 
 - Units are mm. x = 0, y = 0 is the lower left corner of the board. z = 0 is the lower side of the board, +z is its top.
 - The board has its outline, cutouts, thickness (1.6 mm), mounting holes and pin holes. Small via holes are left out. There is no copper and no print.
@@ -330,7 +330,7 @@ There is one window. Each project is a tab. `+` or Cmd+T opens a new tab.
 - **2D** and **3D** change the view of the board. The magnifier finds a part. The camera copies a picture. The eraser removes the tracks.
 - **Labels**, **Parts**, **Both sides**, **Front** and **Back** below the board show or hide things.
 - **What changed** (bottom left) is the history of the board. You can go back.
-- The menu **⋯** has **Show the code**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
+- The menu **⋯** has **Show the code**, **Save a 3D file**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
 
 In the schematic, **Go through the schematic** shows one block at a time. **Done** keeps your mark in `<name>.approved.json`. No tool waits for it.
 

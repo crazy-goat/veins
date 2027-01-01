@@ -1189,7 +1189,9 @@ fn plain_title(items: Vec<Item>, own: Vec<bool>, i: u64, main: u64) -> str {
                 lamps += 1
             }
         }
-        return if lamps >= 4 { "Main chip and $lamps lights" } else { "Main chip" }
+        if lamps >= 4 { return "Main chip and $lamps lights" }
+        let job = chip_job(text)
+        return if job.is_empty() { "Main chip" } else { job }
     }
     if text.contains("DS3231") || text.contains("DS1307") || text.contains("PCF8563") {
         for j in 0..items.len() {
@@ -1199,7 +1201,55 @@ fn plain_title(items: Vec<Item>, own: Vec<bool>, i: u64, main: u64) -> str {
         }
         return "Clock chip"
     }
+    if text.contains("Potentiometer") {
+        return if it.value.is_empty() { "Knob" } else { "Knob ${it.value}" }
+    }
+    if connector(it.kind) {
+        if it.value.is_empty() { return "Plug ${it.ref}" }
+        // The words of the author say what goes there; "5V" alone does not.
+        if !in_words(it.value) { return "Plug ${it.value}" }
+        let small = it.value.byte(0) >= 'a' && it.value.byte(0) <= 'z'
+        return if small { "${it.value[..1].upper()}${it.value[1..]}" } else { it.value.clone() }
+    }
+    if symbol_kind(it) == "switch" {
+        return if it.value.is_empty() { "Switch" } else { "Switch: ${it.value}" }
+    }
+    let job = chip_job(text)
+    if !job.is_empty() {
+        return if in_words(it.value) { "$job: ${it.value}" } else { job }
+    }
     label_of(it)
+}
+
+/// True when a value has a word, as "soil sensor"; not "5V", "10k" or "RUN".
+fn in_words(value: str) -> bool {
+    let run = 0u64
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= 'a' && c <= 'z' { run += 1 } else { run = 0 }
+        if run >= 3 { return true }
+    }
+    false
+}
+
+/// What a known chip does, in plain words; "" for others.
+fn chip_job(text: str) -> str {
+    let jobs: Vec<(str, Vec<str>)> = [
+        ("Timer", ["555"].to_vec()),
+        ("Comparator", ["LM339", "LM393", "LM311"].to_vec()),
+        ("Amplifier", ["LM358", "LM324", "TL071", "TL072", "TL074", "LM386", "MCP600"].to_vec()),
+        ("Counter", ["4060", "4040", "4020", "4024", "4017", "74HC161", "74HC163"].to_vec()),
+        ("Memory", ["4013", "74HC74"].to_vec()),
+        ("Shift register", ["74HC164", "74HC595", "74HC165"].to_vec()),
+        ("Logic", ["4001", "4011", "4069", "4070", "4071", "4081", "4093", "74HC00", "74HC02", "74HC04", "74HC08", "74HC14", "74HC32", "74HC86"].to_vec()),
+        ("Voltage regulator", ["78L0", "7805", "7812", "AMS1117", "LM317", "MCP1700"].to_vec()),
+    ].to_vec()
+    for (job, chips) in jobs {
+        for chip in chips {
+            if text.contains(chip) { return job.clone() }
+        }
+    }
+    ""
 }
 
 /// "6 lights D1-D6"; without the names where their list is long.
@@ -1349,6 +1399,15 @@ fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(s
     for b in first..out.len() {
         out[b].0 = plain_title(items, out[b].1, anchors[b - first], main)
     }
+    // Two blocks of the same job: the name of the part tells them apart.
+    let titles = Vec.new<str>()
+    for one in out { titles.push(one.0.clone()) }
+    for b in first..out.len() {
+        let same = 0u64
+        for t in titles { if t == titles[b] { same += 1 } }
+        let ref = items[anchors[b - first]].ref.clone()
+        if same > 1 && !titles[b].contains(ref) { out[b].0 = "${titles[b]} $ref" }
+    }
     let rest = Vec.new<bool>()
     let any = false
     for i in 0..items.len() {
@@ -1357,9 +1416,22 @@ fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(s
         any = any || !taken[i]
     }
     if any {
-        out.push(("Other", rest))
+        out.push((rest_title(items, rest), rest))
     }
     out
+}
+
+/// The title of the parts that stand with no chip and no plug.
+fn rest_title(items: Vec<Item>, rest: Vec<bool>) -> str {
+    let kinds = Vec.new<str>()
+    for i in 0..items.len() {
+        if !rest[i] { continue }
+        let kind = symbol_kind(items[i])
+        if items[i].kind.starts_with("TO92") || items[i].ref.starts_with("Q") { return "Transistor switch" }
+        if !has(kinds, kind) { kinds.push(kind) }
+    }
+    if kinds.len() == 1 && (kinds[0] == "cap" || kinds[0] == "capp") { return "Capacitors" }
+    if has(kinds, "led") { "Lights" } else { "Other parts" }
 }
 
 /// Draw the schematic without named blocks.
@@ -1588,6 +1660,7 @@ fn in_a_row(frames: Vec<Drawing>) -> Drawing {
 
 /// Marks, notes with a place, wires and markup on the placed blocks.
 fn finished(move out: Drawing, given: Vec<Item>, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<Note>, many: Vec<(str, Vec<str>)>, plain: bool) -> Drawing {
+    words_aside(mut out)
     badges(mut out, items)
     // A note with a place from a person stays there.
     for n in notes {
@@ -1681,7 +1754,57 @@ fn markup(mut d: Drawing) {
     }
 }
 
-/// The warning numbers of a part, in a circle left of its ref.
+/// True when nothing of the drawing is in the box. The texts `skip` and the one
+/// after it may be there. The window writes wider letters than the picture.
+fn is_clear(d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64, skip: u64, also: u64) -> bool {
+    for s in d.spots {
+        if x0 < s.x1 && s.x0 < x1 && y0 < s.y1 && s.y0 < y1 { return false }
+    }
+    for l in d.lines {
+        if x0 < std.f64.max(l.x0, l.x1) && std.f64.min(l.x0, l.x1) < x1 && y0 < std.f64.max(l.y0, l.y1) + 0.5 && std.f64.min(l.y0, l.y1) - 0.5 < y1 { return false }
+    }
+    for c in d.circles {
+        if x0 < c.x + c.r && c.x - c.r < x1 && y0 < c.y + c.r && c.y - c.r < y1 { return false }
+    }
+    for i in 0..d.texts.len() {
+        if i == skip || i == also || d.texts[i].text.is_empty() { continue }
+        let b = text_box(d.texts[i])
+        if x0 < b.2 && b.0 < x1 && y0 < b.3 && b.1 < y1 { return false }
+    }
+    true
+}
+
+/// A name or a value that runs on the next symbol goes to the other side of its
+/// own symbol, when there is room.
+fn words_aside(mut d: Drawing) {
+    for s in d.spots.clone() {
+        for i in 0..d.texts.len() {
+            // The name right of its symbol, with the value below it.
+            let t = d.texts[i].clone()
+            if t.text != s.ref || t.anchor != 0 || t.x < s.x1 { continue }
+            let pair = i + 1 < d.texts.len() && near(d.texts[i + 1].x, t.x) && d.texts[i + 1].anchor == 0 && std.f64.abs(d.texts[i + 1].y - t.y) < 2.0 * SIZE
+            let low = if pair { i + 1 } else { i }
+            let a = text_box(d.texts[i])
+            let b = text_box(d.texts[low])
+            let wide = std.f64.max(a.2 - a.0, b.2 - b.0) * 1.12
+            let hit = false
+            for o in d.spots {
+                hit = hit || o.ref != s.ref && t.x < o.x1 && o.x0 < t.x + wide && a.1 < o.y1 && o.y0 < b.3
+            }
+            let gap = std.f64.max(3.0, t.x - s.x1)
+            let right = s.x0 - gap
+            if hit && is_clear(d, right - wide, a.1, right, b.3, i, low) {
+                for k in i..low + 1 {
+                    d.texts[k].x = right
+                    d.texts[k].anchor = 2
+                }
+            }
+        }
+    }
+}
+
+/// The warning numbers of a part, in a circle beside its ref: on the left, or
+/// where no symbol, word or line is.
 fn badges(mut d: Drawing, items: Vec<Item>) {
     for it in items {
         if it.mark.is_empty() {
@@ -1690,11 +1813,20 @@ fn badges(mut d: Drawing, items: Vec<Item>) {
         for i in 0..d.texts.len() {
             let t = d.texts[i].clone()
             if t.text == it.ref || t.text.starts_with("${it.ref} ") || quad125(it) && t.text.starts_with("${it.ref}A ") {
-                let w = t.text.len().to_f64() * t.size * CHAR_W
-                let start = if t.anchor == 0 { t.x } else if t.anchor == 1 { t.x - w / 2.0 } else { t.x - w }
+                let b = text_box(t)
                 let r = std.f64.max(6.5, it.mark.len().to_f64() * SIZE * CHAR_W / 2.0 + 3.0)
-                circle(mut d, start - r - 2.0, t.y - 3.0, r, false, RED)
-                text(mut d, start - r - 2.0, t.y, it.mark, 1, RED)
+                let x = b.0 - r - 2.0
+                let y = t.y - 3.0
+                let middle = (b.0 + b.2) / 2.0
+                for at in [(x, y), (b.2 + (b.2 - b.0) * 0.12 + r + 2.0, y), (b.0 + r, b.1 - r - 2.0), (middle, b.1 - r - 2.0), (b.2 + r, b.1 - r - 2.0), (middle, b.3 + r + 2.0), (middle, b.3 + r + SIZE + 4.0)] {
+                    if is_clear(d, at.0 - r, at.1 - r, at.0 + r, at.1 + r, i, i) {
+                        x = at.0
+                        y = at.1
+                        break
+                    }
+                }
+                circle(mut d, x, y, r, false, RED)
+                text(mut d, x, y + 3.0, it.mark, 1, RED)
                 break
             }
         }
@@ -1731,5 +1863,23 @@ test "a part that a step marked as drawn but did not draw stands in Other" {
     match missed(mut sh, Vec.new<Drawing>()) {
         .Some(d) => assert d.ends.len() == 2,
         .None => assert false,
+    }
+}
+
+test "a block without a name gets a title that says its job" {
+    let pins = ["U1.1", "U1.2", "U1.3", "U1.4", "U1.5", "U1.6", "U1.7", "U1.8"].to_vec()
+    let items = [
+        Item { ref: "U1", kind: "NE555P", value: "555", pins: pins.clone() },
+        Item { ref: "U2", kind: "XYZ-8", value: "XYZ", pins: ["U2.1", "U2.2", "U2.3", "U2.4", "U2.5", "U2.6"].to_vec() },
+        Item { ref: "J1", kind: "Terminal-3.5-1x2", value: "soil sensor", pins: ["J1.1", "J1.2"].to_vec() },
+        Item { ref: "J2", kind: "Terminal-3.5-1x2", value: "5V", pins: ["J2.1", "J2.2"].to_vec() },
+        Item { ref: "J3", kind: "Terminal-3.5-1x2", value: "żarówka", pins: ["J3.1", "J3.2"].to_vec() },
+        Item { ref: "P1", kind: "Potentiometer_Trim", value: "10k", pins: ["P1.1", "P1.2", "P1.3"].to_vec() },
+        Item { ref: "P2", kind: "Potentiometer_Trim", value: "10k", pins: ["P2.1", "P2.2", "P2.3"].to_vec() },
+    ].to_vec()
+    let titles = Vec.new<str>()
+    for one in all_blocks(items, Vec.new<Wiring>(), Vec.new<Block>()) { titles.push(one.0.clone()) }
+    for want in ["Timer", "Soil sensor", "Plug 5V", "żarówka", "Knob 10k P1", "Knob 10k P2", "U2 XYZ"] {
+        assert titles.contains(want)
     }
 }

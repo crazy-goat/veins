@@ -1597,7 +1597,8 @@ fn power_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
             continue
         }
         let at = point(lang, items, n.pins)
-        s.push(tick("s-${n.name}", "${word(lang, "short")} <b>${h_esc(n.name)}</b> (${h_esc(at)}) ${word(lang, "and")} <b>${h_esc(ground)}</b>. ${word(lang, "short.zero")}"))
+        // A test of the board for the same two nets says more: one line is enough.
+        if !short_tested(f, n.name) { s.push(tick("s-${n.name}", "${word(lang, "short")} <b>${h_esc(n.name)}</b> (${h_esc(at)}) ${word(lang, "and")} <b>${h_esc(ground)}</b>. ${word(lang, "short.zero")}")) }
 
         // Without a known value nobody can act on the measurement.
         if volts_of(n.name) is .Some(v) {
@@ -1606,7 +1607,9 @@ fn power_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
             volts.push(tick("v-${n.name}", "${word(lang, "volts")}: <b>${h_esc(n.name)}</b> (${h_esc(at)}): ${shown}"))
         }
     }
+    s.push(own_tests(f, lang, items, "before_power"))
     s.push(volts)
+    s.push(own_tests(f, lang, items, "powered"))
     if !sold.is_empty() {
         s.push(tick("sold", "${word(lang, "module.sold")}: <b>${h_esc(std.text.join(sold, ", "))}</b>"))
     }
@@ -1617,6 +1620,51 @@ fn power_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
         s.push(tick("battery", "${word(lang, "battery.last")}: <b>${h_esc(std.text.join(holders, ", "))}</b>"))
     }
     "<section class=\"page parts\">${head("⚡", word(lang, "power"), f.name)}${s}</ol></section>\n"
+}
+
+/// The place of one side of a test, in the words of the manual.
+fn test_place(f: BoardFile, lang: str, items: Vec<Item>, side: str) -> str {
+    if !side.starts_with("net ") {
+        return "<b>${h_esc(point(lang, items, [side.clone()].to_vec()))}</b>"
+    }
+    for n in f.nets {
+        if n.name == side[4..] { return "<b>${h_esc(n.name)}</b> (${h_esc(point(lang, items, n.pins))})" }
+    }
+    "<b>${h_esc(side.clone())}</b>"
+}
+
+/// True when a test of the board says that this net does not touch the ground.
+fn short_tested(f: BoardFile, net: str) -> bool {
+    for raw in f.tests {
+        let t = json_value(raw)
+        let a = text_or(t, "a", "")
+        let b = text_or(t, "b", "")
+        if text_or(t, "kind", "") != "open" || text_or(t, "when", "before_power") != "before_power" { continue }
+        if a == "net ${net}" && b.starts_with("net ") && is_ground(b[4..].clone()) || b == "net ${net}" && a.starts_with("net ") && is_ground(a[4..].clone()) { return true }
+    }
+    false
+}
+
+/// The tests of the board that a person can do with a meter, for one time
+/// (before_power or powered). Without a time, a test is before the power.
+fn own_tests(f: BoardFile, lang: str, items: Vec<Item>, when: str) -> str {
+    let out = ""
+    for raw in f.tests {
+        let t = json_value(raw)
+        let kind = text_or(t, "kind", "")
+        let limit = num_or(t, "max_mv", 0.0)
+        let amps = num_or(t, "amps", 0.0)
+        let time: str = if kind == "drop" { "powered" } else { "before_power" }
+        if text_or(t, "when", time) != when || kind != "connected" && kind != "open" && (kind != "drop" || limit <= 0.0) { continue }
+        let places = "${test_place(f, lang, items, text_or(t, "a", ""))} ${word(lang, "and")} ${test_place(f, lang, items, text_or(t, "b", ""))}"
+        let said: str = if kind == "connected" { "${word(lang, "test.beep")} ${places}. ${word(lang, "test.joined")}" } else if kind == "open" { "${word(lang, "test.beep")} ${places}. ${word(lang, "test.apart")}" } else { "${word(lang, "test.volts")} ${places}. ${word(lang, "test.most")} ${num(limit)} mV${if amps > 0.0 { " (${num(amps)} A)" } else { "" }}." }
+        for (key, name) in [("why", "test.why"), ("if_wrong", "test.wrong")] {
+            let more = text_or(t, key, "").trim().clone()
+            if !more.is_empty() { said.push(" ${word(lang, name)}: ${h_esc(more)}${if more.ends_with(".") { "" } else { "." }}") }
+        }
+        out.push(tick("t-${text_or(t, "id", "")}", said))
+    }
+    out
 }
 
 const MANUAL_CSS: str = "*{box-sizing:border-box}body{margin:0;font-family:Helvetica,Arial,sans-serif;color:#1a1a1a;background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}.page{padding:16px 16px 90px;max-width:1300px;margin:0 auto}header{display:flex;align-items:center;gap:14px;margin-bottom:12px}.num{background:#e05a00;color:#fff;border-radius:50%;min-width:52px;height:52px;display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:bold}h1{font-size:28px;margin:0;flex:1}.where{color:#666}.cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:18px}.board{width:100%;max-height:74vh}.side{border:1px solid #ddd;border-radius:8px;padding:12px}.part{width:100%;height:260px}figure{margin:0 0 8px}figcaption{font-weight:bold;font-size:13px}p{margin:6px 0}.small{font-size:13px;color:#444}.helper{font-size:11px;color:#888}.warn{color:#c00000;font-weight:bold;border:2px solid #c00000;border-radius:6px;padding:6px 8px}.red{color:#c00000;font-weight:bold}.own{border-left:5px solid #e05a00;padding:2px 10px;background:#fff6ee;margin:8px 0}.res{display:inline-flex;gap:6px;background:#f1d9ae;padding:0 14px;border-radius:8px;border:1px solid #888;vertical-align:middle}.res i{width:7px;height:22px;display:block;outline:1px solid #0004}.legend{font-size:13px;margin-top:12px;display:flex;flex-direction:column;gap:4px}.legend i{display:inline-block;width:18px;height:12px;margin-right:6px;vertical-align:middle}.l-now{border:3px solid #e05a00;background:#ffe9d2}.l-done{background:#bfc6c6;border:1px solid #6d7878}.l-later{border:1px dashed #888}.single .cols{grid-template-columns:minmax(0,2fr) minmax(0,3fr)}.single .part{height:460px}.single .side{font-size:18px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #ddd;text-align:left;padding:3px 5px}.ticks{font-size:17px;line-height:1.5;padding-left:22px}.ticks li{margin:6px 0}input[type=checkbox]{width:20px;height:20px;vertical-align:middle}nav{position:fixed;bottom:0;left:0;right:0;display:flex;gap:12px;justify-content:center;align-items:center;padding:10px;background:#fffd;border-top:1px solid #ddd}nav button{font-size:20px;padding:12px 34px;border-radius:8px;border:2px solid #e05a00;background:#fff;cursor:pointer}div.lang{display:none}div.lang.on{display:block}nav span.lang{display:none}nav span.lang.on{display:contents}nav button.to{padding:8px 12px;font-size:15px}nav button.to.sel{background:#e05a00;color:#fff}.js .page{display:none}.js .page.on{display:block}@media screen and (max-width:800px){.cols,.single .cols{grid-template-columns:minmax(0,1fr)}h1{font-size:20px}.where{font-size:12px}nav button{padding:12px 14px;font-size:17px}nav{gap:6px}}.cols.wide,.single .cols.wide{grid-template-columns:minmax(0,1fr);gap:8px}.wide .board{max-height:50vh}.wide .warn,.wide .own{display:flow-root}.wide .side{display:flow-root}.wide figure{float:left;clear:left;width:40%;margin-right:20px}.wide .part{height:200px}@media screen and (max-width:800px){.wide figure{float:none;width:100%}}@page{size:A4 landscape;margin:7mm}@media print{nav{display:none}.page,.js .page{display:block;padding:0;break-after:page;break-inside:avoid;height:243mm;overflow:hidden;zoom:0.8}.cols,.single .cols{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}.board{max-height:170mm}.part{height:52mm}.single .part{height:100mm}h1{font-size:26px}.cols.wide,.single .cols.wide{grid-template-columns:minmax(0,1fr)}.page:has(.wide){zoom:0.9;height:214mm}.wide .board{max-height:105mm}.wide .part{height:36mm}.wide .side{font-size:13px}.wide table{font-size:10px}.page.parts,.js .page.parts{height:auto;overflow:visible;break-inside:auto}tr{break-inside:avoid}}"
@@ -1768,7 +1816,7 @@ pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
     let unwritten = if written is .Some(_) { "" } else { ", \"not_written\": ${std.json.encode("The manual names the file ${parts_of_zip[parts_of_zip.len() - 1]}, which is not written yet: run veins export ${path} before the order.")}" }
     let gap = manual_gaps(f)
     let gaps = if gap.is_empty() { "" } else { ", \"missing_texts\": ${std.json.encode(gap)}" }
-    let text = "{\"html\": ${std.json.encode(out)}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}${test_hint}}"
+    let text = "{${tests_field(f, path)}\"html\": ${std.json.encode(out)}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}${test_hint}}"
     ToolOut { text: text, is_error: false, image: "" }
 }
 
