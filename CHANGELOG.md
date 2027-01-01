@@ -35,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- Schematic: the red numbers and the names of parts stand beside the symbols, not on them (#128).
 - 3D view: a TO-92 transistor has its flat side, at the same side as on the print (#112).
 - Window, What to buy: one thing is "1 thing", not "1 things" (#113).
 - `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
