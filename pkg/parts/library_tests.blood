@@ -119,3 +119,22 @@ test "a second process waits for the library and then says that it is busy" {
         let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
+
+test "the watcher ends a child soon after its parent is gone" {
+    provide { std.sys.Host } {
+        let sleeper = std.sys.command("sleep")
+        std.sys.arg(mut sleeper, "60")
+        let ended = false
+        try {
+            let child = std.sys.spawn_io(sleeper, std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: false, reset_sigpipe: true })?
+            // A parent number that no process has.
+            end_with(999999u64, std.sys.IoChild.pid(child).to_u64())
+            let waited = try child.wait_within(10000000000u64)
+            ended = waited is .Ok(state) && state.is_some()
+            std.sys.IoChild.abort(move child)
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+        assert ended
+    }
+}

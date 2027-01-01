@@ -211,6 +211,23 @@ pub fn fetch_bytes(f: Fetch) -> u64 needs { std.sys.Fs } {
     n ?? 0
 }
 
+/// Ends the process `child` soon after the process `parent` is gone, also after
+/// kill -9: a small shell watches both and ends with the child. A zombie
+/// parent counts as gone.
+pub fn end_with(parent: u64, child: u64) needs { std.sys.Process } {
+    if parent == 0 || child == 0 { return }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, r#"(while kill -0 "$1" 2>/dev/null; do case "$(ps -o stat= -p "$0")" in ""|Z*) kill -9 "$1"; break;; esac; sleep 2; done) </dev/null >/dev/null 2>&1 &"#)
+    std.sys.arg(mut cmd, "$parent")
+    std.sys.arg(mut cmd, "$child")
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
 /// Start a download with the system curl. Only for a request of the person.
 pub fn fetch_start(dir: str, item: Item) -> Fetch needs { std.sys.Fs, std.sys.Process } fails { LibraryError } {
     if !allowed_url(item.url) {
@@ -230,12 +247,14 @@ pub fn fetch_start(dir: str, item: Item) -> Fetch needs { std.sys.Fs, std.sys.Pr
     for a in ["-sS", "-L", "--max-redirs", "0", "--fail", "--proto", proto.clone(), "--proto-redir", proto.clone(), "--max-filesize", "${SIZE_LIMIT}", "--max-time", "600", "-o", part.clone(), "--", item.url.clone()] {
         std.sys.arg(mut cmd, a)
     }
-    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: false, reset_sigpipe: true }
     let child = try {
         std.sys.spawn_io(cmd, options)?
     } catch {
         std.sys.IoError { .. } => fail LibraryError { message: "cannot start curl" },
     }
+    // curl ends with this program, also when only this program is stopped.
+    end_with(std.sys.Process.pid().to_u64(), std.sys.IoChild.pid(child).to_u64())
     Fetch { dir: dir.clone(), item: item.clone(), part: part, child: child }
 }
 

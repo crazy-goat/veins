@@ -35,6 +35,11 @@ refused parts find "resistor 330" "xyzzy qqq"
 refused parts find ""
 refused parts pins NE555
 
+printf '{"name":"t","width":30,"height":20,"parts":[{"ref":"R1","type":"R-7.62","x":8,"y":6},{"ref":"R2","type":"R-7.62","x":8,"y":14}],"nets":[{"name":"A","pins":["R1.1","R2.1"]},{"name":"B","pins":["R1.2","R2.2"]}]}' >t.board.json
+"$bin" try t.board.json --json 2>/dev/null | python3 -I -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null || { echo "json-guard: veins try --json: stdout is not one JSON value" >&2; failed=1; }
+
+refused try t.board.json '[{"ref":"R1","dx":-2}]'
+
 printf '{"name":"r","width":30,"height":20,"parts":[{"ref":"R1","type":"R-7.62","x":8,"y":6},{"ref":"R2","type":"R-7.62","x":8,"y":14}],"nets":[{"name":"A","pins":["R1.1","R2.1"]},{"name":"B","pins":["R1.2","R2.2"]}]}' >ro/r.board.json
 chmod a-w ro
 # root can write anywhere: nothing to see then.
