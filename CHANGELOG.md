@@ -33,6 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- `veins check`: for the type `Terminal-3.5-1xN` the answer says to put the number of pins in place of N, and no answer proposes a name that does not exist (#127).
 - `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).
 - `veins show` draws the part names and texts where the factory prints them, those of the back pale (#102).
