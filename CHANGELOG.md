@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- `veins parts buy <board> --shop lcsc` (or `tme`) writes an order file for this shop: codes, quantities, and a search link for each part without a code. No account is needed, and the person pays on the page of the shop (#20).
 - `veins parts find` gives exit code 1 when one need has no result.
 - `veins` command: make, check, place, route, bend, optimize and show a two-layer board.
 - MCP server: an LLM designs a board in stages (parts, schematic, board, placement, tracks, factory files).
