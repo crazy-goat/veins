@@ -1033,11 +1033,14 @@ fn net_pair(it: Item, nets: Vec<Wiring>) -> Option<(u64, u64)> {
     }
 }
 
+/// The longest list of names written at a shared symbol or in a title.
+const LABEL_MOST: u64 = 24
+
 /// Many equal capacitors between the same two supplies, in no block of the
-/// author, become one symbol: (the ref that stays, "CW1..CW60"). The others
-/// leave the items and the nets.
-fn one_for_many(mut items: Vec<Item>, mut nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(str, str)> {
-    let shown = Vec.new<(str, str)>()
+/// author, become one symbol: (the ref that stays, all refs of the symbol). The
+/// others leave the items and the nets.
+fn one_for_many(mut items: Vec<Item>, mut nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(str, Vec<str>)> {
+    let shown = Vec.new<(str, Vec<str>)>()
     let gone = Vec.new<str>()
     let kept = Vec.new<Item>()
     for i in 0..items.len() {
@@ -1063,7 +1066,11 @@ fn one_for_many(mut items: Vec<Item>, mut nets: Vec<Wiring>, blocks: Vec<Block>)
             }
         }
         if same.len() >= 3 {
-            shown.push((it.ref.clone(), "${it.ref}..${same[same.len() - 1]}"))
+            let all = [it.ref.clone()].to_vec()
+            for r in same {
+                all.push(r.clone())
+            }
+            shown.push((it.ref.clone(), all))
             it.value = "${same.len() + 1} x ${it.value}"
             for r in same {
                 gone.push(r.clone())
@@ -1195,6 +1202,12 @@ fn plain_title(items: Vec<Item>, own: Vec<bool>, i: u64, main: u64) -> str {
     label_of(it)
 }
 
+/// "6 lights D1-D6"; without the names where their list is long.
+fn counted_title(what: str, refs: Vec<str>) -> str {
+    let names = ref_list(refs)
+    if names.len() > LABEL_MOST { what.clone() } else { "$what $names" }
+}
+
 /// The blocks of the author, then automatic blocks for the parts in none.
 fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(str, Vec<bool>)> {
     let out = Vec.new<(str, Vec<bool>)>()
@@ -1229,11 +1242,11 @@ fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(s
         }
         let first = items[list[0]].clone()
         let what = if first.kind.starts_with("WS28") || first.kind.starts_with("SK68") { "colour lights" } else { "x ${first.kind}" }
-        let last = list[0]
+        let refs = Vec.new<str>()
         for i in list {
-            last = std.num.max(last, i)
+            refs.push(items[i].ref.clone())
         }
-        out.push(("${list.len()} $what ${first.ref}..${items[last].ref}", own))
+        out.push((counted_title("${list.len()} $what", refs), own))
         list = chain(items, nets, taken)
     }
     let main = items.len()
@@ -1247,8 +1260,7 @@ fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(s
         let lamps = Vec.new<bool>()
         let count = 0u64
         let some = false
-        let from = ""
-        let to = ""
+        let lit = Vec.new<str>()
         for i in 0..items.len() {
             let kind = symbol_kind(items[i])
             keys.push(!taken[i] && (kind == "button" || kind == "switch"))
@@ -1256,10 +1268,7 @@ fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(s
             some = some || keys[i]
             if lamps[i] {
                 count += 1
-                if from.is_empty() {
-                    from = items[i].ref.clone()
-                }
-                to = items[i].ref.clone()
+                lit.push(items[i].ref.clone())
             }
         }
         if some {
@@ -1286,7 +1295,7 @@ fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(s
                     taken[i] = true
                 }
             }
-            out.push(("$count lights $from..$to", lamps))
+            out.push((counted_title("$count lights", lit), lamps))
         }
     }
     // In no block: each IC, module and connector starts one, and the small
@@ -1498,7 +1507,7 @@ fn in_a_row(frames: Vec<Drawing>) -> Drawing {
 }
 
 /// Marks, notes with a place, wires and markup on the placed blocks.
-fn finished(move out: Drawing, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<Note>, many: Vec<(str, str)>, plain: bool) -> Drawing {
+fn finished(move out: Drawing, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<Note>, many: Vec<(str, Vec<str>)>, plain: bool) -> Drawing {
     badges(mut out, items)
     // A note with a place from a person stays there.
     for n in notes {
@@ -1511,10 +1520,16 @@ fn finished(move out: Drawing, items: Vec<Item>, nets: Vec<Wiring>, notes: Vec<N
         }
     }
     for m in many {
+        // A long list does not fit at the symbol; the window shows it.
+        let names = ref_list(m.1)
+        let label: str = if names.len() > LABEL_MOST { "${m.1.len()} x ${stem(m.0)}" } else { names.clone() }
         for i in 0..out.texts.len() {
             if out.texts[i].text == m.0 {
-                out.texts[i].text = m.1.clone()
+                out.texts[i].text = label.clone()
             }
+        }
+        for r in m.1 {
+            out.same.push((r.clone(), names.clone()))
         }
     }
     // Without blocks of the author the drawing keeps only easy wires.

@@ -107,11 +107,52 @@ pub struct Drawing {
     /// Numbers about the drawing, for the SVG file.
     pub stats: str = ""
     pub spots: Vec<Spot> = []
+    /// Parts that share one symbol: (the ref, the names of all of them).
+    pub same: Vec<(str, str)> = []
     pub width: f64 = 0.0
     pub height: f64 = 0.0
     pub lines: Vec<Line> = []
     pub circles: Vec<Circle> = []
     pub texts: Vec<Text> = []
+}
+
+/// The names of parts for a person: "C32, C101-C103". Only a run of 3 or more
+/// numbers that all are in the list becomes a range.
+pub fn ref_list(refs: Vec<str>) -> str {
+    let all = Vec.new<(str, u64, str)>()
+    for r in refs {
+        let n = r.len()
+        while n > 0 && r.byte(n - 1) >= '0' && r.byte(n - 1) <= '9' {
+            n -= 1
+        }
+        all.push((r[0..n].clone(), std.num.parse_u64(r[n..r.len()].clone()) ?? 0, r.clone()))
+    }
+    all.sort_by { a, b =>
+        if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 {
+            Ordering.Less
+        } else if a.0 == b.0 && a.1 == b.1 {
+            Ordering.Equal
+        } else {
+            Ordering.Greater
+        }
+    }
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < all.len() {
+        let j = i + 1
+        while j < all.len() && all[j].0 == all[i].0 && all[j].1 == all[j - 1].1 + 1 {
+            j += 1
+        }
+        if j - i >= 3 {
+            out.push("${all[i].2}-${all[j - 1].2}")
+        } else {
+            for k in i..j {
+                out.push(all[k].2.clone())
+            }
+        }
+        i = j
+    }
+    std.text.join(out, ", ")
 }
 
 fn line(mut d: Drawing, x0: f64, y0: f64, x1: f64, y1: f64, ink: str) {

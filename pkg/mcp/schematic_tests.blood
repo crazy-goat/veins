@@ -125,7 +125,7 @@ test "no example board has symbols or words on each other on its sheet" {
 }
 
 /// True for a pin of one of many equal capacitors: the part has no symbol of
-/// its own, and the sheet names it in a range such as C101..C103.
+/// its own, and the sheet names all of them in one text such as C101-C103.
 fn in_one_symbol(d: schematic.Drawing, pin: str) -> bool {
     let ref: str = pin.split(".")[0].clone()
     for e in d.ends {
@@ -133,9 +133,8 @@ fn in_one_symbol(d: schematic.Drawing, pin: str) -> bool {
             return false
         }
     }
-    let head: str = ref[0..ref.len() - 1].clone()
-    for t in d.texts {
-        if t.text.contains("..") && t.text.contains(head) {
+    for m in d.same {
+        if m.0 == ref {
             return true
         }
     }
@@ -195,4 +194,19 @@ test "each pin of a net has a wire or a name on the sheet" {
         assert bad.is_empty()
         let _ = try std.sys.Fs.remove_tree(dir)
     }
+}
+
+test "a pin that got no wire has no sign until its net is named there" {
+    let d = schematic.Drawing {}
+    d.ends.push(schematic.End { pin: "R1.1", x: 0.0, y: 0.0 })
+    d.ends.push(schematic.End { pin: "R2.1", x: 100.0, y: 0.0 })
+    d.tags.push(schematic.Tag { net: "SIG", x: 0.0, y: 0.0, dir: 1.0, text: -1 })
+    let nets = [schematic.Wiring { name: "SIG", pins: ["R1.1", "R2.1"].to_vec() }].to_vec()
+    let missing = schematic.pins_without_sign(d, nets)
+    assert missing.len() == 1 && missing[0].1 == "R2.1"
+}
+
+test "the names of parts hold only numbers that are there" {
+    assert schematic.ref_list(["C32", "C103", "C101", "C102"].to_vec()) == "C32, C101-C103"
+    assert schematic.ref_list(["D1", "D2", "D4"].to_vec()) == "D1, D2, D4"
 }

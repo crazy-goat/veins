@@ -36,6 +36,8 @@ pub struct Sheet {
     /// The symbols of the parts, and the first prim of the lines of the drawing.
     spots: Vec<(str, Area)> = []
     first: u64 = 0
+    /// Parts that share one symbol: (the ref, the names of all of them).
+    same: Vec<(str, str)> = []
     /// The lines that carry a net, for the light of a whole net.
     wires: Vec<(str, geom.Pt, geom.Pt)> = []
     /// The notes of the selection, the most telling first: they get room first.
@@ -122,7 +124,14 @@ pub fn sheet_of(source: schematic.Drawing, dark: bool) -> Sheet {
     let blocks = block_areas(source)
     let spots = Vec.new<(str, Area)>()
     for a in source.spots {
-        spots.push((a.ref.clone(), Area { x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1 }))
+        let area = Area { x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1 }
+        spots.push((a.ref.clone(), area))
+        // The other parts of a shared symbol stand at the same place.
+        for m in source.same {
+            if m.0 != a.ref && source.same.contains((a.ref.clone(), m.1.clone())) {
+                spots.push((m.0.clone(), area))
+            }
+        }
     }
     let carry = Vec.new<(str, geom.Pt, geom.Pt)>()
     for l in source.lines {
@@ -130,7 +139,7 @@ pub fn sheet_of(source: schematic.Drawing, dark: bool) -> Sheet {
             carry.push((l.net.clone(), geom.Pt { x: l.x0, y: l.y0 }, geom.Pt { x: l.x1, y: l.y1 }))
         }
     }
-    Sheet { width: d.width, height: d.height, prims: prims, pages: pages, notes: notes, blocks: blocks, spots: spots, first: first, wires: carry }
+    Sheet { width: d.width, height: d.height, prims: prims, pages: pages, notes: notes, blocks: blocks, spots: spots, first: first, wires: carry, same: source.same.clone() }
 }
 
 /// One word of the sheet on the screen: the note, its top left corner and the
@@ -171,7 +180,7 @@ priv fn covered(taken: Vec<Area>, a: Area) -> bool {
 /// True when the word is the name of a part: its ref, maybe with a value.
 priv fn names_part(spots: Vec<(str, Area)>, text: str) -> bool {
     for a in spots {
-        if text.starts_with(a.0) && (text.len() == a.0.len() || text.byte(a.0.len()) == ' ') {
+        if text.starts_with(a.0) && (text.len() == a.0.len() || text.byte(a.0.len()) == ' ' || text.byte(a.0.len()) == ',') {
             return true
         }
     }
@@ -336,9 +345,11 @@ pub fn lit_sheet(s: Sheet, b: board.Board, picked: str, panel: str) -> Sheet {
             prims[i].min_px = 2.0
         }
     }
+    // A shared symbol has the label of its first part.
+    let label = label_ref(s.spots, part)
     for spot in boxes {
         // Round the symbol and its label: the frame never crosses a word.
-        let a = with_label(s.notes, spot, part)
+        let a = with_label(s.notes, spot, label)
         let c = [geom.Pt { x: a.x0 - 3.0, y: a.y0 - 3.0 }, geom.Pt { x: a.x1 + 3.0, y: a.y0 - 3.0 }, geom.Pt { x: a.x1 + 3.0, y: a.y1 + 3.0 }, geom.Pt { x: a.x0 - 3.0, y: a.y1 + 3.0 }]
         for k in 0..4u64 {
             add_line(mut prims, c[k], c[(k + 1) % 4], 2.0, 2.0, ink)
@@ -352,9 +363,9 @@ pub fn lit_sheet(s: Sheet, b: board.Board, picked: str, panel: str) -> Sheet {
     let inside = Vec.new<u64>()
     for i in 0..notes.len() {
         let n = notes[i].clone()
-        let named = !part.is_empty() && (n.text == part || n.text.starts_with("$part "))
+        let named = !part.is_empty() && (n.text == label || n.text.starts_with("$label ") || n.text.starts_with("$label, "))
         for spot in boxes {
-            named = named || value_of(s.notes, spot, part, n)
+            named = named || value_of(s.notes, spot, label, n)
         }
         let mine = named || in_list(nets, n.text)
         if named {
@@ -379,7 +390,21 @@ pub fn lit_sheet(s: Sheet, b: board.Board, picked: str, panel: str) -> Sheet {
         names.push(i)
     }
     let pages = page_starts(prims)
-    Sheet { width: s.width, height: s.height, prims: prims, pages: pages, notes: notes, blocks: s.blocks.clone(), spots: s.spots.clone(), first: s.first, own: names }
+    Sheet { width: s.width, height: s.height, prims: prims, pages: pages, notes: notes, blocks: s.blocks.clone(), spots: s.spots.clone(), first: s.first, own: names, same: s.same.clone() }
+}
+
+/// The first part of the symbol of `part`: its name starts the label there.
+priv fn label_ref(spots: Vec<(str, Area)>, part: str) -> str {
+    for a in spots {
+        if a.0 == part {
+            for b in spots {
+                if b.1.x0 == a.1.x0 && b.1.y0 == a.1.y0 {
+                    return b.0.clone()
+                }
+            }
+        }
+    }
+    part.clone()
 }
 
 /// The area of one text of the drawing; its letters have one width.
@@ -399,7 +424,7 @@ priv fn text_area(n: Note) -> Area {
 /// True when the note is the value of `part`: the line below its name.
 priv fn value_of(notes: Vec<Note>, spot: Area, part: str, m: Note) -> bool {
     for n in notes {
-        if n.text == part && within(spot, n.x, n.y, 40.0) && std.f64.abs(m.x - n.x) < 0.5 && m.anchor == n.anchor && m.y >= n.y + 0.5 && m.y - n.y <= n.size * 1.6 {
+        if (n.text == part || n.text.starts_with("$part, ")) && within(spot, n.x, n.y, 40.0) && std.f64.abs(m.x - n.x) < 0.5 && m.anchor == n.anchor && m.y >= n.y + 0.5 && m.y - n.y <= n.size * 1.6 {
             return true
         }
     }
@@ -411,7 +436,7 @@ priv fn value_of(notes: Vec<Note>, spot: Area, part: str, m: Note) -> bool {
 pub fn with_label(notes: Vec<Note>, spot: Area, part: str) -> Area {
     let out = spot
     for n in notes {
-        if (n.text != part && !n.text.starts_with("$part ")) || !within(spot, n.x, n.y, 40.0) {
+        if (n.text != part && !n.text.starts_with("$part ") && !n.text.starts_with("$part, ")) || !within(spot, n.x, n.y, 40.0) {
             continue
         }
         for m in notes {
