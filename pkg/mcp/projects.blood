@@ -61,6 +61,21 @@ pub fn state_dir() -> str needs { std.sys.Env } {
     if home == "." { "" } else { "${home}/.local/state/veins" }
 }
 
+/// The directory of the small pictures of the projects, "" without a home. The
+/// window can make each picture again, so they are in the cache of the system.
+pub fn thumbs_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = if under_test() { "" } else { std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "" }
+    if root.is_empty() {
+        let home = user_home()
+        if home == "." {
+            return ""
+        }
+        let apple: bool = std.sys.Fs.exists("${home}/Library") catch { _ => false }
+        root = if apple { "${home}/Library/Caches" } else { "${home}/.cache" }
+    }
+    "${root}/veins/thumbs"
+}
+
 /// Where a new project goes when the person chooses no other folder.
 pub fn projects_home() -> str needs { std.sys.Env } {
     "${user_home()}/Documents/Veins"
@@ -531,6 +546,9 @@ pub fn change_project(short: str, name: str) -> str needs { std.sys.Fs, std.sys.
             why = "cannot write the registry"
         }
         std.sys.Fs.Lock.release(move lock)
+        if why.is_empty() && name.is_empty() {
+            let _ = try std.sys.Fs.remove("${thumbs_dir()}/${id}")
+        }
         why
     } catch {
         std.sys.IoError { .. } => "cannot write the registry",
