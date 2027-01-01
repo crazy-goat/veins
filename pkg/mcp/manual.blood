@@ -1607,6 +1607,7 @@ fn power_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
             volts.push(tick("v-${n.name}", "${word(lang, "volts")}: <b>${h_esc(n.name)}</b> (${h_esc(at)}): ${shown}"))
         }
     }
+    if f.changed_tests > 0 { s.push("<p class=\"warn\">${word(lang, "test.changed")} ${f.changed_tests}. ${word(lang, "test.look")}</p>") }
     s.push(own_tests(f, lang, items, "before_power"))
     s.push(volts)
     s.push(own_tests(f, lang, items, "powered"))
@@ -1633,13 +1634,18 @@ fn test_place(f: BoardFile, lang: str, items: Vec<Item>, side: str) -> str {
     "<b>${h_esc(side.clone())}</b>"
 }
 
+/// True for a test without own words: the manual has better ones for a short.
+fn wordless(t: std.json.Value) -> bool {
+    text_or(t, "why", "").trim().is_empty() && text_or(t, "if_wrong", "").trim().is_empty()
+}
+
 /// True when a test of the board says that this net does not touch the ground.
 fn short_tested(f: BoardFile, net: str) -> bool {
     for raw in f.tests {
         let t = json_value(raw)
         let a = text_or(t, "a", "")
         let b = text_or(t, "b", "")
-        if text_or(t, "kind", "") != "open" || text_or(t, "when", "before_power") != "before_power" { continue }
+        if text_or(t, "kind", "") != "open" || text_or(t, "when", "before_power") != "before_power" || wordless(t) { continue }
         if a == "net ${net}" && b.starts_with("net ") && is_ground(b[4..].clone()) || b == "net ${net}" && a.starts_with("net ") && is_ground(a[4..].clone()) { return true }
     }
     false
@@ -1780,6 +1786,10 @@ pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
     if !has_size(f) {
         return tool_error("the board has no width and height yet; place the parts first")
     }
+    let untested = tests_missing(f, path)
+    if !untested.is_empty() {
+        return tool_error(untested)
+    }
     let base = if path.ends_with(".board.json") { path[0..path.len() - ".board.json".len()].clone() } else { stem(path) }
     let out = arg_text(args, "out") ?? "${base}.manual.html"
     if !out.ends_with(".html") {
@@ -1788,6 +1798,7 @@ pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
     if read_routed("${run_base(path)}.routed.json") is .Some(r) && r.1 == input_hash(f) {
         f.print_vias = r.0.vias.clone()
     }
+    f.changed_tests = tests_since_mark(f, path).len()
     let profile = (read_maybe("${run_base(path)}.factory") ?? "jlcpcb").trim().clone()
     let words = std.text.split(run_base(path), "/")
     let made = manual_packed(f, lang, Pack { name: words[words.len() - 1].clone(), profile: profile })
@@ -1816,7 +1827,7 @@ pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
     let unwritten = if written is .Some(_) { "" } else { ", \"not_written\": ${std.json.encode("The manual names the file ${parts_of_zip[parts_of_zip.len() - 1]}, which is not written yet: run veins export ${path} before the order.")}" }
     let gap = manual_gaps(f)
     let gaps = if gap.is_empty() { "" } else { ", \"missing_texts\": ${std.json.encode(gap)}" }
-    let text = "{${tests_field(f, path)}\"html\": ${std.json.encode(out)}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}${test_hint}}"
+    let text = "{\"html\": ${std.json.encode(out)}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}${test_hint}}"
     ToolOut { text: text, is_error: false, image: "" }
 }
 

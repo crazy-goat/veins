@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Three messages now give the next step: a missing library part, a missing element, and `veins finish` on a board with no tracks.
 - A part that `component_create` makes from a template or a built-in type now says that its height is an estimate, unless you give the height. A drawn 3D model alone does not make a guessed height known.
 - `veins find` asks a server that did not answer only after 10 minutes again, and says so; `veins providers test jlc-community` asks it at once. A link to a web page now stands under "page with the data sheet" (issue 174).
+- A `distance` test also works for a part that the program placed. Before, it said that the part has no place (#50).
 - `veins providers test jlc-community` gives one line for each of its two servers, with the answer and the time. It says "works in part" and not FAILED when only the maker and data sheet server does not answer. `veins find` then shows the parts first and one short line.
 - With the KiCad source off, a library request is refused, the window fetches nothing and the search offers no KiCad part; a KiCad part without known pins says how to get them (issue 168).
 - In the text fields of the window two clicks mark a word, three mark all and a drag marks a part. The line "The text is long" goes away at the end of the text (#129).
@@ -22,6 +23,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- The button **I have seen the tests** in the window. When a test changes or goes away later, the window, `veins check` and the manual say so until you look again (#73).
+- The stage **Measurements**: `veins export` and `veins manual` need a test of the board that passed, so that a person knows what to measure before the first power on. `veins test <board> --first`, the MCP call `test_add` with `first: true` and the button **Write the first tests** write the first ones (#50).
 - `veins drawing <board>` writes a page to print with the sizes of the board in mm: size, screw holes, plugs at the edges, and the distances of the tests. It prints at true size when it fits on A4 (#68).
 - The 3D file for a box (`veins export <board> --step`, **Save a 3D file** in the window) works as soon as the parts have their places. The answer says while the places can still change (#163).
 - The 3D view starts with a sharp picture that stands still; the button Turn starts and stops the turn. Its buttons look like those of the 2D view (#130).

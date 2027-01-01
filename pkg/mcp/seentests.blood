@@ -1,0 +1,51 @@
+namespace mcp
+
+// The mark "I have seen the tests" of a person. `<name>.seen-tests.json` beside
+// the board keeps the tests of that moment. Only the window writes it: no tool
+// of an agent does.
+
+fn seen_file(path: str) -> str {
+    "${run_base(path)}.seen-tests.json"
+}
+
+/// The tests without the words for the person: other words loosen no test.
+priv fn bare_tests(tests: Vec<str>) -> str {
+    let out = Vec.new<str>()
+    for raw in tests {
+        let t = json_value(raw)
+        let fields = Vec.new<str>()
+        for k in test_keys(t) {
+            if k != "why" && k != "if_wrong" { fields.push("${std.json.encode(k)}: ${test_field(t, k)}") }
+        }
+        out.push("{${std.text.join(fields, ", ")}}")
+    }
+    "{\"tests\": [${std.text.join(out, ", ")}]}"
+}
+
+/// Keep the tests of the board as seen. False when the file cannot be written.
+pub fn mark_tests(f: BoardFile, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    write_whole(seen_file(path), "{\"tests\": [${std.text.join(f.tests, ", ")}]}")
+}
+
+/// True when the mark of the person holds exactly the tests of the board.
+pub fn tests_marked(f: BoardFile, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(old) = read_maybe(seen_file(path)) else { return false }
+    test_changes(bare_tests(board_tests_of(json_value(old))), bare_tests(f.tests)).is_empty()
+}
+
+/// The tests that changed or went away after the mark, one text for each. A
+/// new test is not here: it takes no check away.
+pub fn tests_since_mark(f: BoardFile, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let .Some(old) = read_maybe(seen_file(path)) else { return out }
+    for x in test_changes(bare_tests(board_tests_of(json_value(old))), bare_tests(f.tests)) {
+        if !x.ends_with(" added") { out.push(x.clone()) }
+    }
+    out
+}
+
+/// "2 tests changed or removed after you looked", or "".
+pub fn since_mark_words(changes: Vec<str>) -> str {
+    let n = changes.len()
+    if n == 0 { "" } else { "$n ${if n == 1 { "test" } else { "tests" }} changed or removed after you looked" }
+}

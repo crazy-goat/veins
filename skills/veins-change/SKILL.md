@@ -39,6 +39,7 @@ write it in the board file, then route:
 Show what changed:
   veins show p-7k2m --view board --out after.png
 Say in plain words: what changed in the circuit, which parts moved, what you did
-not check. Then make the factory files again; the old ones are wrong now:
+not check. Then make the factory files again; the old ones are wrong now.
+A project without tests needs `veins test p-7k2m --first` before:
   veins export p-7k2m
   veins manual p-7k2m

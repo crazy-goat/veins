@@ -69,6 +69,8 @@ Placement and print
 `board-use`, `free-side`, `smaller-board`: optional.
 `connector-inside`, `decoupling-far`, `drill-size`: give "edge" or "near".
 `no_mounting_hole`: add M3 holes, or "mounting": "none". `not_checked`: nothing.
+`no_tests`: `veins test <board> --first`, then write tests of what the board must do.
+`tests-changed`: a person marked the tests as seen and some are looser or gone. Put the tests back, or tell the person why; only they set a new mark, in the window.
 `text-owner`, `zone-owner`: the hint gives the line with "of".
 
 Tracks and factory

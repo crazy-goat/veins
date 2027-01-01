@@ -15,7 +15,7 @@ Use the command line program `veins`. Run `veins help` first; when the person ga
 2. `veins new <name>` for a new project. The answer says its ID and the path of the board file.
 3. Write the whole design as JSON into that path (`veins help json start`).
 4. `veins check <name>`. Repair the file until it says OK.
-5. `veins review`, `veins place`, `veins route`, (`veins finish` when content, optional), `veins export`, `veins manual`.
+5. `veins review`, `veins place`, `veins route`, (`veins finish` when content, optional), `veins test`, `veins export`, `veins manual`.
 
 ## Example: a lamp
 
@@ -26,7 +26,7 @@ veins new lamp
 cat > "$HOME/Documents/Veins/lamp/lamp.board.json" <<'EOF'
 {"name":"lamp",
  "parts":[{"ref":"J1","type":"Terminal-3.5-1x2","value":"5V"},{"ref":"R1","type":"R-7.62","value":"330"},{"ref":"D1","type":"LED-5mm","value":"red"}],
- "nets":[{"name":"+5V","pins":["J1.1","R1.1"],"track":"power"},{"name":"LED","pins":["R1.2","D1.A"]},{"name":"GND","pins":["D1.K","J1.2"],"track":"ground"}]}
+ "nets":[{"name":"+5V","pins":["J1.1","R1.1"],"track":"power"},{"name":"LED","pins":["R1.2","D1.A"]},{"name":"GND","pins":["D1.K","J1.2"],"track":"ground"}],"tests":[{"id":"no-short","kind":"open","a":"net +5V","b":"net GND","why":"a short overloads the supply","if_wrong":"look for solder between the pins of J1"}]}
 EOF
 veins check lamp
 veins review lamp
