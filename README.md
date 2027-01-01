@@ -231,6 +231,8 @@ If a client gives no pictures, its `PATH` probably has no `rsvg-convert`.
 veins export led.board.json
 ```
 
+The program writes the first tests itself: what a person measures before the first power on (no short between each supply and the ground). `veins test led.board.json` runs them. A failed test stops the factory files and the manual. Write more for what your board must do: [tests of a board](docs/reference.md#tests-of-a-board).
+
 This writes Gerber files, drill files, a parts list and `led-order.txt` to `led-gerber/`, and `led-upload-to-factory.zip` beside it. Upload this one file to the factory. `led-order.txt` gives size, thickness, layers and colours for the order form. `--out dir` writes the files to `dir`; a `led-gerber/` folder of an earlier export stays as it was. Look at the files in a second Gerber viewer before you order.
 
 ### A box for the board
@@ -268,6 +270,10 @@ veins parts buy led.board.json --lang pl                                  # what
 
 `veins probe led.board.json J1.1 R1.1 --amps 2` shows if two pins are connected, the resistance and the lost voltage. `veins test led.board.json` runs the [tests](docs/reference.md#tests-of-a-board) that the board file has: connections, and distances that must stay, for example between the holes for a box. It gives exit code 1 if the file has no test.
 
+## Try the circuit on the computer
+
+`veins simulate led.board.json` calculates the circuit: which lights and buzzers are on, how often they blink, the current of the supply and the hours of a battery. It needs no tracks. With `--scenario file.json` you say how the switches and sensors stand, which signal goes in and where to [measure](docs/reference.md#simulate-the-circuit). All part values are typical values, so a real board can differ. A part without a model is named, and every point that depends on it is `NOT CALCULATED`.
+
 ## Commands
 
 | Command | What it does |
@@ -290,10 +296,12 @@ veins parts buy led.board.json --lang pl                                  # what
 | `veins export <board> [--out dir]` | Factory files |
 | `veins export <board> --step [--stl]` | 3D file of the board, to design a box |
 | `veins manual <board> [--lang en\|pl]` | Assembly manual (HTML) |
+| `veins drawing <board>` | The board with its sizes, to print at true size (HTML) |
 | `veins note <board> <json>` | Adds your texts and `also_buy` things |
 | `veins answer <board> [<id> <text>]` | Lists the notes that the person wrote in the window, or answers one |
 | `veins parts buy <board> [--lang en\|pl]` | The shopping list |
 | `veins probe`, `veins test` | [Check the copper](#check-the-copper) |
+| `veins simulate <board> [--scenario file.json]` | [Try the circuit](#try-the-circuit-on-the-computer) |
 | `veins open [board or directory]` | Starts the window |
 | `veins find <words> [--json]` | Searches parts on the web |
 | `veins parts find "need" ...` | Finds the best parts for each need, with pin names |

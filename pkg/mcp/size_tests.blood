@@ -14,31 +14,49 @@ test "buzzer kinds, jumper headers and a size that is too small" {
     assert size_of("big").is_none()
 }
 
-test "place --size writes the size, and keeps the file when the parts do not fit" {
+/// A board of two resistors, 60 x 40 mm, not placed.
+fn size_board(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let dir = "${home}/tmp/veins-mcp/tests/${name}-${std.sys.Process.pid()}"
+    // A number of an earlier process: its files are not of this test.
+    let _ = try std.sys.Fs.remove_tree(dir)
+    try std.sys.Fs.make_dir_all(dir)
+    let path = "${dir}/s.board.json"
+    flow_call(path, "board_new", ",\"name\":\"s\"")
+    flow_call(path, "part_add", ",\"ref\":\"R1\",\"type\":\"R-7.62\"")
+    flow_call(path, "part_add", ",\"ref\":\"R2\",\"type\":\"R-7.62\"")
+    flow_call(path, "net_add", ",\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]")
+    flow_call(path, "net_add", ",\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]")
+    flow_call(path, "board_set", ",\"width\":60,\"height\":40")
+    path
+}
+
+// Two tests: each size is a whole placement.
+test "place --size keeps the file when the parts do not fit" {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
-            let home = std.sys.Env.var_non_empty("HOME") ?? "."
-            let dir = "${home}/tmp/veins-mcp/tests/size-${std.sys.Process.pid()}"
-            // A number of an earlier process: its files are not of this test.
-            let _ = try std.sys.Fs.remove_tree(dir)
-            try std.sys.Fs.make_dir_all(dir)
-            let path = "${dir}/s.board.json"
-            flow_call(path, "board_new", ",\"name\":\"s\"")
-            flow_call(path, "part_add", ",\"ref\":\"R1\",\"type\":\"R-7.62\"")
-            flow_call(path, "part_add", ",\"ref\":\"R2\",\"type\":\"R-7.62\"")
-            flow_call(path, "net_add", ",\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]")
-            flow_call(path, "net_add", ",\"name\":\"B\",\"pins\":[\"R1.2\",\"R2.2\"]")
-            flow_call(path, "board_set", ",\"width\":60,\"height\":40")
-            flow_call(path, "board_place", "")
+            let path = size_board("size-small")
             let before = read_maybe(path) ?? ""
+            assert !before.is_empty()
             assert flow_call(path, "board_place", ",\"size\":\"10x10\"").contains("do not fit")
             assert (read_maybe(path) ?? "") == before
+            // Nothing stays behind.
+            let _ = try std.sys.Fs.remove_tree(path[0..path.len() - "/s.board.json".len()])
+        }
+    }
+}
+
+test "place --size writes the size" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let path = size_board("size-new")
             assert flow_call(path, "board_place", ",\"size\":\"30x20\"").contains("resized")
             match try load(path) {
                 .Ok(f) => assert f.width == 30.0 && f.height == 20.0,
                 .Err(_) => assert false,
             }
-            let _ = try std.sys.Fs.remove_tree(dir)
+            // Nothing stays behind.
+            let _ = try std.sys.Fs.remove_tree(path[0..path.len() - "/s.board.json".len()])
         }
     }
 }

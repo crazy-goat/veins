@@ -1,0 +1,39 @@
+namespace providers
+
+test "a source that is off gets no request" {
+    provide { std.sys.Host } {
+    let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-find/sources-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/providers.json"
+    assert(parts.source_on_in(path, "jlc-community") && parts.source_on_in(path, "kicad"))
+    assert(parts.switch_source(path, "jlc-community", false).is_empty())
+    assert(!parts.source_on_in(path, "jlc-community") && parts.source_on_in(path, "kicad"))
+    assert(!parts.switch_source(path, "words", false).is_empty())
+    let c = Context { libraries: "${dir}/lib", user: "${dir}/user", board_parts: .None, settings: path.clone() }
+    let web = search_web(Provider.JlcCommunity, c, Query { text: "NE555" })
+    assert(web.problems.len() == 1 && code_of(web.problems[0].clone()) == "off" && web.parts.is_empty())
+    // No cache directory: nothing was asked and nothing saved was read.
+    assert(!std.sys.Fs.exists("${dir}/lib")?)
+    // A broken file switches the web source off.
+    std.sys.Fs.write(path, std.bytes.of_str("{oops"))?
+    assert(parts.settings_broken(path) && !parts.source_on_in(path, "jlc-community"))
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the kicad source off: no search, no pins and no part, also with its library here" {
+    provide { std.sys.Host } {
+    let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-find/kicad-off-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all("${dir}/lib/My.pretty")?
+    std.sys.Fs.write("${dir}/lib/My.pretty/Two.kicad_mod", std.bytes.of_str(r#"(footprint "Two" (layer "F.Cu") (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")) (pad "2" thru_hole circle (at 5 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")))"#))?
+    let path = "${dir}/providers.json"
+    let c = Context { libraries: "${dir}/lib", user: "${dir}/user", board_parts: .None, settings: path.clone() }
+    // The pins and a new part both come from the shape.
+    let on = shape(Provider.Kicad, c, "kicad:My:Two")
+    assert(on is .Some(k) && parts.pin_count(k) == 2)
+    assert(parts.switch_source(path, "kicad", false).is_empty())
+    assert(shape(Provider.Kicad, c, "kicad:My:Two") is .None && shape(Provider.Kicad, c, "lib:BC547") is .None)
+    assert(search(Provider.Kicad, c, Query { text: "Two", words: ["two"].to_vec() }).is_empty())
+    std.sys.Fs.remove_tree(dir)?
+    }
+}

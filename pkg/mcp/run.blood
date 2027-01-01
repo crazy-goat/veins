@@ -85,6 +85,12 @@ const START_WAIT_MS: u64 = 10000
     /// The results of the runs before this one on the same input, one for each
     /// stage: a bend run goes on from the tracks of a route run.
     earlier: Vec<StageResult> = []
+    /// A run that died: "undone", "kept" or "seen" (see settle_dead).
+    died: str = ""
+    /// The change of the history before a run that died.
+    back: u64 = 0
+    /// The line about the first tests that the run wrote.
+    wrote: str = ""
 }
 
 /// What a new run on the same input keeps of the status before it.
@@ -265,7 +271,8 @@ pub fn unfinished_run(path: str) -> str needs { std.sys.Fs } {
             routing = true
         }
     }
-    if s.state == "done" || !routing || s.results.len() >= s.stages.len() {
+    // A dead run that was cleaned up left the files of before.
+    if s.state == "done" || !s.died.is_empty() || !routing || s.results.len() >= s.stages.len() {
         return ""
     }
     if run_active(base) {
@@ -863,7 +870,7 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
             }
             .None => {
                 status.state = "failed"
-                status.reason = "there is no routing to bend"
+                status.reason = "there are no tracks yet"
                 write_status(base, status)
                 return
             }
@@ -1104,6 +1111,15 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
             write_live(base, "optimize", k.board)
         }
     }
+    let connected = !status.results.is_empty() && status.results[status.results.len() - 1].missing.is_empty()
+    if kind != "trial" && connected {
+        // The tracks and the first tests are one change of the history: one
+        // undo takes both back.
+        status.wrote = write_first(path, true)
+        let words = run_words(status.optimize)
+        let said: str = if words.is_empty() && !status.wrote.is_empty() { "Drew the tracks" } else { words }
+        let _ = history_record(path, "program", said)
+    }
     status.state = "done"
     status.stage = ""
     write_status(base, status)
@@ -1161,6 +1177,7 @@ pub fn run_worker(path: str, kind: str) -> u8 needs { std.sys.Env, std.tasks.Tas
                 if !trial {
                     note_activity(path, tool, std.json.object().finish(), "agent", "done", false)
                     let _ = history_record(path, "program", run_words(status.optimize))
+                    forget_before(base)
                 }
                 std.sys.Fs.Lock.release(move lock)
                 0
@@ -1233,6 +1250,7 @@ fn spawn_worker(program: str, path: str, kind: str) -> u64 needs { std.sys.Proce
 /// Start a run of the given kind and return when the worker has its status.
 pub fn start_run(path: str, kind: str, program: str, wait_ms: u64) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let base = run_base(path)
+    let _ = settle_dead(path)
     let f = try {
         load(path)?
     } catch {
@@ -1262,19 +1280,28 @@ pub fn start_run(path: str, kind: str, program: str, wait_ms: u64) -> ToolOut ne
                     return tool_error("the routing is out of date: the board changed after it. Run board_route again, then board_bend.")
                 }
             }
-            .None => return tool_error("there is no routing to bend. Run board_route first."),
+            .None => return tool_error("There are no tracks yet. First run board_route."),
         }
-    } else if !kind.starts_with("optimize:") && kind != "partial" && kind != "try" {
+    }
+    keep_before(path)
+    if kind != "bend" && kind != "rest" && !kind.starts_with("optimize:") && kind != "partial" && kind != "try" {
         let _ = remove_file(routed)
         let _ = remove_file(straight)
     }
     // The worker of a later run takes the numbers of the steps before it.
     if read_maybe("${base}.route-status.json") is .Some(text) {
         let _ = write_whole("${base}.route-before.json", text)
+    } else {
+        let _ = remove_file("${base}.route-before.json")
     }
     let _ = remove_file("${base}.route-status.json")
     let pid = spawn_worker(program, path, kind)
     if pid == 0 {
+        if read_before(base) is .Some(b) {
+            put_tracks(routed, b.routed)
+            put_tracks(straight, b.straight)
+        }
+        forget_before(base)
         return tool_error("cannot start the worker process ${program}")
     }
     for _ in 0..wait_ms / 50 {
@@ -1326,9 +1353,9 @@ pub fn board_route(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     }
     let path = arg_path(args)
     if arg_text(args, "ground_fill") is .Some(v) {
-        let ok = v == "auto" || v == "lines" || v == "small" || v == "medium" || v == "full"
+        let ok = v == "auto" || v == "lines" || v == "full"
         if !ok {
-            return tool_error("ground_fill must be auto, lines, small, medium or full")
+            return tool_error("ground_fill must be auto, lines or full (small and medium are gone): leave it out for GND as tracks; for the whole back use board_set ground_plane yes")
         }
         if owner_chose(path) {
             return tool_error("the person chose the GND fill in the window; it stays. Call board_route without ground_fill.")
@@ -1440,8 +1467,9 @@ pub fn board_bend(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.P
 }
 
 /// The state of the newest run of a board.
-pub fn route_status(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Clock } {
+pub fn route_status(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     wait_for_change(args)
+    let _ = settle_dead(arg_path(args))
     status_of(args, true)
 }
 
@@ -1497,7 +1525,7 @@ fn status_of(args: std.json.Value, full: bool) -> ToolOut needs { std.sys.Fs, st
     }
     let out = "{\"state\": ${std.json.encode(state)}"
     if full {
-        out = "{\"says\": ${std.json.encode(said_of_run(path, s, state))}, \"state\": ${std.json.encode(state)}"
+        out = "{\"says\": ${std.json.encode(said_of_run(path, s, state))}, \"state\": ${std.json.encode(state)}${if s.wrote.is_empty() { "" } else { ", \"wrote\": ${std.json.encode(s.wrote)}" }}"
     }
     if state == "running" {
         let now = now_s()
@@ -1569,6 +1597,7 @@ pub fn route_stop(args: std.json.Value) -> ToolOut needs { std.sys.Env, std.sys.
     // The killed worker cannot remove them itself.
     let _ = remove_file("${base}.live.json")
     let _ = remove_file("${base}.live.try.json")
+    forget_before(base)
     s.state = "failed"
     s.reason = "stopped by route_stop during stage ${s.stage}"
     write_status(base, s)
@@ -1607,6 +1636,11 @@ pub fn clean_line(path: str) -> str needs { std.sys.Fs } {
 
 /// The state of a run in plain words, with the same words as the window.
 fn said_of_run(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let said = said_of_state(path, s, state)
+    if state == "running" || s.wrote.is_empty() { said } else { "${said} ${s.wrote}" }
+}
+
+fn said_of_state(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let last_open: u64 = 0
     if !s.results.is_empty() {
         let r = s.results[s.results.len() - 1].clone()
@@ -1616,6 +1650,10 @@ fn said_of_run(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs, s
     }
     if state != "running" && s.reason.starts_with("try: ") {
         return s.reason["try: ".len()..].clone()
+    }
+    if s.died == "kept" || s.died == "undone" {
+        let undo = if s.died == "kept" { " On the command line: veins history ${path} --back ${s.back}" } else { "" }
+        return "${dead_words(path)}${undo}"
     }
     let change = ""
     if s.results.len() > 0 {
@@ -1677,7 +1715,7 @@ fn said_of_run(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs, s
             at = i + 1
         }
     }
-    let what = if s.stage == "route" { "connects all pins" } else if s.stage == "optimize" { "looks for gains" } else if s.stage == "devia" { "removes vias" } else if s.stage == "relay" { "shortens tracks" } else if s.stage == "move" { "moves parts to shorten tracks" } else if s.stage == "flow" { "bends tracks" } else if s.stage == "drops" { "rounds the pads" } else { "starts" }
+    let what = if s.stage == "route" { "connects all pins" } else if s.stage == "optimize" { "looks for gains" } else if s.stage == "devia" { "removes vias" } else if s.stage == "relay" { "shortens tracks" } else if s.stage == "move" { "moves parts to shorten tracks" } else if s.stage == "flow" { "finishes tracks" } else if s.stage == "drops" { "rounds the pads" } else { "starts" }
     let said = "The router works, nothing is wrong. Step ${at} of ${s.stages.len()} (${what}), ${secs / 60}:${if secs % 60 < 10 { "0" } else { "" }}${secs % 60}."
     let count = read_count("${run_base(path)}.progress")
     if s.stage == "route" && count.1 > 0 {

@@ -91,10 +91,11 @@ fn test_dir(name: str) -> str needs { std.sys.Env, std.sys.Process } {
     "${home}/tmp/veins-tests/${name}-${std.sys.Process.pid()}"
 }
 
-test "locked vias and tracks stay through partial routing and placement" {
+// Partial routing and placement are two tests: one with both is too slow.
+test "locked vias and tracks stay through partial routing" {
     provide { std.tasks.PoolTasks } {
     provide { std.sys.Host } {
-        let path = lock_board(test_dir("lock-all"), "")
+        let path = lock_board(test_dir("lock-part"), "")
         assert run_kind(path, "finish") == "done"
         let first = locked_all(path)
         assert first.split("\n").len() == 5
@@ -104,6 +105,27 @@ test "locked vias and tracks stay through partial routing and placement" {
         assert locked_all(path) == first
         // A part at an end of a locked track is not moved.
         assert lock_call("part_move", "\"file\":${std.json.encode(path)},\"ref\":\"R2\",\"x\":28,\"y\":12").contains("locked track of net A")
+    }
+    }
+}
+
+test "locked vias and tracks stay through placement" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("lock-place"), "")
+        // Three parts are enough, and place much faster: without R4 and its net.
+        try {
+            let three = load(path)?
+            three.parts.truncate(3)
+            three.nets.remove(1)?
+            three.nc = ["R2.2", "R3.2"].to_vec()
+            save(path, three)?
+        } catch {
+            _ => assert false,
+        }
+        assert run_kind(path, "finish") == "done"
+        let first = locked_all(path)
+        assert first.split("\n").len() == 5
         let placed = lock_call("board_place", "\"file\":${std.json.encode(path)},\"all\":true")
         std.sys.Stdio.eprintln(placed)
         assert !placed.contains("\"isError\":true")
@@ -112,6 +134,7 @@ test "locked vias and tracks stay through partial routing and placement" {
         } catch {
             FileError { .. } => { assert false; return },
         }
+        assert f.parts.len() == 3
         for p in f.parts {
             if p.ref == "R2" { assert p.x == 25.0 && p.y == 8.0 }
             if p.ref == "R1" { assert p.x == 5.0 && p.y == 8.0 }

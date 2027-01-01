@@ -1,0 +1,140 @@
+// The sources of parts: a list and a test. A model can read and test them; only
+// the person switches them, with the command `veins providers on|off`.
+namespace mcp
+
+const SOURCE_NAMES: [str; 4] = ["words", "own", "kicad", "jlc-community"]
+const KICAD_SIZE: str = "about 40 MB to download, 170 MB on disk"
+
+fn source_of(name: str) -> Option<providers.Provider> {
+    if name == "words" {
+        .Some(providers.Provider.Words)
+    } else if name == "own" {
+        .Some(providers.Provider.Own)
+    } else if name == "kicad" {
+        .Some(providers.Provider.Kicad)
+    } else if name == "jlc-community" {
+        .Some(providers.Provider.JlcCommunity)
+    } else {
+        .None
+    }
+}
+
+fn data_of(p: providers.Provider) -> str {
+    match p {
+        .Words => "part of Veins",
+        .Own => "your own parts",
+        .Kicad => "official KiCad libraries",
+        .JlcCommunity => "community data, not official",
+    }
+}
+
+fn source_row(p: providers.Provider) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = providers.name_of(p)
+    let jobs = providers.jobs(p)
+    let absent = name == "kicad" && parts.library_absent(parts.default_dir())
+    let download = if name == "kicad" { "{\"size\": ${std.json.encode(KICAD_SIZE)}, \"command\": ${std.json.encode(parts.library_command())}, \"ask_the_person_first\": true, \"done\": ${!absent}}" } else { "null" }
+    "{\"name\": ${std.json.encode(name)}, \"on\": ${parts.source_on(name)}, \"can_switch\": ${parts.SWITCHED.to_vec().contains(name)}, \"ready\": ${!absent}, \"shape\": ${jobs.shape}, \"search\": ${jobs.catalogue}, \"price_and_stock\": ${jobs.offer}, \"data\": ${std.json.encode(data_of(p))}, \"needs_key\": false, \"needs_network\": ${jobs.offer}, \"download\": ${download}}"
+}
+
+/// One line for a server of the source.
+fn server_line(v: partweb.Server, search: bool) -> str {
+    let after = if search && !v.ok { "; the search works without it" } else { "" }
+    "${v.answer}, ${v.ms / 1000}.${(v.ms % 1000) / 100} s${after}"
+}
+
+/// The two servers of jlc-community as (result, state, JSON list). The state:
+/// "ok", "part" (the search works) or "failed".
+fn servers_test(servers: Vec<partweb.Server>) -> (str, str, str) {
+    let search = servers[0].ok
+    let state: str = if !search { "failed" } else if servers[1].ok { "ok" } else { "part" }
+    let said = Vec.new<str>()
+    let list = Vec.new<str>()
+    for i in 0..servers.len() {
+        let line = server_line(servers[i].clone(), search)
+        said.push("${servers[i].gives}: ${line}")
+        list.push("{\"server\": ${std.json.encode(servers[i].name)}, \"gives\": ${std.json.encode(servers[i].gives)}, \"ok\": ${servers[i].ok}, \"answer\": ${std.json.encode(line)}, \"code\": ${std.json.encode(servers[i].code)}, \"detail\": ${std.json.encode(servers[i].detail)}, \"ms\": ${servers[i].ms}}")
+    }
+    (std.text.join(said, ". "), state, "[${std.text.join(list, ", ")}]")
+}
+
+/// Ask one source a small question. The second value: it works. The third: more
+/// fields of the JSON answer.
+fn source_test(p: providers.Provider) -> (str, bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let name = providers.name_of(p)
+    if !parts.source_on(name) {
+        return ("it is off, so it got no request", false, "")
+    }
+    let c = providers.context(.None)
+    let query = providers.Query { text: "resistor", words: ["resistor"].to_vec(), limit: 3 }
+    match p {
+        .Words => {
+            let n = providers.search(p, c, query).len()
+            ("the word table answers", n > 0, "")
+        }
+        .Own => {
+            let all = providers.search(p, c, providers.Query { limit: 100000 }).len()
+            ("${all} own part(s) in ${c.user}", true, "")
+        }
+        .Kicad => {
+            if parts.library_absent(c.libraries) {
+                ("not downloaded (${KICAD_SIZE}). Ask the person first, then: ${parts.library_command()}", false, "")
+            } else {
+                let n = providers.search(p, c, query).len()
+                ("a search for a resistor gives ${n} part(s)", n > 0, "")
+            }
+        }
+        .JlcCommunity => {
+            // A new cache: a saved answer proves nothing.
+            let trial = "${c.libraries}/.test-${std.sys.Process.pid()}"
+            let servers = partweb.check_servers(partweb.sources("${trial}/.find"), "NE555")
+            let _ = try std.sys.Fs.remove_tree(trial)
+            for v in servers {
+                if v.ok {
+                    partweb.end_pause("${c.libraries}/.find", v.name)
+                }
+            }
+            let (words, state, list) = servers_test(servers)
+            (words, state != "failed", ", \"state\": ${std.json.encode(state)}, \"servers\": ${list}")
+        }
+    }
+}
+
+/// The tool `providers`: the list, or with `test` the answer of one source.
+pub fn providers_tool(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let tried = arg_text(args, "test") ?? ""
+    if !tried.is_empty() {
+        let .Some(p) = source_of(tried) else {
+            return tool_error(no_source())
+        }
+        let (words, good, more) = source_test(p)
+        return ToolOut { text: "{\"name\": ${std.json.encode(tried)}, \"ok\": ${good}, \"result\": ${std.json.encode(words)}${more}}", is_error: false, image: "" }
+    }
+    let rows = Vec.new<str>()
+    for name in SOURCE_NAMES {
+        if source_of(name) is .Some(p) {
+            rows.push(source_row(p))
+        }
+    }
+    let keys = Vec.new<str>()
+    let key_file = parts.keys_path()
+    for name in parts.KEY_NAMES {
+        keys.push("{\"name\": ${std.json.encode(name)}, \"key\": ${std.json.encode(parts.key_state(key_file, name))}}")
+    }
+    let refused = parts.keys_refused(key_file)
+    let key_problem = if refused.is_empty() { "" } else { ", \"key_problem\": ${std.json.encode(refused)}" }
+    let path = parts.settings_path()
+    let broken = if parts.settings_broken(path) { ", \"problem\": ${std.json.encode("the settings file ${path} is broken, so the sources that can be switched are off; repair or delete it")}" } else { "" }
+    ToolOut { text: "{\"sources\": [${std.text.join(rows, ", ")}], \"settings\": ${std.json.encode(path)}${broken}, \"always_there\": \"built-in part types\", \"keys_for_later_shops\": [${std.text.join(keys, ", ")}]${key_problem}}", is_error: false, image: "" }
+}
+
+pub fn no_source() -> str {
+    "there is no such source; the sources: ${std.text.join(SOURCE_NAMES.to_vec(), ", ")}"
+}
+
+/// Switch a source on or off, for the command line. The error: why not, or "".
+pub fn switch_source(name: str, on: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    if source_of(name) is .None {
+        return no_source()
+    }
+    parts.switch_source(parts.settings_path(), name, on)
+}

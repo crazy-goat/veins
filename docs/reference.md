@@ -43,14 +43,22 @@ bin/veins export mine.board.json --out gerber
 bin/veins answer mine.board.json        # all notes from the window, with their answers
 bin/veins answer mine.board.json 1 "Done: the LED is at the edge now."   # answer a note from the window
 bin/veins probe mine.board.json J1.1 R1.1 --amps 2   # the copper between two pins
+bin/veins simulate mine.board.json --scenario dry.json   # what lights up, the current, volts at points
 bin/veins show mine.board.json --view 3d
 bin/veins open mine.board.json          # the board window
 bin/veins help
 bin/veins find BC337                    # a table; --json for machines
 bin/veins parts list                    # a table; --json for machines
+bin/veins providers                     # the sources of parts; --json for machines
+bin/veins providers off jlc-community   # this source gets no request
+bin/veins providers test jlc-community  # ask it one small question
 ```
 
-When a web source does not answer, the JSON of `veins find` and `part_find` has `not_answered` (the text) and `reasons` (`provider`, `code`: `no_network`, `limit`, `broken` or `no_key`). To add a source, see "A new source of parts" in [developer.md](developer.md).
+`veins providers` shows each source of parts: what it gives, on or off, official or community data, what it needs, ready or not. `words` and `own` are part of Veins and stay on; `kicad` and `jlc-community` can be switched off. A source that is off is not used for anything new, also when its library is on the computer: no search, no pins, no new part, no download. Parts that a board has already (in `parts/`) always work. All sources are on until you switch one off. The settings are in one file, `providers.json`, in the settings directory (`~/Library/Application Support/veins/`, or `~/.config/veins/` on Linux; `VEINS_PROVIDERS` names another file), never in a board. A broken file switches `kicad` and `jlc-community` off. The KiCad libraries come with `veins parts fetch all-footprints all-symbols` (about 40 MB to download, 170 MB on disk): ask the person first. A model can list and test the sources (MCP tool `providers`), not switch them.
+
+Keys are for the shops that come later; no source uses one today. Type a key only yourself, in your own terminal: `veins providers key <shop>` (`tme-token`, `tme-secret`, `mouser`, `digikey-id`, `digikey-secret`, `farnell`). The key does not show. The command refuses an argument as a key and a standard input that is not a terminal. The key is in the file `provider-keys` of the settings directory (rights 600, directory 700), or in a variable such as `VEINS_KEY_MOUSER`, which wins. A file that others can read is not used; the message names the command that repairs it. No answer, board or log holds a key: `veins providers` says only `set` or `missing`.
+
+When a web source does not answer, the JSON of `veins find` and `part_find` has `not_answered` (the text) and `reasons` (`provider`, `code`: `no_network`, `limit`, `missing`, `broken`, `local`, `off` or `no_key`). The text names the same cause and what to do. To add a source, see "A new source of parts" in [developer.md](developer.md).
 
 `veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual, `--shop lcsc|tme`: an order file for this shop, with its codes (the field `lcsc` of a part, or `tme` of an own component), the quantities and a search link for each part without a code) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
 
@@ -61,6 +69,21 @@ When a web source does not answer, the JSON of `veins find` and `part_find` has 
 ## Tests of a board
 
 The field `tests` of the board file says what the copper must do and which distances must stay. `veins test <board>` runs all tests, `veins check` runs them too.
+
+You do not need to write a test. The program writes the first tests itself: no short between each supply net and the ground, or, without a supply, one pair of pins that must be joined. It does this when a run connects all pins, and inside `veins export` and `veins manual` (also the window and the MCP tools), when the board has no test of its connections. The history names `program`. It does not change a test of yours, also with the same name. A test that you removed with `test_remove` (`veins test <board> --remove <id>`) is not written again (`<name>.removed-tests` keeps the names).
+
+Only a failed test stops `veins export` and `veins manual`. When no connection joins two parts, there is nothing to measure, and the answer says so.
+
+Change the tests on the command line:
+
+```sh
+veins test led.board.json --add wide distance "edge left" "edge right" max=60
+veins test led.board.json --remove wide
+```
+
+`veins test <board> --first` (tool: `test_add` with `first: true`) writes the first tests again, also removed ones. The manual tells the person to measure them. The 3D file and the KiCad file need no test.
+
+In the window the row **Measurements** opens the tests with their results. **I have seen the tests** keeps them in `<name>.seen-tests.json`. When a test is later changed or removed, the window, `veins check` (`tests-changed`) and the manual say so until you mark the tests again. A new test, or other words in `why` and `if_wrong`, give no message. No tool of an agent sets the mark.
 
 ```json
 "tests": [
@@ -79,6 +102,34 @@ The field `tests` of the board file says what the copper must do and which dista
 - `veins test`: exit code 0 when there is a test and all passed, else 1. In `veins check` a failed test is an error, a test that is not checked is a warning.
 - The history names each test that was added, changed or removed. A change of a test does not make tracks or factory files old.
 - Lua: `test{id="power", kind="connected", a="J1.1", b="R1.1"}`. A new build keeps the tests of the file when the script has none.
+
+## Simulate the circuit
+
+`veins simulate <board>` (MCP: `board_simulate`) calculates the circuit from the moment when the supply comes on. It needs no places and no tracks. It is no stage and no judgement of the design. A scenario file says what Veins cannot know; each field is optional:
+
+```json
+{
+  "sources": [{"at": "J1.1", "ref": "J1.2", "volts": 5}],
+  "set": {"SW1": "2-3", "S1": "pushed", "K1": "on", "RV1": 0.3, "LDR1": 50000},
+  "join": [{"from": "J2.1", "to": "J2.2", "ohms": 10000}, {"from": "J3.1", "to": "J3.2", "led": "white"}],
+  "pins": {"U1.2": "high", "U1.3": {"hz": 1000, "duty": 0.5}},
+  "probe": ["V5", "U1.3", "R1"],
+  "time_ms": 5000,
+  "samples": 20
+}
+```
+
+| Field | What it says |
+|---|---|
+| `sources` | A supply, or a signal: `"wave": "square"` or `"sine"` with `low`, `high`, `hz`, `duty`, or `"steps": [[ms, volts], ...]`. Without it, the supply connectors count by their value (`5V`, `9V battery`, `3xAA holder`). `mah` gives battery hours. |
+| `set` | How parts stand that a person moves: the two pins that a switch joins, `off`, `pushed`, `on` for a relay, 0 to 1 for a potentiometer, the ohms of a light or heat sensor. |
+| `join` | What is connected outside: a resistance, a light (`led`, a colour), or a wire (no `ohms`). |
+| `pins` | What the program does with the pins of its chip: `high`, `low`, `input` or a wave. Veins does not run the program. |
+| `probe` | Points to measure: a net, a pin, or a resistor (its current). |
+
+The answer lists each light and buzzer, the supply current, the battery hours and the probes; the values are of the second half of the time. `assumed` names what nobody said. Veins has typical values for resistors, capacitors, coils, LEDs by colour, common diodes, transistors, MOSFETs, regulators, the 555, comparators (LM339, LM393) and some logic chips (4013, 4040, 4060, 4081, 74HC164). Any other part is `NOT CALCULATED`, and so is every point that depends on it. A supply net keeps its voltage then, and the supply current is without that part.
+
+Compared with ngspice on seven ready circuits with the same typical values, currents on average agree within 1.2 % and blink frequencies within 0.5 %.
 
 ## Check a board file
 
@@ -110,6 +161,14 @@ It writes one self-contained HTML file (default `<name>.manual.html`) in English
 
 The optional field `assembly` of the board file sets the steps: `[{"title", "parts": [...], "note"}]`. Without it, equal parts make one step: low parts first, modules last, and the block order decides between equal ones. The texts of the owner are in `overrides.manual`: `{"parts": {"U1": {"text", "own_page": true}}, "pages": [{"title", "text", "parts", "after"}]}`.
 
+## Drawing with sizes
+
+```sh
+veins drawing <board> [--out file.html] [--open]
+```
+
+It writes one HTML file (default `<name>.drawing.html`) to print on A4: the board from the front with dimension lines for its size, the screw holes and the plugs at the edges, and a table with the places of holes, plugs, buttons and lights. The scale is 1:1 when the paper is large enough, else 1:2, 1:5 or smaller; the page says which. Print at 100 % and measure the line of 50 mm. An own dimension is a test of the kind `distance` in the board file: it is blue in the drawing. A side with more than 6 lines shows none of them; the table has all places.
+
 ## MCP server
 
 The MCP server lets a model create and check a board. It uses MCP over stdio. It keeps no board state. Each call reads the board file, changes it and writes it back. A routing run is a separate process.
@@ -140,15 +199,16 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `erc_accept` | `file`, `rule`, `where`, `reason` | Accepts one electrical warning. `board_check` and `schematic_show` list the findings in `electrical`; an error stops placing, routing and the factory files. |
 | `schematic_list` | `file` | The netlist as text. |
 | `net_set` | `file`, `name`, `width`, `track`, `priority` | Changes the track width, type or priority of a net. `priority`: `first`, `normal` or `last` (also on a track type, `""`: from the type); a first net is laid earlier, pushed away last and changes side by a via 5 times dearer. Locked tracks stay above all. |
-| `board_route` | `ground_fill` | `lines` (default), `small`, `medium`, `full`; `auto` removes the choice. `board_factory` and `board_export` add the GND fill; the choice in the window wins. |
+| `board_route` | `ground_fill` | `lines` (default) or `full`; `auto` removes the choice. `board_factory` and `board_export` add the GND fill; the choice in the window wins. |
 | `part_move` | `file`, `ref`, `x`, `y`, optional `rotation`, `side` | Writes the position in `parts` and deletes the generated position of the part. |
 | `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |
 | `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
 | `board_export` | `file`, optional `rules`, `kicad`, `step`, `stl` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. `kicad: true`: only the KiCad file (below). |
 | `board_test` | `file`, `format` | Runs the tests of the board on its copper and its distances: passed, failed or not checked. |
-| `test_add` | `file`, `tests` or `id`, `kind`, `a`, `b`, `amps`, `max_mv`, `max_mohm`, `mm`, `tol`, `min`, `max`, `axis`, `when`, `why`, `if_wrong` | Adds tests, or changes one with the same `id`. |
+| `test_add` | `file`, `first` or `tests` or `id`, `kind`, `a`, `b`, `amps`, `max_mv`, `max_mohm`, `mm`, `tol`, `min`, `max`, `axis`, `when`, `why`, `if_wrong` | Adds tests, or changes one with the same `id`. |
 | `test_remove` | `file`, `id`, `reason` | Removes a test; the reason goes into the history. |
 | `board_probe` | `file`, `from`, `to`, optional `amps`, `format` | Two probes on the copper. `from` and `to` are pins (`J1.1`, `U1.VCC`) or whole nets (`net GND`). Two pins of one net: connected or open, the resistance of tracks, vias and ground area, the lost voltage at `amps`. Two nets: not connected or a short. Assumed: copper 35 um, wall of a via 18 um, board 1.6 mm, 20 degrees. GND has the same fill as the factory files. With a fill the value comes from a grid of 0.2 mm squares (larger ones on a very large board); it is within about 5 % of a calculation by hand. |
+| `board_simulate` | `file`, optional `sources`, `set`, `join`, `pins`, `probe`, `time_ms`, `samples`, `format` | The circuit on the computer, see [Simulate the circuit](#simulate-the-circuit). |
 | `board_measure` | `file` | Numbers: placed parts, airwires, open connections, vias, copper, errors per rule, change since the last different call, stage and `next`. |
 | `board_place` | `file`, optional `all` | Places the parts that have no position (with `all`: all but mounting holes and parts with `"fixed": true`). Screw terminals and parts with `"edge": true` go to a board edge. Writes only `overrides.placement`. |
 | `part_remove` | `file`, `ref` | Removes a part. Its pins stay in the nets. Returns the error list. |
@@ -169,6 +229,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `route_status` | `file` | `never started`, `running` (stage and seconds), `done` or `failed` (reason). After each finished stage: vias, copper mm, missing connections and verify errors. |
 | `route_stop` | `file` | Stops the run of this board. |
 | `part_find`, `part_search` | `words` | Search real parts on the web, or components and footprints on this computer. |
+| `providers` | optional `test` | The sources of parts: what each gives, on or off, ready or not. `test`: ask one source. It switches nothing. |
 | `component_show`, `component_create` | see `tools/list` | Show or make a component (symbol and footprint). |
 | `library_list`, `library_request` | `words` or `name` | KiCad libraries. A request waits for the person in the window. |
 | `board_manual`, `manual_note` | `file` | The assembly manual and the texts of the owner. |
@@ -271,7 +332,7 @@ A zone, a text (`texts`), a hole part (M2, M3, ...) or a cutout (`{"of": "U3", "
 
 `board_export` also writes `<name>-F_Silkscreen.gto` (front side only) and `<name>-parts.csv` (ref, value, footprint, quantity, LCSC number, data sheet).
 
-`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. Like the other output files, it needs the tracks (the step before is complete).
+`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. It needs the places of the parts, not the tracks: you can design the box first. While the tracks are not complete, the answer says that the places can still change. Save the file again when the board is ready.
 
 - Units are mm. x = 0, y = 0 is the lower left corner of the board. z = 0 is the lower side of the board, +z is its top.
 - The board has its outline, cutouts, thickness (1.6 mm), mounting holes and pin holes. Small via holes are left out. There is no copper and no print.
@@ -326,11 +387,11 @@ There is one window. Each project is a tab. `+` or Cmd+T opens a new tab.
 - The yellow button does your next step: **Draw the tracks**, **Finish and optimize**, **Make the factory files** or **Show the files**. **Make the manual** is below it.
 - **Optimize more…** searches longer for a better board.
 - **Parts** shows **What to buy**, with **Copy list** and **Save CSV**.
-- The gear beside **Tracks** sets how GND is connected: tracks (normal), small areas, large areas or the whole back.
+- The gear beside **Tracks** sets how GND is connected: tracks (normal) or the whole back.
 - **2D** and **3D** change the view of the board. The magnifier finds a part. The camera copies a picture. The eraser removes the tracks.
 - **Labels**, **Parts**, **Both sides**, **Front** and **Back** below the board show or hide things.
 - **What changed** (bottom left) is the history of the board. You can go back.
-- The menu **⋯** has **Show the code**, **Save a 3D file**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
+- The menu **⋯** has **Show the code**, **Save a 3D file**, **Drawing with sizes, to print** (the page of `veins drawing`, it opens in the browser), **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
 
 In the schematic, **Go through the schematic** shows one block at a time. **Done** keeps your mark in `<name>.approved.json`. No tool waits for it.
 
@@ -362,7 +423,8 @@ The stages open in order. The window and the tools use one rule set (`gates` in 
 | Schematic | each part has a symbol and a footprint; each pin is on a net or marked NC; no net has one pin | (always open) |
 | Placement | a size; each part has a place; no errors (overlap, outside the outline) | `board_place` |
 | Tracks | the tracks fit the board, all connected, no rule errors | `board_route`, `board_bend`, `board_optimize` |
-| Outputs | | `board_factory`, `board_export`, `board_manual`, `board_show` with `view: "3d"` |
+| Measurements | the board has tests and they passed ([rules](#tests-of-a-board)) | |
+| Outputs | | `board_factory`, `board_drawing`, `board_show` with `view: "3d"` (after the tracks); `board_export`, `board_manual` (after the measurements) |
 
 A later change locks the later stages again. No file is deleted.
 

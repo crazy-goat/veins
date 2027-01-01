@@ -66,7 +66,10 @@ fn search_builtin(words: Vec<str>, mut out: Vec<str>) {
     }
 }
 
-fn search_libraries(dir: str, words: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+fn search_libraries(dir: str, words: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    if !parts.source_on("kicad") {
+        return
+    }
     for item in names_in(dir) {
         if out.len() >= SEARCH_LIMIT {
             return
@@ -102,7 +105,10 @@ const FOOTPRINT_HITS: u64 = 10
 
 /// Footprints of the collection whose library and name have all words, for
 /// example a battery holder that no symbol names. Best names first.
-fn search_footprints(dir: str, words: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+fn search_footprints(dir: str, words: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    if !parts.source_on("kicad") {
+        return Vec.new<str>()
+    }
     let out = Vec.new<str>()
     if words.is_empty() {
         return out
@@ -160,11 +166,12 @@ fn search_footprints(dir: str, words: Vec<str>) -> Vec<str> needs { std.sys.Fs }
 /// the built-in types, in this order.
 pub fn part_search(args: std.json.Value) -> ToolOut needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let out = search_answer(args)
-    // Without the library this comes first, whatever was asked.
-    if !parts.library_missing(parts.default_dir()) || out.text.starts_with(parts.LIBRARY_GET) {
+    // Without the library, or with its source off, this comes first.
+    let notice = parts.library_notice(parts.default_dir())
+    if notice.is_empty() || out.text.starts_with(notice) {
         return out
     }
-    ToolOut { text: "${parts.LIBRARY_GET}\n${out.text}", is_error: out.is_error, image: out.image.clone() }
+    ToolOut { text: "${notice}\n${out.text}", is_error: out.is_error, image: out.image.clone() }
 }
 
 fn search_answer(args: std.json.Value) -> ToolOut needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -250,6 +257,11 @@ fn search_answer(args: std.json.Value) -> ToolOut needs { std.sys.Process, std.s
             out.push(entry(e.name, "the same transistor as 2N2222: ${e.description}", e.pins, "lib:${e.name}"))
         }
     }
+    // The exact name of a built-in type comes before all.
+    let named: str = builtin_name(query.trim()) ?? ""
+    if !named.is_empty() {
+        out = [entry(named, "built-in type of this name", 0, "builtin")].to_vec()
+    }
     let common = common_type(words)
     // "terminal 2": the ready name.
     if common.ends_with("xN") {
@@ -261,7 +273,7 @@ fn search_answer(args: std.json.Value) -> ToolOut needs { std.sys.Process, std.s
             }
         }
     }
-    if !common.is_empty() {
+    if !common.is_empty() && common != named {
         out.push(entry(common, "built-in type; N is the number of pins. ${pin_meaning(common)}", 0, "builtin"))
     }
     // An order code ends with letters for the case or the reel: cut them.
@@ -463,7 +475,7 @@ pub fn component_show(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.s
         component_of_type(t)
     } else {
         let .Some(rel) = component_path(from) else {
-            return tool_error("from must be builtin, user:<name>, kicad:<Library>:<Name> or file:parts/<name>.part.json")
+            return tool_error("from must be ${FROM_FORMS}")
         }
         let cached = element_of(from)
         let own: Option<parts.Component> = match file {
@@ -485,7 +497,14 @@ pub fn component_show(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.s
             image = png_base64("${base}.png") catch { _ => "" }
         }
     }
-    ToolOut { text: parts.encode(parts.with_model(c)), is_error: false, image: image }
+    // The height of the answer is that of the body in 3D.
+    let shown = c.clone()
+    let t = if is_builtin(from) { part_type(arg_text(args, "type") ?? "") ?? type_from(c) } else { type_from(c) }
+    if !t.pads.is_empty() {
+        shown.footprint.height = body_height(t)
+        shown.height_estimated = height_is_estimate(t)
+    }
+    ToolOut { text: parts.encode(parts.with_model(shown)), is_error: false, image: image }
 }
 
 /// The libraries that can be fetched, which of them are there, and the open
@@ -511,6 +530,10 @@ pub fn library_list(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
 
 /// Ask the person to fetch a library. The window shows the request.
 pub fn library_request(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Env } {
+    // The download of a request would be refused.
+    if !parts.source_on("kicad") {
+        return tool_error("not requested. ${parts.library_advice()}")
+    }
     let name = match arg_text(args, "name") {
         .Some(v) => v,
         .None => return tool_error("missing argument: name (a name of library_list)"),
@@ -550,7 +573,7 @@ fn shortened(s: str, most: u64) -> str {
     if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most)]}..." }
 }
 
-fn long_lines(need: str, found: Vec<str>, dropped: Vec<str>) -> str {
+fn long_lines(need: str, found: Vec<str>, dropped: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
     let text = "${need}\n"
     if !dropped.is_empty() {
         text.push("  nothing has all words; left out: ${std.text.join(dropped, ", ")}\n")
@@ -566,7 +589,8 @@ fn long_lines(need: str, found: Vec<str>, dropped: Vec<str>) -> str {
                 seen.push(key.clone())
                 let about = text_or(v, "description", "")
                 let short = shortened(about, 80)
-                text.push("  ${seen.len()} ${key}  ${num(num_or(v, "pins", 0.0))} pins; ${short}\n")
+                let size: str = if from == "builtin" { type_words(name) } else { "${num(num_or(v, "pins", 0.0))} pins" }
+                text.push("  ${seen.len()} ${key}  ${size}; ${short}\n")
             }
         } catch {
             std.json.Bad { .. } => (),

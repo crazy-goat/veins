@@ -4,7 +4,7 @@ namespace mcp
 // that starts with two spaces is a real call: a tool name and its arguments.
 // howto_tests.blood runs or checks each of them.
 
-const HOWTO_STAGES: str = r#"Veins makes a circuit board in five stages. Do them in this order. Replace led.board.json with your file.
+const HOWTO_STAGES: str = r#"Veins makes a circuit board in six stages. Do them in this order. Replace led.board.json with your file.
 1 parts: put each part in the board file.
   board_new {"file":"led.board.json","name":"led","width":30,"height":20}
 2 schematic: connect each pin to a net, or mark it as not connected.
@@ -13,7 +13,9 @@ const HOWTO_STAGES: str = r#"Veins makes a circuit board in five stages. Do them
   board_place {"file":"led.board.json"}
 4 tracks: route; bend is optional.
   board_route {"file":"led.board.json"}
-5 factory files: check, then write them.
+5 measurements: what the board must do, and what a person measures on it. The program writes the first tests; a failed test stops the files.
+  board_test {"file":"led.board.json"}
+6 factory files: check, then write them.
   board_export {"file":"led.board.json"}
 Each answer ends with `next`. Do that call until you read ALL DONE.
 More: help with a topic: schematic, find a part, new part, board, place, route, check, factory, notes, change a finished board, errors."#
@@ -96,6 +98,7 @@ Mistake 1: you go on with errors in the list.
 Mistake 2: you accept a warning without a reason that is true."#
 
 const HOWTO_FACTORY: str = r#"Use when the tracks are complete. Order:
+  board_test {"file":"led.board.json"}   (the program wrote the first tests; add your own with test_add)
   board_factory {"file":"led.board.json"}
   board_export {"file":"led.board.json"}
   board_manual {"file":"led.board.json","lang":"en"}
@@ -137,11 +140,11 @@ const HOWTO_PROBE: str = r#"Use when you want to know what the copper between tw
   board_probe {"file":"led.board.json","from":"J1.1","to":"R1.1","amps":2}
   board_probe {"file":"led.board.json","from":"net +5V","to":"net GND"}
 (shell: veins probe led.board.json J1.1 R1.1 --amps 2)
-Two pins of one net: connected or OPEN, the resistance of tracks, vias and GND fill, the lost voltage at amps.
-Two nets: NOT CONNECTED or SHORT. A pin has a number or a name: U1.8 or U1.VCC.
+Two pins of one net: are connected, or are not connected (a track is missing), the resistance of tracks, vias and GND fill, the lost voltage at amps.
+Two nets: do not touch, or touch (a short circuit). A pin has a number or a name: U1.8 or U1.VCC.
 The copper is 35 um thick and has 20 degrees: assumed. GND has the fill that the factory files get.
 Tell the person: a multimeter shows about 0 for good copper. They can compare beep or no beep.
-Mistake 1: you read NOT CONNECTED as "no current". Parts between two nets carry current.
+Mistake 1: you read "do not touch" as "no current". Parts between two nets carry current.
 Mistake 2: you call this a test of the circuit. It is about copper only."#
 
 const HOWTO_TESTS: str = r#"Use when you know what the board must do: write it as tests. Veins runs them again after each change.
@@ -159,9 +162,22 @@ Each changed or removed test is in the history, where the person sees it.
 Mistake 1: you make the limit larger until the test passes.
 Mistake 2: you say "the board is tested". These tests are about copper and distances, not about the function."#
 
-const HOWTO_TOPICS: [str; 13] = ["schematic", "find a part", "new part", "board", "place", "route", "check", "factory", "notes", "change a finished board", "probe", "tests", "errors"]
+const HOWTO_SIMULATE: str = r#"Use when you want to know what the circuit does: lights, sound, current, battery, a voltage. It only reads. It needs no places and no tracks.
+  board_simulate {"file":"led.board.json"}
+  board_simulate {"file":"led.board.json","sources":[{"at":"J1.1","ref":"J1.2","wave":"square","high":5,"hz":100}],"probe":["R1","D1.A"],"time_ms":100,"samples":20}
+(shell: veins simulate led.board.json --scenario file.json; the file has the same fields, without file)
+sources: a supply (volts) or a signal: wave square or sine with low, high, hz, duty; or steps [[ms, volts]]. Left out: the supply connectors of the board by their value ("5V", "3xAA holder").
+set, for example {"SW1":"2-3","S1":"pushed","RV1":0.3,"LDR1":50000}: the pins that a switch joins, or "off"; a relay "on"; a potentiometer 0 to 1; the ohms of a sensor.
+join: what the person connects outside: [{"from":"J2.1","to":"J2.2","ohms":10000}] or "led":"white". No ohms: a wire.
+pins, for example {"U1.2":"high","U1.3":{"hz":1000}}: what the program in a chip does: high, low, input or a wave. Veins does not run programs.
+It starts when the supply comes on and the capacitors are empty. The values are of the second half of time_ms.
+NOT CALCULATED: a part has no model, or the point depends on one. Say so to the person; never guess it.
+Mistake 1: you call it a proof. All part values are typical values; a real board can differ.
+Mistake 2: you forget "assumed": how the switches and sensors stand. Try each state that the board must handle."#
 
-/// The text of a topic; "" is the five stages. None: no such topic.
+const HOWTO_TOPICS: [str; 14] = ["schematic", "find a part", "new part", "board", "place", "route", "check", "factory", "notes", "change a finished board", "probe", "simulate", "tests", "errors"]
+
+/// The text of a topic; "" is the six stages. None: no such topic.
 pub fn howto(topic: str) -> Option<str> {
     if json_chapter(topic) is .Some(text) {
         return .Some(text)
@@ -182,6 +198,7 @@ pub fn howto(topic: str) -> Option<str> {
     else if t == "notes" { HOWTO_NOTES }
     else if t == "change a finished board" { HOWTO_CHANGE }
     else if t == "probe" { HOWTO_PROBE }
+    else if t == "simulate" { HOWTO_SIMULATE }
     else if t == "tests" { HOWTO_TESTS }
     else if t == "errors" { HOWTO_ERRORS }
     else if t == "repair" { HOWTO_REPAIR }
@@ -191,11 +208,18 @@ pub fn howto(topic: str) -> Option<str> {
     .Some(text.clone())
 }
 
+fn names_library(text: str) -> bool {
+    text.contains("\"kicad:") || text.contains("\"lib:")
+}
+
 /// The step before all others, shown by the start chapters while the part
-/// library is not there; else "".
+/// library is not there. With the source kicad off: the line that a text with
+/// parts of this source needs. Else "".
 pub fn step_zero(topic: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if ["", "start", "json start", "lua start"].to_vec().contains(topic) && parts.library_missing(parts.default_dir()) {
         "Step 0: ${parts.LIBRARY_GET}\n\n"
+    } else if !parts.source_on("kicad") && names_library(howto(topic) ?? "") {
+        "The parts kicad: and lib: of this text cannot be added now. ${parts.SOURCE_OFF}\n\n"
     } else {
         ""
     }

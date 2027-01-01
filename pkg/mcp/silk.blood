@@ -134,6 +134,8 @@ struct Silk {
     radii: (f64, f64)
     body: str = ""
     signs: Vec<Sign> = []
+    /// The boxes of the words of the plugs, with the plug; true: upright.
+    words: Vec<(str, Keep, bool)> = []
 }
 
 fn nm(v: f64) -> i64 {
@@ -503,6 +505,7 @@ fn write_word(mut s: Silk, text: str, cx: f64, cy: f64, h: f64, upright: bool, g
 /// A word of a plug beside the pin `pad` of the part, its box just pushed to
 /// `texts`. A "+" or "-" in front of it is left to `big_signs`.
 fn plug_text(mut s: Silk, p: Part, t: PartType, pin: str, text: str, cx: f64, cy: f64, h: f64, upright: bool, ground: bool, box: u64) {
+    s.words.push((p.ref.clone(), s.texts[box], upright))
     let alone = text == "+" || text == "-"
     if !alone && !text.starts_with("+ ") && !text.starts_with("- ") {
         write_word(mut s, text, cx, cy, h, upright, ground)
@@ -575,6 +578,37 @@ fn sign_place(s: Silk, g: Sign, a: f64) -> Option<(f64, f64)> {
         }
     }
     best
+}
+
+/// Words of two plugs nearer than this, in one line, read as one, mm.
+const WORDS_APART: f64 = 1.5
+/// The line goes so much past the words: on pins 2.54 mm apart it is one line.
+const LINE_MORE: f64 = 0.62
+
+/// A thin line between the words of two plugs that face each other, so that
+/// "GND GND" reads as two words. It leaves out what has no room.
+fn split_words(mut s: Silk) {
+    for i in 0..s.words.len() {
+        for j in 0..s.words.len() {
+            let a = s.words[i].1
+            let b = s.words[j].1
+            let upright = s.words[i].2
+            if s.words[i].0 == s.words[j].0 || upright != s.words[j].2 { continue }
+            let beside = !upright && std.f64.min(a.y1, b.y1) - std.f64.max(a.y0, b.y0) > 0.5 && b.x0 >= a.x1 - 0.01 && b.x0 - a.x1 < WORDS_APART
+            let below = upright && std.f64.min(a.x1, b.x1) - std.f64.max(a.x0, b.x0) > 0.5 && b.y0 >= a.y1 - 0.01 && b.y0 - a.y1 < WORDS_APART
+            if !beside && !below { continue }
+            // The pictures show these lines too.
+            s.body.push("G04 word line*\n")
+            if beside {
+                let x = (a.x1 + b.x0) / 2.0
+                stroke(mut s, x, std.f64.min(a.y0, b.y0) - LINE_MORE, x, std.f64.max(a.y1, b.y1) + LINE_MORE)
+            } else {
+                let y = (a.y1 + b.y0) / 2.0
+                stroke(mut s, std.f64.min(a.x0, b.x0) - LINE_MORE, y, std.f64.max(a.x1, b.x1) + LINE_MORE, y)
+            }
+            s.body.push("G04 end of word line*\n")
+        }
+    }
 }
 
 /// The signs of the plugs, as large as there is room; else of the size of the
@@ -1695,6 +1729,7 @@ fn draw_silk(f: BoardFile, b: board.Board, min_line: f64, min_height: f64, turn:
     if !f.no_gnd_marks {
         ground_marks(mut s, f, flat.clone(), printed, mut none)
     }
+    split_words(mut s)
     big_signs(mut s)
     // Last, so that no other print moves for these words.
     for l in late {

@@ -1,0 +1,98 @@
+namespace simulate
+
+// Chips by what they do, not by what is inside: an input is high or low, an
+// output is low, high or open. The values are typical ones.
+
+pub const LOW: u64 = 0
+pub const HIGH: u64 = 1
+pub const OPEN: u64 = 2
+
+pub struct Chip {
+    /// "555", "comparator", "flipflop", "and", "ripple", "shift" or "relay".
+    code: str
+    vcc: u64
+    gnd: u64
+    ins: Vec<u64>
+    outs: Vec<u64>
+    /// Ohms of an output that is low and of one that is high, and the volts
+    /// that a high output stays under the supply.
+    low_ohms: f64
+    high_ohms: f64
+    drop: f64 = 0.0
+    /// Bits of a counter that have a pin.
+    bits: Vec<u64> = []
+    /// What the outputs do now, and what the chip remembers.
+    level: Vec<u64> = []
+    memory: Vec<u64> = []
+}
+
+/// The outputs and the memory after the inputs at the voltages `v`.
+pub fn next_state(c: Chip, v: [f64]) -> (Vec<u64>, Vec<u64>) {
+    let level = c.level.clone()
+    let memory = c.memory.clone()
+    let ground = v[c.gnd]
+    let half = (v[c.vcc] + ground) / 2.0
+    let bits = Vec.new<bool>()
+    for i in c.ins {
+        bits.push(v[i] > half)
+    }
+    if c.code == "555" {
+        // Inputs: trigger, threshold, reset, control. Outputs: Q, discharge.
+        let control = v[c.ins[3]] - ground
+        let on = c.memory[0] == 1
+        if v[c.ins[1]] - ground > control { on = false }
+        if v[c.ins[0]] - ground < control / 2.0 { on = true }
+        if v[c.ins[2]] - ground < 0.7 || v[c.vcc] - ground < 1.5 { on = false }
+        memory[0] = if on { 1 } else { 0 }
+        level[0] = if on { HIGH } else { LOW }
+        level[1] = if on { OPEN } else { LOW }
+    } else if c.code == "comparator" {
+        // Less than 0.05 mV apart: the output stays.
+        let apart = v[c.ins[0]] - v[c.ins[1]]
+        if apart > 5e-5 { level[0] = OPEN }
+        if apart < -5e-5 { level[0] = LOW }
+    } else if c.code == "flipflop" {
+        // Inputs: D, clock, set, reset. Outputs: Q, not Q.
+        if bits[1] && memory[1] == 0 { memory[0] = if bits[0] { 1 } else { 0 } }
+        memory[1] = if bits[1] { 1 } else { 0 }
+        if bits[2] { memory[0] = 1 }
+        if bits[3] { memory[0] = 0 }
+        level[0] = memory[0]
+        level[1] = if bits[2] && bits[3] { HIGH } else { 1 - memory[0] }
+    } else if c.code == "and" {
+        level[0] = if bits[0] && bits[1] { HIGH } else { LOW }
+    } else if c.code == "ripple" {
+        // Inputs: clock, clear. It counts when the clock goes down. Two more
+        // outputs are those of the oscillator: not clock, clock.
+        if !bits[0] && memory[1] == 1 { memory[0] = memory[0] + 1 }
+        memory[1] = if bits[0] { 1 } else { 0 }
+        if bits[1] { memory[0] = 0 }
+        for i in 0..c.bits.len() {
+            level[i] = (memory[0] >> c.bits[i]) % 2
+        }
+        if c.outs.len() > c.bits.len() {
+            level[c.bits.len()] = if bits[0] { LOW } else { HIGH }
+            level[c.bits.len() + 1] = if bits[0] { HIGH } else { LOW }
+        }
+    } else if c.code == "shift" {
+        // Inputs: two data inputs, clock, not clear.
+        if bits[2] && memory[1] == 0 {
+            memory[0] = (memory[0] * 2 + (if bits[0] && bits[1] { 1u64 } else { 0u64 })) % 256
+        }
+        memory[1] = if bits[2] { 1 } else { 0 }
+        if !bits[3] { memory[0] = 0 }
+        for i in 0..8u64 {
+            level[i] = (memory[0] >> i) % 2
+        }
+    }
+    (level, memory)
+}
+
+/// A chip with its outputs low and nothing in its memory.
+pub fn chip(code: str, vcc: u64, gnd: u64, ins: Vec<u64>, outs: Vec<u64>, low_ohms: f64, high_ohms: f64) -> Chip {
+    let level = Vec.new<u64>()
+    for _ in outs {
+        level.push(if code == "comparator" { OPEN } else { LOW })
+    }
+    Chip { code: "$code", vcc: vcc, gnd: gnd, ins: ins.clone(), outs: outs.clone(), low_ohms: low_ohms, high_ohms: high_ohms, level: level, memory: [0u64, 0].to_vec() }
+}

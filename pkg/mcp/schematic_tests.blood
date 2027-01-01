@@ -165,7 +165,24 @@ fn unsigned_on_sheet(path: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-test "each pin of a net has a wire or a name on the sheet" {
+// Two tests, so that each stays well inside the time limit on a busy computer.
+test "each pin of a net has a wire or a name on the sheet of each example" {
+    provide { std.sys.Host } {
+        if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
+        let bad = Vec.new<str>()
+        for name in ["bypass", "clock/clock", "crossbar", "finepitch", "shape", "spark", "twist", "weave"] {
+            for x in unsigned_on_sheet("examples/${name}.board.json") {
+                bad.push(x.clone())
+            }
+        }
+        for x in bad {
+            std.sys.Stdio.eprintln("PINS ${x}")
+        }
+        assert bad.is_empty()
+    }
+}
+
+test "each pin of a net has a wire or a name on the sheet of each help circuit" {
     provide { std.sys.Host } {
         if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
         let home = std.sys.Env.var_non_empty("HOME") ?? "."
@@ -173,11 +190,6 @@ test "each pin of a net has a wire or a name on the sheet" {
         let _ = try std.sys.Fs.remove_tree(dir)
         try std.sys.Fs.make_dir_all(dir)
         let bad = Vec.new<str>()
-        for name in ["bypass", "clock/clock", "crossbar", "finepitch", "shape", "spark", "twist", "weave"] {
-            for x in unsigned_on_sheet("examples/${name}.board.json") {
-                bad.push(x.clone())
-            }
-        }
         for name in BLOCK_NAMES {
             let body: str = (howto("json circuits ${name}") ?? "").split("\n{\n")[1].split("\n}\n")[0].clone()
             let open = "{"
@@ -272,12 +284,16 @@ test "a gate that no walk reaches and a pin that the part does not have are on t
     f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 0.0, y: 0.0 })
     f.nets.push(Net { name: "OUT", pins: ["U1.3", "J1.1"].to_vec() })
     f.nets.push(Net { name: "IN", pins: ["U1.2", "R1.1"].to_vec() })
-    f.nets.push(Net { name: "GND", pins: ["U1.7", "U1.1", "J1.2", "R1.2", "R1.Q", "R9.1"].to_vec() })
+    f.nets.push(Net { name: "GND", pins: ["U1.7", "U1.1", "J1.2", "R1.2", "R1.Q", "U1.X", "R9.1"].to_vec() })
     f.blocks.push(SchBlock { name: "Chip", parts: ["U1"].to_vec() })
     f.blocks.push(SchBlock { name: "Out", parts: ["J1"].to_vec() })
     let d = schematic_of(f)
+    // R9 is not there; R1 keeps its symbol, so a note and no pin names R1.Q.
     assert d.stats.contains(" no_part_pins=1 lost_pins=0 ")
-    assert schematic.svg(d).contains(">Q</text>")
+    assert schematic.svg(d).contains(">X</text>")
+    let noted = false
+    for n in schematic_notes(f) { noted = noted || n.0 == "R1" && n.1.contains("no pin Q") }
+    assert noted
 }
 
 test "the number of a problem stands beside the symbols" {

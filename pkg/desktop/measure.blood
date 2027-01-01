@@ -1,0 +1,124 @@
+namespace desktop
+
+// The stage "Measurements" in the window: the tests of the board, their results
+// and the button that writes the first ones.
+
+const MEASURE: str = "Measurements"
+
+/// Run the tests of the board on its tracks. A large board takes 0.3 s.
+fn look_tests(mut s: Viewer, f: mcp.BoardFile) needs { std.sys.Fs } {
+    s.tests = mcp.run_tests(f, s.file)
+    s.tests_gap = mcp.tests_gap(s.tests)
+    s.testable = !mcp.first_tests(f).is_empty()
+    s.tests_unchecked = mcp.unchecked_words(f)
+    s.tests_removed = mcp.first_removed(f, s.file)
+    s.tests_changed = mcp.tests_since_mark(f, s.file)
+    s.tests_marked = mcp.tests_marked(f, s.file)
+}
+
+fn tests_failed(s: Viewer) -> u64 {
+    let n: u64 = 0
+    for t in s.tests {
+        if t.result == "failed" { n += 1 }
+    }
+    n
+}
+
+/// True when each test passed, or there is nothing to measure.
+pub fn all_passed(s: Viewer) -> bool {
+    for t in s.tests {
+        if t.result != "passed" { return false }
+    }
+    !s.tests.is_empty() || !s.testable
+}
+
+/// The value of the row.
+pub fn measure_words(s: Viewer) -> str {
+    let bad = tests_failed(s)
+    let passed: u64 = 0
+    for t in s.tests {
+        if t.result == "passed" { passed += 1 }
+    }
+    if bad > 0 { "$bad failed" } else if !s.tests_changed.is_empty() { "${s.tests_changed.len()} changed" } else if s.tests.is_empty() { if s.testable { "no tests" } else { "nothing to test" } } else if passed < s.tests.len() { "$passed of ${s.tests.len()} passed" } else { "$passed passed" }
+}
+
+/// The air above the row: the text before it keeps its lower edge.
+const MEASURE_AIR: f64 = 5.0
+
+/// The height of the row with its air: it is there when all pins are connected.
+pub fn measure_row_h(s: Viewer, g: Geo) -> f64 {
+    if s.good is .Some(m) && m.routed && open_wires(m) == 0 { g.stage + MEASURE_AIR } else { 0.0 }
+}
+
+/// All that stands between the steps of the tracks and the headline.
+pub fn below_steps_h(s: Viewer, g: Geo) -> f64 {
+    optimize_row_h(s, g) + measure_row_h(s, g)
+}
+
+/// What the column says while a failed test stops the factory files.
+pub fn tests_status(s: Viewer) -> Status {
+    let bad = tests_failed(s)
+    let head: str = if bad == 1 { "1 test of the board failed." } else { "$bad tests of the board failed." }
+    Status { kind: WHO_YOU, who: "Your turn", head: head, sub: "No factory files until it passes. Correct the board, not the test.", next: "Show the tests", act: "tests", other: "Make the factory files", other_act: "gerber" }
+}
+
+/// The button "Write the first tests": one change in the history of the person.
+fn write_first_tests(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if dirty(s.editor) {
+        s.notice = "save the text first"
+        return
+    }
+    let args = try { std.json.Value.parse("{\"file\": ${std.json.encode(s.file)}, \"first\": true}")? } catch { _ => return }
+    let out = mcp.test_add(args)
+    if out.is_error {
+        s.notice = out.text.clone()
+        return
+    }
+    record(s.file, "person")
+    s.notice = ""
+    s.seen_valid = false
+    look(mut s)
+}
+
+/// The button "I have seen the tests". It keeps the tests that the card shows:
+/// a board that changed on the disk a moment ago is shown first.
+fn see_tests(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shown = mcp.since_mark_words(s.tests_changed)
+    look(mut s)
+    if mcp.since_mark_words(s.tests_changed) != shown { return }
+    if (try mcp.load(s.file)) is .Ok(f) {
+        s.notice = if mcp.mark_tests(f, s.file) { "" } else { "cannot write the file beside the board" }
+        s.tests_changed = mcp.tests_since_mark(f, s.file)
+        s.tests_marked = mcp.tests_marked(f, s.file)
+    }
+}
+
+/// The card of the row.
+fn tests_card(mut v: ui.View<Msg>, s: Viewer, l: Ink, width: f64) {
+    heading(mut v, l, MEASURE)
+    if s.tests.is_empty() {
+        lines(mut v, "none", if s.tests_removed { "The board has no tests: the first tests were removed by a person or an agent, so the program does not write them again. The button below brings them back." } else if s.testable { "The board has no tests yet. A test says what you measure on the real board before the first power on. The program writes the first ones when it makes the files." } else { "No connection joins two parts, so there is nothing to measure." }, l.quiet, width)
+        if s.testable { wide_button(mut v, "first", "Write the first tests", l, width, Msg.FirstTests) }
+    }
+    if !s.tests_changed.is_empty() {
+        lines(mut v, "since", "${mcp.since_mark_words(s.tests_changed)}:", l.head, width)
+        for i in 0..s.tests_changed.len() { lines(mut v, "c$i", s.tests_changed[i], l.text, width) }
+    }
+    for i in 0..s.tests.len() {
+        let t = s.tests[i].clone()
+        let sign: str = if t.result == "passed" { "✓" } else if t.result == "failed" { "✗" } else { "?" }
+        lines(mut v, "t$i", "$sign ${t.text}", l.head, width)
+        v.text("w$i", t.id, l.small)
+        if t.result == "failed" && !t.if_wrong.is_empty() { lines(mut v, "f$i", t.if_wrong, l.text, width) }
+    }
+    if !s.tests_unchecked.is_empty() { lines(mut v, "unchecked", s.tests_unchecked, l.head, width) }
+    if !s.tests_marked && (!s.tests.is_empty() || !s.tests_changed.is_empty()) {
+        wide_button(mut v, "seen", "I have seen the tests", l, width, Msg.SeenTests)
+    } else if s.tests_marked && !s.tests.is_empty() {
+        lines(mut v, "marked", "You have seen these tests.", l.quiet, width)
+    }
+    if tests_failed(s) > 0 { wide_button(mut v, "ask", "Ask the agent to repair it", l, width, Msg.AskRepair) }
+    if !s.tests.is_empty() {
+        lines(mut v, "copper", "These results are of the copper and the distances in the drawing. The manual shows where to put the meter on the real board.", l.quiet, width)
+    }
+}

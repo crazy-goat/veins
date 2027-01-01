@@ -467,9 +467,7 @@ test "a click on an error selects the line of its part" {
     assert drawer_lines(s, 40).len() >= 2 && selected(s.editor) == "{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":200,\"y\":10}"
 }
 
-test "the fill switch goes round and a fill lies under the tracks as strips" {
-    assert next_fill("off") == "patches" && next_fill("patches") == "full" && next_fill("full") == "off"
-    assert fill_size("off") == 0.0 && fill_size("full") == 1.0
+test "a fill lies under the tracks as strips" {
     let out = Vec.new<Prim>()
     let square = rect_pts(5.0, 5.0, 10.0, 1.0)
     add_area(mut out, square, [rect_pts(5.0, 5.0, 2.0, 1.0)], SEE_THROUGH)
@@ -588,8 +586,10 @@ test "the library list has two check boxes, groups that open and a filter" {
 test "the cache of the copper counts only with its key; the sign says ready" {
     let key = copper_key("{}", "off")
     assert key != copper_key("{}", "full") && key != copper_key("{ }", "off")
-    assert read_copper("${key} 1 1 0\n", key) is .Some(_)
-    assert read_copper("other 1 1 0\n", key) is .None
+    assert read_copper("${key} 1 1 0 0\n[]\n", key) is .Some(_)
+    assert read_copper("other 1 1 0 0\n[]\n", key) is .None
+    // A cache of before has no list of places.
+    assert read_copper("${key} 1 1 0\n", key) is .None
     let w = Work {}
     show_work(mut w, "Calculating GND fill", 1000000000)
     show_work(mut w, "Calculating GND fill", 5000000000)
@@ -1642,4 +1642,19 @@ test "an error of the schematic comes before parts that wait for a place" {
         let got = status_of(s)
         assert got.head == head && got.sub.contains(word)
     }
+}
+
+test "each place where tracks are too near has its nets, its gap and its point" {
+    let b = board.Board { name: "t", width: 20.0, height: 20.0, pads: [], nets: ["A", "B", "C"].to_vec(), routes: [], clearance: 0.2 }
+    b.routes.push(board.Route { net: "A", pieces: [board.Piece { kind: "line", x0: 2.0, y0: 5.0, x1: 18.0, y1: 5.0 }].to_vec(), layer: "top", width: 0.4 })
+    b.routes.push(board.Route { net: "B", pieces: [board.Piece { kind: "line", x0: 2.0, y0: 5.5, x1: 18.0, y1: 5.5 }].to_vec(), layer: "top", width: 0.4 })
+    b.routes.push(board.Route { net: "C", pieces: [board.Piece { kind: "line", x0: 10.0, y0: 5.5, x1: 10.0, y1: 15.0 }].to_vec(), layer: "top", width: 0.4 })
+    let found = near_places(verify.verify_board(b).violations)
+    assert found.len() == 3
+    assert found[1].words == "A and C: 0.1 mm, 0.2 mm is needed"
+    assert found[0].words == "A and B: 0.1 mm, 0.2 mm is needed"
+    assert std.f64.abs(found[0].y - 5.25) < 0.01
+    // B and C touch and cross: one place.
+    assert found[2].words == "B and C: they touch"
+    assert std.f64.abs(found[2].x - 10.0) < 0.01 && std.f64.abs(found[2].y - 5.5) < 0.01
 }

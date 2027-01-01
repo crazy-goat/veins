@@ -15,6 +15,8 @@ pub struct Copper {
     connected: bool
     clean: bool
     factory: bool
+    /// Where tracks are too near.
+    places: Vec<NearPlace> = []
     /// The board with the fill; None when there is no fill.
     filled: Option<board.Board>
 }
@@ -31,6 +33,7 @@ pub struct Work {
     /// The routed file of the last result of the check, and the result.
     seen: str = ""
     facts: Vec<bool> = []
+    places: Vec<NearPlace> = []
     /// The process that writes the factory files.
     gerber: u64 = 0
     /// The process that makes the assembly manual.
@@ -105,21 +108,23 @@ pub fn drop_old_cache(dir: str, path: str) needs { std.sys.Fs } {
     }
 }
 
-/// The cache text: "key connected clean factory", then the board with its fill.
+/// The cache text: "key connected clean factory places", the list of places, then
+/// the board with its fill. A cache of before has no list: it is made again.
 pub fn read_copper(text: str, key: str) -> Option<Copper> {
     let cut = std.text.split(text, "\n")
     let head = std.text.split(cut[0], " ")
-    if head.len() != 4 || head[0] != key {
+    if head.len() != 5 || cut.len() < 2 || head[0] != key {
         return .None
     }
     let filled: Option<board.Board> = .None
-    if cut.len() > 1 {
-        let rest: str = text[cut[0].len() + 1..].clone()
+    let places = try { std.json.decode<Vec<NearPlace>>(cut[1])? } catch { _ => return .None }
+    if cut.len() > 2 {
+        let rest: str = text[cut[0].len() + cut[1].len() + 2..].clone()
         if !rest.is_empty() {
             filled = try { Option<board.Board>.Some(board.parse(rest)?) } catch { _ => return .None }
         }
     }
-    .Some(Copper { connected: head[1] == "1", clean: head[2] == "1", factory: head[3] == "1", filled: filled })
+    .Some(Copper { connected: head[1] == "1", clean: head[2] == "1", factory: head[3] == "1", places: places, filled: filled })
 }
 
 priv fn flag(on: bool) -> str {
@@ -135,9 +140,8 @@ pub fn run_checker(path: str, fill: str, cache: str) -> u8 needs { std.sys.Fs, s
         _ => return 1,
     }
     b.fills = []
-    let size = fill_size(fill)
-    if size > 0.0 {
-        fill_board(mut b, size)
+    if fill == "full" {
+        fill_board(mut b)
     }
     let facts = Facts {}
     // The factory of the board, as check and export use it.
@@ -146,16 +150,12 @@ pub fn run_checker(path: str, fill: str, cache: str) -> u8 needs { std.sys.Fs, s
     if facts.connected && factory.ends_with(".json") {
         facts.factory = mcp.factory_report(b, factory) is .Some(r) && r.errors == 0
     }
-    let out = "${copper_key(factory_text(factory, text), fill)} ${flag(facts.connected)} ${flag(facts.clean)} ${flag(facts.factory)}\n"
-    if size > 0.0 {
+    let out = "${copper_key(factory_text(factory, text), fill)} ${flag(facts.connected)} ${flag(facts.clean)} ${flag(facts.factory)} ${facts.places.len()}\n${std.json.encode(facts.places)}\n"
+    if fill == "full" {
         out = "${out}${std.json.encode(b)}"
     }
     let done = try std.sys.Fs.write_atomic(cache, std.bytes.of_str(out).view_of())
     if done.is_ok() { 0u8 } else { 1u8 }
-}
-
-priv fn fill_board(mut b: board.Board, size: f64) {
-    fill.apply(mut b, ["top", "bottom"], fill.Options { size: size })
 }
 
 /// The work of the process that writes the factory files.
@@ -169,7 +169,7 @@ pub const MANUAL_ARG: str = "manual-worker"
 
 /// The work of the process that makes the manual and opens it in the browser.
 /// The result file is empty when all went well.
-pub fn run_manual(path: str, show: bool, lang: str) -> u8 needs { std.sys.Fs, std.sys.Process } {
+pub fn run_manual(path: str, show: bool, lang: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let out = mcp.board_manual(manual_args(path, lang))
     let said: str = if out.is_error { out.text.clone() } else { "" }
     let done = try std.sys.Fs.write_atomic("${run_base(path)}.manual-result", std.bytes.of_str(said).view_of())
@@ -236,25 +236,14 @@ pub fn end_process(pid: u64) needs { std.sys.Process } {
     }
 }
 
+/// `run_checker` names its choice `fill`, thus the package is used here.
+priv fn fill_board(mut b: board.Board) {
+    fill.apply(mut b, ["top", "bottom"], fill.Options { size: mcp.FILL_MM })
+}
+
 /// The name of the work of the check.
 pub fn check_name(fill: str) -> str {
     if fill == "off" { "Checking the copper" } else { "Calculating GND fill" }
-}
-
-/// The name of a fill choice, as the button shows it.
-pub fn fill_name(fill: str) -> str {
-    if fill == "patches" || fill == "small" { "fill small" } else if fill == "full" { "fill full" } else { "lines" }
-}
-
-/// What the header says after a change of the choice.
-pub fn fill_said(fill: str) -> str {
-    if fill == "patches" {
-        "GND copper fill, about 3 mm around the tracks"
-    } else if fill == "full" {
-        "GND copper fill on all free area"
-    } else {
-        "GND as tracks"
-    }
 }
 
 const SPIN: [str; 4] = ["◐", "◓", "◑", "◒"]

@@ -14,6 +14,10 @@ const TEXT_LIMIT: u64 = 200
 /// The time of one search, all sources together, in ns.
 const TOTAL_NS: i64 = 5000000000
 const LINK_LIMIT: u64 = 400
+/// A server that did not answer gets no request for this time, in ns.
+const PAUSE_NS: i64 = 600000000000
+const SEARCH_SERVER: str = "jlcsearch"
+const DB_SERVER: str = "jlcpcb-parts-database"
 
 /// The addresses and the cache directory.
 pub struct Sources {
@@ -43,8 +47,75 @@ pub struct Found {
     pub parts: Vec<WebPart>
     /// The sources that did not answer, with the reason.
     pub failed: Vec<str>
-    /// For each of `failed`: "no_network", "limit" or "broken".
+    /// For each of `failed`: "no_network", "limit", "missing", "broken" or
+    /// "local" (this computer could not make the request).
     pub codes: Vec<str>
+}
+
+/// The true cause of a code and what the person can do. `wait` is the rest of
+/// the pause in minutes; 0: no pause.
+fn cause(code: str, wait: u64) -> str {
+    let later: str = if wait == 0 { "" } else { "The program tries again in ${wait} minute${if wait == 1 { "" } else { "s" }}." }
+    if code == "no_network" {
+        "No answer from the server (no network, or the server is too slow). Check the network${if wait == 0 { ", then try again." } else { ". ${later}" }}"
+    } else if code == "limit" {
+        "The source permits no more requests now. ${if wait == 0 { "Try again in a few minutes." } else { later }}"
+    } else if code == "missing" {
+        "A file is not on the server. Your network is good. Try again later; if it stays so, report it to Veins."
+    } else if code == "bad_words" {
+        "The search does not understand this text, use other words."
+    } else if code == "broken" {
+        "The server sent an error or a broken answer. Your network is good. Try again later."
+    } else {
+        "This computer could not make the request."
+    }
+}
+
+/// One text of `failed`: the source, the cause and what to do, the detail.
+fn failure(source: str, code: str, detail: str, wait: u64) -> str {
+    let more = if detail.is_empty() { "" } else { " (${detail})" }
+    "${source}: ${cause(code, wait)}${more}"
+}
+
+fn pause_path(dir: str, server: str) -> str {
+    "${dir}/pause-${server}"
+}
+
+/// The code and the rest in minutes of the pause of a server. A file that is
+/// broken, of the future or not readable means no pause.
+fn pause_of(dir: str, server: str) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    let text: Option<str> = try std.sys.Fs.read_text(pause_path(dir, server))
+    let .Some(t) = text else {
+        return .None
+    }
+    let words = t.split(" ")
+    if words.len() != 2 || (words[1] != "no_network" && words[1] != "limit") {
+        return .None
+    }
+    let since = (std.num.parse_u64(words[0]) ?? 0)
+    let now = std.time.wall_ns()
+    if since > now.to_u64() || now - since.to_i64() >= PAUSE_NS {
+        return .None
+    }
+    let left = PAUSE_NS - (now - since.to_i64())
+    .Some((words[1].clone(), ((left + 59999999999) / 60000000000).to_u64()))
+}
+
+/// Start the pause after a code that asks for one. The result: its minutes,
+/// 0 when there is no pause.
+fn start_pause(dir: str, server: str, code: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if code != "no_network" && code != "limit" {
+        return 0
+    }
+    let wrote = try { std.sys.Fs.write_atomic(pause_path(dir, server), std.bytes.of_str("${std.time.wall_ns()} ${code}").view_of())?
+        true
+    } catch { _ => false }
+    if wrote { (PAUSE_NS / 60000000000).to_u64() } else { 0 }
+}
+
+/// A server answered well: ask it again from now on.
+pub fn end_pause(dir: str, server: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(pause_path(dir, server))
 }
 
 /// The addresses of VEINS_FIND_SEARCH and VEINS_FIND_DB, else the built-in ones.
@@ -117,17 +188,17 @@ fn fresh(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock } {
 /// empty when all is well.
 fn get(url: str, path: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
     if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") {
-        return ("the address is not https", "broken")
+        return ("the address is not https", "local")
     }
     let tmp = "${path}.${std.sys.Process.pid()}"
     let proto = if url.starts_with("https://") { "=https" } else { "=http" }
     let cmd = std.sys.command("curl")
-    for a in ["-sS", "--fail", "--proto", proto, "--max-time", "3", "--max-filesize", "${SIZE_LIMIT}", "-o", tmp.clone(), "--", url.clone()] {
+    for a in ["-sS", "--fail", "-w", "%{http_code}", "--proto", proto, "--max-time", "3", "--max-filesize", "${SIZE_LIMIT}", "-o", tmp.clone(), "--", url.clone()] {
         std.sys.arg(mut cmd, a)
     }
     let done: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
     let .Some(o) = done else {
-        return ("cannot run curl", "broken")
+        return ("cannot run curl", "local")
     }
     let good = match o.status {
         std.sys.Exit.Code { code } => code == 0,
@@ -140,7 +211,7 @@ fn get(url: str, path: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } 
     try {
         std.sys.Fs.rename(tmp, path)?
     } catch {
-        std.sys.IoError { .. } => return ("cannot write the cache", "broken"),
+        std.sys.IoError { .. } => return ("cannot write the cache", "local"),
     }
     ("", "")
 }
@@ -230,14 +301,19 @@ fn parameters_of(attributes: str) -> str {
     date: str = ""
 }
 
+/// A kept row of one part.
+fn kept_sheet(s: Sources, lcsc: u64) -> Option<Sheet> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(kept) = fresh("${s.dir}/lcsc-${lcsc}.json") else {
+        return .None
+    }
+    try { .Some(std.json.decode<Sheet>(kept.0)?) } catch { _ => .None }
+}
+
 /// The database row of one part; `db` is opened at the first need.
 fn sheet(s: Sources, lcsc: u64, deadline: i64, mut db: Vec<sqlite_read.Db>) -> Sheet needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sqlite_read.SqlError } {
     let path = "${s.dir}/lcsc-${lcsc}.json"
-    if fresh(path) is .Some(kept) {
-        let old: Option<Sheet> = try { .Some(std.json.decode<Sheet>(kept.0)?) } catch { _ => .None }
-        if old is .Some(o) {
-            return o.clone()
-        }
+    if kept_sheet(s, lcsc) is .Some(o) {
+        return o.clone()
     }
     if !db.is_empty() {
         db[0].deadline = deadline
@@ -258,6 +334,86 @@ fn sheet(s: Sources, lcsc: u64, deadline: i64, mut db: Vec<sqlite_read.Db>) -> S
     out
 }
 
+/// One of the two servers, asked alone.
+pub struct Server {
+    pub name: str
+    /// What it gives.
+    pub gives: str
+    pub ok: bool
+    /// "ok", or why not, in a few words.
+    pub answer: str
+    /// The code and the message of a failure; both empty when ok.
+    pub code: str = ""
+    pub detail: str = ""
+    /// Wall time of its requests, in ms.
+    pub ms: i64 = 0
+}
+
+fn brief(code: str) -> str {
+    if code == "no_network" {
+        "no answer in time"
+    } else if code == "limit" {
+        "no more requests now"
+    } else if code == "missing" {
+        "its file is not on the server"
+    } else if code == "broken" {
+        "error or broken answer"
+    } else {
+        "this computer could not make the request"
+    }
+}
+
+fn server(name: str, gives: str, code: str, detail: str, since: i64) -> Server needs { std.sys.Clock } {
+    let ms = (std.time.wall_ns() - since) / 1000000
+    // A refused connection fails at once: that is not a question of time.
+    let answer: str = if code.is_empty() { "ok" } else if code == "no_network" && ms < 2000 { "no answer" } else { brief(code) }
+    Server { name: name.clone(), gives: gives.clone(), ok: code.is_empty(), answer: answer, code: code.clone(), detail: detail.clone(), ms: ms }
+}
+
+/// Ask each server one small question. Each has its own time, so a slow one
+/// does not take the time of the other. `s.dir` must be a new directory, so
+/// that no kept answer counts. The search server is first.
+pub fn check_servers(s: Sources, words: str) -> Vec<Server> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(s.dir)
+    let start = std.time.wall_ns()
+    let path = "${s.dir}/check.json"
+    let why = get("${s.search}?q=${escape(words)}&limit=1&full=true", path)
+    // Any row shows that the database answers; this one is a NE555.
+    let lcsc: u64 = 7593
+    let code: str = why.1.clone()
+    let detail: str = why.0.clone()
+    if why.0.is_empty() {
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        if hits((text ?? "").clone(), "", 1) is .Some(found) {
+            if found.is_empty() {
+                code = "broken"
+                detail = "the search for ${words} gives no part"
+            } else {
+                lcsc = found[0].lcsc
+            }
+        } else {
+            code = "broken"
+            detail = "the answer is not the expected JSON"
+        }
+    }
+    let out = Vec.new<Server>()
+    out.push(server(SEARCH_SERVER, "search, price, stock", code, detail, start))
+    let start = std.time.wall_ns()
+    let db = Vec.new<sqlite_read.Db>()
+    let code = ""
+    let detail = ""
+    try {
+        let _ = sheet(s, lcsc, start + TOTAL_NS, mut db)?
+    } catch {
+        sqlite_read.SqlError { message, reason } => {
+            code = if reason.is_empty() { "broken" } else { reason.clone() }
+            detail = message.clone()
+        }
+    }
+    out.push(server(DB_SERVER, "maker, data sheet", code, detail, start))
+    out
+}
+
 /// Search the web. Each source can fail alone.
 pub fn find(s: Sources, words: str, package: str, limit: u64) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     find_within(s, words, package, limit, TOTAL_NS)
@@ -273,8 +429,8 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
         std.sys.Fs.make_dir_all(s.dir)?
     } catch {
         std.sys.IoError { .. } => {
-            failed.push("cache: cannot make ${s.dir}")
-            codes.push("broken")
+            failed.push(failure("cache", "local", "cannot make ${s.dir}", 0))
+            codes.push("local")
             return Found { parts: none, failed: failed, codes: codes }
         }
     }
@@ -285,31 +441,59 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
     let name = if name.len() > s.dir.len() + 200 { name[0..s.dir.len() + 200].clone() } else { name }
     let answer = fresh(name)
     if answer is .None {
-        let why = get(url, name)
-        if !why.0.is_empty() {
-            failed.push("jlcsearch (search, stock): ${why.0}")
-            codes.push(why.1.clone())
+        if pause_of(s.dir, SEARCH_SERVER) is .Some(p) {
+            failed.push(failure("jlcsearch (search, stock)", p.0, "", p.1))
+            codes.push(p.0.clone())
+        } else {
+            let why = get(url, name)
+            if !why.0.is_empty() {
+                let wait = start_pause(s.dir, SEARCH_SERVER, why.1)
+                // HTTP 400: the same words get the same answer, so "later" is not true.
+                let said: str = if why.0.ends_with("error: 400") { "bad_words" } else { why.1.clone() }
+                failed.push(failure("jlcsearch (search, stock)", said, why.0, wait))
+                codes.push(why.1.clone())
+            }
+            answer = fresh(name)
         }
-        answer = fresh(name)
     }
     let .Some(got) = answer else {
         return Found { parts: none, failed: failed, codes: codes }
     }
     let .Some(found) = hits(got.0, package, limit) else {
         let _ = try std.sys.Fs.remove(name)
-        failed.push("jlcsearch (search, stock): the answer is not the expected JSON")
+        failed.push(failure("jlcsearch (search, stock)", "broken", "the answer is not the expected JSON", 0))
         codes.push("broken")
         return Found { parts: none, failed: failed, codes: codes }
     }
     let db = Vec.new<sqlite_read.Db>()
     let down = false
+    let pause = pause_of(s.dir, DB_SERVER)
+    // The search comes first and can leave little time. The database had its
+    // full time with four fifths of it, 4 s of the 5 s.
+    let full = (deadline - std.time.wall_ns()) * 5 >= total * 4
+    // A database that gave one row answers, so it gets no pause.
+    let asked: u64 = 0
     for i in 0..found.len() {
         found[i].search_date = got.1.clone()
-        if down {
-            continue
+        // A kept row needs no server.
+        let old = kept_sheet(s, found[i].lcsc)
+        if old is .None {
+            if down {
+                continue
+            }
+            if pause is .Some(p) {
+                down = true
+                failed.push(failure("jlcpcb-parts-database (maker, pdf)", p.0, "", p.1))
+                codes.push(p.0.clone())
+                continue
+            }
         }
         try {
-            let row = sheet(s, found[i].lcsc, deadline, mut db)?
+            let row = if old is .Some(o) { o.clone() } else {
+                let new = sheet(s, found[i].lcsc, deadline, mut db)?
+                asked += 1
+                new.clone()
+            }
             found[i].maker = row.maker.clone()
             found[i].pdf = row.pdf.clone()
             found[i].parameters = row.parameters.clone()
@@ -317,8 +501,12 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
         } catch {
             sqlite_read.SqlError { message, reason } => {
                 down = true
-                failed.push("jlcpcb-parts-database (maker, pdf): ${message}")
-                codes.push(if reason.is_empty() { "broken" } else { reason.clone() })
+                let code: str = if reason.is_empty() { "broken" } else { reason.clone() }
+                // A short time that ran out says nothing about the server.
+                let cut = !full && deadline - std.time.wall_ns() < 200000000
+                let wait = if asked == 0 && !cut { start_pause(s.dir, DB_SERVER, code) } else { 0 }
+                failed.push(failure("jlcpcb-parts-database (maker, pdf)", code, message, wait))
+                codes.push(code)
             }
         }
     }

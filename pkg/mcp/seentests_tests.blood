@@ -1,0 +1,28 @@
+namespace mcp
+
+test "a loosened and a removed test are told after the mark of a person, and a new mark clears it" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-mcp/tests/seentests-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/t.board.json"
+        let f = new_file("t", 30.0, 20.0)
+        f.tests = [r#"{"id":"a","kind":"distance","a":"R1","b":"R2","max":5,"why":"near"}"#, r#"{"id":"b","kind":"open","a":"R1.1","b":"R2.1"}"#].to_vec()
+        // No mark yet: nothing to compare with.
+        assert !tests_marked(f, path) && tests_since_mark(f, path).is_empty()
+        assert mark_tests(f, path) && tests_marked(f, path)
+        // Other words for the person loosen nothing, a new test neither.
+        f.tests[0] = r#"{"id":"a","kind":"distance","a":"R1","b":"R2","max":5,"why":"other words"}"#
+        assert tests_marked(f, path)
+        f.tests.push(r#"{"id":"c","kind":"open","a":"R1.2","b":"R2.1"}"#)
+        assert tests_since_mark(f, path).is_empty() && !tests_marked(f, path)
+        // One is looser, one is gone.
+        f.tests = [r#"{"id":"a","kind":"distance","a":"R1","b":"R2","max":9}"#].to_vec()
+        let told = tests_since_mark(f, path)
+        assert told.len() == 2 && told[0] == "test a: largest distance in mm was 5, now 9" && told[1] == "test b removed"
+        assert since_mark_words(told) == "2 tests changed or removed after you looked"
+        assert mark_tests(f, path) && tests_since_mark(f, path).is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

@@ -62,10 +62,15 @@ fn base_of(from: str, board_path: str) -> Option<parts.Component> needs { std.sy
         return parts.decode(text)
     }
     if from.starts_with("kicad:") {
-        return providers.from_library(parts.default_dir(), from)
+        return element_of(from)
     }
     match part_type(from) {
-        .Some(t) => .Some(component_of_type(t)),
+        .Some(t) => {
+            // The height of a built-in type is a rough value.
+            let c = component_of_type(t)
+            c.height_default = true
+            .Some(c)
+        }
         .None => .None,
     }
 }
@@ -165,6 +170,10 @@ pub fn component_create(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std
             .Ok(made) => {
                 c.footprint = made.footprint.clone()
                 c.model = made.model.clone()
+                // The axial height is the diameter; some take params.height.
+                let given = (t == "terminal" || t == "radial" || t == "module") && params.get_view("height") is .Some(_)
+                c.height_default = t != "axial" && !given
+                c.family = parts.template_family(t, made.footprint)
             }
             .Err(why) => return tool_error(why.clone()),
         }
@@ -174,7 +183,9 @@ pub fn component_create(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std
         }
         c.footprint = old.footprint.clone()
         c.model = old.model.clone()
+        c.height_default = old.height_default || old.height_estimated || old.footprint.height <= 0.0
         c.origin = old.origin.clone()
+        c.family = if !old.family.is_empty() { old.family.clone() } else if !old.origin.element.is_empty() { old.origin.element.clone() } else { old.name.clone() }
         c.origin.changes = "pins given by component_create; ${old.origin.changes}"
     } else {
         c.footprint = parts.Footprint { pads: free_pads(args), body: parts.box_of(args, "body"), courtyard: parts.box_of(args, "courtyard") }
@@ -187,6 +198,7 @@ pub fn component_create(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std
     }
     if arg_num(args, "height") is .Some(h) {
         c.footprint.height = h
+        c.height_default = false
     }
     c.datasheet = arg_text(args, "datasheet") ?? ""
     c.lcsc = arg_text(args, "lcsc") ?? ""

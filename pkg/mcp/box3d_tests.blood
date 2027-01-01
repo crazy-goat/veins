@@ -68,7 +68,7 @@ test "3D file: each form of a body has the place and size of the 3D view" {
     }
 }
 
-test "3D file: a form that it does not know is a named box and an estimate" {
+test "3D file: a form that it does not know is a named box, its height stays known" {
     let pin = TypePad { name: "1", pin: "1", x: 0.0, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
     let ball = parts.Solid { shape: "sphere", x: 0.0, y: 0.0, z: 1.0, size: [4.0f64, 6.0, 3.0].to_vec() }
     let round = parts.Solid { shape: "box", x: 5.0, y: 0.0, z: 0.0, size: [2.0f64, 2.0, 2.0].to_vec() }
@@ -76,7 +76,55 @@ test "3D file: a form that it does not know is a named box and an estimate" {
     let p = Part { ref: "U1", kind: "Odd", x: 10.0, y: 10.0 }
     provide { std.sys.Host } {
         let m = made_part(p, t, ".", 30.0)
-        assert(m.guess && m.body.name == "U1 Odd (a box for the form sphere)")
+        assert(!m.guess && m.body.name == "U1 Odd (a box for the form sphere)")
         assert(std.f64.abs(m.x1 - m.x0 - 8.0) < 0.05 && std.f64.abs(m.y1 - m.y0 - 6.0) < 0.05 && std.f64.abs(m.z1 - BOARD_MM - 4.0) < 0.05)
     }
+}
+
+test "3D file and window name the same parts with an estimated height" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/heights-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        try std.sys.Fs.make_dir_all("${dir}/parts")
+        let refs = Vec.new<str>()
+        for (ref, name, height) in [("U1", "DIP-8_x", "\"height_estimated\": true"), ("Q1", "TO-92_x", "\"height_estimated\": true"), ("R1", "R_Axial_x", "\"height_estimated\": true"), ("J1", "Box_x", "\"height\": 7"), ("C1", "Box_y", "\"height\": 7, \"height_estimated\": true")] {
+            let pads = "[{\"number\": \"1\", \"x\": 0, \"y\": 0, \"w\": 1.6, \"h\": 1.6, \"drill\": 0.8}, {\"number\": \"2\", \"x\": 7.62, \"y\": 0, \"w\": 1.6, \"h\": 1.6, \"drill\": 0.8}]"
+            try std.sys.Fs.write("${dir}/parts/${name}.part.json", bytes_of("{\"name\": \"${name}\", \"pads\": ${pads}, \"pins\": [{\"number\": \"1\", \"name\": \"1\", \"type\": \"passive\"}, {\"number\": \"2\", \"name\": \"2\", \"type\": \"passive\"}], \"body\": [-1, -2, 9, 2], ${height}, \"source\": \"test\", \"confidence\": \"datasheet\"}"))
+            refs.push("{\"ref\": \"${ref}\", \"type\": \"${name}\", \"from\": \"file:parts/${name}.part.json\", \"x\": ${5 + refs.len() * 14}, \"y\": 10}")
+        }
+        let path = "${dir}/a.board.json"
+        try std.sys.Fs.write(path, bytes_of("{\"name\": \"a\", \"width\": 84, \"height\": 20, \"parts\": [${std.text.join(refs, ", ")}]}"))
+        let f = load(path) catch { _ => new_file("x", 1.0, 1.0) }
+        assert(heights_line(f) == "In 3D the height of R1, C1 is an estimate.")
+        assert(guessed_heights(resolved(f)) == "R1, C1")
+        let a: std.json.Value = try { std.json.decode<std.json.Value>("{\"file\": ${std.json.encode(path)}, \"step\": true}")? } catch { _ => std.json.Value.Null }
+        assert(model_export(a).text.contains("\"estimated_heights\": [\"R1\",\"C1\"]"))
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "the 3D file needs the places only, and it is the same after the tracks" {
+    provide { std.tasks.PoolTasks } { provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/model-early-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        // No place yet: refused.
+        try std.sys.Fs.write(path, bytes_of("{\"name\": \"a\", \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\"}, {\"ref\": \"R2\", \"type\": \"R-7.62\"}], \"nets\": [{\"name\": \"A\", \"pins\": [\"R1.1\", \"R2.1\"]}, {\"name\": \"B\", \"pins\": [\"R1.2\", \"R2.2\"]}]}"))
+        assert told(path, "board_export", ",\"step\":true").contains("First place the parts")
+        try std.sys.Fs.write(path, bytes_of("{\"name\": \"a\", \"width\": 30, \"height\": 20, \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\", \"x\": 15, \"y\": 6}, {\"ref\": \"R2\", \"type\": \"R-7.62\", \"x\": 15, \"y\": 14}], \"nets\": [{\"name\": \"A\", \"pins\": [\"R1.1\", \"R2.1\"]}, {\"name\": \"B\", \"pins\": [\"R1.2\", \"R2.2\"]}]}"))
+        let early = told(path, "board_export", ",\"step\":true")
+        assert early.contains("The places can still change")
+        let first: Option<Vec<u8>> = try std.sys.Fs.read("${dir}/a.step")
+        // The factory files still need the tracks.
+        assert told(path, "board_export", "").contains("First draw the tracks")
+        assert run_kind(path, "fast") == "done"
+        let late = told(path, "board_export", ",\"step\":true")
+        assert !late.contains("The places can still change") && late.contains("a.step")
+        let second: Option<Vec<u8>> = try std.sys.Fs.read("${dir}/a.step")
+        assert first is .Some(x) && second is .Some(y) && x == y && x.len() > 1000
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
 }

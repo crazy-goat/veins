@@ -219,6 +219,59 @@ pub fn template(name: str, p: std.json.Value) -> Result<Made, str> {
     .Ok(Made { footprint: Footprint { cable: cable, pads: pads, body: body, height: height, keepout: keepout }, model: model })
 }
 
+/// The family of a part of a template: the key of the table of heights (the 3D
+/// view), where the template says enough for it.
+pub fn template_family(name: str, f: Footprint) -> str {
+    // The table has pin strips of 2.54 mm only.
+    let strip = f.pads.len() >= 2 && std.f64.abs(std.f64.hypot(f.pads[1].x - f.pads[0].x, f.pads[1].y - f.pads[0].y) - 2.54) < 0.01
+    if name == "dip" {
+        "DIP-"
+    } else if name == "header" && strip {
+        "PinHeader-"
+    } else if name == "socket" && strip {
+        "PinSocket-"
+    } else if name == "to92" {
+        "TO-92"
+    } else if name == "to220" {
+        "TO-220"
+    } else {
+        "template:${name}"
+    }
+}
+
+fn mm_eq(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.001
+}
+
+/// The template of an own component that still has the default height of that
+/// template, known by its 3D shape, or "".
+pub fn old_default(c: Component) -> str {
+    if c.origin.source != "own" || c.model.is_empty() {
+        return ""
+    }
+    let m = c.model[0].clone()
+    if m.size.len() < 2 {
+        return ""
+    }
+    let h = c.footprint.height
+    let tall = m.size[m.size.len() - 1]
+    if m.shape == "cylinder" {
+        return if m.colour == "#30343f" && mm_eq(tall, h) && mm_eq(h, m.size[0] * 1.5) {
+            "radial"
+        } else if m.colour == "#202020" && mm_eq(m.size[0], 4.6) && mm_eq(tall, 5.0) && mm_eq(h, 6.0) {
+            "to92"
+        } else {
+            ""
+        }
+    }
+    for (name, colour, z, shape, height) in [("dip", "#202020", 0.5f64, 3.5f64, 4.0f64), ("soic", "#202020", 0.1, 1.25, 1.75), ("sot23", "#202020", 0.1, 1.0, 1.1), ("header", "#202020", 0.0, 2.5, 9.0), ("socket", "#202020", 0.0, 8.5, 8.5), ("terminal", "#2e7d32", 0.0, 10.0, 10.0), ("to220", "#202020", 3.0, 9.0, 20.0), ("chip", "#303030", 0.0, 0.6, 0.6), ("module", "#0d47a1", 8.0, 1.6, 12.0)] {
+        if m.colour == colour && mm_eq(m.z, z) && mm_eq(tall, shape) && mm_eq(h, height) {
+            return "${name}"
+        }
+    }
+    ""
+}
+
 /// Height by the package in the name of a part, in mm.
 pub fn package_height(name: str) -> Option<f64> {
     for size in ["0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512"] {

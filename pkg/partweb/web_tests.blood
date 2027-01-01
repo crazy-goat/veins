@@ -3,7 +3,7 @@ namespace partweb
 /// A small local server with ranges: /db is a SQLite file of own data and
 /// /api is a search answer. It takes a free port and writes it to base/port.
 const SERVER: str = r#"
-import http.server, sqlite3, os, sys
+import http.server, sqlite3, os, sys, time
 base = sys.argv[1]
 c = sqlite3.connect(base + "/db")
 c.execute("PRAGMA page_size=512")
@@ -22,6 +22,16 @@ open(base + "/api", "w").write('{"components":[{"lcsc":300,"mfr":"AB1-25","packa
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        if self.path.startswith("/slow"):
+            time.sleep(8)
+            return
+        # /wait/1.5/db: the same file, 1.5 s late.
+        if self.path.startswith("/wait/"):
+            _, _, late, self.path = self.path.split("/", 3)
+            time.sleep(float(late))
+        if self.path.startswith("/bad"):
+            self.send_error(400)
+            return
         path = base + "/" + self.path.split("?")[0].strip("/")
         if not os.path.isfile(path):
             self.send_error(404)
@@ -36,11 +46,17 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Last-Modified", "today")
         self.end_headers()
         self.wfile.write(data)
-s = http.server.HTTPServer(("127.0.0.1", 0), H)
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 open(base + "/port.tmp", "w").write(str(s.server_port))
 os.rename(base + "/port.tmp", base + "/port")
 s.serve_forever()
 "#
+
+test "each code has its own cause text" {
+    assert(cause("limit", 0).contains("no more requests") && cause("missing", 0).contains("not on the server"))
+    assert(cause("broken", 0).contains("broken answer") && cause("local", 0).contains("This computer"))
+    assert(cause("no_network", 0).contains("Check the network") && !cause("limit", 0).contains("Check the network"))
+}
 
 test "search, data sheet link from a remote SQLite file, and a source that fails" {
     provide { std.sys.Host } {
@@ -68,15 +84,43 @@ test "search, data sheet link from a remote SQLite file, and a source that fails
     let s = Sources { search: "${at}/api", db: "${at}/db", dir: "${base}/cache" }
     let good = find_within(s, "AB1 x&y", "TO92", 5, 120000000000)
     let bad = find_within(Sources { search: s.search.clone(), db: "${at}/none", dir: "${base}/other" }, "AB1", "", 5, 120000000000)
+    let slow = check_servers(Sources { search: s.search.clone(), db: "${at}/slow", dir: "${base}/slow" }, "AB1")
+    let kept = find_within(Sources { search: s.search.clone(), db: "${at}/slow", dir: "${base}/slowfind" }, "AB1", "", 5, 2000000000)
+    // The database of the search before did not answer: now no request.
+    let again = std.time.wall_ns()
+    let waits = find_within(Sources { search: s.search.clone(), db: "${at}/slow", dir: "${base}/slowfind" }, "AB1", "", 5, 2000000000)
+    let quick = std.time.wall_ns() - again < 1000000000
+    // The search took most of the time: a database that is a little slow gets
+    // no pause for it. With the time for itself it gets one.
+    let tight = find_within(Sources { search: "${at}/wait/1.5/api", db: "${at}/wait/1/db", dir: "${base}/tight" }, "AB1", "", 5, 2000000000)
+    assert(tight.parts.len() == 2 && tight.codes.len() == 1 && tight.codes[0] == "no_network")
+    assert(pause_of("${base}/tight", DB_SERVER) is .None && !tight.failed[0].contains("tries again in"))
+    // A closed port answers at once: that is no matter of time.
+    let shut = find_within(Sources { search: "${at}/wait/1.5/api", db: "http://127.0.0.1:1/db", dir: "${base}/shut" }, "AB1", "", 5, 3000000000)
+    assert(shut.codes[0] == "no_network" && pause_of("${base}/shut", DB_SERVER) is .Some(_))
+    // A broken and a future file are no pause.
+    let _ = try std.sys.Fs.write("${base}/slowfind/pause-jlcpcb-parts-database", std.bytes.of_str("x no_network"))
+    assert(pause_of("${base}/slowfind", DB_SERVER) is .None)
+    let _ = try std.sys.Fs.write("${base}/slowfind/pause-jlcpcb-parts-database", std.bytes.of_str("${std.time.wall_ns() + PAUSE_NS} limit"))
+    assert(pause_of("${base}/slowfind", DB_SERVER) is .None)
+    let both = check_servers(Sources { search: s.search.clone(), db: s.db.clone(), dir: "${base}/both" }, "AB1")
+    let refused = find_within(Sources { search: "${at}/bad", db: s.db.clone(), dir: "${base}/bad" }, "AB1", "", 5, 120000000000)
     std.sys.IoChild.abort(move server)
+    assert(refused.codes[0] == "broken" && refused.failed[0].contains("use other words") && !refused.failed[0].contains("later"))
+    assert(slow.len() == 2 && slow[0].ok && !slow[1].ok && slow[1].gives == "maker, data sheet" && slow[1].code == "no_network" && slow[1].ms >= 3000)
+    assert(kept.parts.len() == 2 && kept.failed.len() == 1 && kept.failed[0].contains("maker"))
+    assert(both[0].ok && both[1].ok)
+    assert(quick && waits.codes[0] == "no_network" && waits.failed[0].contains("tries again in 10 minutes"))
     let offline = find_within(Sources { search: "http://127.0.0.1:1/api", db: s.db.clone(), dir: "${base}/offline" }, "AB1", "", 5, 120000000000)
     assert(good.failed.is_empty() && good.parts.len() == 1)
     let p = good.parts[0].clone()
     assert(p.maker == "Maker300" && p.pdf == "https://example.org/300.pdf" && p.stock == 7)
     assert(p.parameters.starts_with("V:999") && p.db_date == "2026-09-21")
     assert(bad.failed.len() == 1 && bad.parts.len() == 2 && bad.parts[0].pdf.is_empty())
-    // Why: a server that answers 404 is broken, a closed port is no network.
-    assert(bad.codes.len() == 1 && bad.codes[0] == "broken" && offline.codes[0] == "no_network")
+    // Why: a server that answers 404 has no file, a closed port is no network.
+    assert(bad.codes.len() == 1 && bad.codes[0] == "missing" && offline.codes[0] == "no_network")
+    assert(bad.failed[0].contains("not on the server") && !bad.failed[0].contains("Check the network"))
+    assert(offline.failed[0].contains("Check the network"))
     std.sys.Fs.remove_tree(base)?
     }
 }

@@ -22,6 +22,8 @@ pub struct Facts {
     /// The routed board passes the clearance check.
     clean: bool = false
     factory: bool = false
+    /// The places that the clearance check found.
+    places: Vec<NearPlace> = []
 }
 
 pub const GREY: u8 = 0
@@ -62,7 +64,9 @@ pub fn check_copper(mut f: Facts, b: board.Board, factory: str) {
     if !f.connected {
         return
     }
-    f.clean = verify.verify_board(b).violations.is_empty()
+    let found = verify.verify_board(b).violations
+    f.clean = found.is_empty()
+    f.places = near_places(found)
     f.factory = mcp.built_in_report(b, factory) is .Some(r) && r.errors == 0
 }
 
@@ -81,7 +85,19 @@ pub fn write_model(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
     let parts_of_path = std.text.split(run_base(path), "/")
     let name = parts_of_path[parts_of_path.len() - 1].clone()
-    "saved ${name}.step and ${name}.stl beside the board"
+    let more = if out.text.contains("\"places\": ") { ". ${mcp.PLACES_OPEN}" } else { "" }
+    "saved ${name}.step and ${name}.stl beside the board${more}"
+}
+
+/// Write the page with the sizes of the board, as `veins drawing`. Returns the
+/// text for the header and the page to open, "" when there is none.
+pub fn write_drawing(path: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
+    let out = mcp.board_drawing(file_args(path))
+    if out.is_error {
+        return (out.text.clone(), "")
+    }
+    let page = "${run_base(path)}.drawing.html"
+    ("saved ${file_name(page)} beside the board, print it at 100 %", page)
 }
 
 /// Write the factory files beside the board file. The window and the MCP tool
@@ -89,7 +105,9 @@ pub fn write_model(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pr
 pub fn write_gerber(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let out = mcp.board_export(file_args(path))
     if out.is_error {
+        if out.text.contains(" tests failed: ") { return "No factory files: a test of the board failed. See Measurements." }
         return out.text.clone()
     }
-    "the factory files are in ${file_name("${run_base(path)}-gerber")}"
+    let more = if out.text.contains("The program wrote the first tests") { ". The program wrote the first tests" } else { "" }
+    "the factory files are in ${file_name("${run_base(path)}-gerber")}${more}"
 }

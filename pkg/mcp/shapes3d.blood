@@ -2,10 +2,14 @@ namespace mcp
 
 // The shapes of the parts in the 3D picture, by family. Our own simple shapes.
 // The family comes from the name of the footprint and the sizes from its body
-// box and pads. Only the picture uses them: placing and checks do not.
+// box and pads. The picture, the 3D file and the height in the texts use them:
+// placing and checks do not (they keep height_of and the height of the part).
 
 priv const METAL: str = "#b0b0b0"
 priv const BLACK: str = "#202020"
+/// The colour and the width of a drawn leg.
+const LEG: str = "#c0c4cc"
+priv const LEG_MM: f64 = 0.5
 
 priv fn shape_box(x0: f64, y0: f64, x1: f64, y1: f64, z0: f64, z1: f64, colour: str) -> parts.Solid {
     parts.Solid { shape: "box", x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0, z: z0, size: [x1 - x0, y1 - y0, z1 - z0].to_vec(), colour: "$colour" }
@@ -25,7 +29,7 @@ priv fn shape_roll(x: f64, y: f64, z: f64, d: f64, length: f64, along_x: bool, c
 fn shape_to92(t: PartType) -> parts.Solid {
     let d = std.f64.min(std.f64.max(t.x1 - t.x0, t.y1 - t.y0), 4.8)
     let y = t.y0 + d / 2.0
-    parts.Solid { shape: "cylinder", x: (t.x0 + t.x1) / 2.0, y: y, z: 1.5, size: [d, 5.0, std.f64.max(0.0, std.f64.min(t.y1 - y, d * 0.43))].to_vec(), colour: "$BLACK" }
+    parts.Solid { shape: "cylinder", x: (t.x0 + t.x1) / 2.0, y: y, z: 4.0, size: [d, 5.34, std.f64.max(0.0, std.f64.min(t.y1 - y, d * 0.43))].to_vec(), colour: "$BLACK" }
 }
 
 /// The footprint name starts with one of these words.
@@ -76,6 +80,10 @@ priv fn screw_terminal(t: PartType) -> Vec<parts.Solid> {
     out
 }
 
+/// Each ring of a dome goes so deep into the one below: with the same circle in
+/// two bodies, the edges in an STL file would belong to four triangles.
+const RING_IN: f64 = 0.01
+
 /// A standing LED: a rim at the foot and a dome, as slanted rings (a "cone" has
 /// the size [diameter, height, diameter at the top]), so it shows no steps.
 priv fn domed(made: Vec<parts.Solid>) -> Vec<parts.Solid> {
@@ -92,7 +100,7 @@ priv fn domed(made: Vec<parts.Solid>) -> Vec<parts.Solid> {
         for i in 0..8u64 {
             let low = std.f64.PI * i.to_f64() / 16.0
             let high = std.f64.PI * (i.to_f64() + 1.0) / 16.0
-            let ring = shape_can(s.x, s.y, 2.0 * r * std.f64.cos(low), neck + r * std.f64.sin(low), neck + r * std.f64.sin(high), s.colour)
+            let ring = shape_can(s.x, s.y, 2.0 * r * std.f64.cos(low), neck + r * std.f64.sin(low) - RING_IN, neck + r * std.f64.sin(high), s.colour)
             ring.shape = "cone"
             ring.size.push(std.f64.max(2.0 * r * std.f64.cos(high), 0.1))
             out.push(ring)
@@ -126,8 +134,8 @@ priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
     let my = (a.y + b.y) / 2.0
     let out = Vec.new<parts.Solid>()
     if is_one(key, ["DIP-"]) {
-        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.5, 4.0, BLACK))
-        out.push(shape_can(a.x + (if a.x < cx { 1.8 } else { -1.8 }), a.y, 1.0, 4.0, 4.05, "#d0d0d0"))
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.5, 5.08, BLACK))
+        out.push(shape_can(a.x + (if a.x < cx { 1.8 } else { -1.8 }), a.y, 1.0, 5.08, 5.13, "#d0d0d0"))
         for p in t.pads {
             out.push(shape_box(p.x - 0.6, p.y - 0.25, p.x + 0.6, p.y + 0.25, 0.0, 1.5, METAL))
         }
@@ -150,7 +158,7 @@ priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
             }
         }
     } else if is_one(key, ["CP_Radial", "C_Radial"]) {
-        let tall = if small <= 6.5 { 11.0 } else if small <= 8.5 { 12.0 } else if small <= 10.5 { 16.0 } else if small <= 13.0 { 21.0 } else { 26.0 }
+        let tall = if small <= 6.5 { 11.0 } else if small <= 8.5 { 11.5 } else if small <= 10.5 { 20.0 } else if small <= 13.0 { 25.0 } else { 35.5 }
         out.push(shape_can(cx, cy, small, 0.3, tall, "#30343f"))
         out.push(shape_can(cx, cy, small * 0.8, tall, tall + 0.1, METAL))
     } else if is_one(key, ["C_Disc", "C_Rect"]) {
@@ -162,32 +170,32 @@ priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
         out.push(if key.contains("Horizontal") { shape_can(cx, cy, std.f64.min(std.f64.max(w, d), 4.8), 1.5, 6.5, BLACK) } else { shape_to92(t) })
     } else if is_one(key, ["TO-220"]) {
         if key.contains("Horizontal") {
-            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 4.6, BLACK))
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 4.7, BLACK))
         } else {
-            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 3.0, 12.0, BLACK))
-            out.push(shape_box(t.x0, t.y0, t.x1, t.y0 + 1.3, 12.0, 19.0, METAL))
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 3.9, 13.15, BLACK))
+            out.push(shape_box(t.x0, t.y0, t.x1, t.y0 + 1.32, 13.15, 19.65, METAL))
             for p in t.pads {
-                out.push(shape_box(p.x - 0.4, p.y - 0.25, p.x + 0.4, p.y + 0.25, 0.0, 3.0, METAL))
+                out.push(shape_box(p.x - 0.4, p.y - 0.25, p.x + 0.4, p.y + 0.25, 0.0, 3.9, METAL))
             }
         }
     } else if is_one(key, ["PinHeader", "PinSocket"]) && key.contains("Vertical") || is_one(key, ["PinHeader-", "PinSocket-"]) {
         let socket = key.starts_with("PinSocket")
-        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, if socket { 8.5 } else { 2.5 }, BLACK))
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, if socket { 8.5 } else { 2.54 }, BLACK))
         if !socket {
             for p in t.pads {
-                out.push(shape_box(p.x - 0.32, p.y - 0.32, p.x + 0.32, p.y + 0.32, 2.5, 8.5, "#d4af37"))
+                out.push(shape_box(p.x - 0.32, p.y - 0.32, p.x + 0.32, p.y + 0.32, 2.54, 9.54, "#d4af37"))
             }
         }
     } else if is_one(key, ["TerminalBlock"]) {
         return .Some(screw_terminal(t))
     } else if is_one(key, ["Relay"]) {
-        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 15.5, "#2a62d6"))
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 15.8, "#2a62d6"))
     } else if is_one(key, ["Buzzer"]) {
         out.push(shape_can(cx, cy, small, 0.0, 9.5, BLACK))
         out.push(shape_can(cx, cy, 2.0, 9.5, 9.6, "#606060"))
     } else if is_one(key, ["Button", "SW_PUSH"]) {
         out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 3.5, "#404040"))
-        out.push(shape_can(cx, cy, small * 0.55, 3.5, if small > 8.0 { 7.0 } else { 5.0 }, BLACK))
+        out.push(shape_can(cx, cy, small * 0.55, 3.5, 9.5, BLACK))
     } else if is_one(key, ["SW_Slide"]) {
         out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.0, 4.0, METAL))
         out.push(shape_box(cx - 1.5, cy - 0.8, cx, cy + 0.8, 4.0, 8.0, BLACK))
@@ -232,7 +240,7 @@ priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
             out.push(shape_can(cx, cy, 6.0, 7.0, 20.0, "#808080"))
         }
     } else if is_one(key, ["Crystal_HC"]) {
-        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.5, if key.contains("Vertical") { 13.0 } else { 4.0 }, METAL))
+        out.push(shape_box(t.x0, t.y0, t.x1, t.y1, 0.5, if key.contains("Vertical") { 13.46 } else { 5.0 }, METAL))
     } else if is_one(key, ["R_LDR"]) {
         out.push(shape_can(cx, cy, small, 2.0, 4.5, "#c0563a"))
     } else {
@@ -241,8 +249,316 @@ priv fn family_shapes(t: PartType) -> Option<Vec<parts.Solid>> {
     .Some(out)
 }
 
-/// The shapes of a part in the picture. The built-in types have their own.
+/// The largest height above the board of a common family, from a public data
+/// sheet or package drawing (all in mm, read 2027-01-01), or None: then the
+/// height is an estimate. Electrolytic capacitors, screw terminals and buttons
+/// have many heights in shops, so they stay estimates (typical largest value:
+/// Nichicon UVR https://www.nichicon.co.jp/english/series_items/catalog_pdf/e-uvr.pdf
+/// page 2; Omron B3F https://omronfs.omron.com/en_US/ecb/products/pdf/en-b3f.pdf;
+/// Same Sky TB002-500 https://www.sameskydevices.com/product/resource/tb002-500.pdf).
+priv fn family_height(t: PartType) -> Option<f64> {
+    if !t.family.is_empty() && table_height(t, t.family) is .Some(h) {
+        return .Some(h)
+    }
+    table_height(t, if t.element.is_empty() { t.name } else { t.element })
+}
+
+/// The table: the height for a name of a footprint or of a family.
+priv fn table_height(t: PartType, key: str) -> Option<f64> {
+    let lies = key.contains("Horizontal")
+    let stands = key.contains("Vertical")
+    // Yageo RC_L, yageogroup.com PYU-RC_GROUP_51_ROHS_L, page 4, table 1:
+    // H plus tolerance.
+    for (mark, h) in [("0603", 0.55f64), ("0805", 0.6), ("1206", 0.65)] {
+        if key == "R-${mark}" || key.starts_with("R_${mark}_") {
+            return .Some(h)
+        }
+    }
+    // TI drawing N (R-PDIP-T**) 4040049: https://www.ti.com/lit/pdf/mpdi002
+    if key.starts_with("DIP-") {
+        return .Some(5.08)
+    }
+    // Vishay 28766, page 25, MBB 0207: D max.
+    // https://docs.rs-online.com/2a13/0900766b813a54e0.pdf
+    if key == "R-7.62" || key.starts_with("R_Axial") && !stands && std.f64.min(t.x1 - t.x0, t.y1 - t.y0) <= 2.7 {
+        return .Some(2.5)
+    }
+    // Vishay 88503, page 4, DO-41: https://www.vishay.com/docs/88503/1n4001.pdf
+    if key == "D-7.62" || key.starts_with("D_") && !stands && (key.contains("DO-41") || key.contains("DO41")) {
+        return .Some(2.7)
+    }
+    // Vishay 81857, page 3, DO-35: https://www.vishay.com/docs/81857/1n4148.pdf
+    if key.starts_with("D_") && !stands && key.contains("DO-35") {
+        return .Some(1.75)
+    }
+    // Vishay 45171, page 2, size 20: H 5.0 and seating height 3.5.
+    // https://www.vishay.com/docs/45171/kseries.pdf
+    if key == "C-5.0" || (key.starts_with("C_Disc") || key.starts_with("C_Rect")) && std.f64.max(t.x1 - t.x0, t.y1 - t.y0) <= 6.0 {
+        return .Some(8.5)
+    }
+    // Kingbright L-53SRD-C, page 1: 8.6 + 0.25, and 1.0 under the flange.
+    // https://asset.conrad.com/media10/add/160267/c1/-/en/000143138DS01/datasheet-143138-kingbright-l-53-srdc-led-wired-red-circular-5-mm-200-mcd-60-20-ma-185-v.pdf
+    if key == "LED-5mm" || key.starts_with("LED_D5.0mm") && !lies {
+        return .Some(9.85)
+    }
+    // Kingbright L-7104SEC-J3-SZ, page 1: 5.4 + 0.5.
+    // https://docs.rs-online.com/1c03/A700000015793089.pdf
+    if key.starts_with("LED_D3.0mm") && !lies {
+        return .Some(5.9)
+    }
+    // TI drawing LP0003A, formed leads: body 5.34 on 4.0 of lead. It is page 31
+    // of https://www.ti.com/lit/ds/symlink/lm35.pdf
+    if (key.starts_with("TO-92") || key.starts_with("TO92")) && !lies {
+        return .Some(9.34)
+    }
+    // TI drawing KCS0003B: 19.65 from the lead shoulder, 4.7 thick when it
+    // lies. It is page 35 of https://www.ti.com/lit/ds/symlink/ua78m.pdf
+    if key.starts_with("TO-220") {
+        return .Some(if lies { 4.7 } else { 19.65 })
+    }
+    let pitch_254 = key.contains("P2.54") || !key.contains("_P")
+    // Harwin M20, page 147: 2.54 of body and 7.0 of pin.
+    // https://www.farnell.com/datasheets/1712126.pdf
+    if key.starts_with("PinHeader-") || key.starts_with("PinHeader_") && stands && pitch_254 {
+        return .Some(9.54)
+    }
+    // Harwin M20, page 140: https://www.farnell.com/datasheets/1836950.pdf
+    if key.starts_with("PinSocket-") || key.starts_with("PinSocket_") && stands && pitch_254 {
+        return .Some(8.5)
+    }
+    if key.starts_with("Crystal_HC49") {
+        // Abracon AB (HC49/U), page 4 and title; ABL (HC49/US), page 4.
+        // https://abracon.com/Resonators/AB.pdf https://abracon.com/Resonators/ABL.pdf
+        let low = key.contains("4H") || key.contains("-SD") || key.contains("US")
+        return .Some(if !stands { 5.0 } else if low { 3.5 } else { 13.46 })
+    }
+    // Songle SRD, page 2: https://cdn.shopify.com/s/files/1/0695/1347/8453/files/SRDsongle.pdf
+    if key == "Relay-SRD" || key.starts_with("Relay") && key.contains("SRD") {
+        return .Some(15.8)
+    }
+    .None
+}
+
+/// The highest point of a shape above the board.
+priv fn shape_top(s: parts.Solid) -> f64 {
+    if s.size.len() < 2 {
+        return s.z
+    }
+    if s.shape == "box" {
+        s.z + s.size[s.size.len() - 1]
+    } else if s.rotation_x != 0.0 {
+        s.z + s.size[0] / 2.0
+    } else {
+        s.z + s.size[1]
+    }
+}
+
+priv fn highest(shapes: Vec<parts.Solid>) -> f64 {
+    let top: f64 = 0.0
+    for s in shapes {
+        top = std.f64.max(top, shape_top(s))
+    }
+    top
+}
+
+/// The shapes with their highest point at `high`. The model of placing stays
+/// as it is: only this copy changes.
+priv fn fitted(shapes: Vec<parts.Solid>, high: f64) -> Vec<parts.Solid> {
+    let top = highest(shapes)
+    if !(top > 0.0) || std.f64.abs(top - high) < 1e-6 {
+        return shapes.clone()
+    }
+    let lies = false
+    for s in shapes {
+        lies = lies || s.shape == "cylinder" && s.rotation_x != 0.0
+    }
+    let k = high / top
+    let out = Vec.new<parts.Solid>()
+    for s in shapes {
+        let c = s.clone()
+        if lies {
+            // Thicker or thinner, so that it still lies on the board.
+            c.z = c.z * k
+            if c.rotation_x != 0.0 {
+                c.size[0] = c.size[0] * k
+            }
+        } else {
+            c.z = c.z * k
+            if c.shape == "box" && c.size.len() == 3 {
+                c.size[2] = c.size[2] * k
+            } else if c.size.len() >= 2 {
+                c.size[1] = c.size[1] * k
+            }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The height that the part itself gives, else that of its family. A rough
+/// default counts only when the family has none.
+priv fn wanted_height(t: PartType) -> Option<f64> {
+    if !t.guessed && !t.rough && t.height > 0.0 {
+        return .Some(t.height)
+    }
+    match family_height(t) {
+        .Some(h) => .Some(h),
+        .None => if t.rough && t.height > 0.0 { .Some(t.height) } else { .None },
+    }
+}
+
+/// The one height of a part above the board, for the texts: the top of the body
+/// that the picture and the 3D file show.
+fn body_height(t: PartType) -> f64 {
+    if !t.stl.file.is_empty() && t.height > 0.0 {
+        return t.height
+    }
+    highest(picture_shapes(t))
+}
+
+/// The shapes of a part in the picture and in the 3D file.
 fn picture_shapes(t: PartType) -> Vec<parts.Solid> {
+    let made = own_shapes(t)
+    match wanted_height(t) {
+        .Some(h) => fitted(made, h),
+        .None => made,
+    }
+}
+
+/// The lowest point of a shape above the board.
+priv fn shape_bottom(s: parts.Solid) -> f64 {
+    if s.rotation_x != 0.0 && s.size.len() >= 2 { s.z - s.size[0] / 2.0 } else { s.z }
+}
+
+/// True when the shape is over or under the point of the footprint.
+priv fn covers(s: parts.Solid, x: f64, y: f64) -> bool {
+    let dx = x - s.x
+    let dy = y - s.y
+    if s.shape == "box" && s.size.len() == 3 {
+        return std.f64.abs(dx) <= s.size[0] / 2.0 + 0.01 && std.f64.abs(dy) <= s.size[1] / 2.0 + 0.01
+    }
+    if s.size.len() < 2 {
+        return false
+    }
+    if s.rotation_x != 0.0 {
+        let along = std.f64.abs(std.f64.cos(geom.rad(s.rotation))) < 0.5
+        let (long, side) = if along { (dx, dy) } else { (dy, dx) }
+        return std.f64.abs(long) <= s.size[1] / 2.0 + 0.01 && std.f64.abs(side) <= s.size[0] / 2.0 + 0.01
+    }
+    std.f64.hypot(dx, dy) <= s.size[0] / 2.0 + 0.01 && !(s.shape == "cylinder" && s.size.len() == 3 && dy > s.size[2])
+}
+
+/// The point of a standing body, a little inside it, that is next to a pad.
+priv fn near_point(s: parts.Solid, x: f64, y: f64) -> (f64, f64) {
+    if s.shape == "box" && s.size.len() == 3 {
+        let hx = std.f64.max(0.0, s.size[0] / 2.0 - LEG_MM)
+        let hy = std.f64.max(0.0, s.size[1] / 2.0 - LEG_MM)
+        return (std.f64.max(s.x - hx, std.f64.min(s.x + hx, x)), std.f64.max(s.y - hy, std.f64.min(s.y + hy, y)))
+    }
+    let far = std.f64.hypot(x - s.x, y - s.y)
+    let k = if far > 0.0 { std.f64.min(1.0, std.f64.max(0.0, s.size[0] / 2.0 - LEG_MM) / far) } else { 0.0 }
+    (s.x + (x - s.x) * k, s.y + (y - s.y) * k)
+}
+
+priv fn leg(x0: f64, y0: f64, x1: f64, y1: f64, z0: f64, z1: f64) -> parts.Solid {
+    let h = LEG_MM / 2.0
+    shape_box(std.f64.min(x0, x1) - h, std.f64.min(y0, y1) - h, std.f64.max(x0, x1) + h, std.f64.max(y0, y1) + h, z0, z1, LEG)
+}
+
+/// A leg from each hole up to a body that does not reach the board there. A
+/// hole beside a raised body gets a leg with a step to the side, and a hole
+/// beside a body on the board gets a flat foot.
+priv fn legs(t: PartType, body: Vec<parts.Solid>) -> Vec<parts.Solid> {
+    let out = Vec.new<parts.Solid>()
+    if body.is_empty() {
+        return out
+    }
+    let low = body[0].clone()
+    for s in body {
+        if shape_bottom(s) < shape_bottom(low) {
+            low = s.clone()
+        }
+    }
+    for q in t.pads {
+        if !(q.drill > 0.0) {
+            continue
+        }
+        let found = false
+        let bottom = 0.0
+        let join = 0.0
+        for s in body {
+            if covers(s, q.x, q.y) && (!found || shape_bottom(s) < bottom) {
+                found = true
+                bottom = shape_bottom(s)
+                // A body that lies: the leg goes up to its axis.
+                join = if s.rotation_x != 0.0 { s.z } else { s.z + 0.05 }
+            }
+        }
+        if found {
+            if bottom > 0.05 {
+                out.push(leg(q.x, q.y, q.x, q.y, 0.0, join))
+            }
+            continue
+        }
+        let up = shape_bottom(low)
+        if up > 0.05 && low.rotation_x == 0.0 {
+            let (x, y) = near_point(low, q.x, q.y)
+            let step = up / 2.0
+            out.push(leg(q.x, q.y, q.x, q.y, 0.0, step))
+            out.push(leg(q.x, q.y, x, y, step - LEG_MM / 2.0, step + LEG_MM / 2.0))
+            out.push(leg(x, y, x, y, step, up + 0.05))
+        } else if up <= 0.05 {
+            // The body is on the board, beside the hole: a flat foot.
+            let (x, y) = near_point(low, q.x, q.y)
+            out.push(leg(q.x, q.y, x, y, 0.0, LEG_MM))
+        }
+    }
+    out
+}
+
+/// Room above a standing resistor or diode for the bow of its wire, in mm.
+const BOW_MM: f64 = 1.0
+
+/// A resistor or diode that stands on one of its two holes: the wire goes from
+/// the top of the body down to the other hole. The bow ends at the height of
+/// the part, so the body is a little lower. None for any other part.
+priv fn with_bow(t: PartType, body: Vec<parts.Solid>) -> Option<Vec<parts.Solid>> {
+    let key: str = if t.element.is_empty() { t.name.clone() } else { t.element.clone() }
+    if !key.contains("Vertical") || !is_one(key, ["R_Axial", "D_"]) || body.len() != 1 || t.pads.len() != 2 {
+        return .None
+    }
+    let s = body[0].clone()
+    let high = shape_top(s)
+    if s.shape != "cylinder" || s.rotation_x != 0.0 || s.size.len() != 2 || shape_bottom(s) > 0.05 || high < 3.0 * BOW_MM {
+        return .None
+    }
+    let under = covers(s, t.pads[0].x, t.pads[0].y)
+    if under == covers(s, t.pads[1].x, t.pads[1].y) {
+        return .None
+    }
+    let q = if under { t.pads[1].clone() } else { t.pads[0].clone() }
+    s.size[1] = s.size[1] - BOW_MM
+    let out = [s.clone()].to_vec()
+    out.push(leg(s.x, s.y, s.x, s.y, high - BOW_MM - 0.05, high - LEG_MM / 2.0))
+    out.push(leg(s.x, s.y, q.x, q.y, high - LEG_MM, high))
+    out.push(leg(q.x, q.y, q.x, q.y, 0.0, high - LEG_MM / 2.0))
+    .Some(out)
+}
+
+/// The body of a part and its legs, for the 3D view and the 3D file.
+fn drawn_shapes(t: PartType) -> Vec<parts.Solid> {
+    let out = picture_shapes(t)
+    if with_bow(t, out.clone()) is .Some(made) {
+        return made
+    }
+    for s in legs(t, out.clone()) {
+        out.push(s.clone())
+    }
+    out
+}
+
+/// The shapes before the height. The built-in types have their own.
+priv fn own_shapes(t: PartType) -> Vec<parts.Solid> {
     if t.model.is_empty() && t.name.starts_with("Terminal-") && !t.pads.is_empty() {
         return screw_terminal(t)
     }
@@ -286,19 +602,58 @@ fn plain_shapes(t: PartType) -> Vec<parts.Solid> {
     model_of(t)
 }
 
-/// The short line of the window under the 3D view; "" when all heights are known.
-pub fn heights_line(f: BoardFile) -> str {
-    let guessed = guessed_heights(resolved(f))
-    if guessed.is_empty() { "" } else { "In 3D the height of ${guessed} is an estimate." }
+/// The one rule for the window, board_show and the 3D file: a height is known
+/// from a mesh, from data of the part that is not "estimated" and not a rough
+/// default, from the data sheet of its family, or from a model of more than
+/// one shape whose height is not a guess.
+fn height_is_estimate(t: PartType) -> bool {
+    if t.pads.is_empty() || !t.stl.file.is_empty() {
+        return false
+    }
+    if !t.guessed && !t.rough && t.height > 0.0 {
+        return t.estimated
+    }
+    family_height(t) is .None && (t.guessed || t.rough || t.model.len() <= 1)
 }
 
-/// The parts whose height in the picture is a guess, as "D1, U2".
+/// The placed parts with an estimated height, as (ref, value or type name).
+fn estimated_parts(f: BoardFile) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for p in f.parts {
+        if type_of(p) is .Some(t) && p.placed && height_is_estimate(t) {
+            out.push((p.ref.clone(), if p.value.is_empty() { p.kind.clone() } else { p.value.clone() }))
+        }
+    }
+    out
+}
+
+/// The short line of the window under the 3D view; "" when all heights are known.
+/// More than 6 equal parts are one entry, as in the answer of the 3D file.
+pub fn heights_line(f: BoardFile) -> str {
+    let list = estimated_parts(resolved(f))
+    let many = Map.new<str, u64>()
+    for (_, kind) in list {
+        many.insert(kind.clone(), (many.lookup(kind) ?? 0) + 1)
+    }
+    let names = Vec.new<str>()
+    let said = Vec.new<str>()
+    for (ref, kind) in list {
+        let n = many.lookup(kind) ?? 0
+        if n <= 6 {
+            names.push(ref.clone())
+        } else if !said.contains(kind) {
+            said.push(kind.clone())
+            names.push("$n x $kind")
+        }
+    }
+    if names.is_empty() { "" } else { "In 3D the height of ${std.text.join(names, ", ")} is an estimate." }
+}
+
+/// The parts with an estimated height, as "D1, U2".
 pub fn guessed_heights(f: BoardFile) -> str {
     let refs = Vec.new<str>()
-    for p in f.parts {
-        if type_of(p) is .Some(t) && p.placed && t.guessed && t.stl.file.is_empty() && !t.pads.is_empty() && !(t.model.len() > 1) && family_shapes(t) is .None {
-            refs.push(p.ref.clone())
-        }
+    for (ref, _) in estimated_parts(f) {
+        refs.push(ref.clone())
     }
     std.text.join(refs, ", ")
 }
