@@ -39,6 +39,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- A screw terminal with 3.5 mm pitch takes 10 A, as the data sheet of Wurth says. Veins said 7 A, which no data sheet confirmed (#132).
 - The current and power values of the part search are compared with the data sheets. An L78 regulator without a heat sink is good for 0.28 A, not 0.3 A (#132).
 - Linux window: without `zenity` and `kdialog`, the button that opens a file or a folder says what to install (#129).
 - Schematic: the red numbers and the names of parts stand beside the symbols, not on them (#128).
