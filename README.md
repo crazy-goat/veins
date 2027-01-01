@@ -271,6 +271,10 @@ veins parts buy led.board.json --lang pl                                  # what
 
 `veins probe led.board.json J1.1 R1.1 --amps 2` shows if two pins are connected, the resistance and the lost voltage. `veins test led.board.json` runs the [tests](docs/reference.md#tests-of-a-board) that the board file has: connections, and distances that must stay, for example between the holes for a box. It gives exit code 1 if the file has no test.
 
+## Try the circuit on the computer
+
+`veins simulate led.board.json` calculates the circuit: which lights and buzzers are on, how often they blink, the current of the supply and the hours of a battery. It needs no tracks. With `--scenario file.json` you say how the switches and sensors stand, which signal goes in and where to [measure](docs/reference.md#simulate-the-circuit). All part values are typical values, so a real board can differ. A part without a model is named, and every point that depends on it is `NOT CALCULATED`.
+
 ## Commands
 
 | Command | What it does |
@@ -298,6 +302,7 @@ veins parts buy led.board.json --lang pl                                  # what
 | `veins answer <board> [<id> <text>]` | Lists the notes that the person wrote in the window, or answers one |
 | `veins parts buy <board> [--lang en\|pl]` | The shopping list |
 | `veins probe`, `veins test` | [Check the copper](#check-the-copper) |
+| `veins simulate <board> [--scenario file.json]` | [Try the circuit](#try-the-circuit-on-the-computer) |
 | `veins open [board or directory]` | Starts the window |
 | `veins find <words> [--json]` | Searches parts on the web |
 | `veins parts find "need" ...` | Finds the best parts for each need, with pin names |

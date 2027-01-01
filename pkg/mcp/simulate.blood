@@ -1,0 +1,876 @@
+namespace mcp
+
+// The circuit of a board on the computer: what lights up, what the supply
+// gives, what a probe shows. The parts and their connections come from the
+// board file, the models from simulate_models.blood. A part without a model is
+// named, and so is every point that depends on it. It is no stage and no
+// judgement of the design.
+
+/// One line of the answer.
+struct SimRow {
+    name: str
+    /// "light", "sound", "supply", "part" or "volts".
+    what: str
+    meter: u64
+    /// The node that it depends on.
+    nodes: Vec<u64>
+    /// Supply: mAh of its battery, 0: no battery.
+    mah: f64 = 0.0
+}
+
+struct Bench {
+    f: BoardFile
+    /// Net names, or a pin that is in no net; the number is the node.
+    names: Vec<str> = []
+    c: simulate.Circuit
+    rows: Vec<SimRow> = []
+    /// What Veins took because nobody said it.
+    assumed: Vec<str> = []
+    /// Parts without a model, and why.
+    missing: Vec<(str, str)> = []
+    /// Nodes that a part without a model can change, and what carries this on.
+    dark: Vec<u64> = []
+    links: Vec<(u64, u64)> = []
+    held: Vec<u64> = []
+    /// Pins whose state the person gave.
+    stated: Vec<str> = []
+}
+
+fn node_named(mut b: Bench, name: str) -> u64 {
+    for i in 0..b.names.len() {
+        if b.names[i] == name { return i }
+    }
+    b.names.push(name.clone())
+    b.c.nodes = b.names.len()
+    b.names.len() - 1
+}
+
+/// The node of a pin: its net, or a node of its own.
+fn pin_node(mut b: Bench, ref: str, number: str) -> u64 {
+    let pin = "${ref}.${number}"
+    let net = net_of(b.f, pin)
+    node_named(mut b, if net.is_empty() { pin } else { net })
+}
+
+fn sim_part(f: BoardFile, ref: str) -> Option<Part> {
+    for p in f.parts {
+        if p.ref == ref { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// The node of a point that the person names: a pin, a net or "net GND".
+fn point_node(mut b: Bench, word: str) -> Result<u64, str> {
+    let name = if word.starts_with("net ") { word[4..word.len()].trim().clone() } else { word.trim().clone() }
+    for n in b.f.nets {
+        if n.name == name { return .Ok(node_named(mut b, name)) }
+    }
+    if name.contains(".") {
+        let pin = numbered(b.f, name)[0].clone()
+        if pin_exists(b.f, pin) {
+            let words = pin.split(".")
+            return .Ok(pin_node(mut b, words[0].clone(), words[1].clone()))
+        }
+        return .Err(missing_pin(b.f, name))
+    }
+    .Err("there is no net and no pin ${name}")
+}
+
+fn add(mut b: Bench, move kind: simulate.Kind, n: Vec<u64>, value: f64, p: Vec<f64>) -> u64 {
+    b.c.devices.push(simulate.Device { kind: kind, n: n.clone(), value: value, p: p.clone() })
+    b.c.devices.len() - 1
+}
+
+fn resistor(mut b: Bench, x: u64, y: u64, ohms: f64) -> u64 {
+    both(mut b, x, y)
+    add(mut b, .Resistor, [x, y].to_vec(), std.f64.max(ohms, 0.01), Vec.new<f64>())
+}
+
+/// What is unknown at one of the two nodes is unknown at the other one.
+fn both(mut b: Bench, x: u64, y: u64) {
+    b.links.push((x, y))
+    b.links.push((y, x))
+}
+
+/// A diode with its resistance. Gives the number of the resistor: the whole
+/// current goes through it.
+fn junction(mut b: Bench, a: u64, k: u64, leak: f64, n: f64, ohms: f64) -> u64 {
+    let inside = node_named(mut b, " inside ${b.names.len()}")
+    both(mut b, a, k)
+    let _ = add(mut b, .Diode, [inside, k].to_vec(), 0.0, [leak, n * simulate.VT].to_vec())
+    add(mut b, .Resistor, [a, inside].to_vec(), ohms, Vec.new<f64>())
+}
+
+fn light(mut b: Bench, a: u64, k: u64, volts: f64) -> u64 {
+    junction(mut b, a, k, 0.01 / std.f64.exp((volts - 0.08) / (2.0 * simulate.VT)), 2.0, 8.0)
+}
+
+fn colour_volts(text: str) -> f64 {
+    let t = text.lower()
+    for c in LIGHT_VOLTS {
+        if t.contains(c.0) { return c.1 }
+    }
+    0.0
+}
+
+fn meter(mut b: Bench, m: simulate.Meter) -> u64 {
+    b.c.meters.push(m.clone())
+    b.c.meters.len() - 1
+}
+
+fn row(mut b: Bench, name: str, what: str, device: u64, nodes: Vec<u64>) {
+    let at = meter(mut b, simulate.Meter { device: .Some(device) })
+    b.rows.push(SimRow { name: "$name", what: "$what", meter: at, nodes: nodes.clone() })
+}
+
+/// What the person set for a part: "set": {"SW1": "2-3", "PK7": 0.3}.
+fn set_text(args: std.json.Value, ref: str) -> Option<str> {
+    let s = args.get_view("set")?
+    let v = s.get_view(ref)?
+    v.as_str()
+}
+
+fn set_num(args: std.json.Value, ref: str) -> Option<f64> {
+    let s = args.get_view("set")?
+    let v = s.get_view(ref)?
+    v.as_f64()
+}
+
+/// One part into the circuit. Gives why it has no model, or "".
+fn put_part(mut b: Bench, p: Part, args: std.json.Value) -> str {
+    let pins = pins_of(p)
+    let k = p.kind.clone()
+    let words = model_words(p)
+    let flat = k.upper()
+    if pins.is_empty() || is_connector(k) { return "" }
+    let first = pin_node(mut b, p.ref, pins[0].number)
+    let second = if pins.len() > 1 { pin_node(mut b, p.ref, pins[1].number) } else { first }
+    let number = value_of(p.value)
+    if flat.contains("POTENTIOMETER") && pins.len() >= 3 {
+        let ohms = match number {
+            .Some(x) => x,
+            .None => return "its value '${p.value}' is no resistance",
+        }
+        let turn = set_num(args, p.ref) ?? -1.0
+        if turn < 0.0 || turn > 1.0 {
+            turn = 0.5
+            b.assumed.push("${p.ref} in the middle (0.5)")
+        }
+        let wiper = pin_node(mut b, p.ref, "2")
+        let low = pin_node(mut b, p.ref, "1")
+        let high = pin_node(mut b, p.ref, "3")
+        let _ = resistor(mut b, low, wiper, std.f64.max(ohms * turn, 1.0))
+        let _ = resistor(mut b, wiper, high, std.f64.max(ohms * (1.0 - turn), 1.0))
+        return ""
+    }
+    if flat.starts_with("LDR") || flat.starts_with("R_LDR") || flat.starts_with("R_PHOTO") || flat.contains("THERMISTOR") || words.starts_with("NTC") {
+        let ohms = set_num(args, p.ref) ?? 0.0
+        if ohms <= 0.0 {
+            ohms = 10000.0
+            b.assumed.push("${p.ref} has 10k (a sensor: give its ohms in set)")
+        }
+        let _ = resistor(mut b, first, second, ohms)
+        return ""
+    }
+    if flat.starts_with("SW") || flat.starts_with("BUTTON") {
+        return put_switch(mut b, p, pins, args)
+    }
+    if flat.starts_with("RELAY") {
+        let _ = resistor(mut b, pin_node(mut b, p.ref, "2"), pin_node(mut b, p.ref, "5"), 70.0)
+        row(mut b, "${p.ref} coil", "part", b.c.devices.len() - 1, [pin_node(mut b, p.ref, "2"), pin_node(mut b, p.ref, "5")].to_vec())
+        let on = (set_text(args, p.ref) ?? "off") == "on"
+        if !on { b.assumed.push("the contact of ${p.ref} is off") }
+        let _ = resistor(mut b, pin_node(mut b, p.ref, "1"), pin_node(mut b, p.ref, if on { "3" } else { "4" }), 0.05)
+        return ""
+    }
+    if flat.starts_with("BUZZER") || flat.starts_with("SPEAKER") {
+        let plus = role_or(p, "+", 1)
+        let minus = role_or(p, "-", 2)
+        if plus.is_empty() || minus.is_empty() { return "its pins are not + and -" }
+        let x = pin_node(mut b, p.ref, plus)
+        let y = pin_node(mut b, p.ref, minus)
+        if words.contains("PIEZO") || words.contains("PASSIVE") {
+            both(mut b, x, y)
+            let _ = add(mut b, .Capacitor, [x, y].to_vec(), 2e-8, Vec.new<f64>())
+            let at = meter(mut b, simulate.Meter { a: x, b: y })
+            b.rows.push(SimRow { name: p.ref.clone(), what: "volts", meter: at, nodes: [x, y].to_vec() })
+            return ""
+        }
+        if !words.contains("ACTIVE") { b.assumed.push("${p.ref} is an active buzzer with 25 mA") }
+        let volts = volts_of_text(p.value)
+        row(mut b, p.ref, "sound", resistor(mut b, x, y, (if volts > 0.0 { volts } else { 5.0 }) / 0.025), [x, y].to_vec())
+        return ""
+    }
+    if flat.starts_with("LED") {
+        let volts = colour_volts("${p.value} ${p.label}")
+        if volts == 0.0 { return "its value '${p.value}' names no colour" }
+        let a = role(p, "A")
+        let c = role(p, "K")
+        if a.is_empty() || c.is_empty() || pins.len() != 2 { return "its pins are not A and K" }
+        let x = pin_node(mut b, p.ref, a)
+        let y = pin_node(mut b, p.ref, c)
+        row(mut b, p.ref, "light", light(mut b, x, y, volts), [x, y].to_vec())
+        return ""
+    }
+    for d in DIODES {
+        if words.contains(d.0) {
+            let a = role(p, "A")
+            let c = role(p, "K")
+            if a.is_empty() || c.is_empty() { return "its pins are not A and K" }
+            let _ = junction(mut b, pin_node(mut b, p.ref, a), pin_node(mut b, p.ref, c), d.1, d.2, d.3)
+            return ""
+        }
+    }
+    for q in BIPOLARS {
+        if words.contains(q.0) { return put_bipolar(mut b, p, q.1, q.2, q.3) }
+    }
+    for m in MOSFETS {
+        if words.contains(m.0) {
+            let g = role(p, "G")
+            let d = role(p, "D")
+            let s = role(p, "S")
+            if g.is_empty() || d.is_empty() || s.is_empty() { return "its pins are not G, D and S" }
+            let x = pin_node(mut b, p.ref, d)
+            let y = pin_node(mut b, p.ref, g)
+            let z = pin_node(mut b, p.ref, s)
+            both(mut b, x, z)
+            b.links.push((y, x))
+            b.links.push((y, z))
+            let _ = add(mut b, .Mosfet, [x, y, z].to_vec(), 0.0, [m.2, m.3, m.1].to_vec())
+            // The diode that each of these parts has inside.
+            let _ = add(mut b, .Diode, if m.1 > 0.0 { [z, x].to_vec() } else { [x, z].to_vec() }, 0.0, [1e-12f64, simulate.VT].to_vec())
+            return ""
+        }
+    }
+    for r in REGULATORS {
+        if words.contains(r.0) {
+            let i = role(p, "VI|VIN|IN|INPUT")
+            let o = role(p, "VO|VOUT|OUT|OUTPUT")
+            let g = role(p, "GND|ADJ/GND|VSS")
+            if i.is_empty() || o.is_empty() || g.is_empty() { return "its pins are not in, out and ground" }
+            let x = pin_node(mut b, p.ref, i)
+            let y = pin_node(mut b, p.ref, g)
+            let z = pin_node(mut b, p.ref, o)
+            b.links.push((x, z))
+            let _ = add(mut b, .Regulator, [x, y, z].to_vec(), 0.0, [r.1, r.2].to_vec())
+            let _ = add(mut b, .Resistor, [x, y].to_vec(), (r.1 + r.2) / r.3, Vec.new<f64>())
+            return ""
+        }
+    }
+    if pins.len() == 2 && (flat.starts_with("R-") || flat.starts_with("R_")) {
+        let ohms = match number {
+            .Some(x) => x,
+            .None => return "its value '${p.value}' is no resistance",
+        }
+        let _ = resistor(mut b, first, second, ohms)
+        return ""
+    }
+    if pins.len() == 2 && (flat.starts_with("C-") || flat.starts_with("CP-") || flat.starts_with("C_") || flat.starts_with("CP_")) {
+        match number {
+            .Some(x) => if x > 0.0 && x < 1.0 {
+                both(mut b, first, second)
+                let _ = add(mut b, .Capacitor, [first, second].to_vec(), x, Vec.new<f64>())
+                return ""
+            },
+            .None => (),
+        }
+        return "its value '${p.value}' is no capacitance"
+    }
+    if pins.len() == 2 && flat.starts_with("L_") {
+        match number {
+            .Some(x) => if x > 0.0 && x < 100.0 {
+                both(mut b, first, second)
+                let _ = add(mut b, .Inductor, [first, second].to_vec(), x, Vec.new<f64>())
+                return ""
+            },
+            .None => (),
+        }
+        return "its value '${p.value}' is no inductance"
+    }
+    if pins.len() == 2 && (flat.starts_with("FUSE") || flat.starts_with("POLYFUSE")) {
+        let _ = resistor(mut b, first, second, 0.1)
+        return ""
+    }
+    for c in CHIPS {
+        if words.contains(c.0) { return put_chip(mut b, p, c.1, c.2, c.3, c.4, c.5) }
+    }
+    "no model for ${if p.value.is_empty() { k } else { p.value.clone() }}"
+}
+
+fn put_bipolar(mut b: Bench, p: Part, way: f64, leak: f64, gain: f64) -> str {
+    let c = role(p, "C")
+    let base = role(p, "B")
+    let e = role(p, "E")
+    if c.is_empty() || base.is_empty() || e.is_empty() { return "its pins are not C, B and E" }
+    let x = pin_node(mut b, p.ref, c)
+    let y = pin_node(mut b, p.ref, base)
+    let z = pin_node(mut b, p.ref, e)
+    both(mut b, x, z)
+    both(mut b, y, z)
+    b.links.push((y, x))
+    let _ = add(mut b, .Bipolar, [x, y, z].to_vec(), 0.0, [leak, gain, 3.0, way].to_vec())
+    ""
+}
+
+fn put_switch(mut b: Bench, p: Part, pins: Vec<PinInfo>, args: std.json.Value) -> str {
+    let want: str = set_text(args, p.ref) ?? ""
+    if pins.len() == 2 {
+        if want.is_empty() { b.assumed.push("${p.ref} is not pushed") }
+        let on = want == "pushed" || want == "on" || want == "1-2"
+        let _ = resistor(mut b, pin_node(mut b, p.ref, pins[0].number), pin_node(mut b, p.ref, pins[1].number), if on { 0.05 } else { 1e9 })
+        return ""
+    }
+    if pins.len() < 3 { return "its pins are not known" }
+    if want.is_empty() {
+        want = "1-2"
+        b.assumed.push("${p.ref} joins its pins 1-2")
+    }
+    if want == "off" { return "" }
+    let ends = want.split("-")
+    if ends.len() != 2 || !pin_exists(b.f, "${p.ref}.${ends[0]}") || !pin_exists(b.f, "${p.ref}.${ends[1]}") {
+        return "set it to the pins that it joins, for example \"1-2\""
+    }
+    let _ = resistor(mut b, pin_node(mut b, p.ref, ends[0]), pin_node(mut b, p.ref, ends[1]), 0.05)
+    ""
+}
+
+/// The nodes of pins by role, or an empty list when one is not there.
+fn nodes_of(mut b: Bench, p: Part, roles: Vec<(str, u64)>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for r in roles {
+        let n = role_or(p, r.0, r.1)
+        if n.is_empty() { return Vec.new<u64>() }
+        out.push(pin_node(mut b, p.ref, n))
+    }
+    out
+}
+
+fn put_chip(mut b: Bench, p: Part, does: str, own: f64, low: f64, high: f64, drop: f64) -> str {
+    let wrong = "its pin names are not those of this chip"
+    let count = pins_of(p).len()
+    let supply = nodes_of(mut b, p, [("VCC|VDD|V+|VS", if does == "comparator" && count > 8 { 3u64 } else { count }), ("GND|VSS|V-", if does == "555" { 1u64 } else if does == "comparator" && count > 8 { 12u64 } else { count / 2 })].to_vec())
+    if supply.len() != 2 { return wrong }
+    let vcc = supply[0]
+    let gnd = supply[1]
+    // (code, inputs, outputs), and the bits of a counter.
+    let units = Vec.new<(str, Vec<u64>, Vec<u64>)>()
+    let bits = Vec.new<u64>()
+    if does == "555" {
+        units.push(("555", nodes_of(mut b, p, [("TR|TRIG|TRIGGER", 2u64), ("THR|THRES|THRESHOLD", 6u64), ("R|RESET|RST", 4u64), ("CV|CTRL|CONT|CONTROL", 5u64)].to_vec()), nodes_of(mut b, p, [("Q|OUT|OUTPUT", 3u64), ("DIS|DISCH|DISCHARGE", 7u64)].to_vec())))
+    } else if does == "comparator" {
+        let four = count > 8
+        let plus: [u64; 4] = if four { [5u64, 7, 11, 9] } else { [3u64, 5, 0, 0] }
+        let minus: [u64; 4] = if four { [4u64, 6, 10, 8] } else { [2u64, 6, 0, 0] }
+        let out: [u64; 4] = if four { [2u64, 1, 13, 14] } else { [1u64, 7, 0, 0] }
+        for i in 0..(if four { 4u64 } else { 2u64 }) {
+            units.push(("comparator", nodes_of(mut b, p, [("${i + 1}IN+", plus[i]), ("${i + 1}IN-", minus[i])].to_vec()), nodes_of(mut b, p, [("${i + 1}OUT", out[i])].to_vec())))
+        }
+    } else if does == "4013" {
+        units.push(("flipflop", nodes_of(mut b, p, [("1D", 5u64), ("1C|1CLK", 3u64), ("1S", 6u64), ("1R", 4u64)].to_vec()), sim_pins(mut b, p, [1u64, 2].to_vec())))
+        units.push(("flipflop", nodes_of(mut b, p, [("2D", 9u64), ("2C|2CLK", 11u64), ("2S", 8u64), ("2R", 10u64)].to_vec()), sim_pins(mut b, p, [13u64, 12].to_vec())))
+    } else if does == "4081" {
+        for n in [[1u64, 2, 3], [5u64, 6, 4], [8u64, 9, 10], [12u64, 13, 11]] {
+            units.push(("and", sim_pins(mut b, p, [n[0], n[1]].to_vec()), sim_pins(mut b, p, [n[2]].to_vec())))
+        }
+    } else if does == "4040" {
+        bits = [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].to_vec()
+        units.push(("ripple", sim_pins(mut b, p, [10u64, 11].to_vec()), sim_pins(mut b, p, [9u64, 7, 6, 5, 3, 2, 4, 13, 12, 14, 15, 1].to_vec())))
+    } else if does == "4060" {
+        bits = [3u64, 4, 5, 6, 7, 8, 9, 11, 12, 13].to_vec()
+        units.push(("ripple", sim_pins(mut b, p, [11u64, 12].to_vec()), sim_pins(mut b, p, [7u64, 5, 4, 6, 14, 13, 15, 1, 2, 3, 10, 9].to_vec())))
+    } else if does == "164" {
+        units.push(("shift", sim_pins(mut b, p, [1u64, 2, 8, 9].to_vec()), sim_pins(mut b, p, [3u64, 4, 5, 6, 10, 11, 12, 13].to_vec())))
+    }
+    for u in units {
+        if u.1.is_empty() || u.2.is_empty() { return wrong }
+    }
+    for u in units {
+        let c = simulate.chip(u.0, vcc, gnd, u.1, u.2, low, high)
+        c.drop = drop
+        c.bits = bits.clone()
+        b.c.chips.push(c)
+        for o in u.2 {
+            b.links.push((vcc, o))
+            for i in u.1 { b.links.push((i, o)) }
+        }
+        if u.0 == "555" {
+            // The divider inside, which the pin CV also reaches.
+            let part: f64 = if high > 100.0 { 100000.0 } else { 5000.0 }
+            let _ = resistor(mut b, vcc, u.1[3], part)
+            let _ = resistor(mut b, u.1[3], gnd, 2.0 * part)
+        }
+    }
+    let _ = add(mut b, .Resistor, [vcc, gnd].to_vec(), 5.0 / own, Vec.new<f64>())
+    ""
+}
+
+/// Chips of the 4000 and the 74HC family have one pin order in all cases with
+/// two rows, so the number is enough.
+fn sim_pins(mut b: Bench, p: Part, numbers: Vec<u64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for n in numbers {
+        if !pin_exists(b.f, "${p.ref}.${n}") { return Vec.new<u64>() }
+        out.push(pin_node(mut b, p.ref, "$n"))
+    }
+    out
+}
+
+/// A wave from the fields of a source or a pin: volts, or wave with low, high,
+/// hz and duty, or steps [[ms, volts], ...]. Or what is wrong.
+fn wave_of(v: std.json.Value, full: f64) -> Result<simulate.Wave, str> {
+    for key in ["volts", "low", "high", "hz", "duty"] {
+        if v.get_view(key) is .Some(x) && x.as_f64() is .None { return .Err("${key} is a number (volts, hertz), without quotes") }
+    }
+    let high = num_or(v, "high", num_or(v, "volts", full))
+    let low = num_or(v, "low", 0.0)
+    let hz = num_or(v, "hz", 0.0)
+    let duty = num_or(v, "duty", 0.5)
+    if !list_of(v, "steps").is_empty() {
+        let steps = Vec.new<(f64, f64)>()
+        for s in list_of(v, "steps") {
+            let pair = Vec.new<f64>()
+            for i in 0..s.len() {
+                if (try { s.at(i)?.as_f64() } catch { _ => .None }) is .Some(n) { pair.push(n) }
+            }
+            if pair.len() != 2 { return .Err("steps is a list of [ms, volts], for example [[0,0],[10,5]]") }
+            if !(std.f64.abs(pair[1]) <= 1000.0) { return .Err("the volts are between -1000 and 1000") }
+            steps.push((pair[0] / 1000.0, pair[1]))
+        }
+        return .Ok(simulate.Wave { shape: "steps", steps: steps })
+    }
+    for volts in [low, high] {
+        if !(std.f64.abs(volts) <= 1000.0) { return .Err("the volts are between -1000 and 1000") }
+    }
+    let shape = text_or(v, "wave", if hz > 0.0 { "square" } else { "steady" })
+    if shape != "steady" && shape != "square" && shape != "sine" { return .Err("wave is steady, square or sine, not '${shape}'") }
+    if shape != "steady" && !(hz > 0.0 && hz <= 1e6) { return .Err("a ${shape} wave needs hz, above 0 and at most 1000000") }
+    if !(duty > 0.0 && duty < 1.0) { return .Err("duty is between 0 and 1") }
+    .Ok(simulate.Wave { shape: "$shape", low: low, high: high, hz: hz, duty: duty })
+}
+
+fn put_source(mut b: Bench, at: u64, ref: u64, ohms: f64, wave: simulate.Wave) -> u64 {
+    b.held.push(at)
+    b.held.push(ref)
+    let i = add(mut b, .Source, [at, ref].to_vec(), ohms, Vec.new<f64>())
+    b.c.devices[i].wave = wave.clone()
+    i
+}
+
+/// The pins of connectors that bring the supply in, by their texts: (pin,
+/// ground pin, volts, mAh).
+fn supplies(f: BoardFile) -> Vec<(str, str, f64, f64)> {
+    let out = Vec.new<(str, str, f64, f64)>()
+    for p in f.parts {
+        let said = "${p.value} ${p.label}"
+        if !(is_connector(p.kind) || is_holder(p)) || said.lower().contains("out") { continue }
+        let volts = battery_volts(said)
+        if volts == 0.0 && p.kind.contains("USB") { volts = 5.0 }
+        if !(volts > 0.0) { continue }
+        let plus = ""
+        let minus = ""
+        for x in pins_of(p) {
+            let pin = "${p.ref}.${x.number}"
+            let net = net_of(f, pin)
+            if net.is_empty() { continue }
+            if is_ground(net) { if minus.is_empty() { minus = pin } } else if plus.is_empty() || positive(net) { plus = pin }
+        }
+        if plus.is_empty() || minus.is_empty() { continue }
+        let twice = false
+        for o in out { twice = twice || net_of(f, o.0) == net_of(f, plus) }
+        if !twice { out.push((plus, minus, volts, battery_size(said))) }
+    }
+    out
+}
+
+/// The supplies and signals that the scenario gives, or the supply connectors.
+fn put_sources(mut b: Bench, args: std.json.Value) -> str {
+    let given = list_of(args, "sources")
+    if given.is_empty() {
+        let found = supplies(b.f)
+        if found.is_empty() { return "give the supply: \"sources\": [{\"at\":\"J1.1\",\"ref\":\"J1.2\",\"volts\":5}]" }
+        for s in found {
+            let plus = match point_node(mut b, s.1) { .Ok(n) => n, .Err(why) => return why }
+            // The first ground is node 0 of the circuit.
+            let at = match point_node(mut b, s.0) { .Ok(n) => n, .Err(why) => return why }
+            let i = put_source(mut b, at, plus, 0.01, simulate.Wave { high: s.2 })
+            b.assumed.push("${s.0} gets ${num(s.2)} V")
+            row(mut b, "supply ${s.0}", "supply", i, [at].to_vec())
+            b.rows[b.rows.len() - 1].mah = s.3
+        }
+        return ""
+    }
+    for s in given {
+        let at = text_or(s, "at", "")
+        let ref = text_or(s, "ref", "")
+        if at.is_empty() { return "each source needs at (a pin or a net) and volts, or wave with low, high, hz" }
+        if ref.is_empty() {
+            for n in b.f.nets {
+                if ref.is_empty() && is_ground(n.name) { ref = n.name.clone() }
+            }
+            if ref.is_empty() { return "the source at ${at} needs ref: the pin or net of its other wire" }
+        }
+        let y = match point_node(mut b, ref) { .Ok(n) => n, .Err(why) => return why }
+        let x = match point_node(mut b, at) { .Ok(n) => n, .Err(why) => return why }
+        if x == y { return "the source at ${at} has both wires on one net" }
+        if s.get_view("volts") is .None && s.get_view("high") is .None && s.get_view("steps") is .None { return "the source at ${at} needs volts, or high with a wave, or steps" }
+        let wave = match wave_of(s, 0.0) { .Ok(w) => w, .Err(why) => return "the source at ${at}: ${why}" }
+        let i = put_source(mut b, x, y, std.f64.max(0.01, num_or(s, "ohms", 0.01)), wave)
+        row(mut b, "supply ${at}", "supply", i, [x].to_vec())
+        b.rows[b.rows.len() - 1].mah = num_or(s, "mah", 0.0)
+    }
+    ""
+}
+
+/// What is outside of the board: "join": [{"from","to","ohms"} or "led"].
+fn put_joins(mut b: Bench, args: std.json.Value) -> str {
+    for j in list_of(args, "join") {
+        let from = text_or(j, "from", "")
+        let to = text_or(j, "to", "")
+        let x = match point_node(mut b, from) { .Ok(n) => n, .Err(why) => return "join: ${why}" }
+        let y = match point_node(mut b, to) { .Ok(n) => n, .Err(why) => return "join: ${why}" }
+        let led = text_or(j, "led", "")
+        if led.is_empty() {
+            let i = resistor(mut b, x, y, num_or(j, "ohms", 0.0))
+            if num_or(j, "ohms", 0.0) > 0.0 { row(mut b, "${from} to ${to}", "part", i, [x, y].to_vec()) }
+        } else {
+            let volts = colour_volts(led)
+            if volts == 0.0 { return "join: led is a colour: red, yellow, green, blue or white" }
+            row(mut b, "${led} light at ${from}", "light", light(mut b, x, y, volts), [x, y].to_vec())
+        }
+    }
+    ""
+}
+
+/// The states of pins that the person gives for a chip with a program.
+fn put_pins(mut b: Bench, args: std.json.Value) -> str {
+    let states = match args.get_view("pins") { .Some(v) => v.to_owned(), .None => return "" }
+    for name in test_keys(states) {
+        let v = match states.get_view(name) { .Some(x) => x.to_owned(), .None => continue }
+        let pin = numbered(b.f, name)[0].clone()
+        if !pin_exists(b.f, pin) { return "pins: ${missing_pin(b.f, name)}" }
+        b.stated.push(pin.clone())
+        let words = pin.split(".")
+        let part = sim_part(b.f, words[0]) ?? Part { ref: "", kind: "", x: 0.0, y: 0.0 }
+        // The other wire of the pin is the ground of its part.
+        let ground = ""
+        let volts: f64 = 0.0
+        for x in pins_of(part) {
+            let net = net_of(b.f, "${part.ref}.${x.number}")
+            if is_ground(net) || is_ground_pin(x.name.lower()) { ground = net.clone() }
+            if is_supply_pin(x.name.lower(), x.kind) || positive(net) { volts = std.f64.max(volts, volts_of_text(net)) }
+        }
+        if ground.is_empty() {
+            for n in b.f.nets {
+                if ground.is_empty() && is_ground(n.name) { ground = n.name.clone() }
+            }
+        }
+        if ground.is_empty() { return "pins: the board has no ground net" }
+        let state: str = v.as_str() ?? ""
+        if state == "input" { continue }
+        if v.get_view("volts") is .Some(x) { volts = x.as_f64() ?? volts }
+        if state != "low" && volts == 0.0 && v.get_view("high") is .None { return "pins: say the volts of ${name}: {\"volts\":3.3}" }
+        let wave = simulate.Wave { high: if state == "low" { 0.0 } else { volts } }
+        if state.is_empty() {
+            wave = match wave_of(v, volts) { .Ok(w) => w, .Err(why) => return "pins: ${name}: ${why}" }
+        } else if state != "high" && state != "low" {
+            return "pins: ${name} is high, low, input or a wave such as {\"hz\":1000}, not '${state}'"
+        }
+        let at = pin_node(mut b, words[0], words[1])
+        let to = node_named(mut b, ground)
+        let _ = put_source(mut b, at, to, 40.0, wave)
+    }
+    ""
+}
+
+/// The nodes that a part without a model can change. A supply net and the
+/// ground stay: only their current is not complete.
+fn darkened(b: Bench) -> Vec<bool> {
+    let firm = Vec.new<bool>()
+    let out = Vec.new<bool>()
+    for i in 0..b.names.len() {
+        firm.push(b.held.contains(i) || is_ground(b.names[i]) || is_supply(b.names[i]))
+        out.push(false)
+    }
+    let open = Vec.new<u64>()
+    for d in b.dark {
+        if !firm[d] && !out[d] {
+            out[d] = true
+            open.push(d)
+        }
+    }
+    let next: u64 = 0
+    while next < open.len() {
+        let at = open[next]
+        next += 1
+        for l in b.links {
+            if l.0 == at && !out[l.1] && !firm[l.1] {
+                out[l.1] = true
+                open.push(l.1)
+            }
+        }
+    }
+    out
+}
+
+/// A value with three digits that count, and its unit.
+fn sim_value(v: f64, unit: str) -> str {
+    let size = std.f64.abs(v)
+    if size < 1e-8 { return "0 ${unit}" }
+    let (k, head) = if size >= 0.9995 { (1.0f64, "") } else if size >= 0.0009995 || unit == "V" { (1000.0f64, "m") } else { (1e6f64, "u") }
+    let x = size * k
+    let step = if x >= 99.95 { 1.0 } else if x >= 9.995 { 10.0 } else { 100.0 }
+    let text = num(std.f64.round(x * step) / step)
+    "${if v < 0.0 && text != "0" { "-" } else { "" }}${text} ${head}${unit}"
+}
+
+struct SimStats {
+    first: f64
+    last: f64
+    min: f64
+    max: f64
+    mean: f64
+    /// Rises per second through the middle, 0: fewer than two.
+    hz: f64
+    /// Part of the time above the middle.
+    above: f64
+}
+
+/// The numbers of a meter in the second half of the time.
+fn stats_of(t: Vec<f64>, v: Vec<f64>) -> SimStats {
+    let n = t.len()
+    let end = t[n - 1]
+    let from: u64 = 0
+    while from + 1 < n && t[from] < end / 2.0 { from += 1 }
+    let s = SimStats { first: v[from], last: v[n - 1], min: v[from], max: v[from], mean: 0.0, hz: 0.0, above: 0.0 }
+    for i in from..n {
+        s.min = std.f64.min(s.min, v[i])
+        s.max = std.f64.max(s.max, v[i])
+    }
+    let middle = (s.min + s.max) / 2.0
+    let rises: u64 = 0
+    let one: f64 = 0.0
+    let many: f64 = 0.0
+    for i in (from + 1)..n {
+        let dt = t[i] - t[i - 1]
+        s.mean += (v[i] + v[i - 1]) / 2.0 * dt
+        if (v[i] + v[i - 1]) / 2.0 > middle { s.above += dt }
+        if v[i - 1] <= middle && v[i] > middle {
+            rises += 1
+            if rises == 1 { one = t[i] }
+            many = t[i]
+        }
+    }
+    let span = end - t[from]
+    if span > 0.0 {
+        s.mean /= span
+        s.above /= span
+    } else {
+        s.mean = s.last
+    }
+    if rises >= 2 { s.hz = (rises - 1).to_f64() / (many - one) }
+    s
+}
+
+fn per_second(hz: f64) -> str {
+    if hz >= 1000.0 { "${two(hz / 1000.0)} kHz" } else if hz >= 10.0 { "${tenth(hz)} Hz" } else { "${two(hz)} times per second" }
+}
+
+/// Changes of less than 3 %, 2 mV or 2 uA do not count.
+fn is_steady(s: SimStats, unit: str) -> bool {
+    s.max - s.min <= 0.03 * std.f64.max(std.f64.abs(s.max), std.f64.abs(s.min)) || s.max - s.min < (if unit == "V" { 0.002 } else { 2e-6 })
+}
+
+/// What a light or a buzzer does, from its current.
+fn sim_words(r: SimRow, s: SimStats) -> str {
+    let unit: str = if r.what == "volts" { "V" } else { "A" }
+    let steady = is_steady(s, unit)
+    let on: f64 = if r.what == "sound" { 0.008 } else { 0.0003 }
+    let lamp = r.what == "light" || r.what == "sound"
+    if steady {
+        let value = sim_value(s.last, unit)
+        if !lamp { return value }
+        if s.last < on { return "off" }
+        let much = if r.what == "light" && s.last > 0.02 { ", more than the usual 20 mA" } else if r.what == "light" && s.last < 0.001 { ", dim" } else { "" }
+        return "on, ${value}${much}"
+    }
+    let pair = "${sim_value(s.min, unit)} .. ${sim_value(s.max, unit)}"
+    if s.hz > 0.0 {
+        let how = "${per_second(s.hz)}, ${num(std.f64.round(s.above * 100.0))} % of the time"
+        if !lamp { return "${pair}, ${how}" }
+        if s.max < on { return "off" }
+        return "${if r.what == "light" { "blinks" } else { "beeps" }}, ${sim_value(s.max, unit)}, ${how}"
+    }
+    "${if lamp && s.last < on { "off, " } else if lamp { "on, " } else { "" }}still changes: ${sim_value(s.first, unit)} -> ${sim_value(s.last, unit)}"
+}
+
+/// A value at so many equal times of the whole run: [[ms, value], ...].
+fn sampled(t: Vec<f64>, v: Vec<f64>, count: u64) -> Vec<(f64, f64)> {
+    let out = Vec.new<(f64, f64)>()
+    let end = t[t.len() - 1]
+    let i: u64 = 0
+    for k in 0..count {
+        let at = end * (k + 1).to_f64() / count.to_f64()
+        while i + 1 < t.len() && t[i] < at { i += 1 }
+        let x = v[i]
+        if i > 0 && t[i] > t[i - 1] {
+            let part = std.f64.min(1.0, (at - t[i - 1]) / (t[i] - t[i - 1]))
+            x = v[i - 1] + (v[i] - v[i - 1]) * part
+        }
+        out.push((at * 1000.0, x))
+    }
+    out
+}
+
+fn sim_pad(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// The tool board_simulate: text, or JSON with format "json".
+pub fn board_simulate(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let out = simulated(f, args)
+    if out.is_error || text_or(args, "format", "") == "json" { return out }
+    ToolOut { text: text_or(json_value(out.text), "text", ""), is_error: false, image: "" }
+}
+
+fn simulated(f: BoardFile, args: std.json.Value) -> ToolOut {
+    let ms = num_or(args, "time_ms", 1000.0)
+    if !(ms >= 0.01 && ms <= 3.6e7) { return tool_error("time_ms is the time to calculate, 0.01 to 36000000 (10 hours)") }
+    let count = num_or(args, "samples", 0.0)
+    if count < 0.0 || count > 200.0 { return tool_error("samples is the number of points over time, at most 200") }
+    for key in ["sources", "join", "probe"] {
+        if args.get_view(key) is .Some(v) && !std.json.Value.encode(v.to_owned()).starts_with("[") { return tool_error("${key} is a list") }
+    }
+    if args.get_view("set") is .Some(v) {
+        for ref in test_keys(v.to_owned()) {
+            if sim_part(f, ref) is .None { return tool_error("set: there is no part ${ref}") }
+        }
+    }
+    let b = Bench { f: f.clone(), c: simulate.Circuit { nodes: 0 } }
+    let fault = put_sources(mut b, args)
+    if fault.is_empty() { fault = put_joins(mut b, args) }
+    if fault.is_empty() { fault = put_pins(mut b, args) }
+    if !fault.is_empty() { return tool_error(fault) }
+    for p in f.parts {
+        let why = put_part(mut b, p, args)
+        if why.is_empty() { continue }
+        let told: u64 = 0
+        for x in pins_of(p) {
+            let pin = "${p.ref}.${x.number}"
+            let net = net_of(f, pin)
+            if b.stated.contains(pin) {
+                told += 1
+            } else if !net.is_empty() && !is_ground_pin(x.name.lower()) && !is_supply_pin(x.name.lower(), x.kind) {
+                b.dark.push(node_named(mut b, net))
+            }
+        }
+        b.missing.push((p.ref.clone(), if told > 0 { "${why}; its ${told} ${if told == 1 { "pin is" } else { "pins are" }} as you said" } else { why }))
+    }
+    for v in list_of(args, "probe") {
+        let word: str = v.as_str() ?? ""
+        let of_part = false
+        for r in b.rows { of_part = of_part || r.name == word }
+        if of_part { continue }
+        let at = match point_node(mut b, word) {
+            .Ok(n) => n,
+            .Err(why) => {
+                if sim_part(f, word) is .Some(p) {
+                    if pins_of(p).len() == 2 && p.kind.upper().starts_with("R") {
+                        let x = pin_node(mut b, word, pins_of(p)[0].number)
+                        let y = pin_node(mut b, word, pins_of(p)[1].number)
+                        for i in 0..b.c.devices.len() {
+                            if b.c.devices[i].n == [x, y].to_vec() && b.c.devices[i].kind is .Resistor {
+                                row(mut b, word, "part", i, [x, y].to_vec())
+                                break
+                            }
+                        }
+                        continue
+                    }
+                    return tool_error("probe: ${word} is a part; name a pin of it, for example ${word}.1, or a net")
+                }
+                return tool_error("probe: ${why}")
+            }
+        }
+        let m = meter(mut b, simulate.Meter { a: at })
+        b.rows.push(SimRow { name: "$word", what: "volts", meter: m, nodes: [at].to_vec() })
+    }
+    let out = simulate.run(b.c, ms / 1000.0)
+    if out.t.is_empty() { return tool_error("not calculated: ${out.fault}. A short circuit between two sources can be the cause") }
+    sim_answer(b, out, ms, count.to_u64())
+}
+
+fn sim_answer(b: Bench, out: simulate.Run, ms: f64, count: u64) -> ToolOut {
+    let dark = darkened(b)
+    let end = out.t[out.t.len() - 1]
+    let lines = Vec.new<str>()
+    let values = Vec.new<str>()
+    lines.push("typical values, not your real parts. ${num(tenth(end * 1000.0))} ms from the moment the supply comes on${if out.fault.is_empty() { "" } else { " (of ${num(ms)} ms: stopped, ${out.fault})" }}; the values are of the second half.")
+    if !b.assumed.is_empty() { lines.push("assumed: ${std.text.join(b.assumed, "; ")}") }
+    if !b.stated.is_empty() { lines.push("with the pin states that you gave: ${std.text.join(b.stated, ", ")}") }
+    let wide: u64 = 6
+    for r in b.rows { wide = std.num.max(wide, r.name.len()) }
+    for m in b.missing { wide = std.num.max(wide, m.0.len()) }
+    let not_sure = Vec.new<str>()
+    for m in b.missing { not_sure.push(m.0.clone()) }
+    for what in ["light", "sound", "part", "volts", "supply"] {
+        for r in b.rows {
+            if r.what != what { continue }
+            let unknown = false
+            for n in r.nodes { unknown = unknown || dark[n] }
+            let unit: str = if what == "volts" { "V" } else { "A" }
+            if unknown {
+                lines.push("${sim_pad(r.name, wide)}  NOT CALCULATED: it depends on a part without a model")
+                values.push("{\"at\": ${std.json.encode(r.name)}, \"what\": \"${what}\", \"unit\": \"${unit}\", \"result\": \"not_calculated\"}")
+                continue
+            }
+            let s = stats_of(out.t, out.values[r.meter])
+            if is_steady(s, unit) { s.hz = 0.0 }
+            let text = sim_words(r, s)
+            if what == "supply" {
+                if !is_steady(s, "A") { text.push(", ${sim_value(s.mean, "A")} on average") }
+                if !not_sure.is_empty() { text.push(", WITHOUT the parts that are not calculated") }
+                if r.mah > 0.0 && s.mean > 1e-7 { text.push("; a battery of ${num(r.mah)} mAh lasts ${if r.mah / 1000.0 / s.mean > 20000.0 { "for years" } else { "about ${num(std.f64.round(r.mah / 1000.0 / s.mean))} hours" }}") }
+            }
+            lines.push("${sim_pad(r.name, wide)}  ${text}")
+            let points = Vec.new<str>()
+            let short = Vec.new<str>()
+            if count > 0 {
+                for p in sampled(out.t, out.values[r.meter], count) {
+                    points.push("[${num(p.0)}, ${std.json.encode(p.1)}]")
+                    short.push("${num(p.0)}: ${sim_value(p.1, unit)}")
+                }
+                if what == "volts" { lines.push("${sim_pad("", wide)}  over time, ms: ${std.text.join(short, "  ")}") }
+            }
+            values.push("{\"at\": ${std.json.encode(r.name)}, \"what\": \"${what}\", \"unit\": \"${unit}\", \"result\": \"calculated\", \"text\": ${std.json.encode(text)}, \"last\": ${std.json.encode(s.last)}, \"min\": ${std.json.encode(s.min)}, \"max\": ${std.json.encode(s.max)}, \"mean\": ${std.json.encode(s.mean)}, \"hz\": ${std.json.encode(s.hz)}${if count > 0 { ", \"points\": [${std.text.join(points, ", ")}]" } else { "" }}}")
+        }
+    }
+    let gone = Vec.new<str>()
+    for m in b.missing {
+        lines.push("${sim_pad(m.0, wide)}  NOT CALCULATED: ${m.1}")
+        gone.push("{\"part\": ${std.json.encode(m.0)}, \"why\": ${std.json.encode(m.1)}}")
+    }
+    let text = std.text.join(lines, "\n")
+    ToolOut { text: "{\"result\": \"${if out.fault.is_empty() { "calculated" } else { "stopped" }}\", \"ms\": ${num(end * 1000.0)}, \"assumed\": ${std.json.encode(b.assumed)}, \"values\": [${std.text.join(values, ", ")}], \"not_calculated\": [${std.text.join(gone, ", ")}], \"text\": ${std.json.encode(text)}}", is_error: false, image: "" }
+}
+
+/// The fields of a scenario file as text for the arguments of board_simulate
+/// (",\"set\":{...}"), or "" when it is no JSON object with known fields.
+pub fn scenario_fields(text: str) -> str {
+    let v = json_value(text)
+    let out = ""
+    for key in test_keys(v) {
+        if !["sources", "set", "join", "pins", "probe", "time_ms", "samples"].to_vec().contains(key) { return "" }
+        out.push(",${std.json.encode(key)}:${test_field(v, key)}")
+    }
+    out
+}
