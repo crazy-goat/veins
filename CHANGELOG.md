@@ -39,6 +39,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- The current and power values of the part search are compared with the data sheets. An L78 regulator without a heat sink is good for 0.28 A, not 0.3 A (#132).
 - Linux window: without `zenity` and `kdialog`, the button that opens a file or a folder says what to install (#129).
 - Schematic: the red numbers and the names of parts stand beside the symbols, not on them (#128).
 - The window names an electrical error of the schematic, for example an LED without a resistor, before the parts that wait for a place (#135).
