@@ -15,6 +15,8 @@ pub struct Copper {
     connected: bool
     clean: bool
     factory: bool
+    /// Where tracks are too near.
+    places: Vec<NearPlace> = []
     /// The board with the fill; None when there is no fill.
     filled: Option<board.Board>
 }
@@ -31,6 +33,7 @@ pub struct Work {
     /// The routed file of the last result of the check, and the result.
     seen: str = ""
     facts: Vec<bool> = []
+    places: Vec<NearPlace> = []
     /// The process that writes the factory files.
     gerber: u64 = 0
     /// The process that makes the assembly manual.
@@ -105,21 +108,23 @@ pub fn drop_old_cache(dir: str, path: str) needs { std.sys.Fs } {
     }
 }
 
-/// The cache text: "key connected clean factory", then the board with its fill.
+/// The cache text: "key connected clean factory places", the list of places, then
+/// the board with its fill. A cache of before has no list: it is made again.
 pub fn read_copper(text: str, key: str) -> Option<Copper> {
     let cut = std.text.split(text, "\n")
     let head = std.text.split(cut[0], " ")
-    if head.len() != 4 || head[0] != key {
+    if head.len() != 5 || cut.len() < 2 || head[0] != key {
         return .None
     }
     let filled: Option<board.Board> = .None
-    if cut.len() > 1 {
-        let rest: str = text[cut[0].len() + 1..].clone()
+    let places = try { std.json.decode<Vec<NearPlace>>(cut[1])? } catch { _ => return .None }
+    if cut.len() > 2 {
+        let rest: str = text[cut[0].len() + cut[1].len() + 2..].clone()
         if !rest.is_empty() {
             filled = try { Option<board.Board>.Some(board.parse(rest)?) } catch { _ => return .None }
         }
     }
-    .Some(Copper { connected: head[1] == "1", clean: head[2] == "1", factory: head[3] == "1", filled: filled })
+    .Some(Copper { connected: head[1] == "1", clean: head[2] == "1", factory: head[3] == "1", places: places, filled: filled })
 }
 
 priv fn flag(on: bool) -> str {
@@ -146,7 +151,7 @@ pub fn run_checker(path: str, fill: str, cache: str) -> u8 needs { std.sys.Fs, s
     if facts.connected && factory.ends_with(".json") {
         facts.factory = mcp.factory_report(b, factory) is .Some(r) && r.errors == 0
     }
-    let out = "${copper_key(factory_text(factory, text), fill)} ${flag(facts.connected)} ${flag(facts.clean)} ${flag(facts.factory)}\n"
+    let out = "${copper_key(factory_text(factory, text), fill)} ${flag(facts.connected)} ${flag(facts.clean)} ${flag(facts.factory)} ${facts.places.len()}\n${std.json.encode(facts.places)}\n"
     if size > 0.0 {
         out = "${out}${std.json.encode(b)}"
     }

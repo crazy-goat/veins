@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 - `veins providers test jlc-community` gives one line for each of its two servers, with the answer and the time. It says "works in part" and not FAILED when only the maker and data sheet server does not answer. `veins find` then shows the parts first and one short line.
 - With the KiCad source off, a library request is refused, the window fetches nothing and the search offers no KiCad part; a KiCad part without known pins says how to get them (issue 168).
+- In the text fields of the window two clicks mark a word, three mark all and a drag marks a part. The line "The text is long" goes away at the end of the text (#129).
 - A board that has all its library parts in `parts/` no longer says `error: The part library is not on this computer yet`. When a part is missing, the message names the part and the way to get it.
 - 3D heights: one height for each part in the 3D view, the 3D file and the texts. Common families take the largest height of a data sheet; the others are in the list of estimates.
 - The schematic of a large board is drawn about 3 times faster.
@@ -17,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- The 3D view starts with a sharp picture that stands still; the button Turn starts and stops the turn. Its buttons look like those of the 2D view (#130).
+- The window lists the places where tracks touch or are too near. A click on one shows it on the board with a ring around it (#133).
 - A place for the keys of shops that come later: `veins providers key <shop>`. Only you type the key, in your terminal, and it does not show. It is in a file that only you can read, never in a board, a log or an answer.
 - `veins providers`: the sources of parts, with what each gives, on or off, official or community data, and what it needs. `veins providers on|off <name>` and `veins providers test <name>`. A source that is off gets no request. The MCP tool `providers` lists and tests them.
 - The schematic gives blocks without a name a title in plain words: "Timer", "Soil sensor", "Knob 10k" and not "U103 ICM7555" or "J101 soil sensor" (#38).

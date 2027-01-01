@@ -12,6 +12,8 @@ const ARC_TOL: f64 = 0.00001
 @derive(std.Json) pub struct Violation {
     rule: str
     detail: str
+    /// x and y of the place in mm; empty when there is no one place.
+    at: Vec<f64> = []
 }
 
 @derive(Copy, std.Json) pub struct RoutedMetrics {
@@ -105,6 +107,56 @@ fn fmt4(v: f64) -> str {
 
 fn add(mut violations: Vec<Violation>, rule: str, detail: str) {
     violations.push(Violation { rule: rule.clone(), detail: detail.clone() })
+}
+
+fn add_at(mut violations: Vec<Violation>, rule: str, detail: str, at: geom.Pt) {
+    violations.push(Violation { rule: rule.clone(), detail: detail.clone(), at: [round4(at.x), round4(at.y)].to_vec() })
+}
+
+/// The middle between two tracks where they are nearest.
+fn near_tracks(a: RouteInfo, b: RouteInfo) -> geom.Pt {
+    let best = 1.0e30
+    let at = geom.Pt { x: 0.0, y: 0.0 }
+    for s in a.segs {
+        for t in b.segs {
+            if geom.seg_seg_dist(s.a, s.b, t.a, t.b) >= best { continue }
+            best = geom.seg_seg_dist(s.a, s.b, t.a, t.b)
+            let p = near_on(s, { q => geom.pt_seg_dist(q, t.a, t.b) })
+            let o = near_on(t, { q => geom.dist(q, p) })
+            at = geom.Pt { x: (p.x + o.x) / 2.0, y: (p.y + o.y) / 2.0 }
+        }
+    }
+    at
+}
+
+/// The point of a track that is nearest to a pad.
+fn near_pad(segs: [Seg], pad: board.Pad) -> geom.Pt {
+    let best = 1.0e30
+    let at = geom.Pt { x: pad.x, y: pad.y }
+    for s in segs {
+        let d = track_pad_gap([s], 0.0, pad)
+        if d < best {
+            best = d
+            at = near_on(s, { q => track_pad_gap([Seg { a: q, b: q }], 0.0, pad) })
+        }
+    }
+    at
+}
+
+/// The point of a piece where `far` is the least. The distance to a convex
+/// shape has one least place on a line, thus a search by thirds finds it.
+fn near_on(s: Seg, far: geom.Pt -> f64) -> geom.Pt {
+    let lo = 0.0
+    let hi = 1.0
+    for _ in 0..40 {
+        let third = (hi - lo) / 3.0
+        if far(along(s, lo + third)) <= far(along(s, hi - third)) { hi = hi - third } else { lo = lo + third }
+    }
+    along(s, (lo + hi) / 2.0)
+}
+
+fn along(s: Seg, t: f64) -> geom.Pt {
+    geom.Pt { x: s.a.x + (s.b.x - s.a.x) * t, y: s.a.y + (s.b.y - s.a.y) * t }
 }
 
 fn rule_for(msg: str) -> str {
@@ -559,7 +611,7 @@ fn check_fills(mut violations: Vec<Violation>, b: board.Board, pads: [board.Pad]
         for e in edges {
             if e.a.x < b.edge_clearance - EPS || e.a.y < b.edge_clearance - EPS ||
                e.a.x > b.width - b.edge_clearance + EPS || e.a.y > b.height - b.edge_clearance + EPS {
-                add(mut violations, "outside_board", "${who}: closer than the edge clearance to the board edge near (${fmt4(e.a.x)}, ${fmt4(e.a.y)})")
+                add_at(mut violations, "outside_board", "${who}: closer than the edge clearance to the board edge near (${fmt4(e.a.x)}, ${fmt4(e.a.y)})", e.a)
                 break
             }
         }
@@ -567,21 +619,21 @@ fn check_fills(mut violations: Vec<Violation>, b: board.Board, pads: [board.Pad]
             if pad.net == f.net || !board.pad_on(pad.side, f.side) { continue }
             let need = std.f64.max(own, board.net_clearance(b, pad.net))
             if in_fill(geom.Pt { x: pad.x, y: pad.y }, f, holes.view_of()) || track_pad_gap(close_edges(edges.view_of(), pad_box(pad), need + 0.001).view_of(), 0.0, pad) < need - CLEARANCE_EPS {
-                add(mut violations, "clearance", "${who} and pad ${pad.id} (net '${pad.net}'): copper gap < ${fmt4(need)} mm")
+                add_at(mut violations, "clearance", "${who} and pad ${pad.id} (net '${pad.net}'): copper gap < ${fmt4(need)} mm", geom.Pt { x: pad.x, y: pad.y })
             }
         }
         for v in b.vias {
             if v.net == f.net { continue }
             let need = std.f64.max(own, board.net_clearance(b, v.net))
             if in_fill(geom.Pt { x: v.x, y: v.y }, f, holes.view_of()) || track_pad_gap(close_edges(edges.view_of(), pad_box(via_pad(v)), need + 0.001).view_of(), 0.0, via_pad(v)) < need - CLEARANCE_EPS {
-                add(mut violations, "clearance", "${who} and a via of net '${v.net}' at (${fmt4(v.x)}, ${fmt4(v.y)}): copper gap < ${fmt4(need)} mm")
+                add_at(mut violations, "clearance", "${who} and a via of net '${v.net}' at (${fmt4(v.x)}, ${fmt4(v.y)}): copper gap < ${fmt4(need)} mm", geom.Pt { x: v.x, y: v.y })
             }
         }
         for r in routes {
             if r.net == f.net || r.layer != f.side || r.pts.is_empty() { continue }
             let need = std.f64.max(own, board.net_clearance(b, r.net))
             if in_fill(r.pts[0], f, holes.view_of()) || segs_within(close_edges(edges.view_of(), r.bbox, r.width / 2.0 + need + 0.001).view_of(), r.segs.view_of(), r.width / 2.0 + need - r.slack - CLEARANCE_EPS) {
-                add(mut violations, "clearance", "${who} and route ${r.index} (net '${r.net}'): copper gap < ${fmt4(need)} mm")
+                add_at(mut violations, "clearance", "${who} and route ${r.index} (net '${r.net}'): copper gap < ${fmt4(need)} mm", near_tracks(r, RouteInfo { index: 0, net: "", width: 0.0, layer: "", segs: edges.clone(), pts: [], slack: 0.0, bbox: r.bbox }))
             }
         }
         for h in b.holes {
@@ -591,7 +643,7 @@ fn check_fills(mut violations: Vec<Violation>, b: board.Board, pads: [board.Pad]
             for e in edges {
                 if geom.seg_seg_dist(ends.0, ends.1, e.a, e.b) < need - CLEARANCE_EPS { hit = true }
             }
-            if hit { add(mut violations, "clearance", "${who}: too close to the hole at (${fmt4(h.x)}, ${fmt4(h.y)})") }
+            if hit { add_at(mut violations, "clearance", "${who}: too close to the hole at (${fmt4(h.x)}, ${fmt4(h.y)})", geom.Pt { x: h.x, y: h.y }) }
         }
         let ki: u64 = 0
         for k in b.keepouts {
@@ -975,8 +1027,8 @@ pub fn verify_board(b: board.Board) -> Report {
             }
         }
         if found {
-            add(mut violations, "outside_board",
-                "route ${r.index} (net '${r.net}'): copper point (${fmt4(bx)}, ${fmt4(by)}) is closer than ${fmt4(b.edge_clearance)} mm to the edge of the ${fmt4(b.width)} x ${fmt4(b.height)} mm board")
+            add_at(mut violations, "outside_board",
+                "route ${r.index} (net '${r.net}'): copper point (${fmt4(bx)}, ${fmt4(by)}) is closer than ${fmt4(b.edge_clearance)} mm to the edge of the ${fmt4(b.width)} x ${fmt4(b.height)} mm board", geom.Pt { x: bx, y: by })
         }
     }
 
@@ -998,8 +1050,8 @@ pub fn verify_board(b: board.Board) -> Report {
                 let d = route_route_dist(a, c, need + (a.width + c.width) / 2.0 + 0.001)
                 let gap = d - a.width / 2.0 - c.width / 2.0
                 if gap + a.slack + c.slack < need - CLEARANCE_EPS {
-                    add(mut violations, "clearance",
-                        "routes ${a.index} (net '${a.net}') and ${c.index} (net '${c.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                    add_at(mut violations, "clearance",
+                        "routes ${a.index} (net '${a.net}') and ${c.index} (net '${c.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm", near_tracks(a, c))
                 }
             }
         }
@@ -1013,8 +1065,8 @@ pub fn verify_board(b: board.Board) -> Report {
                 let hit = first_cross(a, c)
                 if hit.is_some() {
                     let p = hit ?? geom.Pt { x: 0.0, y: 0.0 }
-                    add(mut violations, "crossing",
-                        "routes ${a.index} (net '${a.net}') and ${c.index} (net '${c.net}'): track centerlines cross near (${fmt4(p.x)}, ${fmt4(p.y)})")
+                    add_at(mut violations, "crossing",
+                        "routes ${a.index} (net '${a.net}') and ${c.index} (net '${c.net}'): track centerlines cross near (${fmt4(p.x)}, ${fmt4(p.y)})", near_tracks(a, c))
                 }
             }
         }
@@ -1028,8 +1080,8 @@ pub fn verify_board(b: board.Board) -> Report {
                 if boxes_apart(r.bbox, pad_box(pad), need + r.width / 2.0 + 0.001) { continue }
                 let gap = track_pad_gap(r.segs.view_of(), r.width, pad)
                 if gap + r.slack < need - CLEARANCE_EPS {
-                    add(mut violations, "clearance",
-                        "route ${r.index} (net '${r.net}') and pad ${pad.id} (net '${pad.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                    add_at(mut violations, "clearance",
+                        "route ${r.index} (net '${r.net}') and pad ${pad.id} (net '${pad.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm", near_pad(r.segs.view_of(), pad))
                 }
             }
         }
@@ -1043,8 +1095,8 @@ pub fn verify_board(b: board.Board) -> Report {
                 let gap = pad_pad_gap(a, c)
                 let need = board.pad_clearance(a.id, c.id, std.f64.max(board.net_clearance(b, a.net), board.net_clearance(b, c.net)))
                 if gap < need - CLEARANCE_EPS {
-                    add(mut violations, "clearance",
-                        "pads ${a.id} (net '${a.net}') and ${c.id} (net '${c.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                    add_at(mut violations, "clearance",
+                        "pads ${a.id} (net '${a.net}') and ${c.id} (net '${c.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm", geom.Pt { x: (a.x + c.x) / 2.0, y: (a.y + c.y) / 2.0 })
                 }
             }
         }
@@ -1057,13 +1109,13 @@ pub fn verify_board(b: board.Board) -> Report {
         let ve = v.d / 2.0 + b.edge_clearance
         if v.x - ve < -EPS || v.x + ve > b.width + EPS ||
            v.y - ve < -EPS || v.y + ve > b.height + EPS {
-            add(mut violations, "outside_board", "via ${i} (net '${v.net}') is closer than the edge clearance to the board edge")
+            add_at(mut violations, "outside_board", "via ${i} (net '${v.net}') is closer than the edge clearance to the board edge", geom.Pt { x: v.x, y: v.y })
         }
         let c = geom.Pt { x: v.x, y: v.y }
         let ki: u64 = 0
         for k in b.keepouts {
             if board.seg_poly_dist(c, c, k) < v.d / 2.0 - CLEARANCE_EPS {
-                add(mut violations, "keepout", "via ${i} (net '${v.net}') enters keepout ${ki}")
+                add_at(mut violations, "keepout", "via ${i} (net '${v.net}') enters keepout ${ki}", geom.Pt { x: v.x, y: v.y })
             }
             ki = ki + 1
         }
@@ -1072,22 +1124,22 @@ pub fn verify_board(b: board.Board) -> Report {
             let gap = track_pad_gap(r.segs.view_of(), r.width, dot)
             let need = std.f64.max(board.net_clearance(b, v.net), board.net_clearance(b, r.net))
                 if gap + r.slack < need - CLEARANCE_EPS {
-                add(mut violations, "clearance",
-                    "via ${i} (net '${v.net}') and route ${r.index} (net '${r.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                add_at(mut violations, "clearance",
+                    "via ${i} (net '${v.net}') and route ${r.index} (net '${r.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm", geom.Pt { x: v.x, y: v.y })
             }
         }
         for pad in pads {
             let gap = pad_pad_gap(dot, pad)
             if pad.net == v.net {
                 if gap < -CLEARANCE_EPS {
-                    add(mut violations, "via_in_pad", "via ${i} (net '${v.net}') is in pad ${pad.id}")
+                    add_at(mut violations, "via_in_pad", "via ${i} (net '${v.net}') is in pad ${pad.id}", geom.Pt { x: v.x, y: v.y })
                 }
                 continue
             }
             let need = std.f64.max(board.net_clearance(b, v.net), board.net_clearance(b, pad.net))
                 if gap < need - CLEARANCE_EPS {
-                add(mut violations, "clearance",
-                    "via ${i} (net '${v.net}') and pad ${pad.id} (net '${pad.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                add_at(mut violations, "clearance",
+                    "via ${i} (net '${v.net}') and pad ${pad.id} (net '${pad.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm", geom.Pt { x: v.x, y: v.y })
             }
         }
         for j in (i + 1)..b.vias.len() {
@@ -1096,8 +1148,8 @@ pub fn verify_board(b: board.Board) -> Report {
             let gap = pad_pad_gap(dot, via_pad(o))
             let need = std.f64.max(board.net_clearance(b, v.net), board.net_clearance(b, o.net))
                 if gap < need - CLEARANCE_EPS {
-                add(mut violations, "clearance",
-                    "vias ${i} (net '${v.net}') and ${j} (net '${o.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm")
+                add_at(mut violations, "clearance",
+                    "vias ${i} (net '${v.net}') and ${j} (net '${o.net}'): copper gap ${fmt4(gap)} mm < clearance ${fmt4(need)} mm", geom.Pt { x: (v.x + o.x) / 2.0, y: (v.y + o.y) / 2.0 })
             }
         }
     }
@@ -1107,8 +1159,8 @@ pub fn verify_board(b: board.Board) -> Report {
         for k in b.keepouts {
             for s in r.segs {
                 if board.seg_poly_dist(s.a, s.b, k) + r.slack < r.width / 2.0 - CLEARANCE_EPS {
-                    add(mut violations, "keepout",
-                        "route ${r.index} (net '${r.net}') enters keepout ${ki}")
+                    add_at(mut violations, "keepout",
+                        "route ${r.index} (net '${r.net}') enters keepout ${ki}", near_on(s, { q => board.seg_poly_dist(q, q, k) }))
                     break
                 }
             }
