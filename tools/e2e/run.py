@@ -61,13 +61,15 @@ def design(run, b):
     if kind == "help":
         with open(os.path.join(run.dir, board), "w") as f: json.dump(first_json(run.cmd("veins", "help", *what.split())), f, indent=1)
         return board
+    if kind == "script":
+        text = run.cmd("veins", "help", *what.split())
+        with open(os.path.join(run.dir, b["name"] + ".lua"), "w") as f: f.write(text[text.index("\nboard{") + 1:])
+        run.cmd("veins", "build", b["name"] + ".lua", "--out", board)
+        return board
     source = os.path.join(REPO, what)
     parts = os.path.join(os.path.dirname(source), "parts")
     if os.path.isdir(parts): shutil.copytree(parts, os.path.join(run.dir, "parts"))
-    if kind == "lua":
-        shutil.copy(source, run.dir)
-        run.cmd("veins", "build", os.path.basename(source), "--out", board)
-    else: shutil.copy(source, os.path.join(run.dir, board))
+    shutil.copy(source, os.path.join(run.dir, board))
     return board
 
 def factory_files(run, name, gerber):

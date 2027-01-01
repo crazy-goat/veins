@@ -33,9 +33,9 @@ class Index:
     """Objects by their 1 mm cell."""
     def __init__(self): self.g = {}
     def add(self, p, item): self.g.setdefault((int(p[0]), int(p[1])), []).append((p, item))
-    def around(self, p):
-        for i in (-1, 0, 1):
-            for j in (-1, 0, 1):
+    def around(self, p, far=1):
+        for i in range(-far, far + 1):
+            for j in range(-far, far + 1):
                 yield from self.g.get((int(p[0]) + i, int(p[1]) + j), [])
 
 def flashes(g):
@@ -94,7 +94,9 @@ def on_flash(p, at, ap):
     """Is the point on the copper of this pad? A rectangle reaches into its corners."""
     w, h = size_of(ap)
     if ap[0] == "R": return abs(p[0] - at[0]) <= w / 2 and abs(p[1] - at[1]) <= h / 2
-    return math.dist(p, at) <= min(w, h) / 2
+    d = min(w, h) / 2
+    half = (max(w - h, 0) / 2, max(h - w, 0) / 2)   # an oval is a line with round ends
+    return seg_dist(p, (at[0] - half[0], at[1] - half[1]), (at[0] + half[0], at[1] + half[1])) <= d
 
 def check(board_file, routed_file, gdir, parts_dir=None, pic=None):
     B, R = json.load(open(board_file)), json.load(open(routed_file))
@@ -354,10 +356,11 @@ def check(board_file, routed_file, gdir, parts_dir=None, pic=None):
         loose, depth = [], 0.0
         for i, (a, b, w) in enumerate(st):
             for p in (a, b):
-                if any(on_flash(p, q, ap) for q, ap in fl.around(p)): continue
+                if any(on_flash(p, q, ap) for q, ap in fl.around(p, 4)): continue
                 # distance to the nearest other centre line, and how deep the end is in that copper
+                # (a wide end on a narrow line counts too: the narrow line lies in the wide copper)
                 others = [(seg_dist(p, st[j][0], st[j][1]), st[j][2]) for _, j in sx.around(p) if j != i]
-                if not any(d < ow / 2 for d, ow in others): loose.append(p); continue
+                if not any(d < max(w, ow) / 2 for d, ow in others): loose.append(p); continue
                 depth = max(depth, min(d for d, ow in others))
         if loose: bad.append(f"{s}: {len(loose)} track ends in free copper-less space, e.g. {loose[0]}")
         worst = max(worst, depth)
