@@ -46,8 +46,26 @@ pub struct Card {
     lines: Vec<ThumbLine> = []
 }
 
-pub fn thumb_file(id: str) -> str needs { std.sys.Env } {
-    "${mcp.state_dir()}/thumbs/$id"
+pub fn thumb_file(id: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    "${mcp.thumbs_dir()}/$id"
+}
+
+/// The directory of the pictures. An older window kept them with the state.
+pub fn ready_thumbs() needs { std.sys.Env, std.sys.Fs } {
+    if mcp.thumbs_dir().is_empty() || mcp.state_dir().is_empty() {
+        return
+    }
+    let _ = try std.sys.Fs.make_dir_all(mcp.thumbs_dir())
+    let _ = try std.sys.Fs.remove_tree("${mcp.state_dir()}/thumbs")
+}
+
+/// One line of a picture. 0.1 mm is finer than a point of the small picture.
+pub fn thumb_line(side: u64, x0: f64, y0: f64, x1: f64, y1: f64) -> str {
+    "$side ${to_tenth(x0)} ${to_tenth(y0)} ${to_tenth(x1)} ${to_tenth(y1)}\n"
+}
+
+priv fn to_tenth(v: f64) -> f64 {
+    std.f64.round(v * 10.0) / 10.0
 }
 
 pub fn thumb_stamp(board: str) -> str needs { std.sys.Fs } {
@@ -55,7 +73,7 @@ pub fn thumb_stamp(board: str) -> str needs { std.sys.Fs } {
     let a = stamp_of(board) ?? none
     let b = stamp_of(routed_path(board)) ?? none
     // The first number is the version of the picture file.
-    let out = "6:${a.mtime_ns}:${a.len}:${b.mtime_ns}:${b.len}"
+    let out = "7:${a.mtime_ns}:${a.len}:${b.mtime_ns}:${b.len}"
     let base = run_base(board)
     for at in [status_path(board), "${base}.straight.routed.json", "${base}.leave-straight", "${base}-gerber"] {
         let st = stamp_of(at) ?? none
@@ -177,7 +195,7 @@ priv fn thumb_text(board: str, stamp: str, kind: u8) -> str needs { std.sys.Fs }
                 let (bx, by) = piece_point(piece, (k.to_f64() + 1.0) / steps.to_f64())
                 if !started || std.f64.abs(ax - ex) + std.f64.abs(ay - ey) > 0.05 {
                     if started && (x != ex || y != ey) && count < 3000 {
-                        out = "${out}$side $x $y $ex $ey\n"
+                        out = "${out}${thumb_line(side, x, y, ex, ey)}"
                         count += 1
                     }
                     x = ax
@@ -187,7 +205,7 @@ priv fn thumb_text(board: str, stamp: str, kind: u8) -> str needs { std.sys.Fs }
                 ex = bx
                 ey = by
                 if std.f64.abs(bx - x) + std.f64.abs(by - y) >= shortest && count < 3000 {
-                    out = "${out}$side $x $y $bx $by\n"
+                    out = "${out}${thumb_line(side, x, y, bx, by)}"
                     x = bx
                     y = by
                     count += 1
@@ -195,7 +213,7 @@ priv fn thumb_text(board: str, stamp: str, kind: u8) -> str needs { std.sys.Fs }
             }
         }
         if started && (x != ex || y != ey) && count < 3000 {
-            out = "${out}$side $x $y $ex $ey\n"
+            out = "${out}${thumb_line(side, x, y, ex, ey)}"
             count += 1
         }
     }
@@ -203,11 +221,11 @@ priv fn thumb_text(board: str, stamp: str, kind: u8) -> str needs { std.sys.Fs }
     for e in edges {
         for i in 0..e.len() {
             let next = e[(i + 1) % e.len()]
-            out = "${out}3 ${e[i].x} ${e[i].y} ${next.x} ${next.y}\n"
+            out = "${out}${thumb_line(3, e[i].x, e[i].y, next.x, next.y)}"
         }
     }
     for p in b.pads {
-        out = "${out}0 ${p.x} ${p.y} ${p.x} ${p.y}\n"
+        out = "${out}${thumb_line(0, p.x, p.y, p.x, p.y)}"
     }
     out
 }
@@ -274,7 +292,7 @@ pub fn card_tick(mut p: Page, count: u64) needs { std.sys.Env, std.sys.Fs, std.s
                 busy = true
                 c.tries = if c.tried == stamp { c.tries + 1 } else { 1 }
                 c.tried = stamp.clone()
-                let _ = try std.sys.Fs.make_dir_all("${mcp.state_dir()}/thumbs")
+                ready_thumbs()
                 p.worker = start_thumb(project.board, thumb_file(project.id), stamp)
             } else if !busy && c.tried == stamp && c.tries >= THUMB_TRIES && c.width < 0.0 {
                 // The picture failed twice: the plain card.

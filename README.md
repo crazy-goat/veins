@@ -255,13 +255,14 @@ The manual needs a few words that only you know: what to connect first and what 
 
 ```sh
 veins note led.board.json '{"first_power": "Connect 5 V to J1. The red light goes on."}'
+veins note led.board.json '{"first_test": [{"do": "Press the button.", "see": "The red light comes on.", "else": "Check the battery."}]}'
 veins note led.board.json '{"also_buy": [{"text": "5 V power adapter"}]}'   # not on the board
 veins parts buy led.board.json --lang pl                                  # what to buy
 ```
 
 ## Check the copper
 
-`veins probe led.board.json J1.1 R1.1 --amps 2` shows if two pins are connected, the resistance and the lost voltage. `veins test led.board.json` runs the [tests](docs/reference.md#tests-of-a-board) that the board file has. It gives exit code 1 if the file has no test.
+`veins probe led.board.json J1.1 R1.1 --amps 2` shows if two pins are connected, the resistance and the lost voltage. `veins test led.board.json` runs the [tests](docs/reference.md#tests-of-a-board) that the board file has: connections, and distances that must stay, for example between the holes for a box. It gives exit code 1 if the file has no test.
 
 ## Commands
 

@@ -1463,7 +1463,7 @@ fn after_pages(f: BoardFile, lang: str, items: Vec<Item>) -> str {
     let names = control_names(f, lang, items)
     let these = if names.is_empty() { "" } else { "<p>${if lang == "en" { "On this board" } else { "Na tej płytce" }}: ${h_esc(std.text.join(names, ", "))}.</p>" }
     let text = if f.manual_first_power.is_empty() { these.clone() } else { para(block_words_in(lang, f.manual_first_power)) }
-    "${s}<section class=\"page parts\">${head("▶", word(lang, "first"), f.name)}<div class=\"side ticks\">${text}</div></section>\n"
+    "${s}<section class=\"page parts\">${head("▶", word(lang, "first"), f.name)}<div class=\"side ticks\">${text}${steps_html(lang, f.manual_first_test)}</div></section>\n"
 }
 
 fn direction_page(f: BoardFile, lang: str, items: Vec<Item>) -> str {
@@ -1760,13 +1760,15 @@ pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
     }
     let ask = if asks.is_empty() { "" } else { ", \"ask_for_the_manual\": ${std.json.encode(std.text.join(asks, " "))}" }
     let hint = if has_use_text(f) { "" } else { ", \"use_text\": ${std.json.encode(use_hint(f))}" }
+    let no_steps = steps_hint(f)
+    let test_hint = if no_steps.is_empty() { "" } else { ", \"first_test\": ${std.json.encode(no_steps)}" }
     let zip = "${run_base(path)}-upload-to-factory.zip"
     let written: Option<Vec<u8>> = try std.sys.Fs.read(zip)
     let parts_of_zip = std.text.split(zip, "/")
     let unwritten = if written is .Some(_) { "" } else { ", \"not_written\": ${std.json.encode("The manual names the file ${parts_of_zip[parts_of_zip.len() - 1]}, which is not written yet: run veins export ${path} before the order.")}" }
     let gap = manual_gaps(f)
     let gaps = if gap.is_empty() { "" } else { ", \"missing_texts\": ${std.json.encode(gap)}" }
-    let text = "{\"html\": ${std.json.encode(out)}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}}"
+    let text = "{\"html\": ${std.json.encode(out)}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}${test_hint}}"
     ToolOut { text: text, is_error: false, image: "" }
 }
 
@@ -1810,7 +1812,7 @@ fn note_keys_of(v: std.json.Value) -> Vec<str> {
     out
 }
 
-const NOTE_KEYS: str = "ref, refs, text, buy, own_page, why, take_care, title, parts, after, also_buy, first_power, program"
+const NOTE_KEYS: str = "ref, refs, text, buy, own_page, why, take_care, title, parts, after, also_buy, first_power, first_test, program"
 
 fn note_value(text: str) -> Option<std.json.Value> {
     try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
@@ -1859,7 +1861,7 @@ fn notes_of_parts(args: std.json.Value, path: str, parts: std.json.Value) -> Too
     }
     let rest = Vec.new<str>()
     for key in note_keys_of(args) {
-        if key == "also_buy" || key == "first_power" || key == "program" {
+        if key == "also_buy" || key == "first_power" || key == "first_test" || key == "program" {
             if args.get_view(key) is .Some(x) { rest.push("\"${key}\":${std.json.encode(x.to_owned())}") }
         } else if key != "file" && key != "parts" {
             dropped.push(key.clone())
@@ -1896,6 +1898,10 @@ fn note_fault(args: std.json.Value) -> Option<str> {
     if args.get_view("own_page") is .Some(v) && v.as_bool() is .None {
         return .Some("\"own_page\" must be true or false, without quotes")
     }
+    if args.get_view("first_test") is .Some(list) {
+        let fault = steps_fault(list.to_owned())
+        if !fault.is_empty() { return .Some(fault) }
+    }
     if args.get_view("also_buy") is .Some(list) {
         let form = "\"also_buy\" is a list of things, for example [\"USB charger 5 V\"] or [{\"text\": \"wire\", \"qty\": 2}]"
         if !std.json.encode(list.to_owned()).starts_with("[") { return .Some(form) }
@@ -1924,7 +1930,7 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     let written = false
     for key in note_keys_of(args) {
         if key != "file" && key != "notes" && !NOTE_KEYS.split(", ").contains(key) { unknown.push(key.clone()) }
-        written = written || ["text", "buy", "own_page", "why", "take_care", "also_buy", "first_power", "program", "parts", "notes"].to_vec().contains(key)
+        written = written || ["text", "buy", "own_page", "why", "take_care", "also_buy", "first_power", "first_test", "program", "parts", "notes"].to_vec().contains(key)
     }
     // A misspelt key must not take the note of a part away.
     if !unknown.is_empty() && !written {
@@ -1993,10 +1999,11 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
     let also = args.get_view("also_buy") is .Some(_)
     let first = arg_text(args, "first_power")
     let program = arg_text(args, "program")
-    let general = also || first is .Some(_) || program is .Some(_)
+    let steps = args.get_view("first_test") is .Some(_)
+    let general = also || first is .Some(_) || steps || program is .Some(_)
     if path.is_empty() || !ref.is_empty() && !title.is_empty() || ref.is_empty() && title.is_empty() && !general {
         let more: str = if unknown.is_empty() { "" } else { "; unknown: ${std.text.join(unknown, ", ")}" }
-        return tool_error("give file and ref (a part: text, buy), title (an own page), or also_buy, first_power, program${more}")
+        return tool_error("give file and ref (a part: text, buy), title (an own page), or also_buy, first_power, first_test, program${more}")
     }
     let f = try {
         load(path)?
@@ -2052,6 +2059,12 @@ pub fn manual_note(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         }
     }
     if first is .Some(t) { f.manual_first_power = t.clone() }
+    if steps {
+        for s in f.manual_first_test {
+            if list_of(args, "first_test").is_empty() { gone_texts.push("${s.act} ${s.see}") }
+        }
+        f.manual_first_test = steps_of(args)
+    }
     if program is .Some(t) { f.manual_program = t.clone() }
     for ref in refs.clone() {
         let known = false
