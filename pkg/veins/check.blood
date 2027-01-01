@@ -216,6 +216,19 @@ fn ask(path: str) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Pr
     }
 }
 
+/// The tests of the board: the distances need places only, the others tracks.
+fn tests_told(mut r: Report, f: mcp.BoardFile, distances: bool) needs { std.sys.Fs } {
+    let stage: u64 = if distances { 2 } else { 3 }
+    for t in mcp.run_tests(f, r.path) {
+        if (t.kind == "distance") != distances { continue }
+        if t.result == "failed" {
+            add(mut r, line_of(r, "\"${t.id}\""), "error", "test-failed", "test ${t.id}: ${t.text}", if t.if_wrong.is_empty() { "Correct the board, not the test." } else { t.if_wrong.clone() }, stage)
+        } else if t.result != "passed" {
+            add(mut r, line_of(r, "\"${t.id}\""), "warning", "test-not-checked", "test ${t.id} is not checked: ${t.text}", "See: veins help tests", stage)
+        }
+    }
+}
+
 /// The routed file beside the board: missing connections, clearances, shorts
 /// and the factory limits.
 fn tracks(mut r: Report, rules: str) needs { std.sys.Fs, std.sys.Process } {
@@ -287,14 +300,7 @@ fn tracks(mut r: Report, rules: str) needs { std.sys.Fs, std.sys.Process } {
     } catch {
         std.json.Bad { .. } => add(mut r, 1, "error", "tracks", "the tracks cannot be measured", "", 3),
     }
-    let tests = mcp.run_tests(f, r.path)
-    for t in tests {
-        if t.result == "failed" {
-            add(mut r, line_of(r, "\"${t.id}\""), "error", "test-failed", "test ${t.id}: ${t.text}", if t.if_wrong.is_empty() { "Correct the board, not the test." } else { t.if_wrong.clone() }, 3)
-        } else if t.result != "passed" {
-            add(mut r, line_of(r, "\"${t.id}\""), "warning", "test-not-checked", "test ${t.id} is not checked: ${t.text}", "See: veins help tests", 3)
-        }
-    }
+    tests_told(mut r, f, false)
     // The same rules as export: without --factory only its errors are told.
     let name: str = if rules.is_empty() { mcp.factory_of(r.path) } else { rules.clone() }
     let .Some(report) = mcp.factory_findings(r.path, name) else {
@@ -756,6 +762,11 @@ fn check_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, s
         std.sys.Stdio.eprintln("veins check: --factory needs the tracks stage; no routed file is checked")
     }
     if target >= 2 {
+        try {
+            tests_told(mut r, mcp.load(path)?, true)
+        } catch {
+            mcp.FileError { .. } => (),
+        }
         names_printed(mut r, rules)
         let sized = true
         for t in r.todo {

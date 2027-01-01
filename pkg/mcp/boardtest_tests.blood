@@ -76,3 +76,36 @@ test "tests stay in the file, with keys of a later version, and are not a part o
     }
     assert none.tests.is_empty()
 }
+
+test "a distance test finds a hole, a pin and an edge that moved by 0.5 mm" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("distance"), "")
+        // R1 at 5,8 and R3 at 5,20; pin 2 stands 7.62 mm right of pin 1.
+        assert told(path, "test_add", ",\"tests\":[{\"id\":\"pair\",\"kind\":\"distance\",\"a\":\"R1\",\"b\":\"R3\",\"mm\":12},{\"id\":\"pin\",\"kind\":\"distance\",\"a\":\"R1.2\",\"b\":\"edge left\",\"mm\":12.62,\"tol\":0.05},{\"id\":\"along\",\"kind\":\"distance\",\"a\":\"R1\",\"b\":\"R4\",\"axis\":\"x\",\"min\":19.8,\"max\":20.2},{\"id\":\"wide\",\"kind\":\"distance\",\"a\":\"edge left\",\"b\":\"edge right\",\"max\":40},{\"id\":\"low\",\"kind\":\"distance\",\"a\":\"R3\",\"b\":\"edge bottom\",\"min\":10}]").contains("The board has 5 tests")
+        // No tracks are needed.
+        assert told(path, "board_test", "").contains("5 passed, 0 failed, 0 not checked")
+        let f = load(path)?
+        f.parts[0].x = 5.5
+        save(path, f)?
+        let moved = told(path, "board_test", "")
+        assert moved.contains("R1.2 -> edge left expected 12.62 mm, at most 0.05 more or less, measured 13.12 mm")
+        assert moved.contains("R1 -> R4 along x expected 19.8 to 20.2 mm, measured 19.5 mm") && moved.contains("3 passed, 2 failed")
+        f.parts[2].y = 20.5
+        save(path, f)?
+        assert told(path, "board_test", "").contains("R3 -> edge bottom expected at least 10 mm, measured 9.5 mm")
+        f.width = 40.5
+        save(path, f)?
+        assert told(path, "board_test", "").contains("edge left -> edge right expected at most 40 mm, measured 40.5 mm")
+        // A part that is not there: never passed.
+        assert told(path, "test_add", ",\"id\":\"gone\",\"kind\":\"distance\",\"a\":\"H1\",\"b\":\"R1\",\"mm\":5").contains("added")
+        assert told(path, "board_test", "").contains("gone: H1 -> R1: there is no part H1")
+    }
+    }
+}
+
+test "a distance test with wrong fields is refused" {
+    for c in [("\"a\":\"H1\",\"b\":\"H2\"", "give mm"), ("\"a\":\"H1\",\"b\":\"H2\",\"mm\":5,\"max\":6", "give mm"), ("\"a\":\"H1\",\"b\":\"H2\",\"max\":6,\"tol\":1", "tol belongs"), ("\"a\":\"H1\",\"b\":\"H2\",\"mm\":-1", "0 or more"), ("\"a\":\"H1\",\"b\":\"edge middle\",\"mm\":1", "an edge is"), ("\"a\":\"H1\",\"b\":\"edge left\",\"axis\":\"y\",\"mm\":1", "along x"), ("\"a\":\"edge top\",\"b\":\"edge right\",\"mm\":1", "opposite"), ("\"a\":\"net GND\",\"b\":\"H1\",\"mm\":1", "not nets")] {
+        assert test_fault(json_value("{\"id\":\"d\",\"kind\":\"distance\",${c.0}}")).contains(c.1)
+    }
+}
