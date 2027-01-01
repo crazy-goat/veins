@@ -80,6 +80,10 @@ priv fn screw_terminal(t: PartType) -> Vec<parts.Solid> {
     out
 }
 
+/// Each ring of a dome goes so deep into the one below: with the same circle in
+/// two bodies, the edges in an STL file would belong to four triangles.
+const RING_IN: f64 = 0.01
+
 /// A standing LED: a rim at the foot and a dome, as slanted rings (a "cone" has
 /// the size [diameter, height, diameter at the top]), so it shows no steps.
 priv fn domed(made: Vec<parts.Solid>) -> Vec<parts.Solid> {
@@ -96,7 +100,7 @@ priv fn domed(made: Vec<parts.Solid>) -> Vec<parts.Solid> {
         for i in 0..8u64 {
             let low = std.f64.PI * i.to_f64() / 16.0
             let high = std.f64.PI * (i.to_f64() + 1.0) / 16.0
-            let ring = shape_can(s.x, s.y, 2.0 * r * std.f64.cos(low), neck + r * std.f64.sin(low), neck + r * std.f64.sin(high), s.colour)
+            let ring = shape_can(s.x, s.y, 2.0 * r * std.f64.cos(low), neck + r * std.f64.sin(low) - RING_IN, neck + r * std.f64.sin(high), s.colour)
             ring.shape = "cone"
             ring.size.push(std.f64.max(2.0 * r * std.f64.cos(high), 0.1))
             out.push(ring)
@@ -505,9 +509,41 @@ priv fn legs(t: PartType, body: Vec<parts.Solid>) -> Vec<parts.Solid> {
     out
 }
 
+/// Room above a standing resistor or diode for the bow of its wire, in mm.
+const BOW_MM: f64 = 1.0
+
+/// A resistor or diode that stands on one of its two holes: the wire goes from
+/// the top of the body down to the other hole. The bow ends at the height of
+/// the part, so the body is a little lower. None for any other part.
+priv fn with_bow(t: PartType, body: Vec<parts.Solid>) -> Option<Vec<parts.Solid>> {
+    let key: str = if t.element.is_empty() { t.name.clone() } else { t.element.clone() }
+    if !key.contains("Vertical") || !is_one(key, ["R_Axial", "D_"]) || body.len() != 1 || t.pads.len() != 2 {
+        return .None
+    }
+    let s = body[0].clone()
+    let high = shape_top(s)
+    if s.shape != "cylinder" || s.rotation_x != 0.0 || s.size.len() != 2 || shape_bottom(s) > 0.05 || high < 3.0 * BOW_MM {
+        return .None
+    }
+    let under = covers(s, t.pads[0].x, t.pads[0].y)
+    if under == covers(s, t.pads[1].x, t.pads[1].y) {
+        return .None
+    }
+    let q = if under { t.pads[1].clone() } else { t.pads[0].clone() }
+    s.size[1] = s.size[1] - BOW_MM
+    let out = [s.clone()].to_vec()
+    out.push(leg(s.x, s.y, s.x, s.y, high - BOW_MM - 0.05, high - LEG_MM / 2.0))
+    out.push(leg(s.x, s.y, q.x, q.y, high - LEG_MM, high))
+    out.push(leg(q.x, q.y, q.x, q.y, 0.0, high - LEG_MM / 2.0))
+    .Some(out)
+}
+
 /// The body of a part and its legs, for the 3D view and the 3D file.
 fn drawn_shapes(t: PartType) -> Vec<parts.Solid> {
     let out = picture_shapes(t)
+    if with_bow(t, out.clone()) is .Some(made) {
+        return made
+    }
     for s in legs(t, out.clone()) {
         out.push(s.clone())
     }
