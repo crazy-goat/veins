@@ -20,6 +20,8 @@ pub enum Msg {
     Panel { what: str }
     /// A click on a note of the panel.
     GoNote { at: u64 }
+    /// A click on a place where tracks are too near.
+    GoPlace { at: u64 }
     DataSheet
     /// Copy the request to move a part.
     AskMove { part: str }
@@ -299,6 +301,9 @@ pub struct Viewer {
     parts_note: str = ""
     /// The row whose parts "Show on the board" lights; "" for none.
     parts_lit: str = ""
+    /// The chosen place of work.places, from 1; 0: none.
+    near: u64 = 0
+    near_zoom: bool = false
     manual_tab: bool = false
     /// The language of the manual, and MANUAL_NONE, OLD or NEW.
     polish: bool = false
@@ -887,6 +892,8 @@ fn check(mut s: Viewer) needs { std.sys.Fs, std.sys.Process } {
                     facts.factory = c.factory
                     s.work.seen = routed_part(key)
                     s.work.facts = [c.connected, c.clean, c.factory].to_vec()
+                    if s.near > 0 && std.json.encode(s.work.places) != std.json.encode(c.places) { s.near = 0 }
+                    s.work.places = c.places.clone()
                 }
                 .None => {
                     want_check = true
@@ -1643,6 +1650,9 @@ pub fn run_window(target: str, front: bool) -> u8 needs { Objc, ObjcData, EnvSet
 /// The 3D picture follows the state and the size of its area on the screen.
 fn sharpen(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
     let at = a.active
+    if a.views[at].near_zoom && r.window(ui.app.MAIN) is .Some(info) {
+        zoom_to_place(mut a.views[at], info.w.to_f64(), info.h.to_f64())
+    }
     if !a.views[at].three.open {
         return
     }
@@ -2046,6 +2056,7 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
             }
         }
         Msg.GoNote { at } => go_note(mut s, at),
+        Msg.GoPlace { at } => go_place(mut s, at),
         Msg.DataSheet => if !s.quiet && s.good is .Some(m) && s.panel.starts_with("part:") {
             open_link(sheet_link(m, s.panel[5..].clone()))
         },
