@@ -48,9 +48,16 @@ bin/veins open mine.board.json          # the board window
 bin/veins help
 bin/veins find BC337                    # a table; --json for machines
 bin/veins parts list                    # a table; --json for machines
+bin/veins providers                     # the sources of parts; --json for machines
+bin/veins providers off jlc-community   # this source gets no request
+bin/veins providers test jlc-community  # ask it one small question
 ```
 
-When a web source does not answer, the JSON of `veins find` and `part_find` has `not_answered` (the text) and `reasons` (`provider`, `code`: `no_network`, `limit`, `broken` or `no_key`). To add a source, see "A new source of parts" in [developer.md](developer.md).
+`veins providers` shows each source of parts: what it gives, on or off, official or community data, what it needs, ready or not. `words` and `own` are part of Veins and stay on; `kicad` and `jlc-community` can be switched off. A source that is off is not searched and gets no request. Components that a board already names keep their pins. All sources are on until you switch one off. The settings are in one file, `providers.json`, in the settings directory (`~/Library/Application Support/veins/`, or `~/.config/veins/` on Linux; `VEINS_PROVIDERS` names another file), never in a board. A broken file switches `kicad` and `jlc-community` off. The KiCad libraries come with `veins parts fetch all-footprints all-symbols` (about 40 MB to download, 170 MB on disk): ask the person first. A model can list and test the sources (MCP tool `providers`), not switch them.
+
+Keys are for the shops that come later; no source uses one today. Type a key only yourself, in your own terminal: `veins providers key <shop>` (`tme-token`, `tme-secret`, `mouser`, `digikey-id`, `digikey-secret`, `farnell`). The key does not show. The command refuses an argument as a key and a standard input that is not a terminal. The key is in the file `provider-keys` of the settings directory (rights 600, directory 700), or in a variable such as `VEINS_KEY_MOUSER`, which wins. A file that others can read is not used; the message names the command that repairs it. No answer, board or log holds a key: `veins providers` says only `set` or `missing`.
+
+When a web source does not answer, the JSON of `veins find` and `part_find` has `not_answered` (the text) and `reasons` (`provider`, `code`: `no_network`, `limit`, `missing`, `broken`, `local`, `off` or `no_key`). The text names the same cause and what to do. To add a source, see "A new source of parts" in [developer.md](developer.md).
 
 `veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual, `--shop lcsc|tme`: an order file for this shop, with its codes (the field `lcsc` of a part, or `tme` of an own component), the quantities and a search link for each part without a code) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
 
@@ -177,6 +184,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `route_status` | `file` | `never started`, `running` (stage and seconds), `done` or `failed` (reason). After each finished stage: vias, copper mm, missing connections and verify errors. |
 | `route_stop` | `file` | Stops the run of this board. |
 | `part_find`, `part_search` | `words` | Search real parts on the web, or components and footprints on this computer. |
+| `providers` | optional `test` | The sources of parts: what each gives, on or off, ready or not. `test`: ask one source. It switches nothing. |
 | `component_show`, `component_create` | see `tools/list` | Show or make a component (symbol and footprint). |
 | `library_list`, `library_request` | `words` or `name` | KiCad libraries. A request waits for the person in the window. |
 | `board_manual`, `manual_note` | `file` | The assembly manual and the texts of the owner. |

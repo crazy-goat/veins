@@ -564,16 +564,52 @@ pub fn refresh(dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.
 /// of the KiCad 9.0.0 archives and of the collection made from them.
 pub const LIBRARY_GET: str = "The part library is not on this computer yet. Get it one time: veins parts fetch all-footprints all-symbols (about 40 MB to download, 170 MB on disk, 1 to 3 min). Ask the person first."
 
+/// What a computer with the source off says in the place of LIBRARY_GET.
+pub const SOURCE_OFF: str = "The source kicad is off, so the KiCad parts are not searched. To switch it on: veins providers on kicad. Ask the person first."
+
+/// The command that brings the KiCad parts: a source that is off is switched
+/// on first, because its download is refused.
+pub fn library_command() -> str needs { std.sys.Env, std.sys.Fs } {
+    if source_on("kicad") { "veins parts fetch all-footprints all-symbols" } else { "veins providers on kicad" }
+}
+
+/// What to do for a KiCad part that is not there.
+pub fn library_advice() -> str needs { std.sys.Env, std.sys.Fs } {
+    if source_on("kicad") { LIBRARY_GET } else { SOURCE_OFF }
+}
+
+/// The notice on top of a search: "" when the KiCad parts can be searched.
+pub fn library_notice(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if source_on("kicad") && !library_absent(dir) { "" } else { library_advice() }
+}
+
 /// The JSON answer of a tool without LIBRARY_GET in front, for a program that
 /// parses it. An answer in words stays as it is.
 pub fn json_answer(text: str) -> str {
-    let lead = "${LIBRARY_GET}\n"
-    if text.starts_with(lead) && text[lead.len()..].starts_with("{") { text[lead.len()..].clone() } else { text.clone() }
+    match split_notice(text) {
+        .Some(cut) => if cut.1.starts_with("{") { cut.1.clone() } else { text.clone() },
+        .None => text.clone(),
+    }
+}
+
+/// The first line and the rest of a text whose first line is about the library.
+pub fn split_notice(text: str) -> Option<(str, str)> {
+    let lines = text.split("\n")
+    if lines.len() < 2 || !lines[0].contains(LIBRARY_GET) && !lines[0].contains(SOURCE_OFF) {
+        return .None
+    }
+    .Some((lines[0].clone(), text[lines[0].len() + 1..].clone()))
 }
 
 /// True when footprints or symbols are not in the collection, or a fetch
 /// stopped before the end and left unpacked files.
-pub fn library_missing(dir: str) -> bool needs { std.sys.Fs } {
+pub fn library_missing(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    // A source that is off asks for nothing.
+    source_on("kicad") && library_absent(dir)
+}
+
+/// True when the footprints and symbols are not fetched.
+pub fn library_absent(dir: str) -> bool needs { std.sys.Fs } {
     let at = collection_dir(dir)
     files_of("${at}/f", ".jsonl").is_empty() || files_of("${at}/s", ".jsonl").is_empty() || (read_opt("${at}/index.tsv") ?? "").is_empty() || !files_of(dir, ".pretty").is_empty() || !files_of(dir, ".kicad_sym").is_empty()
 }
@@ -606,7 +642,10 @@ fn lower_of(s: str) -> str {
 
 /// The entries that have all words (lower case) in name, description or
 /// keywords: the exact name first, then names that begin with the first word.
-pub fn search_index(dir: str, words: Vec<str>, limit: u64) -> Vec<Entry> needs { std.sys.Fs } {
+pub fn search_index(dir: str, words: Vec<str>, limit: u64) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } {
+    if !source_on("kicad") {
+        return Vec.new<Entry>()
+    }
     let text = read_opt("${collection_dir(dir)}/index.tsv") ?? ""
     let low = lower_of(text)
     let lines = text.split("\n")

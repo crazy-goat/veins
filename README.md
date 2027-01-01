@@ -320,7 +320,7 @@ Exit code: 0 done, 1 errors or refused, 2 wrong use or unreadable file.
 | Two copper layers only. | Make the board larger if the tracks do not fit. |
 | More than 120 parts: **Connect pins** stops after a fixed quantity of work, so pins can stay open. With a ground plane or many flat (SMD) parts it has no limit (not measured). | Give the parts more room. Stop a run that is too long. |
 | There is no simulation. Veins does not calculate what the circuit does. | Test the circuit on a breadboard, or ask a person who knows electronics. |
-| The currents and voltages of parts come from search summaries of data sheets. | For a load above 1 A, read the data sheet of the part yourself. |
+| The currents of most parts are read in a data sheet of a maker; 3 are not confirmed (see `pkg/mcp/needs_honest.blood`). The voltages are not compared. | For a load above 1 A, read the data sheet of the part yourself. |
 | The program does not check safety distances. | Do not use it for mains voltage. |
 | The window has tests without a mouse only. On Linux, a build from the source was used on GNOME only; the window of the download was tested only under a virtual display. | If the window fails on Linux, use the commands. |
 | Linux was tested on Ubuntu only. Windows was not tested. | Use macOS on Apple silicon or Ubuntu. |
