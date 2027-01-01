@@ -17,7 +17,7 @@ const PAPER_LIGHT: u32 = 0xe9eeeau32
 /// The turntable: one turn of TURN_PICTURES pictures, one each PICTURE_NS,
 /// seen from TILT degrees.
 const TURN_PICTURES: u64 = 400
-/// The fast turn that plays while the sharp one is drawn.
+/// The turn with few steps that plays while the smooth one is drawn.
 const FAST_PICTURES: u64 = 40
 const PICTURE_NS: u64 = 50000000
 const TILT: f64 = 35.0
@@ -44,8 +44,9 @@ pub struct Three {
     pending: str = ""
     done: str = ""
     child: u64 = 0
-    /// The turntable is wanted: it plays when the board is finished.
-    spin: bool = true
+    /// The turntable is wanted (the button Turn): it plays when the board is
+    /// finished. At the start the board stands still: this picture is sharp at once.
+    spin: bool = false
     /// The pictures of one turn (the file of the painter), where each starts,
     /// their size, what they were made for and the process that draws them.
     turn: Vec<u8> = []
@@ -594,7 +595,7 @@ pub fn run_three(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             return 1u8
         }
         write_scene(s)
-        let _ = write_turn(s, plain_scene(s.three.scene.clone(), false), FAST_PICTURES, 450, 1, "${args[5]}.fast", args[6])
+        let _ = write_turn(s, s.three.scene.clone(), FAST_PICTURES, 900, 2, "${args[5]}.fast", args[6])
         return write_turn(s, s.three.scene.clone(), TURN_PICTURES, 900, 2, args[5], args[6])
     }
     s.light = n[3] == "true"
@@ -738,32 +739,38 @@ pub fn three_pixels(mut s: Viewer) -> Option<(Vec<u8>, u64, u64)> needs { std.sy
 }
 
 /// The panel: the angle buttons and the picture.
-pub fn draw_three(mut v: ui.View<Msg>, t: Three, cw: f64, ch: f64, active: ui.StyleId, plain: ui.StyleId, chosen: str) {
+pub fn draw_three(mut v: ui.View<Msg>, t: Three, cw: f64, ch: f64, k: Colors, plain: ui.StyleId, chosen: str) {
+    let l = seg_looks(mut v, k)
     v.col("three", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()) }) { mut v =>
-        v.row("angles", ui.Box { h: ui.Sizing.fixed(BAR_H.to_f32()), gap: 8.0, pad: ui.Insets { left: 12.0 } }) { mut v =>
-            let names = view3d.angles()
-            for i in 0..names.len() {
-                v.button_styled("a${i}", names[i].clone(), if t.view.around == view3d.preset(names[i]).around && t.view.height == view3d.preset(names[i]).height { active } else { plain }, Msg.Angle { at: i })
+        v.row("angles", ui.Box { h: ui.Sizing.fixed(THREE_BAR.to_f32()), gap: 8.0, pad: ui.Insets { left: 12.0 } }) { mut v =>
+            v.row("sides", group(l)) { mut v =>
+                let names = view3d.angles()
+                for i in 0..names.len() {
+                    let at = view3d.preset(names[i])
+                    v.button_styled("a${i}", names[i].clone(), if !t.spin && t.view.around == at.around && t.view.height == at.height { l.on } else { l.off }, Msg.Angle { at: i })
+                }
+                v.button_styled("turn", "Turn", if t.spin { l.on } else { l.off }, Msg.Turntable { on: !t.spin })
             }
-            v.button_styled("turn", "Turn", if t.spin { active } else { plain }, Msg.Turntable { on: true })
+            v.row("colours", ui.Box { gap: 6.0, pad: ui.Insets { left: 8.0, top: 6.0 } }) { mut v =>
             let colours = view3d.mask_names()
             for i in 0..colours.len() {
                 // A square of the colour; the chosen one has a mark in it.
                 let rgb = view3d.mask_rgb(colours[i]).0.to_u32()
                 let mine = colours[i] == chosen || chosen.is_empty() && colours[i] == "green"
                 let ink: u32 = if colours[i] == "white" || colours[i] == "yellow" { 0x000000u32 } else { 0xffffffu32 }
-                let square = v.style(ui.Style.plain().with_pad_xy(6.0, 3.0).with_radius(3.0).with_bg(ui.Color.from_rgb(rgb, 1.0)).with_color(ui.Color.from_rgb(ink, 1.0)))
+                let square = v.style(ui.Style.plain().with_pad_xy(6.0, 3.0).with_radius(6.0).with_bg(ui.Color.from_rgb(rgb, 1.0)).with_color(ui.Color.from_rgb(ink, 1.0)))
                 v.button_styled("c${i}", if mine { "▣" } else { "  " }, square, Msg.Colour { at: i })
+            }
             }
         }
         if t.image.is_none() {
             v.text("loading", if t.failed { "The 3D picture failed. Turn the view to try again." } else { "Loading the 3D picture…" }, plain)
         }
         if !t.image.is_none() && t.width > 0 {
-            let k = std.f64.min(cw / t.width.to_f64(), (ch - BAR_H) / t.height.to_f64())
+            let k = std.f64.min(cw / t.width.to_f64(), (ch - THREE_BAR) / t.height.to_f64())
             // The picture is in the middle of the free area.
-            let pad = ui.Insets { left: ((cw - t.width.to_f64() * k) / 2.0).to_f32(), top: ((ch - BAR_H - t.height.to_f64() * k) / 2.0).to_f32() }
-            v.col("pic", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed((ch - BAR_H).to_f32()), pad: pad }) { mut v =>
+            let pad = ui.Insets { left: ((cw - t.width.to_f64() * k) / 2.0).to_f32(), top: ((ch - THREE_BAR - t.height.to_f64() * k) / 2.0).to_f32() }
+            v.col("pic", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed((ch - THREE_BAR).to_f32()), pad: pad }) { mut v =>
                 v.image("img", ui.Size { w: (t.width.to_f64() * k).to_f32(), h: (t.height.to_f64() * k).to_f32() }, t.image)
             }
             let dragging = t.dragging
