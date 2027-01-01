@@ -57,10 +57,65 @@ fn opening_of(p: Part, t: PartType) -> str {
     ""
 }
 
+/// True for the forms of a body that solid_of builds as they are. Each other
+/// form gets a box of the size that the 3D view shows.
+fn known_form(s: parts.Solid) -> bool {
+    let n = s.size.len()
+    let stands = s.rotation_x == 0.0
+    s.shape == "box" && n == 3 || s.shape == "cylinder" && (n == 2 || n == 3 && stands && s.size[2] >= 0.0) || s.shape == "cone" && n == 3 && stands
+}
+
+/// The box around what the 3D view shows of a shape; None when it shows nothing.
+fn view_box(p: Part, s: parts.Solid, colour: u64, high: f64) -> Option<model3d.Solid> {
+    let (low, top) = faces(p, s)
+    if low.is_empty() {
+        return .None
+    }
+    let a = low[0]
+    let b = low[0]
+    for list in [low, top] {
+        for q in list {
+            a = view3d.v3(std.f64.min(a.x, q.x), std.f64.min(a.y, q.y), std.f64.min(a.z, q.z))
+            b = view3d.v3(std.f64.max(b.x, q.x), std.f64.max(b.y, q.y), std.f64.max(b.z, q.z))
+        }
+    }
+    .Some(block_solid(a.x, high + a.y, b.x, high + b.y, BOARD_MM + a.z, BOARD_MM + b.z, colour))
+}
+
+/// A point of the footprint on the plan of the 3D file.
+fn on_plan(p: Part, x: f64, y: f64, high: f64) -> geom.Pt {
+    let q = place(p, x, y)
+    geom.Pt { x: q.x, y: high - q.y }
+}
+
+fn arc_from(from: geom.Pt, c: geom.Pt, r: f64) -> model3d.Seg {
+    model3d.Seg { x: from.x, y: from.y, arc: true, cx: c.x, cy: c.y, r: r }
+}
+
+/// The loop of a round body with a flat side at y + cut of the footprint, as a
+/// TO-92.
+fn cut_round(p: Part, s: parts.Solid, high: f64) -> Vec<model3d.Seg> {
+    let r = s.size[0] / 2.0
+    let cut = s.size[2]
+    let dx = std.f64.sqrt(r * r - cut * cut)
+    let c = on_plan(p, s.x, s.y, high)
+    let a = on_plan(p, s.x - dx, s.y + cut, high)
+    let b = on_plan(p, s.x + dx, s.y + cut, high)
+    let far = on_plan(p, s.x, s.y - r, high)
+    let from_a = arc_from(a, c, r)
+    // The arc goes counterclockwise through the side away from the flat one.
+    let turned = model3d.sweep(from_a, model3d.Seg { x: far.x, y: far.y }) > model3d.sweep(from_a, model3d.Seg { x: b.x, y: b.y })
+    let (from, to) = if turned { (b, a) } else { (a, b) }
+    [arc_from(from, c, r), model3d.Seg { x: to.x, y: to.y }].to_vec()
+}
+
 /// One shape of a part as a solid. `high` is the height of the board.
 fn solid_of(p: Part, s: parts.Solid, colour: u64, high: f64) -> Option<model3d.Solid> {
     let back = p.side == "back"
-    let round = s.shape == "cylinder" && s.size.len() == 2 || s.shape == "cone" && s.size.len() == 3
+    if !known_form(s) {
+        return view_box(p, s, colour, high)
+    }
+    let round = s.shape != "box"
     let up: f64 = if back { -s.z } else { BOARD_MM + s.z }
     if round {
         let r = s.size[0] / 2.0
@@ -83,9 +138,12 @@ fn solid_of(p: Part, s: parts.Solid, colour: u64, high: f64) -> Option<model3d.S
             return .Some(model3d.cone(c.x, high - c.y, if back { top } else { r }, if back { r } else { top }, z0, z0 + h, colour))
         }
         let at = geom.Pt { x: c.x, y: high - c.y }
+        if s.size.len() == 3 && s.size[2] < r - 1e-4 {
+            return .Some(model3d.upright([cut_round(p, s, high)].to_vec(), z0, z0 + h, colour))
+        }
         return .Some(model3d.upright([model3d.slot(at, at, r, false)].to_vec(), z0, z0 + h, colour))
     }
-    if s.size.len() != 3 || s.size[0] < 0.001 || s.size[1] < 0.001 || s.size[2] < 0.001 {
+    if s.size[0] < 0.001 || s.size[1] < 0.001 || s.size[2] < 0.001 {
         return .None
     }
     let a = geom.rad(s.rotation)
@@ -114,6 +172,8 @@ fn made_part(p: Part, t: PartType, dir: str, high: f64) -> Made needs { std.sys.
     let solids = Vec.new<model3d.Solid>()
     let guess = t.guessed && t.stl.file.is_empty() && !(t.model.len() > 1) && !t.pads.is_empty()
     let mesh_done = false
+    // The forms that the 3D file only has as a box.
+    let boxed = Vec.new<str>()
     if mesh_points(p, t.stl, dir) is .Some(v) && !v.is_empty() {
         // The mesh is in the space of the view: board top at z = 0, y to the north.
         let moved = Vec.new<view3d.V3>()
@@ -138,8 +198,16 @@ fn made_part(p: Part, t: PartType, dir: str, high: f64) -> Made needs { std.sys.
     if !mesh_done {
         for s in picture_shapes(t) {
             let colour = if t.name.starts_with("LED") { led_colour(p.value) } else { view3d.colour_of(s.colour) }
+            let known = known_form(s)
+            let form = s.shape.clone()
             if solid_of(p, s, colour, high) is .Some(made) {
                 solids.push(made)
+                if !known {
+                    guess = true
+                    if !boxed.contains(form) {
+                        boxed.push(form)
+                    }
+                }
             }
         }
     }
@@ -166,7 +234,8 @@ fn made_part(p: Part, t: PartType, dir: str, high: f64) -> Made needs { std.sys.
         }
     }
     let word: str = if !m.opening.is_empty() { m.opening.clone() } else if !p.value.is_empty() { p.value.clone() } else { p.kind.clone() }
-    m.body = model3d.Body { name: "${p.ref} ${word}", solids: solids }
+    let note: str = if boxed.is_empty() { "" } else { " (a box for the form ${std.text.join(boxed, ", ")})" }
+    m.body = model3d.Body { name: "${p.ref} ${word}${note}", solids: solids }
     m
 }
 
