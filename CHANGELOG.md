@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- A `distance` test also works for a part that the program placed. Before, it said that the part has no place (#50).
 - A board that has all its library parts in `parts/` no longer says `error: The part library is not on this computer yet`. When a part is missing, the message names the part and the way to get it.
 - The schematic of a large board is drawn about 3 times faster.
 - After a run that died, each command puts your files right first (also `veins export` and `veins show`) and says it in one line. Before, `veins export` refused good tracks or used half-done ones.
@@ -14,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- The stage **Measurements**: `veins export` and `veins manual` need a test of the board that passed, so that a person knows what to measure before the first power on. `veins test <board> --first`, the MCP call `test_add` with `first: true` and the button **Write the first tests** write the first ones (#50).
 - The window lists the places where tracks touch or are too near. A click on one shows it on the board with a ring around it (#133).
 - A place for the keys of shops that come later: `veins providers key <shop>`. Only you type the key, in your terminal, and it does not show. It is in a file that only you can read, never in a board, a log or an answer.
 - `veins providers`: the sources of parts, with what each gives, on or off, official or community data, and what it needs. `veins providers on|off <name>` and `veins providers test <name>`. A source that is off gets no request. The MCP tool `providers` lists and tests them.
