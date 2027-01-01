@@ -118,3 +118,40 @@ test "words for bought things have an answer" {
         assert find_parts("keypad 4x4")[0].why.contains("connect the keypad with wires")
     }
 }
+
+test "a need with the name of a flat package gets a part in that package" {
+    assert asked_flat("3.3 V regulator SOT-223") == "SOT-223-"
+    assert asked_flat("mosfet sot23") == "SOT-23"
+    assert asked_flat("NE555 DIP-8") == ""
+    provide { std.sys.Host } {
+        if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
+        for h in find_parts("3.3 V regulator SOT-223") {
+            assert !h.by_hand || h.why.contains("kicad:Package_TO_SOT_SMD:SOT-223-") || h.why.contains("DIFFERENT")
+        }
+    }
+}
+
+test "a size of a flat part and TO-220 lead to a part of that package" {
+    provide { std.sys.Host } {
+        for (need, kind) in [("10k 0603 resistor", "R-0603"), ("330 ohm 1206 resistor", "R-1206"), ("100n 0603 capacitor", "C-0603"), ("red 0805 led", "LED-0805"), ("10k resistor", "R-7.62")] {
+            assert find_parts(need)[0].from == kind
+        }
+        if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
+        assert find_parts("TO-220 transistor")[0].from == "lib:TIP120"
+    }
+}
+
+test "the usual cases are built-in types with the pads of the package" {
+    for (name, pads, pins) in [("SOIC-8", 8u64, 8u64), ("SOIC-14", 14, 14), ("SOIC-16", 16, 16), ("SOT-23", 3, 3), ("SOT-223", 4, 3), ("TO-220", 3, 3)] {
+        let .Some(t) = part_type(name) else { assert false; return }
+        let seen = Vec.new<str>()
+        for p in t.pads {
+            if !seen.contains(p.pin) { seen.push(p.pin.clone()) }
+            assert (p.drill > 0.0) == (name == "TO-220")
+        }
+        assert t.pads.len() == pads && seen.len() == pins && t.faults.is_empty() && !t.model.is_empty()
+        assert builtin_name(name.lower()) == .Some(name.clone())
+        assert bare_case(name)
+    }
+    assert part_type("SOIC-9") is .None && part_type("SOIC-4") is .None
+}

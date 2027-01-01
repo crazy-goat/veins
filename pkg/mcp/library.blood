@@ -91,12 +91,12 @@ pub struct PartType {
 
 /// Names of all known part types, in the order that messages show them.
 pub fn known_type_names() -> Vec<str> {
-    ["M3", "R-7.62", "PinHeader-1xN", "PinSocket-1xN", "Terminal-3.5-1xN", "C-5.0", "CP-6.3", "D-7.62", "LED-5mm", "TO92-Wide", "DIP-N", "Relay-SRD", "Button-12mm", "R-0603", "R-0805", "R-1206", "C-0603", "C-0805", "C-1206", "LED-0603", "LED-0805", "LED-1206", "D-0603", "D-0805", "D-1206"].to_vec()
+    ["M3", "R-7.62", "PinHeader-1xN", "PinSocket-1xN", "Terminal-3.5-1xN", "C-5.0", "CP-6.3", "D-7.62", "LED-5mm", "TO92-Wide", "DIP-N", "SOIC-N", "SOT-23", "SOT-223", "TO-220", "Relay-SRD", "Button-12mm", "R-0603", "R-0805", "R-1206", "C-0603", "C-0805", "C-1206", "LED-0603", "LED-0805", "LED-1206", "D-0603", "D-0805", "D-1206"].to_vec()
 }
 
 /// The known type names as one text, for messages.
 pub fn known_types_text() -> str {
-    "${std.text.join(known_type_names(), ", ")} (N is the number of pins, 1 to ${MAX_PINS}; for DIP-N an even number, 4 to ${MAX_PINS})"
+    "${std.text.join(known_type_names(), ", ")} (N is the number of pins, 1 to ${MAX_PINS}; for DIP-N an even number, 4 to ${MAX_PINS}; for SOIC-N 8, 14 or 16)"
 }
 
 /// A pad with a round drill. The pin name is the number n.
@@ -213,9 +213,31 @@ fn pin_count(name: str, prefix: str) -> Option<u64> {
     if n >= 1 && n <= MAX_PINS { .Some(n) } else { .None }
 }
 
+/// True for the cases of chips with two rows of legs.
+fn chip_case(kind: str) -> bool {
+    kind.starts_with("DIP-") || kind.starts_with("SOIC-")
+}
+
+/// The cases that come from the templates of own parts.
+fn template_type(name: str) -> Option<PartType> {
+    let (template, pins) = if name == "SOT-23" { ("sot23", 3u64) } else if name == "SOT-223" { ("sot223", 3u64) } else if name == "TO-220" { ("to220", 3u64) } else if name == "SOIC-8" || name == "SOIC-14" || name == "SOIC-16" { ("soic", std.num.parse_u64(name[5..]) ?? 0) } else { return .None }
+    let p = std.json.Value.parse("{\"pins\":$pins}") catch { _ => return .None }
+    match parts.template(template, p) {
+        .Ok(made) => {
+            let t = type_from(parts.Component { name: name.clone(), footprint: made.footprint.clone(), model: made.model.clone() })
+            t.faults = Vec.new<str>()
+            .Some(t)
+        }
+        .Err(_) => .None,
+    }
+}
+
 /// Facts of a part type, or None when the type is unknown.
 pub fn part_type(name: str) -> Option<PartType> {
     if chip_type(name) is .Some(t) {
+        return .Some(t)
+    }
+    if template_type(name) is .Some(t) {
         return .Some(t)
     }
     if name == "M3" {
@@ -265,7 +287,7 @@ pub fn part_type(name: str) -> Option<PartType> {
 
 /// A built-in type name in its own spelling; large and small letters are the same.
 pub fn builtin_name(name: str) -> Option<str> {
-    for start in ["R-7.62", "C-5.0", "CP-6.3", "D-7.62", "LED-5mm", "TO92-Wide", "Relay-SRD", "Button-12mm", "M3", "PinHeader-1x", "PinSocket-1x", "Terminal-3.5-1x", "DIP-", "LED-", "R-", "C-", "D-"] {
+    for start in ["R-7.62", "C-5.0", "CP-6.3", "D-7.62", "LED-5mm", "TO92-Wide", "Relay-SRD", "Button-12mm", "M3", "PinHeader-1x", "PinSocket-1x", "Terminal-3.5-1x", "DIP-", "SOIC-", "SOT-", "TO-", "LED-", "R-", "C-", "D-"] {
         if name.lower().starts_with(start.lower()) {
             let spelled = "${start}${name[start.len()..name.len()]}"
             if part_type(spelled) is .Some(_) { return .Some(spelled) }

@@ -254,10 +254,14 @@ Units are millimetres. The origin is the top left corner. The y axis goes down.
 | `LED-5mm` | LED, pitch 2.54 mm. Pin 1 is the cathode. | Pin 1 |
 | `TO92-Wide` | Transistor, 3 leads in one row, pitch 2.54 mm | Pin 1 |
 | `DIP-N` | N pins (even, 4 to 40), rows 7.62 mm apart. Pins go down the left row and up the right row. | Pin 1 |
+| `R-0603`, `R-0805`, `R-1206`, and the same with `C-`, `LED-`, `D-` | SMD parts with two pads. Pin 1 of an LED or a diode is the cathode. | Pin 1 |
+| `SOIC-8`, `SOIC-14`, `SOIC-16` | SMD chip case, pitch 1.27 mm, body 3.9 mm wide. Pins go down the left row and up the right row. | Pin 1 |
+| `SOT-23`, `SOT-223` | SMD case with 3 pins. The tab of `SOT-223` is pin 2. | Pin 1 |
+| `TO-220` | Upright case with 3 pins, pitch 2.54 mm | Pin 1 |
 | `Relay-SRD` | SRD relay. Pins 2 and 5 are the coil. Pin 1 is common. Pins 3 and 4 are contacts. | Pin 1 |
 | `Button-12mm` | Push button 12 x 12 mm. Pins 1 and 2 have two pads each. | Pin 1 |
 
-`part_add` takes no `pins`: the pin order comes from the library. A transistor or a chip is not a bare `TO92-Wide` or `DIP-N`: add it with `from` (for example `lib:BC547`), for a TO92 with `footprint` `TO92-Wide`. A part that no library has needs `component_create`; pins with names need a data sheet link.
+`part_add` takes no `pins`: the pin order comes from the library. A transistor or a chip is not a bare case such as `TO92-Wide`, `TO-220`, `SOT-23`, `DIP-N` or `SOIC-N`: add it with `from` (for example `lib:BC547`), for a TO92 with `footprint` `TO92-Wide`. A part that no library has needs `component_create`; pins with names need a data sheet link.
 
 The board file has an optional `track_width`: the width of each net without its own `width`.
 
