@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- 19 of the 25 ready circuits have a smaller board: together 18 % less area, with the same number of vias and about the same copper (#131).
 - An unknown type such as Screw-5.08-2 or Header-4 gets a part of the same kind, or the search to run; never a part of another kind for similar letters (issue 215).
 - A search for a built-in type name asks no shop, says so when the shop does not understand the text, shows its pins and size in the long list, and says "NO 5 mm found" only when no part has that size (issue 201).
 - `veins test` and other messages at the command line show a command that runs, or the part of the board file, and no longer a piece of the agent tool's JSON call (issue 203).
