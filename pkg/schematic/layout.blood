@@ -1397,6 +1397,9 @@ pub fn draw_noted(given: Vec<Item>, wiring: Vec<Wiring>, nc: Vec<str>, blocks: V
         if block_left(mut sh) is .Some(rest) {
             frames.push(framed("Other", rest))
         }
+        if missed(mut sh, frames) is .Some(rest) {
+            frames.push(framed("Other", rest))
+        }
         let out = in_a_row(frames)
         out.named = named
         return finished(out, items, nets, notes, many, true)
@@ -1450,6 +1453,16 @@ pub fn draw_noted(given: Vec<Item>, wiring: Vec<Wiring>, nc: Vec<str>, blocks: V
     if spare is .Some(body) {
         left.push(framed("Buffer power and unused gates", body))
     }
+    // A safe end: a part that no block took stands in "Other".
+    let drawn = Vec.new<Drawing>()
+    for group in [supply.clone(), left.clone(), middle.clone(), right.clone()].to_vec() {
+        for b in group {
+            drawn.push(b.clone())
+        }
+    }
+    if missed(mut sh, drawn) is .Some(rest) {
+        left.push(framed("Other", rest))
+    }
     for b in left {
         supply.push(b.clone())
     }
@@ -1465,6 +1478,24 @@ pub fn draw_noted(given: Vec<Item>, wiring: Vec<Wiring>, nc: Vec<str>, blocks: V
     }
     let out = arrange(supply, middle, right, nets)
     finished(out, items, nets, notes, many, blocks.is_empty())
+}
+
+/// The parts that have no symbol in any of the drawings, as one block body.
+/// A part counts as drawn when a pin of it ends in a drawing, not when a step
+/// only marked it as done.
+fn missed(mut sh: Sheet, drawn: Vec<Drawing>) -> Option<Drawing> {
+    let lost = false
+    for i in 0..sh.items.len() {
+        let there = false
+        for d in drawn {
+            for e in d.ends {
+                there = there || e.pin.starts_with("${sh.items[i].ref}.")
+            }
+        }
+        sh.done[i] = there
+        lost = lost || !there && !sh.items[i].pins.is_empty()
+    }
+    if lost { block_left(mut sh) } else { .None }
 }
 
 /// The parts that are not drawn yet, as one block body.

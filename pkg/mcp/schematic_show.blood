@@ -1,7 +1,28 @@
 namespace mcp
 
+/// The pins that the nets and the nc list name for a part, in their order.
+fn named_pins(f: BoardFile, r: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let all = f.nc.clone()
+    for n in f.nets {
+        for pin in n.pins {
+            all.push(pin.clone())
+        }
+    }
+    for pin in all {
+        if pin.starts_with("$r.") {
+            let name: str = pin[r.len() + 1..pin.len()].clone()
+            if !has_ref(out, name) {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
 /// The schematic of a board file as drawing data. Positions are not used.
-/// Parts without pins (mounting holes, unknown types) are left out.
+/// A part of an unknown type, or whose component is not there, has the pins
+/// that the nets name. Only mounting holes are left out.
 pub fn schematic_of(f: BoardFile) -> schematic.Drawing {
     let items = Vec.new<schematic.Item>()
     let notes = schematic_notes(f)
@@ -15,7 +36,15 @@ pub fn schematic_of(f: BoardFile) -> schematic.Drawing {
             roles.push(info.kind.clone())
         }
         if pins.is_empty() {
-            continue
+            // A known type without pads is a hole.
+            if type_of(p).is_some() {
+                continue
+            }
+            for name in named_pins(f, p.ref) {
+                pins.push(name.clone())
+                names.push(name.clone())
+                roles.push("")
+            }
         }
         let marks = Vec.new<str>()
         for i in 0..notes.len() {
@@ -24,7 +53,7 @@ pub fn schematic_of(f: BoardFile) -> schematic.Drawing {
             }
         }
         let own = !is_builtin(p.origin)
-        let value = if p.value.is_empty() && own { p.kind.clone() } else { p.value.clone() }
+        let value = if p.value.is_empty() && (own || type_of(p).is_none()) { p.kind.clone() } else { p.value.clone() }
         let device = if names.len() == 2 && p.own.is_some() && says(description_of(p), ["Schottky"].to_vec()) { "schottky" } else { device_of(p, names) }
         items.push(schematic.Item { ref: p.ref.clone(), kind: p.kind.clone(), value: value, pins: pins, names: names.clone(), roles: roles, device: device, about: description_of(p), mark: std.text.join(marks, ",") })
     }
