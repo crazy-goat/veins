@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- In the text fields of the window two clicks mark a word, three mark all and a drag marks a part. The line "The text is long" goes away at the end of the text (#129).
 - The schematic of a large board is drawn about 3 times faster.
 - After a run that died, each command puts your files right first (also `veins export` and `veins show`) and says it in one line. Before, `veins export` refused good tracks or used half-done ones.
 - `veins find` names the true cause when a source does not answer (no network, limit, missing file, broken answer) and what to do. It no longer says "check the network" for each cause.

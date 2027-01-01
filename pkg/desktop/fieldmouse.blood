@@ -1,0 +1,86 @@
+namespace desktop
+
+// The mouse in a text field of one line. The library puts the cursor for a
+// click and does no more, so the window does it: a click puts the cursor, two
+// clicks take the word, three the line, and a drag marks. The keys stay with
+// the library. A text wider than its field is left to the library: only it
+// knows how far the text is moved.
+
+pub const FIELD_FIND: u8 = 1
+pub const FIELD_PROJECT: u8 = 2
+pub const FIELD_NAME: u8 = 3
+pub const FIELD_NOTE: u8 = 4
+pub const FIELD_WORDS: u8 = 5
+pub const FIELD_HIGH: u8 = 6
+
+/// Call it right after `text_field`. `pad` is the space left of the text, `w`
+/// the width of the field and `held` the field whose mouse button is down.
+fn field_mouse(mut v: ui.View<Msg>, f: ui.TextField, which: u8, held: u8, font: ui.Font, pad: f64, w: f64) {
+    let stops: Vec<(u64, f64)> = [(0u64, 0.0f64)].to_vec()
+    let text = f.value.clone()
+    let at: u64 = 0
+    while at < text.len() {
+        let next = at + 1
+        while next < text.len() && text.byte(next).to_u64() >= 128 && text.byte(next).to_u64() < 192 {
+            next += 1
+        }
+        stops.push((next, stops[stops.len() - 1].1 + wide_of(mut v, text[at..next].clone(), font)))
+        at = next
+    }
+    let fits = stops[stops.len() - 1].1 <= w - 2.0 * pad
+    let anchor = f.selection.anchor
+    v.on_input({ move e =>
+        let at = place_near(stops, e.x.to_f64() - pad)
+        match e.kind {
+            .Down { button, clicks } => if !fits || !(button is .Left) { .Pass } else {
+                let (a, b) = picked_by(text, at, clicks.to_u64())
+                .Send(Msg.FieldMark { which: which, anchor: if e.mods.shift && clicks == 1 { anchor } else { a }, caret: b, held: clicks == 1 })
+            },
+            .Move => if held == which { .Send(Msg.FieldMark { which: which, anchor: anchor, caret: at, held: true }) } else { .Pass },
+            .Up { .. } => if held == which { .Send(Msg.FieldUp) } else { .Pass },
+            .Cancel => if held == which { .Send(Msg.FieldUp) } else { .Pass },
+            _ => .Pass,
+        }
+    })
+}
+
+/// The place between two letters that is nearest to x.
+priv fn place_near(stops: Vec<(u64, f64)>, x: f64) -> u64 {
+    let best: u64 = 0
+    let far = 1.0e9
+    for s in stops {
+        if std.f64.abs(s.1 - x) < far {
+            far = std.f64.abs(s.1 - x)
+            best = s.0
+        }
+    }
+    best
+}
+
+/// What a click marks: nothing, the word with the second one, all with the third.
+pub fn picked_by(text: str, at: u64, clicks: u64) -> (u64, u64) {
+    if clicks % 3 == 2 {
+        ui.edit_run(text, 0, text.len(), at)
+    } else if clicks % 3 == 0 {
+        (0, text.len())
+    } else {
+        (at, at)
+    }
+}
+
+fn mark_field(mut s: Viewer, which: u8, anchor: u64, caret: u64) {
+    if which == FIELD_FIND {
+        s.finding = true
+        ui.TextField.select(mut s.find, anchor, caret)
+    } else if which == FIELD_PROJECT {
+        ui.TextField.select(mut s.page.query, anchor, caret)
+    } else if which == FIELD_NAME {
+        s.page.box_focus = false
+        ui.TextField.select(mut s.page.name, anchor, caret)
+    } else if which == FIELD_NOTE {
+        ui.TextField.select(mut s.note, anchor, caret)
+    } else {
+        s.edit.typing = true
+        if which == FIELD_WORDS { ui.TextField.select(mut s.edit.words, anchor, caret) } else { ui.TextField.select(mut s.edit.high, anchor, caret) }
+    }
+}
