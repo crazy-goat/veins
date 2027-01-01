@@ -3,9 +3,13 @@ namespace desktop
 // The tab Schematic: the drawing of mcp.schematic_of on a sheet, with the
 // same zoom and pan as the board.
 
-/// Smallest text on the screen, in points (about 5 pixels). Smaller text is
-/// not drawn.
+/// Words smaller than this on the screen, in points, are not drawn.
 const MIN_TEXT: f64 = 2.5
+/// The window draws no letter smaller than this: a smaller word takes the
+/// room of this size.
+const FONT_FLOOR: f64 = 6.0
+/// Width of a drawn letter, as a part of the font size.
+const DRAWN_W: f64 = 0.6182
 /// A block title is never smaller than this on the screen.
 const MIN_TITLE: f64 = 11.0
 /// Size of a block title in the drawing.
@@ -127,24 +131,110 @@ pub fn sheet_of(source: schematic.Drawing, dark: bool) -> Sheet {
     Sheet { width: d.width, height: d.height, prims: prims, pages: pages, notes: notes, blocks: blocks, spots: spots, first: first, wires: carry }
 }
 
+/// One word of the sheet on the screen: the note, its top left corner and the
+/// size of its letters.
+struct Placed {
+    i: u64
+    x: f64
+    y: f64
+    size: f64
+}
+
+/// The box of the letters of a placed word: left, top, right, bottom.
+priv fn ink_box(n: Note, p: Placed) -> Area {
+    let w = text_area(n).x1 - text_area(n).x0
+    let wide = w / (n.size * 0.6) * p.size * DRAWN_W
+    Area { x0: p.x, y0: p.y + 0.2 * p.size, x1: p.x + wide, y1: p.y + 1.05 * p.size }
+}
+
+/// The word at `size` points, not smaller than the window draws it.
+priv fn placed_at(n: Note, i: u64, f: Fit, size: f64) -> Placed {
+    let drawn = std.f64.max(size, FONT_FLOOR)
+    let w = (text_area(n).x1 - text_area(n).x0) / (n.size * 0.6) * drawn * DRAWN_W
+    let x = px_x(f, n.x) - w * n.anchor.to_f64() / 2.0
+    // A title that had to grow starts at the top of its frame.
+    let y = if n.size == TITLE_SIZE && drawn > n.size * f.scale { px_y(f, n.y - 28.0) + 1.0 } else { px_y(f, n.y) - drawn }
+    Placed { i: i, x: x, y: y, size: drawn }
+}
+
+priv fn covered(taken: Vec<Area>, a: Area) -> bool {
+    for b in taken {
+        if a.x0 < b.x1 - 0.5 && b.x0 < a.x1 - 0.5 && a.y0 < b.y1 - 0.5 && b.y0 < a.y1 - 0.5 {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the word is the name of a part: its ref, maybe with a value.
+priv fn names_part(spots: Vec<(str, Area)>, text: str) -> bool {
+    for a in spots {
+        if text.starts_with(a.0) && (text.len() == a.0.len() || text.byte(a.0.len()) == ' ') {
+            return true
+        }
+    }
+    false
+}
+
+/// The words to draw. Where the sheet is so small that the letters cannot
+/// shrink with it, a word that would lie on another is left out: first come
+/// the titles, then the names of parts, then the rest. A title may first get
+/// smaller. Zoomed in, all words are there.
+fn words_at(s: Sheet, f: Fit) -> Vec<Placed> {
+    let out = Vec.new<Placed>()
+    let taken = Vec.new<Area>()
+    // The boxes of the titles at their larger size.
+    let big = Vec.new<(u64, Area)>()
+    for i in 0..s.notes.len() {
+        let n = s.notes[i].clone()
+        if n.size == TITLE_SIZE {
+            big.push((i, ink_box(n, placed_at(n, i, f, std.f64.max(n.size * f.scale, MIN_TITLE)))))
+        }
+    }
+    for turn in 0..3u64 {
+        for i in 0..s.notes.len() {
+            let n = s.notes[i].clone()
+            let title = n.size == TITLE_SIZE
+            let size = if title { std.f64.max(n.size * f.scale, MIN_TITLE) } else { n.size * f.scale }
+            if size < MIN_TEXT || title != (turn == 0) {
+                continue
+            }
+            if !title && names_part(s.spots, n.text) != (turn == 1) {
+                continue
+            }
+            let p = placed_at(n, i, f, size)
+            if title {
+                // Two titles that would meet both get smaller.
+                let mine = ink_box(n, p)
+                for other in big {
+                    if other.0 != i && covered([other.1].to_vec(), mine) {
+                        p = placed_at(n, i, f, n.size * f.scale)
+                        break
+                    }
+                }
+            }
+            // Where the letters shrink with the sheet, the drawing has the room.
+            if !title && n.size * f.scale >= FONT_FLOOR || !covered(taken, ink_box(n, p)) {
+                taken.push(ink_box(n, p))
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
 /// The texts of the sheet, each at its place; texts outside the panel are left out.
 fn draw_notes(mut v: ui.View<Msg>, s: Sheet, f: Fit, cw: f64, ch: f64) {
-    for i in 0..s.notes.len() {
-        let n = s.notes[i]
-        let title = n.size == TITLE_SIZE
-        let size = if title { std.f64.max(n.size * f.scale, MIN_TITLE) } else { n.size * f.scale }
-        if size < MIN_TEXT {
-            continue
-        }
-        let font = ui.Font { face: ui.FACE_MONO, size_pt: size.to_f32() }
+    for p in words_at(s, f) {
+        let n = s.notes[p.i].clone()
+        let font = ui.Font { face: ui.FACE_MONO, size_pt: p.size.to_f32() }
         let w = v.measure_text(n.text, font).to_f64()
-        let x = px_x(f, n.x) - if n.anchor == 1u8 { w / 2.0 } else if n.anchor == 2u8 { w } else { 0.0 }
-        // A title that had to grow starts at the top of its frame.
-        let y = if title && size > n.size * f.scale { px_y(f, n.y - 28.0) + 1.0 } else { px_y(f, n.y) - size }
-        if x >= 0.0 && y >= 0.0 && x + w <= cw && y + size * 1.3 <= ch {
+        let x = px_x(f, n.x) - w * n.anchor.to_f64() / 2.0
+        let y = p.y
+        if x >= 0.0 && y >= 0.0 && x + w <= cw && y + p.size * 1.3 <= ch {
             let st = v.style(ui.Style.plain().with_font(font).with_color(ui.Color.from_rgb(n.rgb, 1.0)))
             let at = ui.Insets { left: x.to_f32(), top: y.to_f32() }
-            v.col("n${i}", ui.Box { h: ui.Sizing.fixed(ch.to_f32()), pad: at }) { mut v => v.text("t", n.text.clone(), st) }
+            v.col("n${p.i}", ui.Box { h: ui.Sizing.fixed(ch.to_f32()), pad: at }) { mut v => v.text("t", n.text.clone(), st) }
         }
     }
 }

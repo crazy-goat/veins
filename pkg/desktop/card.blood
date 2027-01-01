@@ -13,6 +13,7 @@ priv struct Ink {
     row: ui.StyleId
     /// One line of a note: close to the next line of the same note.
     note: ui.StyleId
+    tip: ui.StyleId
 }
 
 priv fn inks(mut v: ui.View<Msg>, k: Colors) -> Ink {
@@ -26,6 +27,7 @@ priv fn inks(mut v: ui.View<Msg>, k: Colors) -> Ink {
         close: v.style(row.with_font(ui.Font.sized(15.0, ui.FACE_REGULAR))),
         row: v.style(row.with_font(ui.Font.sized(13.0, ui.FACE_REGULAR))),
         note: v.style(row.with_pad_xy(4.0, 0.0).with_radius(3.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR))),
+        tip: v.style(ui.Style.plain().with_radius(8.0).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.0, ui.Color.from_rgb(k.line, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0))),
     }
 }
 
@@ -54,8 +56,55 @@ priv fn wide_button(mut v: ui.View<Msg>, key: str, label: str, l: Ink, width: f6
 }
 
 /// The name of a part or a net: the way back is the row above it.
-priv fn name_line(mut v: ui.View<Msg>, l: Ink, title: str) {
-    v.row("hd", ui.Box { h: ui.Sizing.fixed(28.0), gap: 8.0 }) { mut v => v.text("t", title, l.title) }
+priv fn name_line(mut v: ui.View<Msg>, l: Ink, title: str, on: str, width: f64) {
+    let font = ui.Font.sized(20.0, ui.FACE_SEMIBOLD)
+    let cut = v.measure_text(title, font).to_f64() > width
+    v.row("hd", ui.Box { h: ui.Sizing.fixed(28.0), gap: 8.0 }) { mut v => v.text("t", title.clone(), l.title) }
+    if cut {
+        watch_name(mut v, title, on)
+        if on == title {
+            name_tip(mut v, l, title, width)
+        }
+    }
+}
+
+/// The element just made shows the full `name` while the pointer is on it.
+priv fn watch_name(mut v: ui.View<Msg>, name: str, on: str) {
+    let under = on == name
+    let full = name.clone()
+    v.on_input({ move e =>
+        match e.kind {
+            .Move => if under { ui.Reply.Pass } else { ui.Reply.Send(Msg.NameTip { name: full.clone() }) },
+            .Leave => ui.Reply.Send(Msg.NameTip { name: "" }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+/// The whole name in the frame of a tooltip, on as many lines as it needs. It
+/// stands below the name, so the name does not move under the pointer.
+priv fn name_tip(mut v: ui.View<Msg>, l: Ink, name: str, width: f64) {
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let parts = Vec.new<str>()
+    let from: u64 = 0
+    let end: u64 = 0
+    while end < name.len() {
+        let next = end + 1
+        while next < name.len() && name.byte(next) >= 128u8 && name.byte(next) < 192u8 {
+            next += 1
+        }
+        if end > from && v.measure_text(name[from..next].clone(), font).to_f64() > width - 22.0 {
+            parts.push(name[from..end].clone())
+            from = end
+        }
+        end = next
+    }
+    parts.push(name[from..name.len()].clone())
+    v.col("full", ui.Box { style: l.tip, w: ui.Sizing.hug(), pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 } }) { mut v =>
+        for i in 0..parts.len() {
+            v.text("l${i}", parts[i].clone(), l.tip)
+        }
+    }
 }
 
 priv fn heading(mut v: ui.View<Msg>, l: Ink, title: str) {
@@ -82,8 +131,8 @@ priv fn others(m: Model, net: str, ref: str) -> str {
     if refs.len() > 3 { "${refs.len()} parts" } else { std.text.join(refs, ", ") }
 }
 
-priv fn part_card(mut v: ui.View<Msg>, m: Model, ref: str, l: Ink, width: f64) {
-    name_line(mut v, l, ref)
+priv fn part_card(mut v: ui.View<Msg>, m: Model, ref: str, l: Ink, width: f64, on: str) {
+    name_line(mut v, l, ref, on, width)
     let value = ""
     for p in m.info {
         if p.r#ref == ref {
@@ -124,11 +173,22 @@ priv fn part_card(mut v: ui.View<Msg>, m: Model, ref: str, l: Ink, width: f64) {
                 let net = f.2.clone()
                 let number = f.1.clone()
                 let rest = others(m, net, ref)
+                // The room of the net name between the number and the parts.
+                let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+                let room = width - 56.0 - 24.0 - v.measure_text(rest, font).to_f64()
+                let cut = v.measure_text(net, font).to_f64() + 8.0 > room
+                let full = net.clone()
                 v.row("pin${at}", ui.Box { gap: 8.0 }) { mut v =>
                     v.col("n", ui.Box { w: ui.Sizing.fixed(56.0), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", "pin ${number}", l.quiet) }
                     v.button_styled("net", net.clone(), l.row, Msg.Panel { what: "net:${net}" })
+                    if cut {
+                        watch_name(mut v, net, on)
+                    }
                     v.spacer("grow", ui.Sizing.Fill, ui.Sizing.fixed(1.0))
                     v.col("o", ui.Box { w: ui.Sizing.hug(), pad: ui.Insets { top: 5.0 } }) { mut v => v.text("t", rest, l.quiet) }
+                }
+                if cut && on == full {
+                    name_tip(mut v, l, full, width)
                 }
             }
         }
@@ -155,8 +215,8 @@ priv fn track_words(b: board.Board, net: str) -> str {
     "On ${side}, ${tenth(width)} mm wide, ${std.f64.round(net_copper(b, net)).to_i64()} mm long."
 }
 
-priv fn net_card(mut v: ui.View<Msg>, m: Model, name: str, l: Ink, width: f64) {
-    name_line(mut v, l, name)
+priv fn net_card(mut v: ui.View<Msg>, m: Model, name: str, l: Ink, width: f64, on: str) {
+    name_line(mut v, l, name, on, width)
     let pins = Vec.new<str>()
     for n in m.nets {
         if n.name == name {
@@ -286,9 +346,9 @@ pub fn draw_card(mut v: ui.View<Msg>, s: Viewer, k: Colors, card: str, width: f6
             }
         } else if s.good is .Some(m) {
             if card.starts_with("net:") {
-                net_card(mut v, m, card[4..].clone(), l, width)
+                net_card(mut v, m, card[4..].clone(), l, width, s.name_tip)
             } else if card.starts_with("part:") {
-                part_card(mut v, m, card[5..].clone(), l, width)
+                part_card(mut v, m, card[5..].clone(), l, width, s.name_tip)
             }
         }
     }
