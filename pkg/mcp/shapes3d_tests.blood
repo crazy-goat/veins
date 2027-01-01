@@ -84,3 +84,85 @@ test "3D: the body and the text have one height, from the data sheet of the fami
     let given = PartType { name: "DIP-8_x", height: 7.0, estimated: true, pads: [pin, other].to_vec(), x0: -1.0, y0: -2.0, x1: 11.0, y1: 2.0 }
     assert(std.f64.abs(drawn(given) - 7.0) < 0.01 && height_is_estimate(given))
 }
+
+/// A component that component_create makes on an empty board, as the part type
+/// that placing and the 3D view see.
+priv fn made_type(name: str, how: str) -> PartType needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-tests/made${name.len()}-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let none = PartType { name: "none" }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return none }
+    let args: std.json.Value = try { std.json.decode<std.json.Value>("{\"file\": ${std.json.encode("${dir}/a.board.json")}, \"name\": \"${name}\", ${how}, \"source\": \"test\", \"confidence\": \"datasheet\"}")? } catch { _ => std.json.Value.Null }
+    let answer = component_create(args)
+    let out = match read_maybe("${dir}/parts/${name}.part.json") {
+        .Some(text) => match parts.decode(text) {
+            .Some(c) => type_from(c),
+            .None => none,
+        },
+        .None => PartType { name: answer.text.clone() },
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+    out
+}
+
+priv fn heights_of(t: PartType) -> str {
+    "stored ${num(t.height)}, shown ${num(body_height(t))}, estimate ${height_is_estimate(t)}"
+}
+
+priv const TWO: str = "\"pins\": [{\"number\": \"1\", \"name\": \"1\", \"type\": \"passive\"}, {\"number\": \"2\", \"name\": \"2\", \"type\": \"passive\"}]"
+
+test "3D: the default height of a template is not a known one" {
+    provide { std.sys.Host } {
+        let pins = Vec.new<str>()
+        for i in 1..9 {
+            pins.push("{\"number\": \"$i\", \"name\": \"$i\", \"type\": \"passive\"}")
+        }
+        let dip = made_type("MyDip", "\"template\": \"dip\", \"params\": {\"pins\": 8}, \"pins\": [${std.text.join(pins, ", ")}]")
+        assert(heights_of(dip) == "stored 4, shown 4, estimate true")
+        let given = made_type("MyCan", "\"template\": \"radial\", \"params\": {\"pitch\": 5.08, \"diameter\": 8, \"height\": 11}, $TWO")
+        assert(heights_of(given) == "stored 11, shown 11, estimate false")
+    }
+}
+
+test "3D: a part from a built-in type takes the table or is an estimate" {
+    provide { std.sys.Host } {
+        let r = made_type("MyR", "\"base\": \"C-5.0\", $TWO")
+        assert(heights_of(r) == "stored 6, shown 6, estimate true")
+    }
+}
+
+test "3D: a model of several shapes does not make a guessed height known" {
+    let a = TypePad { name: "1", pin: "1", x: 0.0, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+    let s = parts.Solid { shape: "box", x: 0.0, y: 0.0, z: 0.0, size: [4.0f64, 4.0, 3.0].to_vec(), colour: "#202020" }
+    let t = PartType { name: "Odd", guessed: true, pads: [a].to_vec(), model: [s.clone(), s].to_vec(), height: 3.0, x0: -2.0, y0: -2.0, x1: 2.0, y1: 2.0 }
+    assert(height_is_estimate(t))
+}
+
+priv fn stands_on_holes(t: PartType) -> bool {
+    let all = drawn_shapes(t)
+    for q in t.pads {
+        let on = false
+        for s in all {
+            on = on || covers(s, q.x, q.y) && shape_bottom(s) <= 0.05
+        }
+        if !on {
+            return false
+        }
+    }
+    true
+}
+
+test "3D: each hole has something that stands on it and reaches the body" {
+    let bad = Vec.new<str>()
+    for name in ["R-7.62", "C-5.0", "CP-6.3", "D-7.62", "LED-5mm", "TO92-Wide", "DIP-8", "PinHeader-1x4", "PinSocket-1x4", "Terminal-3.5-1x2", "Relay-SRD", "Button-12mm"] {
+        let t = part_type(name) ?? PartType { name: "none" }
+        if !stands_on_holes(t) { bad.push("$name") }
+    }
+    for name in ["TO-92_Inline", "TO-92_Wide", "TO-220-3_Vertical", "Crystal_HC49-U_Vertical", "Crystal_HC49-U_Horizontal", "C_Disc_D5.0mm", "C_Rect_L7.0mm", "R_LDR", "LED_D3.0mm", "R_Axial_DIN0207_Horizontal", "D_DO-35_Horizontal"] {
+        let a = TypePad { name: "1", pin: "1", x: 0.0, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+        let b = TypePad { name: "2", pin: "2", x: 5.08, y: 0.0, w: 1.6, h: 1.6, drill: 0.8, shape: "round" }
+        let t = PartType { name: "$name", element: "$name", guessed: true, pads: [a, b].to_vec(), x0: -0.2, y0: -2.4, x1: 5.28, y1: 2.4 }
+        if !stands_on_holes(t) { bad.push("$name") }
+    }
+    assert(std.text.join(bad, " ") == "")
+}
