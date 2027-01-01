@@ -35,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- Linux window: without `zenity` and `kdialog`, the button that opens a file or a folder says what to install (#129).
 - Print: the direction of each part is easy to see. A "+" stands outside a capacitor and a light, at the right pin; a TO-92 has its flat side, a chip its notch; the mark at pin 1 is larger, and a part that fits both ways has none (#111).
 - 3D view: a TO-92 transistor has its flat side, at the same side as on the print (#112).
 - Window, What to buy: one thing is "1 thing", not "1 things" (#113).
