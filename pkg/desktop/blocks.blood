@@ -254,9 +254,74 @@ priv fn pads_row(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone) {
     }
 }
 
+/// The notes that the page of this block shows, the newest news first: its own
+/// notes and those that belong to no block that is there now.
+fn notes_of(s: Viewer, m: Model) -> Vec<mcp.Note> {
+    let here = m.blocks[block_now(s)].name.clone()
+    let out = Vec.new<mcp.Note>()
+    for i in 0..s.notes.len() {
+        let n = s.notes[s.notes.len() - 1 - i].clone()
+        let homed = false
+        for b in m.blocks {
+            homed = homed || b.name == n.block
+        }
+        if n.block == here || !homed {
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn your_notes(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone, width: f64) {
+    let notes = notes_of(s, m)
+    if notes.is_empty() {
+        return
+    }
+    let here = m.blocks[block_now(s)].name.clone()
+    v.text("yn", "Your notes", t.head)
+    for i in 0..notes.len() {
+        let n = notes[i].clone()
+        marked(mut v, "note${i}", "●", t.dot, n.text.clone(), t.text, width)
+        if n.block != here {
+            para(mut v, "where${i}", if n.block.is_empty() { "About the whole board." } else { "About \"${n.block}\", a block that is not there now." }, t.quiet, width)
+        }
+        if n.answer.is_empty() {
+            v.text("state${i}", if n.read { "Your note. The agent read it." } else { "Your note. The agent did not read it yet." }, t.quiet)
+        } else {
+            marked(mut v, "answer${i}", "↳", t.ok, "The agent answered: ${n.answer}", t.text, width)
+        }
+    }
+}
+
+/// About the height of the text part, a little too large rather than too small.
+priv fn text_height(mut v: ui.View<Msg>, s: Viewer, m: Model, width: f64) -> f64 {
+    let b = m.blocks[block_now(s)].clone()
+    let texts = [(b.about.clone(), width)].to_vec()
+    for a in b.ask {
+        texts.push((a.clone(), width - 24.0))
+    }
+    for x in b.warnings {
+        texts.push((x.clone(), width - 24.0))
+    }
+    let notes = notes_of(s, m)
+    for n in notes {
+        texts.push((n.text.clone(), width - 24.0))
+        texts.push((if n.answer.is_empty() { "-" } else { "The agent answered: ${n.answer}" }, width - 24.0))
+    }
+    let h: f64 = 130.0 + b.wires.len().to_f64() * 24.0
+    if !b.ask.is_empty() {
+        h += 24.0
+    }
+    for x in texts {
+        h += lines_of(mut v, x.0, 13.0, ui.FACE_REGULAR, x.1).len().to_f64() * 18.0 + 7.0
+    }
+    h
+}
+
 priv fn block_text(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone, width: f64) {
     let b = m.blocks[block_now(s)].clone()
     para(mut v, "name", b.name.clone(), t.title, width)
+    your_notes(mut v, s, m, t, width)
     if b.about.is_empty() {
         para(mut v, "about", if b.parts.len() == 1 { "The agent wrote no text for this block. It has one part: ${b.parts[0]}." } else { "The agent wrote no text for this block. It has ${b.parts.len()} parts: ${std.text.join(b.parts, ", ")}." }, t.quiet, width)
         v.button_box("ask", "Ask for a text", ui.Sizing.fixed(width.to_f32()), ui.Sizing.Hug, t.quiet_button, Msg.AskText)
@@ -288,17 +353,6 @@ priv fn block_text(mut v: ui.View<Msg>, s: Viewer, m: Model, t: Tone, width: f64
     }
     for i in 0..b.warnings.len() {
         marked(mut v, "w!${i}", "!", t.warn, b.warnings[i].clone(), t.text, width)
-    }
-    for i in 0..s.notes.len() {
-        let n = s.notes[i].clone()
-        if n.block == b.name {
-            marked(mut v, "note${i}", "●", t.dot, n.text.clone(), t.text, width)
-            if n.answer.is_empty() {
-                v.text("state${i}", if n.read { "Your note. The agent read it." } else { "Your note. The agent did not read it yet." }, t.quiet)
-            } else {
-                marked(mut v, "answer${i}", "↳", t.ok, "The agent answered: ${n.answer}", t.text, width)
-            }
-        }
     }
 }
 
@@ -335,9 +389,21 @@ pub fn draw_blocks(mut v: ui.View<Msg>, s: Viewer, k: Colors, width: f64, h: f64
     let .Some(m) = s.good else { return }
     let t = tones(mut v, k, s.light)
     let foot_h = if s.remark { 190.0 } else { FOOT_H }
-    let body = std.f64.max(h - foot_h - 34.0, 120.0)
+    let body: f64 = std.f64.max(h - foot_h - 34.0, 120.0)
     pads_row(mut v, s, m, t)
-    v.scroll("block", ui.Box { h: ui.Sizing.fixed(body.to_f32()), gap: 7.0 }) { mut v => block_text(mut v, s, m, t, width) }
+    let more = text_height(mut v, s, m, width) > body
+    if more {
+        body -= 24.0
+    }
+    // A new note or answer starts the text at its top again, where it is.
+    let news: u64 = 0
+    for n in notes_of(s, m) {
+        news += 1 + n.answer.len()
+    }
+    v.scroll("block${block_now(s)}-${news}", ui.Box { h: ui.Sizing.fixed(body.to_f32()), gap: 7.0 }) { mut v => block_text(mut v, s, m, t, width) }
+    if more {
+        v.text("more", "↓ More text: turn the wheel over it.", t.quiet)
+    }
     v.col("foot", ui.Box { gap: 6.0 }) { mut v => foot(mut v, s, t, width) }
 }
 

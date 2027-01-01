@@ -36,6 +36,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
   export <board> --kicad [--out dir]   extra: a KiCad board file, to check the board in KiCad
   manual <board> [--lang en|pl] [--out file] [--open]   assembly manual (HTML)
   note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy (adds; {"text","remove":true} takes one out), first_power, program; a page: title, text, parts, after. "buy" of a plug or terminal: what the person connects there. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
+  answer <board> [--json]            all notes of the person with their answers
   answer <board> <id> <text> [--json]   answer a note of the person (other commands name the note and this line); the person reads it in the window
   lock <board> <net> | <pin> <pin>    keep these tracks: no command moves or changes them [--json]
   unlock <board> <net> | <pin> <pin>  the tracks may move again [--json]
@@ -1183,19 +1184,27 @@ fn note_command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, st
 
 /// "veins answer": what note_answer does. Words without quotes are one text.
 fn answer_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let usage = "usage: veins answer <board> <id> \"your answer\" [--json]"
+    let usage = "usage: veins answer <board> [<id> \"your answer\"] [--json]"
     let words = Vec.new<str>()
     let json = false
     for a in args {
         if a == "--json" { json = true } else { words.push(a.clone()) }
     }
-    if words.len() < 2 {
+    if words.is_empty() {
         return misuse(usage)
     }
     let path = words[0].clone()
     let why = not_a_board(path)
     if !why.is_empty() {
         return no_board("answer", why)
+    }
+    if words.len() == 1 {
+        let all = mcp.notes(path)
+        if !write_line(if json { mcp.all_json(path, all) } else { mcp.all_words(path, all) }) {
+            return 1
+        }
+        mcp.notes_shown(path, mcp.note_ids(all))
+        return 0
     }
     let id = std.num.parse_u64(words[1]) ?? 0
     if id == 0 {

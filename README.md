@@ -285,7 +285,7 @@ veins parts buy led.board.json --lang pl                                  # what
 | `veins export <board> [--out dir]` | Factory files |
 | `veins manual <board> [--lang en\|pl]` | Assembly manual (HTML) |
 | `veins note <board> <json>` | Adds your texts and `also_buy` things |
-| `veins answer <board> <id> <text>` | Answers a note that the person wrote in the window |
+| `veins answer <board> [<id> <text>]` | Lists the notes that the person wrote in the window, or answers one |
 | `veins parts buy <board> [--lang en\|pl]` | The shopping list |
 | `veins probe`, `veins test` | [Check the copper](#check-the-copper) |
 | `veins open [board or directory]` | Starts the window |

@@ -40,6 +40,7 @@ bin/veins optimize mine.board.json --moves vias,length,parts --minutes 2
 bin/veins try mine.board.json             # picture and the parts that may move
 bin/veins try mine.board.json '[{"ref":"R1","dx":-5,"dy":2}]'   # kept only if better
 bin/veins export mine.board.json --out gerber
+bin/veins answer mine.board.json        # all notes from the window, with their answers
 bin/veins answer mine.board.json 1 "Done: the LED is at the edge now."   # answer a note from the window
 bin/veins probe mine.board.json J1.1 R1.1 --amps 2   # the copper between two pins
 bin/veins show mine.board.json --view 3d
@@ -51,7 +52,7 @@ bin/veins parts list                    # a table; --json for machines
 
 `veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
 
-`check`, `place`, `route`, `finish`, `bend`, `optimize`, `show` and `build` show the notes that the person wrote in the window, each with its `veins answer` command. A note that was shown and has no answer is named again (at most the 3 newest, then "and N more"); with `--json` it has `"shown_before": true`.
+`check`, `place`, `route`, `finish`, `bend`, `optimize`, `show` and `build` show the notes that the person wrote in the window, each with its `veins answer` command. A note that was shown and has no answer is named again (at most the 3 newest, then "and N more"); with `--json` it has `"shown_before": true`. The MCP tools that work on the board do the same. `veins answer <board> [--json]`, without number and text, lists all notes in full.
 
 `place`, `route`, `bend` and `export` need no approval. Incomplete parts, open pins and electrical errors stop them. You can check the schematic in the window; the commands that write refuse when an agent holds the file.
 

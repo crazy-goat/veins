@@ -191,8 +191,12 @@ fn answer_command(board: str, id: u64) -> str {
 }
 
 /// A long text on one line, cut.
+fn one_line(s: str) -> str {
+    std.text.replace(std.text.replace(s, "\r", " "), "\n", " ")
+}
+
 fn short_text(s: str) -> str {
-    let one = std.text.replace(std.text.replace(s, "\r", " "), "\n", " ")
+    let one = one_line(s)
     let end: u64 = 0
     let n: u64 = 0
     while end < one.len() && n < AGAIN_LONG {
@@ -232,15 +236,25 @@ pub fn due_words(board: str, due: Due) -> str {
 
 /// The same in a JSON answer of the command line.
 pub fn due_json(answer: str, board: str, due: Due) -> str {
+    due_field(answer, board, due, false)
+}
+
+/// The tool call that answers a note.
+fn answer_call(board: str, id: u64) -> str {
+    "note_answer {\"file\":${std.json.encode(board)},\"id\":${id},\"text\":\"your answer\"}"
+}
+
+/// The notes as a field of an answer; `tool`: answered by a tool call.
+fn due_field(answer: str, board: str, due: Due, tool: bool) -> str {
     if due.fresh.is_empty() && due.again.is_empty() {
         return answer.clone()
     }
     let rows = Vec.new<str>()
     for n in due.fresh {
-        rows.push(note_row(n, n.text, ", \"shown_before\": false, \"answer_with\": ${std.json.encode(answer_command(board, n.id))}"))
+        rows.push(note_row(n, n.text, ", \"shown_before\": false, \"answer_with\": ${std.json.encode(if tool { answer_call(board, n.id) } else { answer_command(board, n.id) })}"))
     }
     for n in due.again {
-        rows.push(note_row(n, short_text(n.text), ", \"shown_before\": true, \"answer_with\": ${std.json.encode(answer_command(board, n.id))}"))
+        rows.push(note_row(n, short_text(n.text), ", \"shown_before\": true, \"answer_with\": ${std.json.encode(if tool { answer_call(board, n.id) } else { answer_command(board, n.id) })}"))
     }
     let more: str = if due.more > 0 { ", \"notes_without_answer_not_listed\": ${due.more}" } else { "" }
     with_rows(answer, rows, "act on the new notes; answer each note with its answer_with command", more)
@@ -309,13 +323,27 @@ fn note_answer(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Proc
 }
 
 /// Put the notes at the top of an answer, marked as words of the person.
-fn with_notes(o: ToolOut, got: Vec<Note>) -> ToolOut {
-    if got.is_empty() {
-        return o.clone()
-    }
+fn with_notes(o: ToolOut, board: str, due: Due) -> ToolOut {
+    ToolOut { text: due_field(o.text, board, due, true), is_error: o.is_error, image: o.image.clone() }
+}
+
+/// All notes of a board in full, with their answers, for `veins answer <board>`.
+pub fn all_words(board: str, all: Vec<Note>) -> str {
     let rows = Vec.new<str>()
-    for n in got {
-        rows.push(note_row(n, n.text, ""))
+    for n in all {
+        let about: str = if n.block.is_empty() { "" } else { "[${n.block}] " }
+        rows.push("note ${n.id}: ${about}${one_line(n.text)}")
+        rows.push(if n.answer.is_empty() { "  no answer yet. Answer: ${answer_command(board, n.id)}" } else { "  answered: ${one_line(n.answer)}" })
     }
-    ToolOut { text: with_rows(o.text, rows, "new notes, shown one time: act on them and answer each with note_answer", ""), is_error: o.is_error, image: o.image.clone() }
+    if rows.is_empty() { "this board has no notes" } else { std.text.join(rows, "\n") }
+}
+
+/// The same as one JSON object.
+pub fn all_json(board: str, all: Vec<Note>) -> str {
+    let rows = Vec.new<str>()
+    for n in all {
+        let how: str = if n.answer.is_empty() { ", \"answer_with\": ${std.json.encode(answer_command(board, n.id))}" } else { "" }
+        rows.push(note_row(n, n.text, ", \"answer\": ${std.json.encode(n.answer)}${how}"))
+    }
+    "{\"notes_from_the_person\": [${std.text.join(rows, ", ")}]}"
 }
