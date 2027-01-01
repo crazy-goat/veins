@@ -7,10 +7,10 @@ const LANE: f64 = 8.0
 const BEND: i64 = 24
 const CROSSING: i64 = 14
 const LIMIT: i64 = 5000
-/// Between blocks: the longest way of a wire, and the longest that may be more
-/// than twice the straight way.
-const LONG: f64 = 1200.0
-const ROUND: f64 = 600.0
+/// Between blocks: the longest wire of a net with all its branches, and the
+/// longest way that may be more than twice the straight way.
+const LONG: f64 = 600.0
+const ROUND: f64 = 400.0
 
 fn near(a: f64, b: f64) -> bool {
     std.f64.abs(a - b) < 0.6
@@ -803,6 +803,7 @@ fn wire_net(mut d: Drawing, name: str, mut up: Vec<u64>, live: Vec<bool>) -> boo
         skip.push(t.text.to_u64())
     }
     let far = between(d, name) != 0
+    let whole: f64 = 0.0
     let g = grid_of(d, name, skip)
     let nx = g.xs.len()
     let goal = Vec.new<bool>()
@@ -836,7 +837,8 @@ fn wire_net(mut d: Drawing, name: str, mut up: Vec<u64>, live: Vec<bool>) -> boo
                 len += std.f64.abs(l.x1 - l.x0) + std.f64.abs(l.y1 - l.y0)
             }
             let direct = std.f64.abs(points[k].x - points[0].x) + std.f64.abs(points[k].y - points[0].y)
-            if len > LONG || len > ROUND && len > 2.0 * direct {
+            whole += len
+            if whole > LONG || len > ROUND && len > 2.0 * direct {
                 return false
             }
         }
@@ -1403,9 +1405,15 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
             }
         }
     }
+    let far: f64 = 0.0
+    let long = 0u64
+    for l in between_lengths(d) {
+        far += l
+        if l > LONG { long += 1 }
+    }
     let scale = std.f64.min(PAGE_W / d.width, PAGE_H / d.height)
     let used = d.width * d.height * scale * scale / (PAGE_W * PAGE_H)
-    d.stats = "size=${d.width.to_i64()}x${d.height.to_i64()} used=${(used * 100.0).to_i64()}% title_px=${(TITLE * scale).to_i64()} wired=$wired/$all crossings=$crossings bends=$bends symbol_overlaps=$over free_ends=$free text_overlaps=$texts words_on_symbols=$words wires_through=$through no_part_pins=$absent lost_pins=$lost joined_nets=$shorts$bad"
+    d.stats = "size=${d.width.to_i64()}x${d.height.to_i64()} used=${(used * 100.0).to_i64()}% title_px=${(TITLE * scale).to_i64()} wired=$wired/$all between=${far.to_i64()} long=$long crossings=$crossings bends=$bends symbol_overlaps=$over free_ends=$free text_overlaps=$texts words_on_symbols=$words wires_through=$through no_part_pins=$absent lost_pins=$lost joined_nets=$shorts$bad"
     // Drop the empty texts; the labels keep the place of their text.
     let keep = Vec.new<Text>()
     let moved = Vec.new<i64>()
@@ -1425,6 +1433,38 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
     }
     d.tags = tags
     d.texts = keep
+}
+
+/// The length of each wire that joins two blocks or more.
+fn between_lengths(d: Drawing) -> Vec<f64> {
+    let (up, live) = groups(d)
+    let out = Vec.new<f64>()
+    for i in 0..d.lines.len() {
+        if !live[i] || root(mut up, i) != i {
+            continue
+        }
+        let total: f64 = 0.0
+        let touched = Vec.new<u64>()
+        for j in 0..d.lines.len() {
+            if !live[j] || root(mut up, j) != i {
+                continue
+            }
+            let l = d.lines[j]
+            total += std.f64.abs(l.x1 - l.x0) + std.f64.abs(l.y1 - l.y0)
+            for k in 0..d.frames.len() {
+                let f = d.frames[k]
+                let one = l.x0 >= f.0 && l.x0 <= f.2 && l.y0 >= f.1 && l.y0 <= f.3
+                let two = l.x1 >= f.0 && l.x1 <= f.2 && l.y1 >= f.1 && l.y1 <= f.3
+                if (one || two) && !holds(touched, k) {
+                    touched.push(k)
+                }
+            }
+        }
+        if touched.len() > 1 {
+            out.push(total)
+        }
+    }
+    out
 }
 
 test "a wire that still joins two nets gives way to the names at the pins" {
@@ -1454,5 +1494,22 @@ test "a wire that still joins two nets gives way to the names at the pins" {
             }
         }
         assert named
+    }
+}
+
+test "a short way between two blocks is a wire, a long way is two names" {
+    for way in [(300.0f64, 1u64), (700.0f64, 0u64)] {
+        let d = Drawing { width: way.0 + 200.0, height: 100.0 }
+        d.frames.push((0.0, 0.0, 60.0, 100.0))
+        d.frames.push((way.0 + 40.0, 0.0, way.0 + 200.0, 100.0))
+        for e in [("R1.1", 50.0f64, 1.0f64), ("R2.1", 50.0 + way.0, -1.0f64)] {
+            line(mut d, e.1 - 20.0 * e.2, 50.0, e.1, 50.0, INK)
+            end_of(mut d, e.0, e.1, 50.0)
+            label(mut d, "A", e.1, 50.0, e.2, e.1 + 4.0 * e.2, 53.0, if e.2 > 0.0 { 0u8 } else { 2u8 })
+        }
+        let nets = [Wiring { name: "A", pins: ["R1.1", "R2.1"].to_vec() }].to_vec()
+        wire_up(mut d, nets)
+        assert between_lengths(d).len() == way.1
+        assert pins_without_sign(d, nets).is_empty()
     }
 }
