@@ -6,10 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Changed
 
+- The GND choice has only Tracks and Whole back; small and large copper areas are gone, and old boards with them count as Tracks (issue 198).
 - The program writes the first tests of a board itself, so export and the manual never stop for a missing test; only a failed test stops them. Test results are in plain words, and `veins test` has `--add` and `--remove` (issue 188).
 
 ### Fixed
 
+- The part search gives a built-in type first when you write its exact name, and every place gives the same advice for a short type (issue 195).
+- A short unknown type such as `R` or `LED` gets real parts of that kind, never a screw hole, and one error names all parts with it (issue 191).
 - A short unknown type such as `R` or `LED` gets real parts of that kind, never a screw hole, and one error names all parts with it (issue 191).
 - Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
 - Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
