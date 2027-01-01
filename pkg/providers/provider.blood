@@ -1,0 +1,145 @@
+/// The sources of parts behind one interface. Blood has no `dyn`, so the list is
+/// an enum and each job is a function with `match`: the compiler names each
+/// place that a new provider must fill. One file for each provider.
+namespace providers
+
+pub enum Provider {
+    Words
+    Own
+    Kicad
+    JlcCommunity
+}
+
+/// What a provider can do.
+pub struct Jobs {
+    pub shape: bool = false
+    pub catalogue: bool = false
+    pub offer: bool = false
+}
+
+/// The places that the providers read.
+pub struct Context {
+    /// The cache of the fetched libraries.
+    pub libraries: str
+    /// The user directory of own parts.
+    pub user: str
+    /// parts/ beside the board, when there is a board.
+    pub board_parts: Option<str>
+}
+
+pub struct Query {
+    /// The whole need, for the word table.
+    pub text: str = ""
+    /// Words in lower case that all must be there, for the other providers.
+    pub words: Vec<str> = []
+    /// For the web: only parts of this package.
+    pub package: str = ""
+    pub limit: u64 = 5
+}
+
+/// One answer of a search. Empty texts: not known.
+pub struct Hit {
+    /// The "from" of a part, or a built-in type.
+    pub from: str
+    pub name: str = ""
+    pub description: str = ""
+    /// A value to paste.
+    pub value: str = ""
+    pub pins: u64 = 0
+    /// Number of footprints that fit.
+    pub choices: u64 = 0
+}
+
+/// Why a provider did not answer, with the text for the person.
+pub enum Problem {
+    /// The person must set a key. No provider of today needs one.
+    NoKey(str)
+    NoNetwork(str)
+    LimitReached(str)
+    /// The answer has an unknown form, or the server failed.
+    Broken(str)
+}
+
+/// The code for a program.
+pub fn code_of(p: Problem) -> str {
+    match p {
+        .NoKey(_) => "no_key",
+        .NoNetwork(_) => "no_network",
+        .LimitReached(_) => "limit",
+        .Broken(_) => "broken",
+    }
+}
+
+pub fn text_of(p: Problem) -> str {
+    match p {
+        .NoKey(t) => t.clone(),
+        .NoNetwork(t) => t.clone(),
+        .LimitReached(t) => t.clone(),
+        .Broken(t) => t.clone(),
+    }
+}
+
+/// The answer of a web provider. A provider can give parts and a problem.
+pub struct Answer {
+    pub parts: Vec<partweb.WebPart> = []
+    pub problems: Vec<Problem> = []
+}
+
+pub fn context(board_parts: Option<str>) -> Context needs { std.sys.Fs, std.sys.Env } {
+    Context { libraries: parts.default_dir(), user: parts.user_dir(), board_parts: board_parts.clone() }
+}
+
+pub fn name_of(p: Provider) -> str {
+    match p {
+        .Words => "words",
+        .Own => "own",
+        .Kicad => "kicad",
+        .JlcCommunity => "jlc-community",
+    }
+}
+
+pub fn jobs(p: Provider) -> Jobs {
+    match p {
+        .Words => Jobs { catalogue: true },
+        .Own => Jobs { shape: true, catalogue: true },
+        .Kicad => Jobs { shape: true, catalogue: true },
+        .JlcCommunity => Jobs { catalogue: true, offer: true },
+    }
+}
+
+/// Job catalogue of the local providers. An empty list: nothing found. A web
+/// provider gives nothing here: ask it with `search_web`.
+pub fn search(p: Provider, c: Context, q: Query) -> Vec<Hit> needs { std.sys.Fs } {
+    match p {
+        .Words => words_search(q),
+        .Own => own_search(c, q),
+        .Kicad => kicad_search(c, q),
+        .JlcCommunity => Vec.new<Hit>(),
+    }
+}
+
+/// Job shape: the component of a "from" text, with its pins, as the source has
+/// it. None: this provider does not have it.
+pub fn shape(p: Provider, c: Context, from: str) -> Option<parts.Component> needs { std.sys.Fs } {
+    match p {
+        .Words => .None,
+        .Own => own_shape(c, from),
+        .Kicad => kicad_shape(c, from),
+        .JlcCommunity => .None,
+    }
+}
+
+/// Job catalogue and offer of one web provider. A local provider: empty.
+pub fn search_web(p: Provider, c: Context, q: Query) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match p {
+        .Words => Answer { },
+        .Own => Answer { },
+        .Kicad => Answer { },
+        .JlcCommunity => jlc_search(c, q),
+    }
+}
+
+/// All web providers. There is one: equal parts are not merged yet.
+pub fn search_all(c: Context, q: Query) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    search_web(Provider.JlcCommunity, c, q)
+}

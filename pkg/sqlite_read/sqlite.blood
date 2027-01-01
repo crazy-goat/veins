@@ -10,6 +10,8 @@ const TIME_LIMIT: u64 = 4
 
 pub struct SqlError {
     pub message: str
+    /// The code of a failed request, as curl_reason gives it; "": the file.
+    pub reason: str = ""
 }
 
 pub struct Db {
@@ -24,6 +26,22 @@ pub struct Db {
     pub deadline: i64 = 0
 }
 
+/// Why a curl failed: "no_network" (no server, no route, no time), "limit"
+/// (the server asks to wait) or "broken".
+pub fn curl_reason(o: std.sys.Output) -> str {
+    let code = match o.status {
+        std.sys.Exit.Code { code } => code,
+        _ => 255,
+    }
+    if code == 5 || code == 6 || code == 7 || code == 28 || code == 35 || code == 56 {
+        "no_network"
+    } else if code == 22 && o.stderr.contains("429") {
+        "limit"
+    } else {
+        "broken"
+    }
+}
+
 /// The seconds one curl may take before the deadline, as curl reads them.
 fn seconds_left(deadline: i64) -> str needs { std.sys.Clock } fails { SqlError } {
     if deadline == 0 {
@@ -31,7 +49,7 @@ fn seconds_left(deadline: i64) -> str needs { std.sys.Clock } fails { SqlError }
     }
     let ms = (deadline - std.time.wall_ns()) / 1000000
     if ms < 100 {
-        fail SqlError { message: "no answer within the time limit" }
+        fail SqlError { message: "no answer within the time limit", reason: "no_network" }
     }
     let ms = if ms > 4000 { 4000 } else { ms }
     "${ms / 1000}.${(ms % 1000) / 100}"
@@ -83,10 +101,10 @@ fn range(url: str, dir: str, first: u64, len: u64, head: str, deadline: i64) -> 
     let data: Option<Vec<u8>> = try std.sys.Fs.read(out)
     let _ = try std.sys.Fs.remove(out)
     let .Some(bytes) = data else {
-        fail SqlError { message: "no data from the server" }
+        fail SqlError { message: "no data from the server", reason: curl_reason(o) }
     }
     if !good || bytes.len() != len {
-        fail SqlError { message: "the server did not give the range: ${o.stderr.trim()}" }
+        fail SqlError { message: "the server did not give the range: ${o.stderr.trim()}", reason: curl_reason(o) }
     }
     bytes
 }

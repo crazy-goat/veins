@@ -50,6 +50,8 @@ bin/veins find BC337                    # a table; --json for machines
 bin/veins parts list                    # a table; --json for machines
 ```
 
+When a web source does not answer, the JSON of `veins find` and `part_find` has `not_answered` (the text) and `reasons` (`provider`, `code`: `no_network`, `limit`, `broken` or `no_key`). To add a source, see "A new source of parts" in [developer.md](developer.md).
+
 `veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
 
 `check`, `place`, `route`, `finish`, `bend`, `optimize`, `show` and `build` show the notes that the person wrote in the window, each with its `veins answer` command. A note that was shown and has no answer is named again (at most the 3 newest, then "and N more"); with `--json` it has `"shown_before": true`. The MCP tools that work on the board do the same. `veins answer <board> [--json]`, without number and text, lists all notes in full.
@@ -142,7 +144,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `part_move` | `file`, `ref`, `x`, `y`, optional `rotation`, `side` | Writes the position in `parts` and deletes the generated position of the part. |
 | `group_add` | `file`, `name`, `parts`, `at` | Parts that move and turn as one body (a module on two sockets). `zone_add` with `group` moves with it. With `max_height` (mm) a module lies over the group: only low parts may be under it. |
 | `board_factory` | `file`, optional `rules` | Checks the routed board against a factory profile (default `jlcpcb`). |
-| `board_export` | `file`, optional `rules`, `kicad` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. `kicad: true`: only the KiCad file (below). |
+| `board_export` | `file`, optional `rules`, `kicad`, `step`, `stl` | Writes Gerber and drill files into `<name>-gerber/`. Refuses with errors, lists warnings. `kicad: true`: only the KiCad file (below). |
 | `board_test` | `file`, `format` | Runs the tests of the board on its copper and its distances: passed, failed or not checked. |
 | `test_add` | `file`, `tests` or `id`, `kind`, `a`, `b`, `amps`, `max_mv`, `max_mohm`, `mm`, `tol`, `min`, `max`, `axis`, `when`, `why`, `if_wrong` | Adds tests, or changes one with the same `id`. |
 | `test_remove` | `file`, `id`, `reason` | Removes a test; the reason goes into the history. |
@@ -269,6 +271,13 @@ A zone, a text (`texts`), a hole part (M2, M3, ...) or a cutout (`{"of": "U3", "
 
 `board_export` also writes `<name>-F_Silkscreen.gto` (front side only) and `<name>-parts.csv` (ref, value, footprint, quantity, LCSC number, data sheet).
 
+`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. Like the other output files, it needs the tracks (the step before is complete).
+
+- Units are mm. x = 0, y = 0 is the lower left corner of the board. z = 0 is the lower side of the board, +z is its top.
+- The board has its outline, cutouts, thickness (1.6 mm), mounting holes and pin holes. Small via holes are left out. There is no copper and no print.
+- Each part is a body of its own with its name and about its colour. The shapes are those of the 3D view. Pins stay 1.4 mm past the board.
+- The answer gives the board size, the highest part, the pins below, the places where the box needs an opening, and the parts whose height is only an estimate.
+
 `veins export <board> --kicad` (tool: `kicad: true`) is an extra for a check with a second program. It writes `<name>-kicad/<name>.kicad_pcb` (format of KiCad 8) and `<name>.kicad_pro` with the limits of the factory (`--rules`); `--out dir` chooses the folder. It needs a routed board, and it is written also when the board has errors. It holds the outline, holes, keepouts, parts with pads, the print, nets, tracks, vias and the GND fill with the copper of the factory files. The print is made of board lines, not of footprint items. Surface pads without a net are in the file. Veins does not read back a change that you make in KiCad.
 
 ## Track types
@@ -321,7 +330,7 @@ There is one window. Each project is a tab. `+` or Cmd+T opens a new tab.
 - **2D** and **3D** change the view of the board. The magnifier finds a part. The camera copies a picture. The eraser removes the tracks.
 - **Labels**, **Parts**, **Both sides**, **Front** and **Back** below the board show or hide things.
 - **What changed** (bottom left) is the history of the board. You can go back.
-- The menu **⋯** has **Show the code**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
+- The menu **⋯** has **Show the code**, **Save a 3D file**, **Show the folder**, the theme, **Part libraries** and **Keys**. In the code view, Cmd+S (Ctrl+S on Linux) saves.
 
 In the schematic, **Go through the schematic** shows one block at a time. **Done** keeps your mark in `<name>.approved.json`. No tool waits for it.
 
