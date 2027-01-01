@@ -6,8 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- A board that has all its library parts in `parts/` no longer says `error: The part library is not on this computer yet`. When a part is missing, the message names the part and the way to get it.
 - The schematic of a large board is drawn about 3 times faster.
 - After a run that died, each command puts your files right first (also `veins export` and `veins show`) and says it in one line. Before, `veins export` refused good tracks or used half-done ones.
+- With the KiCad source off, the search says that the source is off and gives `veins providers on kicad`. It no longer tells you to download the libraries.
 - `veins find` names the true cause when a source does not answer (no network, limit, missing file, broken answer) and what to do. It no longer says "check the network" for each cause.
 
 ### Added

@@ -510,9 +510,6 @@ fn run_tracks(path: str, name: str, g: Given) -> u8 needs { std.tasks.Tasks, std
 fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
     let stages: str = if name == "board_optimize" { g.tune.clone() } else { "${if g.fast { ",\"stages\":\"fast\"" } else { "" }}${g.tune}" }
     let finished = name == "board_route" && mcp.rounding(path) == "round"
-    if !g.json && mcp.uses_library(read_text_or(path)) && parts.library_missing(parts.default_dir()) {
-        std.sys.Stdio.eprintln(parts.LIBRARY_GET)
-    }
     let started = tool(name, "\"file\":${std.json.encode(path)}${stages}")
     if started.1 {
         return refused(path, started.0)
@@ -1330,13 +1327,13 @@ fn providers_table(v: std.json.Value) needs { std.sys.Stdio } {
     if items(v, "sources").len() > 0 {
         for s in items(v, "sources") {
             if text(s, "name") == "kicad" && field(s, "ready") != "true" {
-                say("KiCad libraries: ask the person first, then: veins parts fetch all-footprints all-symbols (about 40 MB, 170 MB on disk).")
+                say(if field(s, "on") == "true" { "KiCad libraries: ask the person first, then: veins parts fetch all-footprints all-symbols (about 40 MB, 170 MB on disk)." } else { "KiCad libraries: the source is off. Ask the person first, then: veins providers on kicad" })
             }
         }
     }
 }
 
-fn library_table(v: std.json.Value) -> u8 needs { std.sys.Stdio } {
+fn library_table(v: std.json.Value) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let rows: Vec<Vec<str>> = [["NAME", "KIND", "FETCHED", "MB", "DESCRIPTION"]]
     let inside: u64 = 0
     for l in items(v, "libraries") {
@@ -1358,7 +1355,7 @@ fn library_table(v: std.json.Value) -> u8 needs { std.sys.Stdio } {
         say("asked for: ${text(r, "name")}  ${text(r, "reason")}")
     }
     say("directory: ${text(v, "directory")}")
-    say("licence: CC-BY-SA-4.0 with the KiCad library exception. Fetch with: veins parts fetch <name>")
+    say("licence: CC-BY-SA-4.0 with the KiCad library exception. ${if parts.source_on("kicad") { "Fetch with: veins parts fetch <name>" } else { "The source is off. To switch it on: veins providers on kicad" }}")
     0
 }
 
@@ -1778,8 +1775,9 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
             if !gone.is_empty() {
                 std.sys.Stdio.eprintln(gone)
             }
-            if a.ends_with(".board.json") && mcp.uses_library(read_text_or(a)) && parts.library_missing(parts.default_dir()) {
-                std.sys.Stdio.eprintln(parts.LIBRARY_GET)
+            let lack: str = if a.ends_with(".board.json") { mcp.library_lack(a, "") } else { "" }
+            if !lack.is_empty() {
+                std.sys.Stdio.eprintln(lack)
             }
         }
         let code = check_command(args)
@@ -1951,10 +1949,9 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
             return refused(path, answer.0)
         }
         // A notice must not be the first line of a redirected file.
-        let notice = "${parts.LIBRARY_GET}\n"
-        if answer.0.starts_with(notice) {
-            std.sys.Stdio.eprintln(parts.LIBRARY_GET)
-            say(answer.0[notice.len()..answer.0.len()].clone())
+        if parts.split_notice(answer.0) is .Some(cut) {
+            std.sys.Stdio.eprintln(cut.0)
+            say(cut.1.clone())
         } else {
             say(answer.0)
         }
@@ -2024,10 +2021,9 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
             }
             // A notice must not spoil the JSON.
             let words = answer.0.clone()
-            let notice = "${parts.LIBRARY_GET}\n"
-            if words.starts_with(notice) {
-                std.sys.Stdio.eprintln(parts.LIBRARY_GET)
-                words = words[notice.len()..words.len()].clone()
+            if parts.split_notice(words) is .Some(cut) {
+                std.sys.Stdio.eprintln(cut.0)
+                words = cut.1.clone()
             }
             say(if g.json { "{\"text\": ${std.json.encode(words)}}" } else { words })
             return 0
