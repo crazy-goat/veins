@@ -410,7 +410,7 @@ fn any_by_hand(hits: Vec<FindHit>) -> bool {
 
 /// The best parts for one need, at most three. Scripts and check use it too.
 pub fn find_parts(asked: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
-    let found = named_type_first(asked.trim().clone(), honest(english(asked), matches(asked)))
+    let found = named_type_first(asked.trim(), honest(english(asked), matches(asked)))
     if parts.source_on("kicad") {
         return found.clone()
     }
@@ -425,14 +425,31 @@ pub fn find_parts(asked: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } 
 }
 
 /// The exact name of a built-in type is always the first result.
-fn named_type_first(name: str, found: Vec<FindHit>) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
-    if name.contains(":") { return found.clone() }
+fn named_type_first(asked: str, found: Vec<FindHit>) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(name) = builtin_name(asked) else {
+        return found.clone()
+    }
     let .Some(first) = hit_of(name, "", "built-in type of this name") else {
         return found.clone()
     }
+    // The same part of the normal search keeps its value and notes.
+    for h in found {
+        if h.from == name {
+            first = h.clone()
+            first.why = "built-in type of this name; ${h.why}"
+        }
+    }
     let out = [first].to_vec()
     for h in found {
-        if h.from != name && out.len() < FIND_HITS { out.push(h.clone()) }
+        if h.from == name || out.len() >= FIND_HITS { continue }
+        // The first result fits: no "NO 5 mm found" below it.
+        let notes = Vec.new<str>()
+        for note in h.why.split("; ") {
+            if !(note.starts_with("NO ") && note.contains(" mm found")) { notes.push(note.clone()) }
+        }
+        let other = h.clone()
+        other.why = std.text.join(notes, "; ")
+        out.push(other)
     }
     out
 }
