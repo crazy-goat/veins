@@ -54,6 +54,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
   find <words> [--json]               search parts on the web
   parts [list | fetch <name>...] [--json]   part libraries
   parts buy <board> [--all] [--json] [--csv] [--lang en|pl]   the shopping list: what to buy
+  parts buy <board> --shop lcsc|tme   an order file for this shop: codes, quantities, search links
   mcp                                 MCP server (for an agent that cannot run commands) on stdin and stdout
   help [command]                      this text
   update [--check | --back]           newest published build in place of this one (only when you ask)
@@ -259,6 +260,9 @@ fn given(args: Vec<str>) -> Option<Given> {
             i += 1
         } else if a == "--back" && !value.is_empty() {
             // veins history reads it itself.
+            i += 1
+        } else if a == "--shop" && !value.is_empty() {
+            // parts buy reads it itself.
             i += 1
         } else if (a == "--id" || a == "--about") && !value.is_empty() {
             // veins new reads them itself.
@@ -1754,7 +1758,12 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
             std.sys.Stdio.eprintln("veins parts buy: ${why}")
             return 2
         }
-        let format = if g.json { "json" } else if args.contains("--csv") { "csv" } else { "table" }
+        let shop = ""
+        for i in 0..args.len() {
+            if args[i] == "--shop" && i + 1 < args.len() { shop = args[i + 1].lower() }
+        }
+        if !shop.is_empty() && !mcp.SHOPS.to_vec().contains(shop) { return misuse("--shop is lcsc or tme, not ${shop}") }
+        let format = if !shop.is_empty() { shop.clone() } else if g.json { "json" } else if args.contains("--csv") { "csv" } else { "table" }
         // The project's ID is shorter than a path.
         let said: str = match mcp.project_of(path) { .Some(p) => p.id.clone(), .None => g.words[1].clone() }
         let person: str = if std.sys.Stdio.is_tty(1) && format == "table" { said } else { "" }
@@ -1769,6 +1778,13 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
             say(answer.0[notice.len()..answer.0.len()].clone())
         } else {
             say(answer.0)
+        }
+        if !shop.is_empty() {
+            try {
+                std.sys.Stdio.eprintln(mcp.shop_next(mcp.buy_list(mcp.load(path)?, "en"), shop))
+            } catch {
+                mcp.FileError { .. } => (),
+            }
         }
         return 0
     }
