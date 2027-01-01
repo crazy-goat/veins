@@ -20,6 +20,8 @@ pub enum Msg {
     Panel { what: str }
     /// A click on a note of the panel.
     GoNote { at: u64 }
+    /// A click on a place where tracks are too near.
+    GoPlace { at: u64 }
     DataSheet
     /// Copy the request to move a part.
     AskMove { part: str }
@@ -159,6 +161,7 @@ pub enum Msg {
     OptStop
     OptBack
     OptClose
+    DeadClose
     /// Go through the schematic block by block, or close it.
     Walk { on: bool }
     /// The turntable of the 3D view: a picture tick, the button and the keys.
@@ -269,6 +272,8 @@ pub struct Viewer {
     run: RunView = RunView {}
     /// Why the last click did nothing.
     notice: str = ""
+    /// A run died: what it left, until the person closes it.
+    dead: str = ""
     /// The process that places the parts, 0 when there is none.
     placing: u64 = 0
     /// The agent that works on this board, "" when the owner may edit.
@@ -298,6 +303,9 @@ pub struct Viewer {
     parts_note: str = ""
     /// The row whose parts "Show on the board" lights; "" for none.
     parts_lit: str = ""
+    /// The chosen place of work.places, from 1; 0: none.
+    near: u64 = 0
+    near_zoom: bool = false
     manual_tab: bool = false
     /// The language of the manual, and MANUAL_NONE, OLD or NEW.
     polish: bool = false
@@ -445,6 +453,7 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
         s.editor = Editor {}
         s.message = ""
         s.notice = ""
+        s.dead = ""
         s.picked = ""
         s.run = RunView {}
         s.agent = ""
@@ -483,6 +492,7 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
         s.notice = said
         record(s.file, "program")
     }
+    let _ = mcp.settle_dead(path)
     match stamp_of(path) {
         .None => {
             s.message = "cannot read ${path}"
@@ -497,10 +507,10 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
                     s.run = look_run(path)
                     if !s.run.running {
                         record(path, "program")
-                        // The files did not change: the worker died.
-                        if mcp.route_state(file_args(path)).text.contains("ended without a result") {
-                            s.notice = "The program stopped before the end. Your board is not changed. Start it again."
-                        }
+                        // The files did not change: the worker died. Settle
+                        // it now; the next look shows the files.
+                        let _ = mcp.settle_dead(path)
+                        s.dead = mcp.dead_words(path)
                     }
                 }
                 return
@@ -508,6 +518,7 @@ pub fn look(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
             // Without a status file there is no run: do not touch its lock.
             let was = s.run.running
             s.run = if status.len == 0 { RunView {} } else { look_run(path) }
+            s.dead = if s.run.running || status.len == 0 { "" } else { mcp.dead_words(path) }
             // While a run goes on and the board is the same, its files change
             // often: the live tracks show them, so the board is not read again.
             // Optimize is different: the board shows its best tracks so far.
@@ -883,6 +894,8 @@ fn check(mut s: Viewer) needs { std.sys.Fs, std.sys.Process } {
                     facts.factory = c.factory
                     s.work.seen = routed_part(key)
                     s.work.facts = [c.connected, c.clean, c.factory].to_vec()
+                    if s.near > 0 && std.json.encode(s.work.places) != std.json.encode(c.places) { s.near = 0 }
+                    s.work.places = c.places.clone()
                 }
                 .None => {
                     want_check = true
@@ -1639,6 +1652,9 @@ pub fn run_window(target: str, front: bool) -> u8 needs { Objc, ObjcData, EnvSet
 /// The 3D picture follows the state and the size of its area on the screen.
 fn sharpen(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
     let at = a.active
+    if a.views[at].near_zoom && r.window(ui.app.MAIN) is .Some(info) {
+        zoom_to_place(mut a.views[at], info.w.to_f64(), info.h.to_f64())
+    }
     if !a.views[at].three.open {
         return
     }
@@ -1873,6 +1889,10 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
         Msg.OptStop => s.opt.stop = 1,
         Msg.OptBack => optimize_back(mut s),
         Msg.OptClose => s.opt.closed = s.opt.pid,
+        Msg.DeadClose => {
+            mcp.dismiss_dead(s.file)
+            s.dead = ""
+        }
         Msg.GndAuto => {
             s.menu = ""
             record(s.file, "person")
@@ -2038,6 +2058,7 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
             }
         }
         Msg.GoNote { at } => go_note(mut s, at),
+        Msg.GoPlace { at } => go_place(mut s, at),
         Msg.DataSheet => if !s.quiet && s.good is .Some(m) && s.panel.starts_with("part:") {
             open_link(sheet_link(m, s.panel[5..].clone()))
         },

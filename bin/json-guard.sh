@@ -2,7 +2,9 @@
 # Refusals of each command with --json, in an empty HOME: stdout is one JSON
 # value. Also the refusal of a route in a read-only folder. And each command
 # once with a waiting note of the person: one JSON value, and the note is read
-# only when stdout holds its words.
+# only when stdout holds its words. A board without the library hears of it
+# only for a missing part. Last: with the kicad source off and no
+# libraries, no search answer names "parts fetch".
 # Usage: bin/json-guard.sh [veins program]   (default: bin/veins)
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -93,5 +95,46 @@ echo 'junk(' >bad.lua
 refused build bad.lua
 refused build no-such.lua
 refused build
+# Without the library: a board with all its parts in parts/ hears nothing of
+# it; a part that is missing is named, with the way to get it (issue 167).
+cp -R "$root/examples/clock" all
+cp -R "$root/examples/clock" lost
+rm lost/parts/lib.Crystal.part.json
+for c in check export; do
+    said=$("$bin" "$c" all/clock.board.json 2>&1)
+    case "$said" in
+        *"part library"*) echo "json-guard: $c, all parts there: speaks of the library: ${said:0:200}" >&2; failed=1 ;;
+    esac
+    said=$("$bin" "$c" lost/clock.board.json 2>&1)
+    case "$said" in
+        *"part Y1 (lib:Crystal). The part library"*"veins parts fetch"*) ;;
+        *) echo "json-guard: $c, a part missing: does not name it: ${said:0:200}" >&2; failed=1 ;;
+    esac
+done
+# The source off and no libraries: a download is refused, so no answer of the
+# search asks for it; it names the command that switches the source on.
+"$bin" providers off kicad >/dev/null 2>&1
+off() {
+    local out=$1
+    shift
+    case "$out" in
+        *"parts fetch"*) echo "json-guard: source off, $*: names parts fetch" >&2; failed=1 ;;
+        *"veins providers on kicad"*) ;;
+        *) echo "json-guard: source off, $*: does not say how to switch it on: ${out:0:200}" >&2; failed=1 ;;
+    esac
+}
+off "$("$bin" parts find "battery holder" 2>&1)" "parts find"
+off "$("$bin" parts find "battery holder" "coin cell" --json 2>&1)" "parts find --json"
+off "$("$bin" parts find "battery holder" --all 2>&1)" "parts find --all"
+off "$("$bin" parts pins "battery holder" 2>&1)" "parts pins"
+for c in '"words":"battery holder"' '"needs":["battery holder","coin cell"]' '"words":"battery","all":true'; do
+    # A file, not a pipe in "$(...)": bash 3.2 expands the braces there.
+    {
+        echo '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}'
+        printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"part_search","arguments":{%s}}}\n' "$c"
+    } >mcp.in
+    said=$("$bin" mcp <mcp.in 2>&1)
+    off "$said" "MCP part_search $c"
+done
 [ "$failed" = 0 ] && echo "json-guard: ok"
 exit "$failed"
