@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- `veins drawing <board>` writes a page to print with the sizes of the board in mm: size, screw holes, plugs at the edges, and the distances of the tests. It prints at true size when it fits on A4 (#68).
 - The 3D file for a box (`veins export <board> --step`, **Save a 3D file** in the window) works as soon as the parts have their places. The answer says while the places can still change (#163).
 - The 3D view starts with a sharp picture that stands still; the button Turn starts and stops the turn. Its buttons look like those of the 2D view (#130).
 - The window lists the places where tracks touch or are too near. A click on one shows it on the board with a ring around it (#133).
