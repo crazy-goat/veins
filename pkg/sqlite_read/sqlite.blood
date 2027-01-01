@@ -27,16 +27,27 @@ pub struct Db {
 }
 
 /// Why a curl failed: "no_network" (no server, no route, no time), "limit"
-/// (the server asks to wait) or "broken".
+/// (the server asks to wait), "missing" (the file is not on the server) or
+/// "broken". The stdout of `o` is the HTTP status (`-w %{http_code}`). It
+/// decides for 4xx and 5xx: the exit code for these differs between versions
+/// of curl (a large 404 page can end with 63, the size limit).
 pub fn curl_reason(o: std.sys.Output) -> str {
+    let http = std.num.parse_u64(o.stdout.trim()) ?? 0
+    if http == 404 || http == 410 {
+        return "missing"
+    }
+    if http == 429 {
+        return "limit"
+    }
+    if http >= 400 {
+        return "broken"
+    }
     let code = match o.status {
         std.sys.Exit.Code { code } => code,
         _ => 255,
     }
     if code == 5 || code == 6 || code == 7 || code == 28 || code == 35 || code == 56 {
         "no_network"
-    } else if code == 22 && o.stderr.contains("429") {
-        "limit"
     } else {
         "broken"
     }
@@ -81,7 +92,7 @@ fn range(url: str, dir: str, first: u64, len: u64, head: str, deadline: i64) -> 
     let out = "${dir}/.range-${std.sys.Process.pid()}"
     let proto = if url.starts_with("https://") { "=https" } else { "=http" }
     let cmd = std.sys.command("curl")
-    for a in ["-sS", "--fail", "--proto", proto, "--max-time", seconds_left(deadline)?, "--retry", if deadline == 0 { "2" } else { "0" }, "--max-filesize", "${len}", "-r", "${first}-${first + len - 1}", "-o", out.clone()] {
+    for a in ["-sS", "--fail", "-w", "%{http_code}", "--proto", proto, "--max-time", seconds_left(deadline)?, "--retry", if deadline == 0 { "2" } else { "0" }, "--max-filesize", "${len}", "-r", "${first}-${first + len - 1}", "-o", out.clone()] {
         std.sys.arg(mut cmd, a)
     }
     if !head.is_empty() {

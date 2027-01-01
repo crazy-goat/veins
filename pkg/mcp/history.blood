@@ -14,7 +14,7 @@ pub struct HistoryEntry {
     id: u64
     /// Time in seconds since 1970.
     time: u64
-    /// agent, person or program.
+    /// agent, person, program or command (veins history --back in a script).
     who: str
     /// What happened, in plain words.
     text: str
@@ -142,11 +142,35 @@ fn difference(old: str, now: str) -> (str, Vec<str>) {
 /// Record the present files as a change of `who`, when they differ from the
 /// newest one. `text` empty: the sentence is made from the difference.
 pub fn history_record(board_path: str, who: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // What a dead run left is the program's change, not the caller's.
+    let _ = settle_dead(board_path)
     let .Some(board_text) = read_maybe(board_path) else {
         return false
     }
     let tracks = read_maybe("${run_base(board_path)}.routed.json") ?? ""
     let straight = read_maybe("${run_base(board_path)}.straight.routed.json") ?? ""
+    record_files(board_path, board_text, tracks, straight, who, text)
+}
+
+/// The same around a command. The tracks of a live run are half-done: the run
+/// records them at its end, and the change here has the tracks of before.
+fn history_step(board_path: str, who: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !run_active(run_base(board_path)) { return history_record(board_path, who, "") }
+    let .Some(board_text) = read_maybe(board_path) else {
+        return false
+    }
+    let all = read_history(board_path)
+    if all.is_empty() { return false }
+    let last = all[all.len() - 1].clone()
+    let copy = "${history_dir(board_path)}/${last.tracks_in}"
+    let tracks: str = if last.tracks.is_empty() { "" } else { read_maybe("${copy}.routed.json") ?? "" }
+    // An old copy can be gone: then the change waits for the end of the run.
+    if tracks.is_empty() && !last.tracks.is_empty() { return false }
+    let straight: str = if last.straight.is_empty() { "" } else { read_maybe("${copy}.straight.json") ?? "" }
+    record_files(board_path, board_text, tracks, straight, who, "")
+}
+
+fn record_files(board_path: str, board_text: str, tracks: str, straight: str, who: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let dir = history_dir(board_path)
     for _try in 0..300 {
         try {
@@ -306,6 +330,7 @@ pub fn history_back(board_path: str, id: u64, who: str) -> str needs { std.sys.F
             let _ = remove_file(straight)
         }
         let _ = history_record(board_path, who, "Went back to change ${id}: ${e.text}")
+        dismiss_dead(board_path)
         return ""
     }
     "there is no change ${id}"

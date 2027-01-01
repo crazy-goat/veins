@@ -1189,7 +1189,9 @@ fn plain_title(items: Vec<Item>, own: Vec<bool>, i: u64, main: u64) -> str {
                 lamps += 1
             }
         }
-        return if lamps >= 4 { "Main chip and $lamps lights" } else { "Main chip" }
+        if lamps >= 4 { return "Main chip and $lamps lights" }
+        let job = chip_job(text)
+        return if job.is_empty() { "Main chip" } else { job }
     }
     if text.contains("DS3231") || text.contains("DS1307") || text.contains("PCF8563") {
         for j in 0..items.len() {
@@ -1199,7 +1201,55 @@ fn plain_title(items: Vec<Item>, own: Vec<bool>, i: u64, main: u64) -> str {
         }
         return "Clock chip"
     }
+    if text.contains("Potentiometer") {
+        return if it.value.is_empty() { "Knob" } else { "Knob ${it.value}" }
+    }
+    if connector(it.kind) {
+        if it.value.is_empty() { return "Plug ${it.ref}" }
+        // The words of the author say what goes there; "5V" alone does not.
+        if !in_words(it.value) { return "Plug ${it.value}" }
+        let small = it.value.byte(0) >= 'a' && it.value.byte(0) <= 'z'
+        return if small { "${it.value[..1].upper()}${it.value[1..]}" } else { it.value.clone() }
+    }
+    if symbol_kind(it) == "switch" {
+        return if it.value.is_empty() { "Switch" } else { "Switch: ${it.value}" }
+    }
+    let job = chip_job(text)
+    if !job.is_empty() {
+        return if in_words(it.value) { "$job: ${it.value}" } else { job }
+    }
     label_of(it)
+}
+
+/// True when a value has a word, as "soil sensor"; not "5V", "10k" or "RUN".
+fn in_words(value: str) -> bool {
+    let run = 0u64
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= 'a' && c <= 'z' { run += 1 } else { run = 0 }
+        if run >= 3 { return true }
+    }
+    false
+}
+
+/// What a known chip does, in plain words; "" for others.
+fn chip_job(text: str) -> str {
+    let jobs: Vec<(str, Vec<str>)> = [
+        ("Timer", ["555"].to_vec()),
+        ("Comparator", ["LM339", "LM393", "LM311"].to_vec()),
+        ("Amplifier", ["LM358", "LM324", "TL071", "TL072", "TL074", "LM386", "MCP600"].to_vec()),
+        ("Counter", ["4060", "4040", "4020", "4024", "4017", "74HC161", "74HC163"].to_vec()),
+        ("Memory", ["4013", "74HC74"].to_vec()),
+        ("Shift register", ["74HC164", "74HC595", "74HC165"].to_vec()),
+        ("Logic", ["4001", "4011", "4069", "4070", "4071", "4081", "4093", "74HC00", "74HC02", "74HC04", "74HC08", "74HC14", "74HC32", "74HC86"].to_vec()),
+        ("Voltage regulator", ["78L0", "7805", "7812", "AMS1117", "LM317", "MCP1700"].to_vec()),
+    ].to_vec()
+    for (job, chips) in jobs {
+        for chip in chips {
+            if text.contains(chip) { return job.clone() }
+        }
+    }
+    ""
 }
 
 /// "6 lights D1-D6"; without the names where their list is long.
@@ -1349,6 +1399,15 @@ fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(s
     for b in first..out.len() {
         out[b].0 = plain_title(items, out[b].1, anchors[b - first], main)
     }
+    // Two blocks of the same job: the name of the part tells them apart.
+    let titles = Vec.new<str>()
+    for one in out { titles.push(one.0.clone()) }
+    for b in first..out.len() {
+        let same = 0u64
+        for t in titles { if t == titles[b] { same += 1 } }
+        let ref = items[anchors[b - first]].ref.clone()
+        if same > 1 && !titles[b].contains(ref) { out[b].0 = "${titles[b]} $ref" }
+    }
     let rest = Vec.new<bool>()
     let any = false
     for i in 0..items.len() {
@@ -1357,9 +1416,22 @@ fn all_blocks(items: Vec<Item>, nets: Vec<Wiring>, blocks: Vec<Block>) -> Vec<(s
         any = any || !taken[i]
     }
     if any {
-        out.push(("Other", rest))
+        out.push((rest_title(items, rest), rest))
     }
     out
+}
+
+/// The title of the parts that stand with no chip and no plug.
+fn rest_title(items: Vec<Item>, rest: Vec<bool>) -> str {
+    let kinds = Vec.new<str>()
+    for i in 0..items.len() {
+        if !rest[i] { continue }
+        let kind = symbol_kind(items[i])
+        if items[i].kind.starts_with("TO92") || items[i].ref.starts_with("Q") { return "Transistor switch" }
+        if !has(kinds, kind) { kinds.push(kind) }
+    }
+    if kinds.len() == 1 && (kinds[0] == "cap" || kinds[0] == "capp") { return "Capacitors" }
+    if has(kinds, "led") { "Lights" } else { "Other parts" }
 }
 
 /// Draw the schematic without named blocks.
@@ -1791,5 +1863,23 @@ test "a part that a step marked as drawn but did not draw stands in Other" {
     match missed(mut sh, Vec.new<Drawing>()) {
         .Some(d) => assert d.ends.len() == 2,
         .None => assert false,
+    }
+}
+
+test "a block without a name gets a title that says its job" {
+    let pins = ["U1.1", "U1.2", "U1.3", "U1.4", "U1.5", "U1.6", "U1.7", "U1.8"].to_vec()
+    let items = [
+        Item { ref: "U1", kind: "NE555P", value: "555", pins: pins.clone() },
+        Item { ref: "U2", kind: "XYZ-8", value: "XYZ", pins: ["U2.1", "U2.2", "U2.3", "U2.4", "U2.5", "U2.6"].to_vec() },
+        Item { ref: "J1", kind: "Terminal-3.5-1x2", value: "soil sensor", pins: ["J1.1", "J1.2"].to_vec() },
+        Item { ref: "J2", kind: "Terminal-3.5-1x2", value: "5V", pins: ["J2.1", "J2.2"].to_vec() },
+        Item { ref: "J3", kind: "Terminal-3.5-1x2", value: "żarówka", pins: ["J3.1", "J3.2"].to_vec() },
+        Item { ref: "P1", kind: "Potentiometer_Trim", value: "10k", pins: ["P1.1", "P1.2", "P1.3"].to_vec() },
+        Item { ref: "P2", kind: "Potentiometer_Trim", value: "10k", pins: ["P2.1", "P2.2", "P2.3"].to_vec() },
+    ].to_vec()
+    let titles = Vec.new<str>()
+    for one in all_blocks(items, Vec.new<Wiring>(), Vec.new<Block>()) { titles.push(one.0.clone()) }
+    for want in ["Timer", "Soil sensor", "Plug 5V", "żarówka", "Knob 10k P1", "Knob 10k P2", "U2 XYZ"] {
+        assert titles.contains(want)
     }
 }
