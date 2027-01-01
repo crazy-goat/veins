@@ -279,6 +279,86 @@ fn sheet(s: Sources, lcsc: u64, deadline: i64, mut db: Vec<sqlite_read.Db>) -> S
     out
 }
 
+/// One of the two servers, asked alone.
+pub struct Server {
+    pub name: str
+    /// What it gives.
+    pub gives: str
+    pub ok: bool
+    /// "ok", or why not, in a few words.
+    pub answer: str
+    /// The code and the message of a failure; both empty when ok.
+    pub code: str = ""
+    pub detail: str = ""
+    /// Wall time of its requests, in ms.
+    pub ms: i64 = 0
+}
+
+fn brief(code: str) -> str {
+    if code == "no_network" {
+        "no answer in time"
+    } else if code == "limit" {
+        "no more requests now"
+    } else if code == "missing" {
+        "its file is not on the server"
+    } else if code == "broken" {
+        "error or broken answer"
+    } else {
+        "this computer could not make the request"
+    }
+}
+
+fn server(name: str, gives: str, code: str, detail: str, since: i64) -> Server needs { std.sys.Clock } {
+    let ms = (std.time.wall_ns() - since) / 1000000
+    // A refused connection fails at once: that is not a question of time.
+    let answer: str = if code.is_empty() { "ok" } else if code == "no_network" && ms < 2000 { "no answer" } else { brief(code) }
+    Server { name: name.clone(), gives: gives.clone(), ok: code.is_empty(), answer: answer, code: code.clone(), detail: detail.clone(), ms: ms }
+}
+
+/// Ask each server one small question. Each has its own time, so a slow one
+/// does not take the time of the other. `s.dir` must be a new directory, so
+/// that no kept answer counts. The search server is first.
+pub fn check_servers(s: Sources, words: str) -> Vec<Server> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(s.dir)
+    let start = std.time.wall_ns()
+    let path = "${s.dir}/check.json"
+    let why = get("${s.search}?q=${escape(words)}&limit=1&full=true", path)
+    // Any row shows that the database answers; this one is a NE555.
+    let lcsc: u64 = 7593
+    let code: str = why.1.clone()
+    let detail: str = why.0.clone()
+    if why.0.is_empty() {
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        if hits((text ?? "").clone(), "", 1) is .Some(found) {
+            if found.is_empty() {
+                code = "broken"
+                detail = "the search for ${words} gives no part"
+            } else {
+                lcsc = found[0].lcsc
+            }
+        } else {
+            code = "broken"
+            detail = "the answer is not the expected JSON"
+        }
+    }
+    let out = Vec.new<Server>()
+    out.push(server("jlcsearch", "search, price, stock", code, detail, start))
+    let start = std.time.wall_ns()
+    let db = Vec.new<sqlite_read.Db>()
+    let code = ""
+    let detail = ""
+    try {
+        let _ = sheet(s, lcsc, start + TOTAL_NS, mut db)?
+    } catch {
+        sqlite_read.SqlError { message, reason } => {
+            code = if reason.is_empty() { "broken" } else { reason.clone() }
+            detail = message.clone()
+        }
+    }
+    out.push(server("jlcpcb-parts-database", "maker, data sheet", code, detail, start))
+    out
+}
+
 /// Search the web. Each source can fail alone.
 pub fn find(s: Sources, words: str, package: str, limit: u64) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     find_within(s, words, package, limit, TOTAL_NS)

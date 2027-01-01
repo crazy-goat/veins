@@ -6,8 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- `veins providers test jlc-community` gives one line for each of its two servers, with the answer and the time. It says "works in part" and not FAILED when only the maker and data sheet server does not answer. `veins find` then shows the parts first and one short line.
+- With the KiCad source off, a library request is refused, the window fetches nothing and the search offers no KiCad part; a KiCad part without known pins says how to get them (issue 168).
 - In the text fields of the window two clicks mark a word, three mark all and a drag marks a part. The line "The text is long" goes away at the end of the text (#129).
 - A board that has all its library parts in `parts/` no longer says `error: The part library is not on this computer yet`. When a part is missing, the message names the part and the way to get it.
+- 3D heights: one height for each part in the 3D view, the 3D file and the texts. Common families take the largest height of a data sheet; the others are in the list of estimates.
 - The schematic of a large board is drawn about 3 times faster.
 - After a run that died, each command puts your files right first (also `veins export` and `veins show`) and says it in one line. Before, `veins export` refused good tracks or used half-done ones.
 - With the KiCad source off, the search says that the source is off and gives `veins providers on kicad`. It no longer tells you to download the libraries.

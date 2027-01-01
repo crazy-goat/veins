@@ -143,7 +143,8 @@ fn table_hits(need: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
                 out.push(h)
             } else if from.starts_with("kicad:") {
                 // The library is not on this computer yet.
-                out.push(FindHit { from: from.clone(), value: value.clone(), by_hand: true, why: "${note}; NOT on this computer: ${parts.library_command()}" })
+                let pins = "not known yet; to get them: ${parts.library_command()}"
+                out.push(FindHit { from: from.clone(), value: value.clone(), pins: pins, by_hand: true, why: "${note}; NOT on this computer" })
             }
         }
     }
@@ -409,7 +410,23 @@ fn any_by_hand(hits: Vec<FindHit>) -> bool {
 
 /// The best parts for one need, at most three. Scripts and check use it too.
 pub fn find_parts(asked: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
-    honest(english(asked), matches(asked))
+    let found = honest(english(asked), matches(asked))
+    if parts.source_on("kicad") {
+        return found
+    }
+    // The source off: a KiCad part is not offered, also when it is here.
+    let usable = Vec.new<FindHit>()
+    for h in found {
+        if !h.from.starts_with("kicad:") && !h.from.starts_with("lib:") {
+            usable.push(h.clone())
+        }
+    }
+    usable
+}
+
+/// "3 pins"; a part that is not on this computer has no count.
+fn pin_words(h: FindHit) -> str {
+    if h.count == 0 && h.from.starts_with("kicad:") { "pins not known yet" } else { "${h.count} pins" }
 }
 
 /// What the words and the library offer, before the check of the ratings.
@@ -616,7 +633,7 @@ pub fn find_text(needs_list: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } 
                 out.push("  ${word}:\n")
                 for i in 0..std.num.min(few.len(), 3) {
                     let h = few[i].clone()
-                    out.push("    ${paste_of(h)}  ${h.count} pins, ${if h.by_hand { "by hand" } else { "SMD" }}; ${h.why}\n")
+                    out.push("    ${paste_of(h)}  ${pin_words(h)}, ${if h.by_hand { "by hand" } else { "SMD" }}; ${h.why}\n")
                 }
             }
             let blocks = ready_blocks(need)
@@ -626,14 +643,18 @@ pub fn find_text(needs_list: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } 
             continue
         }
         let hits = find_parts(need)
-        if says_module(need) || has_type_code(need) && hits.is_empty() {
+        // With the source off, an empty answer does not mean a module.
+        let off = !parts.source_on("kicad")
+        if says_module(need) || has_type_code(need) && hits.is_empty() && !off {
             out.push("  perhaps a ready module: use a pin header or socket, \"type\": \"PinSocket-1xN\" (N = the number of pins on your module); the pin order is the print on your module. Give its size as \"module\": {\"width\": .., \"height\": ..}.\n")
         }
-        if says_module(need) && hits.is_empty() || has_type_code(need) && hits.is_empty() {
+        if says_module(need) && hits.is_empty() || has_type_code(need) && hits.is_empty() && !off {
         } else if hits.is_empty() && lower(need).contains("socket") && (lower(need).contains("dip") || lower(need).contains("ic ")) {
             out.push("  no socket part, and none is needed: a DIP socket fits the holes of the chip. Take the chip and give note \"with socket\".\n")
         } else if hits.is_empty() && missing {
             out.push("  not searched: the part library is not there\n")
+        } else if hits.is_empty() && off {
+            out.push("  nothing without the KiCad parts; to switch them on: ${parts.library_command()}\n")
         } else if hits.is_empty() {
             out.push("  nothing found: use other words, or --all with one word\n")
         }
@@ -641,7 +662,7 @@ pub fn find_text(needs_list: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } 
             let h = hits[i].clone()
             let how = if h.by_hand { "by hand" } else { "SMD" }
             let size = if h.size.is_empty() { "" } else { ", ${h.size}" }
-            out.push("  ${i + 1} ${paste_of(h)}  ${h.count} pins, ${how}${size}; ${h.why}\n     pins: ${h.pins}\n")
+            out.push("  ${i + 1} ${paste_of(h)}  ${pin_words(h)}, ${how}${size}; ${h.why}\n     pins: ${h.pins}\n")
         }
         let blocks = ready_blocks(need)
         if !blocks.is_empty() {
