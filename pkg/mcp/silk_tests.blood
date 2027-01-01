@@ -43,18 +43,26 @@ test "a pin name with no room beside its pin is printed a little further off" {
     assert !said.contains("' of pin ")
 }
 
-test "a + hidden under the body gets a second one outside it" {
+test "a + stands outside the body at its own pin, and inside only without room" {
     let s = Silk { radii: board.corner_radii("", 30.0, 20.0, 0.0), keep: Vec.new<Keep>(), texts: Vec.new<Keep>(), width: 30.0, height: 20.0, line: 0.15, board_h: 20.0, turn: false }
     s.bodies.push(("BZ1", Keep { x0: 8.0, y0: 6.0, x1: 20.0, y1: 14.0 }))
     let pads: Vec<board.Pad> = [board.Pad { id: "BZ1.1", x: 10.0, y: 10.0, w: 2.0, h: 2.0, shape: "round", side: "through", net: "A" }, board.Pad { id: "BZ1.2", x: 17.6, y: 10.0, w: 2.0, h: 2.0, shape: "round", side: "through", net: "A" }]
     let at = geom.Pt { x: 10.0, y: 10.0 }
-    seen_plus(mut s, at, Keep { x0: 11.0, y0: 9.5, x1: 12.0, y1: 10.5 }, pads)
+    let inside = geom.Pt { x: 11.6, y: 10.0 }
+    plus_sign(mut s, at, inside, 0, pads)
     assert s.texts.len() == 1
     assert !meets(s.texts[0], s.bodies[0].1)
     assert nearest_is(pads, s.texts[0], at)
-    // A "+" that is seen already needs no second one.
-    seen_plus(mut s, at, Keep { x0: 2.0, y0: 2.0, x1: 3.0, y1: 3.0 }, pads)
-    assert s.texts.len() == 1
+    // Another part covers all the free places near the pin.
+    s.bodies.push(("U1", Keep { x0: 0.0, y0: 0.0, x1: 16.0, y1: 20.0 }))
+    plus_sign(mut s, at, inside, 0, pads)
+    assert s.texts.len() == 2 && std.f64.abs(s.texts[1].x0 - 11.1) < 0.001
+    // Only its own outline is there: beside the pin, not between the pins.
+    s.bodies = [("BZ1", Keep { x0: 0.0, y0: 0.0, x1: 30.0, y1: 20.0 })].to_vec()
+    s.texts = Vec.new<Keep>()
+    s.keep = [Keep { x0: 8.85, y0: 8.85, x1: 11.15, y1: 11.15 }].to_vec()
+    plus_sign(mut s, at, inside, 0, pads)
+    assert s.texts.len() == 1 && nearest_is(pads, s.texts[0], at) && std.f64.abs(s.texts[0].x0 - 11.1) > 0.001
 }
 
 test "a plus in a small text is a cross, not a dot, and the text is not longer" {
@@ -109,4 +117,32 @@ test "a round letter turns in small steps, and its lines meet" {
         // Less than 40 degrees between two lines: no edge.
         assert (ax * bx + ay * by) / (std.f64.sqrt(ax * ax + ay * ay) * std.f64.sqrt(bx * bx + by * by)) > 0.766
     }
+}
+
+test "the print shows the direction of a light, a transistor and a chip, and no dot at a resistor" {
+    let text = "{\"name\":\"t\",\"width\":60,\"height\":40,\"parts\":[{\"ref\":\"D1\",\"type\":\"LED-5mm\",\"x\":10,\"y\":10},{\"ref\":\"Q1\",\"type\":\"TO92-Wide\",\"x\":25,\"y\":10},{\"ref\":\"U1\",\"type\":\"DIP-8\",\"x\":40,\"y\":10},{\"ref\":\"R1\",\"type\":\"R-7.62\",\"x\":10,\"y\":30},{\"ref\":\"D2\",\"type\":\"D-7.62\",\"x\":30,\"y\":30}],\"nets\":[]}"
+    let got: Option<BoardFile> = try { .Some(parse(text)?) } catch { _ => .None }
+    let .Some(f) = got else {
+        assert false
+        return
+    }
+    let dots = Vec.new<str>()
+    for p in f.parts {
+        let .Some(t) = type_of(p) else {
+            assert false
+            return
+        }
+        if wants_dot(p, t) { dots.push(p.ref.clone()) }
+        assert has_flat_side(p, t) == (p.ref == "Q1")
+        assert has_notch(t) == (p.ref == "U1")
+    }
+    assert std.text.join(dots, " ") == "Q1 U1"
+    // The flat side of Q1 is a long line at +y; the corners of a box at -y are not drawn.
+    let bare = f.clone()
+    for i in 0..bare.parts.len() { bare.parts[i].name_off = true }
+    let b = to_board(bare)
+    let out = silkscreen(bare, b, 0.15, 1.0).0
+    let low = nm(b.height - 11.754)
+    assert out.contains("Y${low}D01*")
+    assert !out.contains("X${nm(25.249)}Y${nm(b.height - 7.52)}")
 }

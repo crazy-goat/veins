@@ -31,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- Print: the direction of each part is easy to see. A "+" stands outside a capacitor and a light, at the right pin; a TO-92 has its flat side, a chip its notch; the mark at pin 1 is larger, and a part that fits both ways has none (#111).
 - `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).
 - `veins show` draws the part names and texts where the factory prints them, those of the back pale (#102).
