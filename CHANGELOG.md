@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- The 3D view starts with a sharp picture that stands still; the button Turn starts and stops the turn. Its buttons look like those of the 2D view (#130).
 - The schematic gives blocks without a name a title in plain words: "Timer", "Soil sensor", "Knob 10k" and not "U103 ICM7555" or "J101 soil sensor" (#38).
 - `veins parts buy <board> --shop lcsc` (or `tme`) writes an order file for this shop: codes, quantities, and a search link for each part without a code. No account is needed, and the person pays on the page of the shop (#20).
 - `veins export` and `veins manual` say when a board has no tests, with an example to write, or when a test failed. The manual lists the tests that a person can do with a meter, with why and what to do when the result is wrong (#50).
