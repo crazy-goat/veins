@@ -13,6 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 - The part search gives a built-in type first when you write its exact name, and every place gives the same advice for a short type (issue 195).
 - A short unknown type such as `R` or `LED` gets real parts of that kind, never a screw hole, and one error names all parts with it (issue 191).
+- A short unknown type such as `R` or `LED` gets real parts of that kind, never a screw hole, and one error names all parts with it (issue 191).
+- Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
 - Answers name your board file and give full examples, not words in `<brackets>`. Parts with the same unknown type get one advice (issue 180).
 - In 3D a resistor or diode that stands has its wire from the top down to the second hole. The bodies of a light in the STL file no longer share edges, which print programs can complain about (#186).
 - A slow part search no longer switches off the server of makers and data sheets for 10 minutes: a pause starts only when that server had its full time and did not answer (#182).
