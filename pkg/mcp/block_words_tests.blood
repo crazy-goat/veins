@@ -54,3 +54,68 @@ test "the manual shows the ready text in both languages, and the words of the pe
     assert pl.contains("Po naciśnięciu przycisku przy drzwiach") && !pl.contains("Press the door button")
     assert pl.contains("Connect 5 V.") && pl.contains("My own line.")
 }
+
+test "the first test of each ready block has an action and a result for each light and control" {
+    let bad = Vec.new<str>()
+    for row in FIRST_STEPS {
+        let name: str = row.0.clone()
+        let en = steps_of_lines(row.1)
+        let pl = steps_of_lines(row.2)
+        if en.is_empty() || en.len() != pl.len() || en.len() != "${row.1}".trim().split("\n").len() || en.len() != "${row.2}".trim().split("\n").len() { bad.push("${name}: ${en.len()} English and ${pl.len()} Polish steps") }
+        let acts = ""
+        let sees = ""
+        for i in 0..std.num.min(en.len(), pl.len()) {
+            if en[i].act.is_empty() || en[i].see.is_empty() || pl[i].act.is_empty() || pl[i].see.is_empty() { bad.push("${name}: step ${i + 1} is empty") }
+            if en[i].other.is_empty() != pl[i].other.is_empty() { bad.push("${name}: step ${i + 1} has an else in one language only") }
+            acts.push(" ${en[i].act.lower()}")
+            sees.push(" ${en[i].see.lower()}")
+        }
+        for p in block_parts(name) {
+            if p.1.starts_with("LED-") {
+                for colour in ["red", "green", "yellow", "blue", "white"] {
+                    if p.1.contains(colour) && !sees.contains(colour) { bad.push("${name}: ${p.0}: no result for ${colour}") }
+                }
+            }
+            if p.1.starts_with("Button") && !acts.contains("button") { bad.push("${name}: ${p.0}: the button is not pressed") }
+            if p.0.starts_with("SW") && !words_have(acts, ["switch", "button"]) { bad.push("${name}: ${p.0}: the switch is not moved") }
+            for word in "${acts} ${sees}".replace(".", " ").replace(",", " ").split(" ") {
+                if word == p.0.lower() { bad.push("${name}: names the part ${p.0}") }
+            }
+        }
+    }
+    for row in BLOCK_WORDS {
+        if block_steps("${row.0}").is_empty() { bad.push("${row.0}: no steps") }
+    }
+    assert std.text.join(bad, "\n") == ""
+}
+
+test "the steps of the first test are written, kept, shown in both languages and taken out" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("first-test"), "")
+        let steps = steps_json(block_steps("ring"))
+        assert told(path, "manual_note", ",\"first_test\":${steps}").contains("written")
+        let f = load(path)?
+        assert f.manual_first_test.len() == 2
+        assert steps_json(f.manual_first_test) == steps && steps_hint(f).is_empty() && has_use_text(f)
+        f.manual_first_test.push(FirstStep { act: "My own <step>.", see: "It works." })
+        let none = Vec.new<Item>()
+        let en = after_pages(f, "en", none)
+        let pl = after_pages(f, "pl", none)
+        assert en.contains("Press the button at the door one time.") && en.contains("If not: Check both wires") && en.contains("My own &lt;step&gt;.")
+        assert pl.contains("Naciśnij raz przycisk przy drzwiach.") && pl.contains("Jeśli nie: Sprawdź oba") && !pl.contains("Press the button") && pl.contains("My own &lt;step&gt;.")
+        // A step without a result is refused, and the steps stay.
+        assert told(path, "manual_note", ",\"first_test\":[{\"do\":\"Press it.\"}]").contains("step 1 has no do or no see")
+        assert told(path, "manual_note", ",\"first_test\":\"Press it.\"").contains("is a list of steps")
+        assert load(path)?.manual_first_test.len() == 2
+        assert told(path, "manual_note", ",\"first_test\":[]").contains("removed_text")
+        assert load(path)?.manual_first_test.is_empty()
+    }
+    }
+}
+
+test "a board with a light and without steps asks for them" {
+    let f = mu_board()
+    assert steps_hint(f).contains("green light (D1)") && steps_hint(f).contains("first_test")
+    assert steps_hint(new_file("t", 40.0, 30.0)).is_empty()
+}
