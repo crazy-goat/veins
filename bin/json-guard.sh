@@ -136,5 +136,38 @@ for c in '"words":"battery holder"' '"needs":["battery holder","coin cell"]' '"w
     said=$("$bin" mcp <mcp.in 2>&1)
     off "$said" "MCP part_search $c"
 done
+# The source off: a request for a download is refused, and nothing is written.
+{
+    echo '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}'
+    echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"library_request","arguments":{"name":"all-footprints"}}}'
+} >mcp.in
+said=$("$bin" mcp <mcp.in 2>&1)
+off "$said" "MCP library_request"
+case "$said" in *'"isError":true'*) ;; *) echo "json-guard: source off, library_request is accepted" >&2; failed=1 ;; esac
+# The source off: no KiCad part is offered, also when its file is here.
+no_kicad() {
+    local said
+    said=$("$bin" parts find "3mm led" "coin cell" 2>&1)
+    case "$said" in
+        *'"from": "kicad:'* | *'"from": "lib:'*) echo "json-guard: source off, $1: a KiCad part is offered: ${said:0:300}" >&2; failed=1 ;;
+    esac
+    case "$("$bin" parts find "cr2032" 2>&1)" in
+        *"ready module"*) echo "json-guard: source off, $1: a battery holder is called a module" >&2; failed=1 ;;
+    esac
+}
+no_kicad "no library"
+leds="$work/libs/LED_THT.pretty"
+mkdir -p "$leds"
+echo '(footprint "LED_D3.0mm" (fp_rect (start -2 -2) (end 4 2) (layer "F.CrtYd")) (pad "1" thru_hole rect (at 0 0) (size 1.8 1.8) (drill 0.9)) (pad "2" thru_hole circle (at 2.54 0) (size 1.8 1.8) (drill 0.9)))' >"$leds/LED_D3.0mm.kicad_mod"
+VEINS_LIBRARIES="$work/libs" no_kicad "with a library"
+# The source on, no library: the pins of a KiCad part are not known yet.
+"$bin" providers on kicad >/dev/null 2>&1
+said=$("$bin" parts find "3mm led" "coin cell" 2>&1)
+case "$said" in
+    *" 0 pins"*) echo "json-guard: no library: says 0 pins" >&2; failed=1 ;;
+    *"pins: not known yet; to get them: veins parts fetch"*) ;;
+    *) echo "json-guard: no library: does not say how to get the pins: ${said:0:300}" >&2; failed=1 ;;
+esac
+
 [ "$failed" = 0 ] && echo "json-guard: ok"
 exit "$failed"
