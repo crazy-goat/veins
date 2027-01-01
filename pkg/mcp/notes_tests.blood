@@ -73,3 +73,26 @@ test "notes without an answer come again, at most 3; an answer ends it" {
     }
 }
     }
+
+test "notes under the old name of a board are told, and come back with the new name" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let dir = test_dir("old-name")
+        try std.sys.Fs.make_dir_all(dir)
+        let old = "${dir}/old.board.json"
+        let new = "${dir}/new.board.json"
+        let _ = lock_call("board_new", "\"file\":${std.json.encode(old)},\"name\":\"a\",\"width\":20,\"height\":20")
+        assert note_add(old, "", "the pump takes 12 V")
+        assert old_name_notes(old).is_empty()
+        std.sys.Fs.rename(old, new)?
+        assert old_name_notes(new).contains("rename old.notes.json to new.notes.json")
+        assert lock_call("board_check", "\"file\":${std.json.encode(new)}").contains("old.notes.json")
+        std.sys.Fs.rename("${dir}/old.notes.json", "${dir}/new.notes.json")?
+        assert old_name_notes(new).is_empty() && notes(new).len() == 1
+        // The notes of a board that is there are not told.
+        let _ = lock_call("board_new", "\"file\":${std.json.encode(old)},\"name\":\"b\",\"width\":20,\"height\":20")
+        assert old_name_notes(old).is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}
