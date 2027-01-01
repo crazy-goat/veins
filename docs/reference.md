@@ -287,7 +287,7 @@ A zone, a text (`texts`), a hole part (M2, M3, ...) or a cutout (`{"of": "U3", "
 
 `board_export` also writes `<name>-F_Silkscreen.gto` (front side only) and `<name>-parts.csv` (ref, value, footprint, quantity, LCSC number, data sheet).
 
-`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. Like the other output files, it needs the tracks (the step before is complete).
+`veins export <board> --step` (tool: `step: true`) writes `<name>.step` beside the board file: a 3D file to design a box around the board, for example in FreeCAD, Fusion or Onshape. In the window, the menu **⋯** has **Save a 3D file**; it writes both files beside the board. `--stl` (tool: `stl: true`) writes `<name>.stl`, for programs that only print. You can give both; `--out dir` chooses the folder. It needs the places of the parts, not the tracks: you can design the box first. While the tracks are not complete, the answer says that the places can still change. Save the file again when the board is ready.
 
 - Units are mm. x = 0, y = 0 is the lower left corner of the board. z = 0 is the lower side of the board, +z is its top.
 - The board has its outline, cutouts, thickness (1.6 mm), mounting holes and pin holes. Small via holes are left out. There is no copper and no print.
