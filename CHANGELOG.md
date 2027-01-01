@@ -4,8 +4,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ## [Unreleased]
 
+### Fixed
+
+- The schematic of a large board is drawn about 3 times faster.
+- After a run that died, each command puts your files right first (also `veins export` and `veins show`) and says it in one line. Before, `veins export` refused good tracks or used half-done ones.
+- `veins find` names the true cause when a source does not answer (no network, limit, missing file, broken answer) and what to do. It no longer says "check the network" for each cause.
+
 ### Added
 
+- A place for the keys of shops that come later: `veins providers key <shop>`. Only you type the key, in your terminal, and it does not show. It is in a file that only you can read, never in a board, a log or an answer.
+- `veins providers`: the sources of parts, with what each gives, on or off, official or community data, and what it needs. `veins providers on|off <name>` and `veins providers test <name>`. A source that is off gets no request. The MCP tool `providers` lists and tests them.
 - `veins parts find` gives exit code 1 when one need has no result.
 - `veins` command: make, check, place, route, bend, optimize and show a two-layer board.
 - MCP server: an LLM designs a board in stages (parts, schematic, board, placement, tracks, factory files).
@@ -67,3 +75,4 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - Part libraries: a click on the words checks the box too, and without a library "All KiCad" is already checked.
 - `tools/linux-menu.sh` puts Veins with its icon into the menu of a Linux desktop.
 - `tools/linux-menu.sh` renews the icon cache, so the Dock shows the icon of Veins.
+- The window and the 3D file name the same parts with an estimated height; a shape of a part family no longer counts as a known height.

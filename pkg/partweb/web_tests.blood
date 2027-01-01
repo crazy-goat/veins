@@ -42,6 +42,12 @@ os.rename(base + "/port.tmp", base + "/port")
 s.serve_forever()
 "#
 
+test "each code has its own cause text" {
+    assert(cause("limit").contains("no more requests") && cause("missing").contains("not on the server"))
+    assert(cause("broken").contains("broken answer") && cause("local").contains("This computer"))
+    assert(cause("no_network").contains("Check the network") && !cause("limit").contains("Check the network"))
+}
+
 test "search, data sheet link from a remote SQLite file, and a source that fails" {
     provide { std.sys.Host } {
     let base = "${std.sys.Env.var_non_empty("HOME") ?? "."}/tmp/veins-find/test-${std.sys.Process.pid()}"
@@ -75,8 +81,10 @@ test "search, data sheet link from a remote SQLite file, and a source that fails
     assert(p.maker == "Maker300" && p.pdf == "https://example.org/300.pdf" && p.stock == 7)
     assert(p.parameters.starts_with("V:999") && p.db_date == "2026-09-21")
     assert(bad.failed.len() == 1 && bad.parts.len() == 2 && bad.parts[0].pdf.is_empty())
-    // Why: a server that answers 404 is broken, a closed port is no network.
-    assert(bad.codes.len() == 1 && bad.codes[0] == "broken" && offline.codes[0] == "no_network")
+    // Why: a server that answers 404 has no file, a closed port is no network.
+    assert(bad.codes.len() == 1 && bad.codes[0] == "missing" && offline.codes[0] == "no_network")
+    assert(bad.failed[0].contains("not on the server") && !bad.failed[0].contains("Check the network"))
+    assert(offline.failed[0].contains("Check the network"))
     std.sys.Fs.remove_tree(base)?
     }
 }
