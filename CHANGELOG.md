@@ -33,6 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- `veins route --json` and the other runs: after Ctrl+C or a stop signal they print one JSON value, the same as after `veins stop` (#124).
 - `veins update` of a release candidate never goes back to an older version: it takes the next candidate or the version (#72).
 - `board_show` with `side: back` turns the outline and the cutouts over too (#104).
 - `veins show` draws the part names and texts where the factory prints them, those of the back pale (#102).
