@@ -46,9 +46,9 @@ s.serve_forever()
 "#
 
 test "each code has its own cause text" {
-    assert(cause("limit").contains("no more requests") && cause("missing").contains("not on the server"))
-    assert(cause("broken").contains("broken answer") && cause("local").contains("This computer"))
-    assert(cause("no_network").contains("Check the network") && !cause("limit").contains("Check the network"))
+    assert(cause("limit", 0).contains("no more requests") && cause("missing", 0).contains("not on the server"))
+    assert(cause("broken", 0).contains("broken answer") && cause("local", 0).contains("This computer"))
+    assert(cause("no_network", 0).contains("Check the network") && !cause("limit", 0).contains("Check the network"))
 }
 
 test "search, data sheet link from a remote SQLite file, and a source that fails" {
@@ -79,11 +79,21 @@ test "search, data sheet link from a remote SQLite file, and a source that fails
     let bad = find_within(Sources { search: s.search.clone(), db: "${at}/none", dir: "${base}/other" }, "AB1", "", 5, 120000000000)
     let slow = check_servers(Sources { search: s.search.clone(), db: "${at}/slow", dir: "${base}/slow" }, "AB1")
     let kept = find_within(Sources { search: s.search.clone(), db: "${at}/slow", dir: "${base}/slowfind" }, "AB1", "", 5, 2000000000)
+    // The database of the search before did not answer: now no request.
+    let again = std.time.wall_ns()
+    let waits = find_within(Sources { search: s.search.clone(), db: "${at}/slow", dir: "${base}/slowfind" }, "AB1", "", 5, 2000000000)
+    let quick = std.time.wall_ns() - again < 1000000000
+    // A broken and a future file are no pause.
+    let _ = try std.sys.Fs.write("${base}/slowfind/pause-jlcpcb-parts-database", std.bytes.of_str("x no_network"))
+    assert(pause_of("${base}/slowfind", DB_SERVER) is .None)
+    let _ = try std.sys.Fs.write("${base}/slowfind/pause-jlcpcb-parts-database", std.bytes.of_str("${std.time.wall_ns() + PAUSE_NS} limit"))
+    assert(pause_of("${base}/slowfind", DB_SERVER) is .None)
     let both = check_servers(Sources { search: s.search.clone(), db: s.db.clone(), dir: "${base}/both" }, "AB1")
     std.sys.IoChild.abort(move server)
     assert(slow.len() == 2 && slow[0].ok && !slow[1].ok && slow[1].gives == "maker, data sheet" && slow[1].code == "no_network" && slow[1].ms >= 3000)
     assert(kept.parts.len() == 2 && kept.failed.len() == 1 && kept.failed[0].contains("maker"))
     assert(both[0].ok && both[1].ok)
+    assert(quick && waits.codes[0] == "no_network" && waits.failed[0].contains("tries again in 10 minutes"))
     let offline = find_within(Sources { search: "http://127.0.0.1:1/api", db: s.db.clone(), dir: "${base}/offline" }, "AB1", "", 5, 120000000000)
     assert(good.failed.is_empty() && good.parts.len() == 1)
     let p = good.parts[0].clone()

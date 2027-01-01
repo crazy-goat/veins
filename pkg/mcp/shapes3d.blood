@@ -7,6 +7,9 @@ namespace mcp
 
 priv const METAL: str = "#b0b0b0"
 priv const BLACK: str = "#202020"
+/// The colour and the width of a drawn leg.
+const LEG: str = "#c0c4cc"
+priv const LEG_MM: f64 = 0.5
 
 priv fn shape_box(x0: f64, y0: f64, x1: f64, y1: f64, z0: f64, z1: f64, colour: str) -> parts.Solid {
     parts.Solid { shape: "box", x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0, z: z0, size: [x1 - x0, y1 - y0, z1 - z0].to_vec(), colour: "$colour" }
@@ -253,8 +256,8 @@ priv fn family_height(t: PartType) -> Option<f64> {
     let key: str = if t.element.is_empty() { t.name.clone() } else { t.element.clone() }
     let lies = key.contains("Horizontal")
     let stands = key.contains("Vertical")
-    // Yageo RC_L https://www.mouser.com/datasheet/2/447/PYu_RC_Group_51_RoHS_L_11-1984063.pdf
-    // and yageogroup.com PYU-RC_GROUP_51_ROHS_L, page 4, table 1: H plus tolerance.
+    // Yageo RC_L, yageogroup.com PYU-RC_GROUP_51_ROHS_L, page 4, table 1:
+    // H plus tolerance.
     for (mark, h) in [("0603", 0.55f64), ("0805", 0.6), ("1206", 0.65)] {
         if key == "R-${mark}" || key.starts_with("R_${mark}_") {
             return .Some(h)
@@ -381,9 +384,16 @@ priv fn fitted(shapes: Vec<parts.Solid>, high: f64) -> Vec<parts.Solid> {
     out
 }
 
-/// The height that the part itself gives, else that of its family.
+/// The height that the part itself gives, else that of its family. A rough
+/// default counts only when the family has none.
 priv fn wanted_height(t: PartType) -> Option<f64> {
-    if !t.guessed && t.height > 0.0 { .Some(t.height) } else { family_height(t) }
+    if !t.guessed && !t.rough && t.height > 0.0 {
+        return .Some(t.height)
+    }
+    match family_height(t) {
+        .Some(h) => .Some(h),
+        .None => if t.rough && t.height > 0.0 { .Some(t.height) } else { .None },
+    }
 }
 
 /// The one height of a part above the board, for the texts: the top of the body
@@ -402,6 +412,106 @@ fn picture_shapes(t: PartType) -> Vec<parts.Solid> {
         .Some(h) => fitted(made, h),
         .None => made,
     }
+}
+
+/// The lowest point of a shape above the board.
+priv fn shape_bottom(s: parts.Solid) -> f64 {
+    if s.rotation_x != 0.0 && s.size.len() >= 2 { s.z - s.size[0] / 2.0 } else { s.z }
+}
+
+/// True when the shape is over or under the point of the footprint.
+priv fn covers(s: parts.Solid, x: f64, y: f64) -> bool {
+    let dx = x - s.x
+    let dy = y - s.y
+    if s.shape == "box" && s.size.len() == 3 {
+        return std.f64.abs(dx) <= s.size[0] / 2.0 + 0.01 && std.f64.abs(dy) <= s.size[1] / 2.0 + 0.01
+    }
+    if s.size.len() < 2 {
+        return false
+    }
+    if s.rotation_x != 0.0 {
+        let along = std.f64.abs(std.f64.cos(geom.rad(s.rotation))) < 0.5
+        let (long, side) = if along { (dx, dy) } else { (dy, dx) }
+        return std.f64.abs(long) <= s.size[1] / 2.0 + 0.01 && std.f64.abs(side) <= s.size[0] / 2.0 + 0.01
+    }
+    std.f64.hypot(dx, dy) <= s.size[0] / 2.0 + 0.01 && !(s.shape == "cylinder" && s.size.len() == 3 && dy > s.size[2])
+}
+
+/// The point of a standing body, a little inside it, that is next to a pad.
+priv fn near_point(s: parts.Solid, x: f64, y: f64) -> (f64, f64) {
+    if s.shape == "box" && s.size.len() == 3 {
+        let hx = std.f64.max(0.0, s.size[0] / 2.0 - LEG_MM)
+        let hy = std.f64.max(0.0, s.size[1] / 2.0 - LEG_MM)
+        return (std.f64.max(s.x - hx, std.f64.min(s.x + hx, x)), std.f64.max(s.y - hy, std.f64.min(s.y + hy, y)))
+    }
+    let far = std.f64.hypot(x - s.x, y - s.y)
+    let k = if far > 0.0 { std.f64.min(1.0, std.f64.max(0.0, s.size[0] / 2.0 - LEG_MM) / far) } else { 0.0 }
+    (s.x + (x - s.x) * k, s.y + (y - s.y) * k)
+}
+
+priv fn leg(x0: f64, y0: f64, x1: f64, y1: f64, z0: f64, z1: f64) -> parts.Solid {
+    let h = LEG_MM / 2.0
+    shape_box(std.f64.min(x0, x1) - h, std.f64.min(y0, y1) - h, std.f64.max(x0, x1) + h, std.f64.max(y0, y1) + h, z0, z1, LEG)
+}
+
+/// A leg from each hole up to a body that does not reach the board there. A
+/// hole beside a raised body gets a leg with a step to the side, and a hole
+/// beside a body on the board gets a flat foot.
+priv fn legs(t: PartType, body: Vec<parts.Solid>) -> Vec<parts.Solid> {
+    let out = Vec.new<parts.Solid>()
+    if body.is_empty() {
+        return out
+    }
+    let low = body[0].clone()
+    for s in body {
+        if shape_bottom(s) < shape_bottom(low) {
+            low = s.clone()
+        }
+    }
+    for q in t.pads {
+        if !(q.drill > 0.0) {
+            continue
+        }
+        let found = false
+        let bottom = 0.0
+        let join = 0.0
+        for s in body {
+            if covers(s, q.x, q.y) && (!found || shape_bottom(s) < bottom) {
+                found = true
+                bottom = shape_bottom(s)
+                // A body that lies: the leg goes up to its axis.
+                join = if s.rotation_x != 0.0 { s.z } else { s.z + 0.05 }
+            }
+        }
+        if found {
+            if bottom > 0.05 {
+                out.push(leg(q.x, q.y, q.x, q.y, 0.0, join))
+            }
+            continue
+        }
+        let up = shape_bottom(low)
+        if up > 0.05 && low.rotation_x == 0.0 {
+            let (x, y) = near_point(low, q.x, q.y)
+            let step = up / 2.0
+            out.push(leg(q.x, q.y, q.x, q.y, 0.0, step))
+            out.push(leg(q.x, q.y, x, y, step - LEG_MM / 2.0, step + LEG_MM / 2.0))
+            out.push(leg(x, y, x, y, step, up + 0.05))
+        } else if up <= 0.05 {
+            // The body is on the board, beside the hole: a flat foot.
+            let (x, y) = near_point(low, q.x, q.y)
+            out.push(leg(q.x, q.y, x, y, 0.0, LEG_MM))
+        }
+    }
+    out
+}
+
+/// The body of a part and its legs, for the 3D view and the 3D file.
+fn drawn_shapes(t: PartType) -> Vec<parts.Solid> {
+    let out = picture_shapes(t)
+    for s in legs(t, out.clone()) {
+        out.push(s.clone())
+    }
+    out
 }
 
 /// The shapes before the height. The built-in types have their own.
@@ -450,16 +560,17 @@ fn plain_shapes(t: PartType) -> Vec<parts.Solid> {
 }
 
 /// The one rule for the window, board_show and the 3D file: a height is known
-/// from a mesh, from data of the part that is not "estimated", from the data
-/// sheet of its family, or from a stored model of more than one shape.
+/// from a mesh, from data of the part that is not "estimated" and not a rough
+/// default, from the data sheet of its family, or from a model of more than
+/// one shape whose height is not a guess.
 fn height_is_estimate(t: PartType) -> bool {
     if t.pads.is_empty() || !t.stl.file.is_empty() {
         return false
     }
-    if !t.guessed && t.height > 0.0 {
+    if !t.guessed && !t.rough && t.height > 0.0 {
         return t.estimated
     }
-    family_height(t) is .None && t.model.len() <= 1
+    family_height(t) is .None && (t.guessed || t.rough || t.model.len() <= 1)
 }
 
 /// The placed parts with an estimated height, as (ref, value or type name).

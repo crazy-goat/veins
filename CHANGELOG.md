@@ -6,11 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- Three messages now give the next step: a missing library part, a missing element, and `veins finish` on a board with no tracks.
+- A part that `component_create` makes from a template or a built-in type now says that its height is an estimate, unless you give the height. A drawn 3D model alone does not make a guessed height known.
+- `veins find` asks a server that did not answer only after 10 minutes again, and says so; `veins providers test jlc-community` asks it at once. A link to a web page now stands under "page with the data sheet" (issue 174).
 - A `distance` test also works for a part that the program placed. Before, it said that the part has no place (#50).
 - `veins providers test jlc-community` gives one line for each of its two servers, with the answer and the time. It says "works in part" and not FAILED when only the maker and data sheet server does not answer. `veins find` then shows the parts first and one short line.
 - With the KiCad source off, a library request is refused, the window fetches nothing and the search offers no KiCad part; a KiCad part without known pins says how to get them (issue 168).
 - In the text fields of the window two clicks mark a word, three mark all and a drag marks a part. The line "The text is long" goes away at the end of the text (#129).
 - A board that has all its library parts in `parts/` no longer says `error: The part library is not on this computer yet`. When a part is missing, the message names the part and the way to get it.
+- 3D view and 3D file: a part that stands above the board has legs from its holes to its body (issue 178).
 - 3D heights: one height for each part in the 3D view, the 3D file and the texts. Common families take the largest height of a data sheet; the others are in the list of estimates.
 - The schematic of a large board is drawn about 3 times faster.
 - After a run that died, each command puts your files right first (also `veins export` and `veins show`) and says it in one line. Before, `veins export` refused good tracks or used half-done ones.

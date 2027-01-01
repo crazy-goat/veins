@@ -84,7 +84,7 @@ pub fn type_from(c: parts.Component) -> PartType {
         height = 2.0
         notes.push("its height is not known: only the 3D picture draws it flat (2 mm); the board and the factory files are right. Nothing to do (if you know it: \"height\": mm in the part)")
     }
-    PartType { cable: c.footprint.cable.clone(), description: c.description.clone(), datasheet: c.datasheet.clone(), params: shop_params(c), element: c.origin.element.clone(), notes: notes, model: c.model.clone(), stl: c.stl.clone(), under: c.footprint.under, faults: parts.faults(c), stale: parts.stale(c), estimated: c.confidence == "estimated", guessed: c.height_estimated || c.footprint.height <= 0.0, free: free, name: c.name.clone(), side: if front { "front" } else { "both" }, pads: pads, holes: holes, height: height, x0: box.x0, y0: box.y0, x1: box.x1, y1: box.y1 }
+    PartType { cable: c.footprint.cable.clone(), description: c.description.clone(), datasheet: c.datasheet.clone(), params: shop_params(c), element: c.origin.element.clone(), notes: notes, model: c.model.clone(), stl: c.stl.clone(), under: c.footprint.under, faults: parts.faults(c), stale: parts.stale(c), estimated: c.confidence == "estimated", guessed: c.height_estimated || c.footprint.height <= 0.0, rough: c.height_default, free: free, name: c.name.clone(), side: if front { "front" } else { "both" }, pads: pads, holes: holes, height: height, x0: box.x0, y0: box.y0, x1: box.x1, y1: box.y1 }
 }
 
 /// The component files of the parts, as (relative path, text). Files that
@@ -124,13 +124,51 @@ pub fn attach(mut f: BoardFile, board_path: str) needs { std.sys.Fs } {
     attach_texts(mut f, files)
 }
 
+/// The advice for a library element that is not beside the board.
+const LIBRARY_HINT: str = "Get the part library: veins parts fetch all-footprints all-symbols (ask the person first). Then check the board again."
+
+/// The last word of an origin: "kicad:Lib:Name" gives "Name".
+fn last_name(from: str) -> str {
+    let words = from.split(":")
+    words[words.len() - 1].clone()
+}
+
+/// The hint of a finding as it fits this computer: with the library here, the
+/// name is wrong; with the source off, the command switches it on. `message`
+/// has the origin in quotes. Other hints stay.
+pub fn element_hint(message: str, hint: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    // A finding of an element of the library; user: and file: have own words.
+    if !message.contains("is not a component file") || message.contains("the element 'user:") || message.contains("the element 'file:") {
+        return hint.clone()
+    }
+    if !parts.source_on("kicad") {
+        return LIBRARY_HINT.replace("veins parts fetch all-footprints all-symbols", parts.library_command())
+    }
+    if parts.library_absent(parts.default_dir()) {
+        return LIBRARY_HINT
+    }
+    let quoted = message.split("'")
+    let name: str = if quoted.len() > 1 { last_name(quoted[1].clone()) } else { "" }
+    "The library has no part of this name. Find the right one: veins parts find ${name}"
+}
+
+/// The same for a whole answer of a tool, with the library here.
+pub fn library_here_words(text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !parts.source_on("kicad") || parts.library_absent(parts.default_dir()) {
+        return text.clone()
+    }
+    text.replace(LIBRARY_HINT, "The library has no part of this name: search with the tool part_search.")
+}
+
 /// Why the element of a part is not there, and what to do.
 fn missing_element(p: Part) -> (str, str) {
     if component_path(p.origin) is .Some(rel) {
-        let what = if !p.origin.starts_with("file:") {
-            "Remove the part with part_remove and add it again with part_add and from: that copies the element from the fetched library or the user directory. When the library is not fetched, ask the person with library_request. part_search shows what exists."
-        } else {
+        let what: str = if p.origin.starts_with("file:") {
             "Write the component file ${rel} beside the board file, or change from. part_search shows what exists."
+        } else if p.origin.starts_with("user:") {
+            "Your own parts do not have this name. Find the right one: veins parts find ${last_name(p.origin)}"
+        } else {
+            LIBRARY_HINT
         }
         ("the element '${p.origin}' is not found: ${rel} is missing or is not a component file", what)
     } else {

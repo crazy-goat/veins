@@ -14,6 +14,10 @@ const TEXT_LIMIT: u64 = 200
 /// The time of one search, all sources together, in ns.
 const TOTAL_NS: i64 = 5000000000
 const LINK_LIMIT: u64 = 400
+/// A server that did not answer gets no request for this time, in ns.
+const PAUSE_NS: i64 = 600000000000
+const SEARCH_SERVER: str = "jlcsearch"
+const DB_SERVER: str = "jlcpcb-parts-database"
 
 /// The addresses and the cache directory.
 pub struct Sources {
@@ -48,12 +52,14 @@ pub struct Found {
     pub codes: Vec<str>
 }
 
-/// The true cause of a code and what the person can do.
-fn cause(code: str) -> str {
+/// The true cause of a code and what the person can do. `wait` is the rest of
+/// the pause in minutes; 0: no pause.
+fn cause(code: str, wait: u64) -> str {
+    let later: str = if wait == 0 { "" } else { "The program tries again in ${wait} minute${if wait == 1 { "" } else { "s" }}." }
     if code == "no_network" {
-        "No answer from the server (no network, or the server is too slow). Check the network, then try again."
+        "No answer from the server (no network, or the server is too slow). Check the network${if wait == 0 { ", then try again." } else { ". ${later}" }}"
     } else if code == "limit" {
-        "The source permits no more requests now. Try again in a few minutes."
+        "The source permits no more requests now. ${if wait == 0 { "Try again in a few minutes." } else { later }}"
     } else if code == "missing" {
         "A file is not on the server. Your network is good. Try again later; if it stays so, report it to Veins."
     } else if code == "broken" {
@@ -64,8 +70,50 @@ fn cause(code: str) -> str {
 }
 
 /// One text of `failed`: the source, the cause and what to do, the detail.
-fn failure(source: str, code: str, detail: str) -> str {
-    "${source}: ${cause(code)} (${detail})"
+fn failure(source: str, code: str, detail: str, wait: u64) -> str {
+    let more = if detail.is_empty() { "" } else { " (${detail})" }
+    "${source}: ${cause(code, wait)}${more}"
+}
+
+fn pause_path(dir: str, server: str) -> str {
+    "${dir}/pause-${server}"
+}
+
+/// The code and the rest in minutes of the pause of a server. A file that is
+/// broken, of the future or not readable means no pause.
+fn pause_of(dir: str, server: str) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    let text: Option<str> = try std.sys.Fs.read_text(pause_path(dir, server))
+    let .Some(t) = text else {
+        return .None
+    }
+    let words = t.split(" ")
+    if words.len() != 2 || (words[1] != "no_network" && words[1] != "limit") {
+        return .None
+    }
+    let since = (std.num.parse_u64(words[0]) ?? 0)
+    let now = std.time.wall_ns()
+    if since > now.to_u64() || now - since.to_i64() >= PAUSE_NS {
+        return .None
+    }
+    let left = PAUSE_NS - (now - since.to_i64())
+    .Some((words[1].clone(), ((left + 59999999999) / 60000000000).to_u64()))
+}
+
+/// Start the pause after a code that asks for one. The result: its minutes,
+/// 0 when there is no pause.
+fn start_pause(dir: str, server: str, code: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if code != "no_network" && code != "limit" {
+        return 0
+    }
+    let wrote = try { std.sys.Fs.write_atomic(pause_path(dir, server), std.bytes.of_str("${std.time.wall_ns()} ${code}").view_of())?
+        true
+    } catch { _ => false }
+    if wrote { (PAUSE_NS / 60000000000).to_u64() } else { 0 }
+}
+
+/// A server answered well: ask it again from now on.
+pub fn end_pause(dir: str, server: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(pause_path(dir, server))
 }
 
 /// The addresses of VEINS_FIND_SEARCH and VEINS_FIND_DB, else the built-in ones.
@@ -251,14 +299,19 @@ fn parameters_of(attributes: str) -> str {
     date: str = ""
 }
 
+/// A kept row of one part.
+fn kept_sheet(s: Sources, lcsc: u64) -> Option<Sheet> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(kept) = fresh("${s.dir}/lcsc-${lcsc}.json") else {
+        return .None
+    }
+    try { .Some(std.json.decode<Sheet>(kept.0)?) } catch { _ => .None }
+}
+
 /// The database row of one part; `db` is opened at the first need.
 fn sheet(s: Sources, lcsc: u64, deadline: i64, mut db: Vec<sqlite_read.Db>) -> Sheet needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sqlite_read.SqlError } {
     let path = "${s.dir}/lcsc-${lcsc}.json"
-    if fresh(path) is .Some(kept) {
-        let old: Option<Sheet> = try { .Some(std.json.decode<Sheet>(kept.0)?) } catch { _ => .None }
-        if old is .Some(o) {
-            return o.clone()
-        }
+    if kept_sheet(s, lcsc) is .Some(o) {
+        return o.clone()
     }
     if !db.is_empty() {
         db[0].deadline = deadline
@@ -342,7 +395,7 @@ pub fn check_servers(s: Sources, words: str) -> Vec<Server> needs { std.sys.Fs, 
         }
     }
     let out = Vec.new<Server>()
-    out.push(server("jlcsearch", "search, price, stock", code, detail, start))
+    out.push(server(SEARCH_SERVER, "search, price, stock", code, detail, start))
     let start = std.time.wall_ns()
     let db = Vec.new<sqlite_read.Db>()
     let code = ""
@@ -355,7 +408,7 @@ pub fn check_servers(s: Sources, words: str) -> Vec<Server> needs { std.sys.Fs, 
             detail = message.clone()
         }
     }
-    out.push(server("jlcpcb-parts-database", "maker, data sheet", code, detail, start))
+    out.push(server(DB_SERVER, "maker, data sheet", code, detail, start))
     out
 }
 
@@ -374,7 +427,7 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
         std.sys.Fs.make_dir_all(s.dir)?
     } catch {
         std.sys.IoError { .. } => {
-            failed.push(failure("cache", "local", "cannot make ${s.dir}"))
+            failed.push(failure("cache", "local", "cannot make ${s.dir}", 0))
             codes.push("local")
             return Found { parts: none, failed: failed, codes: codes }
         }
@@ -386,31 +439,54 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
     let name = if name.len() > s.dir.len() + 200 { name[0..s.dir.len() + 200].clone() } else { name }
     let answer = fresh(name)
     if answer is .None {
-        let why = get(url, name)
-        if !why.0.is_empty() {
-            failed.push(failure("jlcsearch (search, stock)", why.1, why.0))
-            codes.push(why.1.clone())
+        if pause_of(s.dir, SEARCH_SERVER) is .Some(p) {
+            failed.push(failure("jlcsearch (search, stock)", p.0, "", p.1))
+            codes.push(p.0.clone())
+        } else {
+            let why = get(url, name)
+            if !why.0.is_empty() {
+                let wait = start_pause(s.dir, SEARCH_SERVER, why.1)
+                failed.push(failure("jlcsearch (search, stock)", why.1, why.0, wait))
+                codes.push(why.1.clone())
+            }
+            answer = fresh(name)
         }
-        answer = fresh(name)
     }
     let .Some(got) = answer else {
         return Found { parts: none, failed: failed, codes: codes }
     }
     let .Some(found) = hits(got.0, package, limit) else {
         let _ = try std.sys.Fs.remove(name)
-        failed.push(failure("jlcsearch (search, stock)", "broken", "the answer is not the expected JSON"))
+        failed.push(failure("jlcsearch (search, stock)", "broken", "the answer is not the expected JSON", 0))
         codes.push("broken")
         return Found { parts: none, failed: failed, codes: codes }
     }
     let db = Vec.new<sqlite_read.Db>()
     let down = false
+    let pause = pause_of(s.dir, DB_SERVER)
+    // A database that gave one row answers, so it gets no pause.
+    let asked: u64 = 0
     for i in 0..found.len() {
         found[i].search_date = got.1.clone()
-        if down {
-            continue
+        // A kept row needs no server.
+        let old = kept_sheet(s, found[i].lcsc)
+        if old is .None {
+            if down {
+                continue
+            }
+            if pause is .Some(p) {
+                down = true
+                failed.push(failure("jlcpcb-parts-database (maker, pdf)", p.0, "", p.1))
+                codes.push(p.0.clone())
+                continue
+            }
         }
         try {
-            let row = sheet(s, found[i].lcsc, deadline, mut db)?
+            let row = if old is .Some(o) { o.clone() } else {
+                let new = sheet(s, found[i].lcsc, deadline, mut db)?
+                asked += 1
+                new.clone()
+            }
             found[i].maker = row.maker.clone()
             found[i].pdf = row.pdf.clone()
             found[i].parameters = row.parameters.clone()
@@ -419,7 +495,8 @@ pub fn find_within(s: Sources, words: str, package: str, limit: u64, total: i64)
             sqlite_read.SqlError { message, reason } => {
                 down = true
                 let code: str = if reason.is_empty() { "broken" } else { reason.clone() }
-                failed.push(failure("jlcpcb-parts-database (maker, pdf)", code, message))
+                let wait = if asked == 0 { start_pause(s.dir, DB_SERVER, code) } else { 0 }
+                failed.push(failure("jlcpcb-parts-database (maker, pdf)", code, message, wait))
                 codes.push(code)
             }
         }
