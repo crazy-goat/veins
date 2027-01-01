@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- The 3D view starts with a sharp picture that stands still; the button Turn starts and stops the turn. Its buttons look like those of the 2D view (#130).
 - The window lists the places where tracks touch or are too near. A click on one shows it on the board with a ring around it (#133).
 - A place for the keys of shops that come later: `veins providers key <shop>`. Only you type the key, in your terminal, and it does not show. It is in a file that only you can read, never in a board, a log or an answer.
 - `veins providers`: the sources of parts, with what each gives, on or off, official or community data, and what it needs. `veins providers on|off <name>` and `veins providers test <name>`. A source that is off gets no request. The MCP tool `providers` lists and tests them.
