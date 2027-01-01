@@ -1,0 +1,76 @@
+namespace mcp
+
+const SIM_BOARD: str = r#"{"name":"sim","width":40,"height":30,"parts":[
+{"ref":"J1","type":"Terminal-3.5-1x2","value":"5V"},
+{"ref":"U1","type":"DIP-8","value":"ATtiny85"},
+{"ref":"R1","type":"R-7.62","value":"330"},{"ref":"D1","type":"LED-5mm","value":"red"},
+{"ref":"R2","type":"R-7.62","value":"330"},{"ref":"D2","type":"LED-5mm","value":"green"},
+{"ref":"R3","type":"R-7.62","value":"10k"},{"ref":"C3","type":"C-5.0","value":"100n"},
+{"ref":"S1","type":"Button-12mm"},{"ref":"R4","type":"R-7.62","value":"1k"},{"ref":"D4","type":"LED-5mm","value":"blue"}],
+"nets":[{"name":"+5V","pins":["J1.1","U1.8","S1.1"]},{"name":"GND","pins":["J1.2","U1.4","D1.K","D2.K","C3.2","D4.K"]},
+{"name":"P0","pins":["U1.5","R1.1"]},{"name":"A1","pins":["R1.2","D1.A"]},
+{"name":"P1","pins":["U1.6","R2.1"]},{"name":"A2","pins":["R2.2","D2.A"]},
+{"name":"P2","pins":["U1.7","R3.1"]},{"name":"OUT","pins":["R3.2","C3.1"]},
+{"name":"B1","pins":["S1.2","R4.1"]},{"name":"A4","pins":["R4.2","D4.A"]}],"nc":["U1.1","U1.2","U1.3"]}"#
+
+/// The answer for the board above, as JSON or the error text.
+fn sim_json(more: str) -> std.json.Value {
+    let f = read_text_board(SIM_BOARD, Vec.new<(str, str)>()) catch { _ => new_file("", 0.0, 0.0) }
+    let out = simulated(f, json_value("{${more}}"))
+    if out.is_error { json_value("{\"error\": ${std.json.encode(out.text)}}") } else { json_value(out.text) }
+}
+
+fn sim_field(v: std.json.Value, at: str, key: str) -> f64 {
+    for x in list_of(v, "values") {
+        if text_or(x, "at", "") == at { return num_or(x, key, -999.0) }
+    }
+    -999.0
+}
+
+test "simulation: a light by a pin that is high, and a square wave into RC as calculated by hand" {
+    let v = sim_json(r#""pins":{"U1.5":"high","U1.7":{"hz":1000}},"probe":["OUT","R1"],"time_ms":20,"samples":8"#)
+    // (5 - about 1.9) / (330 + 40 + 8) is a little more than 8 mA.
+    assert(sim_field(v, "D1", "last") > 0.0080 && sim_field(v, "D1", "last") < 0.0088)
+    assert(std.f64.abs(sim_field(v, "R1", "last") - sim_field(v, "D1", "last")) < 1e-6)
+    // 1 kHz, 10k and 100n: 5 / (1 + e^0.5) = 1.888 V and 3.112 V.
+    assert(std.f64.abs(sim_field(v, "OUT", "min") - 1.888) < 0.02 && std.f64.abs(sim_field(v, "OUT", "max") - 3.112) < 0.02 && std.f64.abs(sim_field(v, "OUT", "hz") - 1000.0) < 2.0)
+    assert(std.json.Value.encode(v).contains("points"))
+}
+
+test "simulation: a part without a model is named, and so is each point that depends on it" {
+    let v = sim_json(r#""pins":{"U1.5":"low"},"set":{"S1":"pushed"},"probe":["U1.6"]"#)
+    let text = text_or(v, "text", "")
+    for wanted in ["U1           NOT CALCULATED: no model for ATtiny85; its 1 pin is as you said", "D2           NOT CALCULATED: it depends", "U1.6         NOT CALCULATED", "WITHOUT the parts that are not calculated", "D1           off", "typical values", "J1.1 gets 5 V"] {
+        assert(text.contains(wanted))
+    }
+    // The button does not depend on the chip: 2 V of 1k.
+    assert(sim_field(v, "D4", "last") > 0.0019 && sim_field(v, "D4", "last") < 0.0023)
+}
+
+test "simulation: wrong words get an answer that says how to do it" {
+    for (given, wanted) in [(r#""probe":["Q9"]"#, "there is no net and no pin Q9"), (r#""set":{"X1":"on"}"#, "there is no part X1"), (r#""sources":[{"at":"J1.1","volts":"5"}]"#, "volts"), (r#""sources":[{"at":"J1.1","ref":"J1.2","wave":"saw","high":5}]"#, "steady, square or sine"), (r#""pins":{"U1.5":"up"}"#, "high, low, input"), (r#""time_ms":0"#, "time_ms"), (r#""probe":"OUT""#, "probe is a list"), (r#""join":[{"from":"J1.1","to":"J1.9"}]"#, "join: ")] {
+        assert(text_or(sim_json(given), "error", "").contains(wanted))
+    }
+    assert(scenario_fields("[1]") == "" && scenario_fields("{\"foo\":1}") == "" && scenario_fields("{\"time_ms\":5}") == ",\"time_ms\":5")
+}
+
+test "simulation: what Veins says about a supply by its name" {
+    for (name, volts, mah) in [("5V", 5.0f64, 0.0f64), ("9V battery", 9.0, 500.0), ("3xAA holder", 4.5, 2200.0), ("4xAA", 6.0, 2200.0), ("water wires", 0.0, 0.0)] {
+        assert(battery_volts(name) == volts && battery_size(name) == mah)
+    }
+}
+
+test "simulation: a light on a 555 blinks as its data sheet says" {
+    // 1.44 / ((10k + 2 x 47k) x 10u) = 1.385 Hz, high for 57k of 104k: 55 %.
+    let text: str = r#"{"name":"blink","width":40,"height":30,"parts":[
+{"ref":"J1","type":"Terminal-3.5-1x2","value":"3xAA holder"},{"ref":"U1","type":"DIP-8","value":"NE555"},
+{"ref":"R1","type":"R-7.62","value":"10k"},{"ref":"R2","type":"R-7.62","value":"47k"},{"ref":"C1","type":"CP-6.3","value":"10u 16V"},{"ref":"C2","type":"C-5.0","value":"10n"},
+{"ref":"R3","type":"R-7.62","value":"330"},{"ref":"D1","type":"LED-5mm","value":"red"}],
+"nets":[{"name":"VCC","pins":["J1.1","U1.8","U1.4","R1.1"]},{"name":"GND","pins":["J1.2","U1.1","C1.2","C2.2","D1.K"]},
+{"name":"DIS","pins":["U1.7","R1.2","R2.1"]},{"name":"TIME","pins":["U1.2","U1.6","R2.2","C1.1"]},{"name":"CV","pins":["U1.5","C2.1"]},
+{"name":"OUT","pins":["U1.3","R3.1"]},{"name":"A","pins":["R3.2","D1.A"]}]}"#
+    let out = simulated(read_text_board(text, Vec.new<(str, str)>())?, json_value("{\"time_ms\":20000}"))
+    let v = json_value(out.text)
+    assert(!out.is_error && list_of(v, "not_calculated").is_empty() && std.f64.abs(sim_field(v, "D1", "hz") - 1.385) < 0.03)
+    assert(text_or(v, "text", "").contains("D1           blinks") && text_or(v, "text", "").contains("a battery of 2200 mAh lasts about"))
+}
