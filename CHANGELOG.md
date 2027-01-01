@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- In 3D a resistor or diode that stands has its wire from the top down to the second hole. The bodies of a light in the STL file no longer share edges, which print programs can complain about (#186).
 - Three messages now give the next step: a missing library part, a missing element, and `veins finish` on a board with no tracks.
 - A part that `component_create` makes from a template or a built-in type now says that its height is an estimate, unless you give the height. A drawn 3D model alone does not make a guessed height known.
 - `veins find` asks a server that did not answer only after 10 minutes again, and says so; `veins providers test jlc-community` asks it at once. A link to a web page now stands under "page with the data sheet" (issue 174).
