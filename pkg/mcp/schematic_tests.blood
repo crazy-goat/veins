@@ -123,3 +123,76 @@ test "no example board has symbols or words on each other on its sheet" {
         assert bad.is_empty()
     }
 }
+
+/// True for a pin of one of many equal capacitors: the part has no symbol of
+/// its own, and the sheet names it in a range such as C101..C103.
+fn in_one_symbol(d: schematic.Drawing, pin: str) -> bool {
+    let ref: str = pin.split(".")[0].clone()
+    for e in d.ends {
+        if e.pin.starts_with("${ref}.") {
+            return false
+        }
+    }
+    let head: str = ref[0..ref.len() - 1].clone()
+    for t in d.texts {
+        if t.text.contains("..") && t.text.contains(head) {
+            return true
+        }
+    }
+    false
+}
+
+/// The pins that the sheet of the board gives no wire and no name.
+fn unsigned_on_sheet(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    match try load(path) {
+        .Ok(f) => {
+            let d = schematic_of(f)
+            let nets = Vec.new<schematic.Wiring>()
+            for n in f.nets {
+                nets.push(schematic.Wiring { name: n.name.clone(), pins: n.pins.clone() })
+            }
+            for u in schematic.pins_without_sign(d, nets) {
+                if !in_one_symbol(d, u.1) {
+                    out.push("${path}: ${u.0} ${u.1}")
+                }
+            }
+            if !d.stats.contains(" lost_pins=0 ") {
+                out.push("${path}: ${d.stats}")
+            }
+        }
+        .Err(_) => out.push("${path}: not read"),
+    }
+    out
+}
+
+test "each pin of a net has a wire or a name on the sheet" {
+    provide { std.sys.Host } {
+        if parts.libraries_absent() { std.test.skip(parts.NEEDS_LIBRARIES) }
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/sheet-pins-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        try std.sys.Fs.make_dir_all(dir)
+        let bad = Vec.new<str>()
+        for name in ["bypass", "clock/clock", "crossbar", "finepitch", "shape", "spark", "twist", "weave"] {
+            for x in unsigned_on_sheet("examples/${name}.board.json") {
+                bad.push(x.clone())
+            }
+        }
+        for name in BLOCK_NAMES {
+            let body: str = (howto("json circuits ${name}") ?? "").split("\n{\n")[1].split("\n}\n")[0].clone()
+            let open = "{"
+            let path = "${dir}/${name}.board.json"
+            try std.sys.Fs.write(path, bytes_of("${open}\n${body}\n}\n"))
+            let _ = fetch_elements(path)
+            for x in unsigned_on_sheet(path) {
+                bad.push(x.clone())
+            }
+        }
+        for x in bad {
+            std.sys.Stdio.eprintln("PINS ${x}")
+        }
+        assert bad.is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}

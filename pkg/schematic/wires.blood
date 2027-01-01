@@ -998,8 +998,102 @@ fn on_foreign(d: Drawing) -> (u64, u64) {
     (words, through)
 }
 
+/// The pins of the nets that the picture gives no sign: no name of their net at
+/// the pin or on its wire, and no wire to all the other pins.
+pub fn pins_without_sign(d: Drawing, nets: Vec<Wiring>) -> Vec<(str, str)> {
+    let (up, live) = groups(d)
+    let named = Vec.new<(u64, str)>()
+    for t in d.tags {
+        if visible(d, t) && group_at(d, mut up, live, t.x, t.y) is .Some(q) {
+            named.push((q, t.net.clone()))
+        }
+    }
+    let out = Vec.new<(str, str)>()
+    for n in nets {
+        if n.pins.len() < 2 {
+            continue
+        }
+        // The group of each pin; -1: no wire ends there.
+        let at = Vec.new<i64>()
+        for p in n.pins {
+            let found = -1i64
+            for e in d.ends {
+                if e.pin == p && found < 0 && group_at(d, mut up, live, e.x, e.y) is .Some(q) {
+                    found = q.to_i64()
+                }
+            }
+            at.push(found)
+        }
+        let one = at[0] >= 0
+        for q in at {
+            one = one && q == at[0]
+        }
+        if one {
+            continue
+        }
+        for i in 0..n.pins.len() {
+            let sign = false
+            for c in named {
+                sign = sign || at[i] == c.0.to_i64() && c.1 == n.name
+            }
+            for e in d.ends {
+                for t in d.tags {
+                    sign = sign || e.pin == n.pins[i] && t.net == n.name && visible(d, t) && near(t.x, e.x) && near(t.y, e.y)
+                }
+            }
+            if !sign {
+                out.push((n.name.clone(), n.pins[i].clone()))
+            }
+        }
+    }
+    out
+}
+
+/// A supply symbol or wire name, or a label that no wire has replaced.
+fn visible(d: Drawing, t: Tag) -> bool {
+    t.text < 0 || !d.texts[t.text.to_u64()].text.is_empty()
+}
+
+/// The safe end: a pin that the drawing left without a sign gets the name of
+/// its net, so that no connection is missing without one.
+fn name_the_rest(mut d: Drawing, nets: Vec<Wiring>) {
+    // One name can serve a whole group of pins: look again after each one.
+    let done = Vec.new<str>()
+    let more = true
+    while more {
+        more = false
+        for (net, pin) in pins_without_sign(d, nets) {
+            if has(done, pin) {
+                continue
+            }
+            done.push(pin.clone())
+            for e in d.ends {
+                if e.pin != pin {
+                    continue
+                }
+                let i = d.texts.len()
+                label(mut d, net, e.x, e.y, 1.0, e.x + 3.0, e.y - 3.0, 0)
+                let t = d.texts[i].clone()
+                for p in [(e.x + 3.0, e.y - 3.0, 0u8), (e.x - 3.0, e.y - 3.0, 2u8), (e.x + 3.0, e.y + 10.0, 0u8), (e.x - 3.0, e.y + 10.0, 2u8)] {
+                    let moved = moved_text(t, p.0, p.1, p.2)
+                    if clear_at(d, moved, i, i) {
+                        d.texts[i] = moved
+                        break
+                    }
+                }
+                more = true
+                break
+            }
+            if more {
+                break
+            }
+        }
+    }
+}
+
 fn finish(mut d: Drawing, nets: Vec<Wiring>) {
     settle(mut d)
+    name_the_rest(mut d, nets)
     let (up, live) = groups(d)
     let owner = Vec.new<str>()
     for _ in d.lines {
@@ -1013,7 +1107,6 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
             claims.push((q, t.net.clone()))
         }
     }
-    let lost = 0u64
     let wired = 0u64
     let all = 0u64
     for n in nets {
@@ -1034,10 +1127,6 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
                         found.push(q)
                     }
                 }
-            }
-            if !seen {
-                lost += 1
-                bad.push(" lost:${p}")
             }
         }
         if !is_power(n) && n.pins.len() > 1 && !found.is_empty() {
@@ -1106,6 +1195,11 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
         }
     }
     let (words, through) = on_foreign(d)
+    let unsigned = pins_without_sign(d, nets)
+    let lost = unsigned.len()
+    for u in unsigned {
+        bad.push(" lost:${u.1}")
+    }
     let texts = 0u64
     for i in 0..d.texts.len() {
         if d.texts[i].text.is_empty() {
@@ -1125,11 +1219,23 @@ fn finish(mut d: Drawing, nets: Vec<Wiring>) {
     let scale = std.f64.min(PAGE_W / d.width, PAGE_H / d.height)
     let used = d.width * d.height * scale * scale / (PAGE_W * PAGE_H)
     d.stats = "size=${d.width.to_i64()}x${d.height.to_i64()} used=${(used * 100.0).to_i64()}% title_px=${(TITLE * scale).to_i64()} wired=$wired/$all crossings=$crossings bends=$bends symbol_overlaps=$over free_ends=$free text_overlaps=$texts words_on_symbols=$words wires_through=$through lost_pins=$lost joined_nets=$shorts$bad"
+    // Drop the empty texts; the labels keep the place of their text.
     let keep = Vec.new<Text>()
+    let moved = Vec.new<i64>()
     for t in d.texts {
+        moved.push(if t.text.is_empty() { -1i64 } else { keep.len().to_i64() })
         if !t.text.is_empty() {
             keep.push(t.clone())
         }
     }
+    let tags = Vec.new<Tag>()
+    for t in d.tags {
+        if t.text < 0 {
+            tags.push(t.clone())
+        } else if moved[t.text.to_u64()] >= 0 {
+            tags.push(Tag { net: t.net.clone(), x: t.x, y: t.y, dir: t.dir, text: moved[t.text.to_u64()], tail: t.tail })
+        }
+    }
+    d.tags = tags
     d.texts = keep
 }
