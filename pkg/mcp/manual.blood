@@ -1651,6 +1651,13 @@ fn short_tested(f: BoardFile, net: str) -> bool {
     false
 }
 
+/// True for "this supply and the ground do not touch", between two nets.
+fn supply_pair(t: std.json.Value) -> bool {
+    let a = text_or(t, "a", "")
+    let b = text_or(t, "b", "")
+    text_or(t, "kind", "") == "open" && a.starts_with("net ") && b.starts_with("net ") && is_supply(a[4..].clone()) && is_ground(b[4..].clone())
+}
+
 /// The tests of the board that a person can do with a meter, for one time
 /// (before_power or powered). Without a time, a test is before the power.
 fn own_tests(f: BoardFile, lang: str, items: Vec<Item>, when: str) -> str {
@@ -1661,6 +1668,8 @@ fn own_tests(f: BoardFile, lang: str, items: Vec<Item>, when: str) -> str {
         let limit = num_or(t, "max_mv", 0.0)
         let amps = num_or(t, "amps", 0.0)
         let time: str = if kind == "drop" { "powered" } else { "before_power" }
+        // The manual has its own line for a supply and the ground without words.
+        if wordless(t) && supply_pair(t) { continue }
         if text_or(t, "when", time) != when || kind != "connected" && kind != "open" && (kind != "drop" || limit <= 0.0) { continue }
         let places = "${test_place(f, lang, items, text_or(t, "a", ""))} ${word(lang, "and")} ${test_place(f, lang, items, text_or(t, "b", ""))}"
         let said: str = if kind == "connected" { "${word(lang, "test.beep")} ${places}. ${word(lang, "test.joined")}" } else if kind == "open" { "${word(lang, "test.beep")} ${places}. ${word(lang, "test.apart")}" } else { "${word(lang, "test.volts")} ${places}. ${word(lang, "test.most")} ${num(limit)} mV${if amps > 0.0 { " (${num(amps)} A)" } else { "" }}." }
@@ -1772,7 +1781,7 @@ fn manual_packed(source: BoardFile, lang: str, pack: Pack) -> (str, Vec<str>, Ve
 }
 
 /// MCP tool board_manual: write the HTML file.
-pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process } {
+pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let path = arg_path(args)
     let lang = arg_text(args, "lang") ?? "en"
     if path.is_empty() || lang != "pl" && lang != "en" {
@@ -1785,6 +1794,14 @@ pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
     }
     if !has_size(f) {
         return tool_error("the board has no width and height yet; place the parts first")
+    }
+    let wrote = write_first(path, false)
+    if !wrote.is_empty() {
+        f = try {
+            load(path)?
+        } catch {
+            FileError { message } => return tool_error(message),
+        }
     }
     let untested = tests_missing(f, path)
     if !untested.is_empty() {
@@ -1827,7 +1844,8 @@ pub fn board_manual(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys
     let unwritten = if written is .Some(_) { "" } else { ", \"not_written\": ${std.json.encode("The manual names the file ${parts_of_zip[parts_of_zip.len() - 1]}, which is not written yet: run veins export ${path} before the order.")}" }
     let gap = manual_gaps(f)
     let gaps = if gap.is_empty() { "" } else { ", \"missing_texts\": ${std.json.encode(gap)}" }
-    let text = "{\"html\": ${std.json.encode(out)}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}${test_hint}}"
+    let tests = if wrote.is_empty() { "" } else { ", \"tests\": ${std.json.encode(wrote)}" }
+    let text = "{\"html\": ${std.json.encode(out)}${tests}${unwritten}${gaps}, \"steps\": ${std.json.encode(made.1)}, \"needs_text\": ${std.json.encode(need)}, \"warnings\": ${std.json.encode(made.2)}${ask}${hint}${test_hint}}"
     ToolOut { text: text, is_error: false, image: "" }
 }
 

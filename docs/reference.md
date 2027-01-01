@@ -69,14 +69,18 @@ When a web source does not answer, the JSON of `veins find` and `part_find` has 
 
 The field `tests` of the board file says what the copper must do and which distances must stay. `veins test <board>` runs all tests, `veins check` runs them too.
 
-The factory files and the manual need tests. `veins export` and `veins manual` (also the window and the MCP tools) refuse when:
+You do not need to write a test. The program writes the first tests itself: no short between each supply net and the ground, or, without a supply, one pair of pins that must be joined. It does this when a run connects all pins, and inside `veins export` and `veins manual` (also the window and the MCP tools), when the board has no test of its connections. The history names `program`. It does not change a test of yours, also with the same name. A test that you removed with `test_remove` (`veins test <board> --remove <id>`) is not written again (`<name>.removed-tests` keeps the names).
 
-- the board has no test,
-- a test failed,
-- no test of the connections passed (a distance alone is not enough),
-- the board has a supply and a ground net, and no test says that they are not joined (`open`).
+Only a failed test stops `veins export` and `veins manual`. When no connection joins two parts, there is nothing to measure, and the answer says so.
 
-`veins test <board> --first` (tool: `test_add` with `first: true`) writes the first tests: no short between each supply net and the ground, or, without a supply, one pair of pins that must be joined. The manual tells the person to measure them. The 3D file and the KiCad file need no test.
+Change the tests on the command line:
+
+```sh
+veins test led.board.json --add wide distance "edge left" "edge right" max=60
+veins test led.board.json --remove wide
+```
+
+`veins test <board> --first` (tool: `test_add` with `first: true`) writes the first tests again, also removed ones. The manual tells the person to measure them. The 3D file and the KiCad file need no test.
 
 In the window the row **Measurements** opens the tests with their results. **I have seen the tests** keeps them in `<name>.seen-tests.json`. When a test is later changed or removed, the window, `veins check` (`tests-changed`) and the manual say so until you mark the tests again. A new test, or other words in `why` and `if_wrong`, give no message. No tool of an agent sets the mark.
 
