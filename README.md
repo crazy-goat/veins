@@ -228,11 +228,10 @@ If a client gives no pictures, its `PATH` probably has no `rsvg-convert`.
 ## Factory files
 
 ```sh
-veins test led.board.json --first
 veins export led.board.json
 ```
 
-A board needs a test before the factory files and the manual: what a person measures before the first power on. `--first` writes the first tests (no short between each supply and the ground). Write more for what your board must do: [tests of a board](docs/reference.md#tests-of-a-board).
+The program writes the first tests itself: what a person measures before the first power on (no short between each supply and the ground). `veins test led.board.json` runs them. A failed test stops the factory files and the manual. Write more for what your board must do: [tests of a board](docs/reference.md#tests-of-a-board).
 
 This writes Gerber files, drill files, a parts list and `led-order.txt` to `led-gerber/`, and `led-upload-to-factory.zip` beside it. Upload this one file to the factory. `led-order.txt` gives size, thickness, layers and colours for the order form. `--out dir` writes the files to `dir`; a `led-gerber/` folder of an earlier export stays as it was. Look at the files in a second Gerber viewer before you order.
 

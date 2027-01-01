@@ -84,7 +84,7 @@ pub fn type_from(c: parts.Component) -> PartType {
         height = 2.0
         notes.push("its height is not known: only the 3D picture draws it flat (2 mm); the board and the factory files are right. Nothing to do (if you know it: \"height\": mm in the part)")
     }
-    PartType { cable: c.footprint.cable.clone(), description: c.description.clone(), datasheet: c.datasheet.clone(), params: shop_params(c), element: c.origin.element.clone(), notes: notes, model: c.model.clone(), stl: c.stl.clone(), under: c.footprint.under, faults: parts.faults(c), stale: parts.stale(c), estimated: c.confidence == "estimated", guessed: c.height_estimated || c.footprint.height <= 0.0, rough: c.height_default, free: free, name: c.name.clone(), side: if front { "front" } else { "both" }, pads: pads, holes: holes, height: height, x0: box.x0, y0: box.y0, x1: box.x1, y1: box.y1 }
+    PartType { cable: c.footprint.cable.clone(), description: c.description.clone(), datasheet: c.datasheet.clone(), params: shop_params(c), element: c.origin.element.clone(), notes: notes, model: c.model.clone(), stl: c.stl.clone(), under: c.footprint.under, faults: parts.faults(c), stale: parts.stale(c), estimated: c.confidence == "estimated", guessed: c.height_estimated || c.footprint.height <= 0.0, rough: c.height_default, family: c.family.clone(), free: free, name: c.name.clone(), side: if front { "front" } else { "both" }, pads: pads, holes: holes, height: height, x0: box.x0, y0: box.y0, x1: box.x1, y1: box.y1 }
 }
 
 /// The component files of the parts, as (relative path, text). Files that
@@ -160,6 +160,9 @@ pub fn library_here_words(text: str) -> str needs { std.sys.Fs, std.sys.Env } {
     text.replace(LIBRARY_HINT, "The library has no part of this name: search with the tool part_search.")
 }
 
+/// The forms of "from", as full examples.
+pub const FROM_FORMS: str = "builtin, or for example user:my-relay, kicad:Resistor_THT:R_0805_2012Metric or file:parts/my-relay.part.json"
+
 /// Why the element of a part is not there, and what to do.
 fn missing_element(p: Part) -> (str, str) {
     if component_path(p.origin) is .Some(rel) {
@@ -172,7 +175,7 @@ fn missing_element(p: Part) -> (str, str) {
         }
         ("the element '${p.origin}' is not found: ${rel} is missing or is not a component file", what)
     } else {
-        ("from '${p.origin}' is not builtin, user:<name>, kicad:<Library>:<Name> or file:parts/<name>.part.json", "Correct from. part_search shows the elements and their from text.")
+        ("from '${p.origin}' is not a known form. Write ${FROM_FORMS}", "Correct from. part_search shows the elements and their from text.")
     }
 }
 
@@ -329,7 +332,7 @@ fn copy_element(board_path: str, from: str) -> str needs { std.sys.Fs, std.sys.E
         return ""
     }
     let .Some(rel) = component_path(from) else {
-        return "from must be user:<name> or kicad:<Library>:<Name>, without directories"
+        return "from must be like user:my-relay or kicad:Resistor_THT:R_0805_2012Metric, without directories"
     }
     let target = "${dir_of(board_path)}/${rel}"
     // A part of an old conversion is written again from the library.
@@ -350,7 +353,7 @@ fn copy_element(board_path: str, from: str) -> str needs { std.sys.Fs, std.sys.E
         return "the element ${from} is not in the fetched libraries (${parts.default_dir()}). Search with part_search, or ask the person to fetch the library (library_request)."
     }
     if c.footprint.pads.is_empty() && c.footprint.holes.is_empty() {
-        return "${from} is a symbol and its footprint library is not fetched. Give a footprint as from (kicad:<Library>:<Name>), or fetch the footprint library."
+        return "${from} is a symbol and its footprint library is not fetched. Give a footprint as from (for example kicad:Resistor_THT:R_0805_2012Metric), or fetch the footprint library."
     }
     let made = try {
         std.sys.Fs.make_dir_all("${dir_of(board_path)}/parts")?
@@ -378,8 +381,48 @@ pub fn incomplete(f: BoardFile) -> Vec<(str, str)> {
     out
 }
 
-/// What the model does for an incomplete part.
-pub const COMPLETE_HINT: str = "Search with part_search. If a known library probably has it, call library_request. Else make it with component_create (refs: the parts that get it)."
+/// What the model does for an incomplete part: the words to search for and the
+/// refs that get it.
+pub fn complete_hint(word: str, refs: str) -> str {
+    "Search with part_search for ${word}. If a known library probably has it, call library_request. Else make it with component_create (refs: ${refs})."
+}
+
+/// The word to search for a part: its type, or the name in its from.
+pub fn search_word(f: BoardFile, ref: str) -> str {
+    for p in f.parts {
+        if p.ref == ref {
+            return if is_builtin(p.origin) { p.kind.clone() } else { last_name(p.origin) }
+        }
+    }
+    ref.clone()
+}
+
+/// The incomplete parts with one line and one advice for all parts with the
+/// same fault and the same word to search.
+pub fn incomplete_lines(f: BoardFile) -> Vec<str> {
+    let bad = incomplete(f)
+    let groups = Vec.new<(str, str, Vec<str>)>()
+    for x in bad {
+        let word = search_word(f, x.0)
+        let found = false
+        for i in 0..groups.len() {
+            if groups[i].0 == x.1 && groups[i].1 == word {
+                groups[i].2.push(x.0.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            groups.push((x.1.clone(), word, [x.0.clone()].to_vec()))
+        }
+    }
+    let out = Vec.new<str>()
+    for g in groups {
+        let refs: str = std.text.join(g.2, ", ")
+        out.push("incomplete component: ${if g.2.len() == 1 { "part" } else { "parts" }} ${refs}: ${g.0}. ${complete_hint(g.1, refs)}")
+    }
+    out
+}
 
 /// The warnings for parts with estimated dimensions.
 pub fn estimated(f: BoardFile) -> Vec<str> {

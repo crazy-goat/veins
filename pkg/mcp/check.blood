@@ -507,7 +507,7 @@ pub fn check(source: BoardFile) -> Vec<Problem> {
         }
         refs.push(p.ref.clone())
         if type_of(p) is .Some(t) && !t.faults.is_empty() {
-            out.push(Problem { location: loc.clone(), reason: "incomplete part: ${std.text.join(t.faults, "; ")}", hint: COMPLETE_HINT })
+            out.push(Problem { location: loc.clone(), reason: "incomplete part: ${std.text.join(t.faults, "; ")}", hint: complete_hint(search_word(f, p.ref), p.ref) })
         }
         if thin_ring(p) is .Some(r) {
             out.push(Problem { location: loc.clone(), reason: "thin copper ring: ${num(std.f64.floor(r.0 * 1000.0 + 0.5) / 1000.0)} mm, the factory limit is ${num(r.1)} mm", hint: "Use the same part with another footprint: part_remove, then part_add with another type (part_search)." })
@@ -520,11 +520,20 @@ pub fn check(source: BoardFile) -> Vec<Problem> {
                 out.push(Problem { location: loc.clone(), reason: "no part chosen for '${p.find}'", hint: if p.choices.is_empty() { "No part fits these words: use other words." } else { "Choose one and write it in the place of \"find\": ${p.choices}." } })
                 continue
             }
-            if p.kind.contains(":") {
-                out.push(Problem { location: loc.clone(), reason: "unknown type '${p.kind}': no such part in the library, or the library is not on this computer", hint: "Search the name: veins parts find <words>. No library yet: veins parts fetch all-footprints all-symbols (ask the person first)." })
-                continue
+            // One error for all parts of the same unknown type, at the first.
+            let same = Vec.new<str>()
+            for other in f.parts {
+                if other.kind == p.kind && other.find.is_empty() && type_of(other) is .None && is_builtin(other.origin) { same.push(other.ref.clone()) }
             }
-            out.push(Problem { location: loc.clone(), reason: "unknown type '${p.kind}'; ${type_advice(p.kind)}", hint: "Set type right; the known types are: ${known_types_text()}. A footprint of a library is not a type: write \"from\": \"kicad:Library:Name\"." })
+            if same[0] == p.ref {
+                let at = if same.len() == 1 { loc.clone() } else { "parts ${std.text.join(same, ", ")}" }
+                if p.kind.contains(":") {
+                    out.push(Problem { location: at, reason: "unknown type '${p.kind}': no such part in the library, or the library is not on this computer", hint: "Search the name: veins parts find ${last_name(p.kind)}. No library yet: veins parts fetch all-footprints all-symbols (ask the person first)." })
+                } else {
+                    let search = if short_advice(p.kind).is_empty() { "Search with part_search for ${p.kind}. " } else { "" }
+                    out.push(Problem { location: at, reason: "unknown type '${p.kind}'; ${type_advice(p.kind)}", hint: "${search}Or set type right; the known types are: ${known_types_text()}. A footprint of a library is not a type: write \"from\": \"kicad:Library:Name\"." })
+                }
+            }
         }
         if quarter(p.rotation) is .None {
             out.push(Problem { location: loc.clone(), reason: "the rotation ${num(p.rotation)} is not a multiple of 90 degrees", hint: "Set rotation to 0, 90, 180 or -90." })
@@ -569,12 +578,20 @@ pub fn check(source: BoardFile) -> Vec<Problem> {
     let b = to_board(f)
     // A locked track is never moved: its faults are for the person.
     for text in loose_locks(f) {
-        out.push(Problem { location: "locked", reason: text.clone(), hint: "Move the part back, or unlock the net (veins unlock <board> <net>)." })
+        // "the locked track of net NAME ends on ..."
+        let net: str = text.split("of net ")[1].split(" ends on ")[0].clone()
+        out.push(Problem { location: "locked", reason: text.clone(), hint: "Move the part back, or unlock the net (veins unlock <board> ${net})." })
     }
     if !f.locked.is_empty() || !f.locked_vias.is_empty() {
         for v in board.drc(b) {
             let mine = v.rule.clone()
-            out.push(Problem { location: "locked track", reason: "${mine}: ${v.a} and ${v.b}, gap ${num(v.gap)} mm", hint: "Unlock the net (veins unlock <board> <net>) or move the part or zone away; the program does not move a locked track." })
+            // The locked net that the fault names, else the first one.
+            let net: str = if !f.locked.is_empty() { f.locked[0].net.clone() } else { f.locked_vias[0].net.clone() }
+            let both = " ${v.a} ${v.b} "
+            for r in f.locked {
+                if both.contains(" ${r.net} ") { net = r.net.clone() }
+            }
+            out.push(Problem { location: "locked track", reason: "${mine}: ${v.a} and ${v.b}, gap ${num(v.gap)} mm", hint: "Unlock the net (veins unlock <board> ${net}) or move the part or zone away; the program does not move a locked track." })
         }
     }
     for h in b.holes {
