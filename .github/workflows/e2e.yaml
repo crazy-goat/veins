@@ -1,0 +1,71 @@
+name: End to end
+
+# The whole way of a board with the packed program, without a language model:
+# tools/e2e/run.py. The release workflow calls it for each candidate and each
+# version. By hand, or with a push to the branch "e2e": a try, nothing is published.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit with the tests
+        type: string
+        required: true
+  workflow_dispatch:
+  push:
+    branches: [e2e]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Linux
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/e2e'
+    uses: ./.github/workflows/build.yaml
+    with:
+      target: linux_amd64
+      runner: ubuntu-24.04
+      version: 0.0.0-rc.0
+      ref: ${{ github.sha }}
+
+  # The archive of this run, on a runner without Blood and without a build.
+  test:
+    name: Test the archive
+    needs: build
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Install a display and software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 xvfb imagemagick fonts-dejavu-core fonts-noto-core
+      - uses: actions/download-artifact@v8
+        with:
+          name: veins_linux_amd64
+          path: dist
+      - name: Get the newest published build, to update it
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          old=$(gh release list --limit 30 --json tagName --jq '[.[].tagName | select(. != env.GITHUB_REF_NAME)][0]')
+          gh release download "$old" --pattern veins_linux_amd64.tar.gz --dir old
+      - name: Run the tests
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" python3 -B tools/e2e/run.py dist/veins_linux_amd64.tar.gz --out e2e-out --old old/veins_linux_amd64.tar.gz
+      - name: Summary
+        if: always()
+        run: cat e2e-out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e
+          path: |
+            e2e-out
+            !e2e-out/home
+            !e2e-out/program
+          if-no-files-found: warn
