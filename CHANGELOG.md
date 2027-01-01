@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- `veins drawing <board>` writes a page to print with the sizes of the board in mm: size, screw holes, plugs at the edges, and the distances of the tests. It prints at true size when it fits on A4 (#68).
 - `veins parts find` gives exit code 1 when one need has no result.
 - `veins` command: make, check, place, route, bend, optimize and show a two-layer board.
 - MCP server: an LLM designs a board in stages (parts, schematic, board, placement, tracks, factory files).

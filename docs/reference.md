@@ -108,6 +108,14 @@ It writes one self-contained HTML file (default `<name>.manual.html`) in English
 
 The optional field `assembly` of the board file sets the steps: `[{"title", "parts": [...], "note"}]`. Without it, equal parts make one step: low parts first, modules last, and the block order decides between equal ones. The texts of the owner are in `overrides.manual`: `{"parts": {"U1": {"text", "own_page": true}}, "pages": [{"title", "text", "parts", "after"}]}`.
 
+## Drawing with sizes
+
+```sh
+veins drawing <board> [--out file.html] [--open]
+```
+
+It writes one HTML file (default `<name>.drawing.html`) to print on A4: the board from the front with dimension lines for its size, the screw holes and the plugs at the edges, and a table with the places of holes, plugs, buttons and lights. The scale is 1:1 when the paper is large enough, else 1:2, 1:5 or smaller; the page says which. Print at 100 % and measure the line of 50 mm. An own dimension is a test of the kind `distance` in the board file: it is blue in the drawing. A side with more than 6 lines shows none of them; the table has all places.
+
 ## MCP server
 
 The MCP server lets a model create and check a board. It uses MCP over stdio. It keeps no board state. Each call reads the board file, changes it and writes it back. A routing run is a separate process.
@@ -353,7 +361,7 @@ The stages open in order. The window and the tools use one rule set (`gates` in 
 | Schematic | each part has a symbol and a footprint; each pin is on a net or marked NC; no net has one pin | (always open) |
 | Placement | a size; each part has a place; no errors (overlap, outside the outline) | `board_place` |
 | Tracks | the tracks fit the board, all connected, no rule errors | `board_route`, `board_bend`, `board_optimize` |
-| Outputs | | `board_factory`, `board_export`, `board_manual`, `board_show` with `view: "3d"` |
+| Outputs | | `board_factory`, `board_export`, `board_manual`, `board_drawing`, `board_show` with `view: "3d"` |
 
 A later change locks the later stages again. No file is deleted.
 

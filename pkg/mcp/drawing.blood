@@ -1,0 +1,327 @@
+namespace mcp
+
+// The drawing of a board with its sizes: one HTML file for the printer, at
+// true size when the paper is large enough. All lengths are in mm.
+
+/// Space between two dimension lines, and the most lines on one side.
+const DIM_STEP: f64 = 7.0
+const DIM_MOST: u64 = 6
+const PAPER_LONG: f64 = 297.0
+const PAPER_SHORT: f64 = 210.0
+const PAPER_EDGE: f64 = 10.0
+/// The place for the name, the scale and the line that checks the printer.
+const TITLE_HIGH: f64 = 20.0
+/// A plug this near to an edge gets a dimension line.
+const PLUG_EDGE_MM: f64 = 6.0
+
+const DRAWING_CSS: str = "@page{margin:0}body{margin:0;background:#ccc;font-family:Helvetica,Arial,sans-serif;color:#111}.hint{padding:3mm;background:#fff3c4}.sheet{background:#fff;margin:4mm auto;box-sizing:border-box}svg{display:block}.table{padding:10mm}h1{font-size:5mm}table{border-collapse:collapse;font-size:3.4mm}td,th{border:0.2mm solid #888;padding:1mm 2.5mm;text-align:left}@media print{body{background:none}.hint{display:none}.sheet{margin:0}.table{break-before:page}}"
+
+/// One thing with a place in the table: a hole, a plug, a button or a light.
+struct Spot {
+    ref: str
+    what: str
+    x: f64
+    y: f64
+    size: str
+    hole: f64 = 0.0
+}
+
+/// The dimensions of each side, from the left or the top edge of the board:
+/// (length, the plugs that are there).
+struct Sides {
+    top: Vec<(f64, str)> = []
+    left: Vec<(f64, str)> = []
+    bottom: Vec<(f64, str)> = []
+    right: Vec<(f64, str)> = []
+}
+
+/// The list with one more length, the shortest first. Two places that read the
+/// same on paper are one dimension.
+fn add_length(list: Vec<(f64, str)>, v: f64, name: str) -> Vec<(f64, str)> {
+    let out = Vec.new<(f64, str)>()
+    let done = false
+    for (had, names) in list {
+        if !done && std.f64.abs(had - v) < 0.005 {
+            out.push((had, if names.is_empty() || name.is_empty() { "${names}${name}" } else { "${names}, ${name}" }))
+            done = true
+            continue
+        }
+        if !done && had > v {
+            out.push((v, name.clone()))
+            done = true
+        }
+        out.push((had, names.clone()))
+    }
+    if !done { out.push((v, name.clone())) }
+    out
+}
+
+/// The list with the plugs when all lines stay readable, else without them:
+/// the table has each place.
+fn readable(holes: Vec<(f64, str)>, plugs: Vec<(f64, str)>) -> Vec<(f64, str)> {
+    let all = holes.clone()
+    for (v, name) in plugs { all = add_length(all, v, name) }
+    if all.len() <= DIM_MOST { all } else if holes.len() <= DIM_MOST { holes } else { Vec.new<(f64, str)>() }
+}
+
+fn drawing_spots(f: BoardFile) -> Vec<Spot> {
+    let out = Vec.new<Spot>()
+    for p in screw_holes(f) {
+        if !p.placed { continue }
+        let .Some(t) = type_of(p) else { continue }
+        out.push(Spot { ref: p.ref.clone(), what: "hole", x: p.x, y: p.y, size: "Ø${two(t.drill)}", hole: t.drill })
+    }
+    for x in items_of(f) {
+        if !x.p.placed { continue }
+        let what: str = if is_plug(x) { "plug" } else if x.kind == "LED" { "light" } else if x.kind == "BTN" || x.kind == "SW" { "button or switch" } else { continue }
+        let b = body_of(x.p, x.t)
+        out.push(Spot { ref: x.p.ref.clone(), what: "${what}${if x.p.side == "back" { ", on the back" } else { "" }}", x: (b.x0 + b.x1) / 2.0, y: (b.y0 + b.y1) / 2.0, size: "${two(b.x1 - b.x0)} x ${two(b.y1 - b.y0)}" })
+    }
+    out
+}
+
+fn drawing_sides(f: BoardFile, spots: Vec<Spot>) -> Sides {
+    let none = Vec.new<(f64, str)>()
+    let (across_holes, down_holes) = (none.clone(), none.clone())
+    let (top, left, bottom, right) = (none.clone(), none.clone(), none.clone(), none.clone())
+    let items = items_of(f)
+    for a in spots {
+        if a.hole > 0.0 {
+            across_holes = add_length(across_holes, a.x, "")
+            down_holes = add_length(down_holes, a.y, "")
+            continue
+        }
+        if !a.what.starts_with("plug") { continue }
+        let .Some(x) = item(items, a.ref) else { continue }
+        let b = body_of(x.p, x.t)
+        let gaps = [b.y0, f.height - b.y1, b.x0, f.width - b.x1]
+        let near: u64 = 0
+        for i in 1..4 { if gaps[i] < gaps[near] { near = i } }
+        if gaps[near] > PLUG_EDGE_MM { continue }
+        if near == 0 { top = add_length(top, a.x, a.ref.clone()) }
+        if near == 1 { bottom = add_length(bottom, a.x, a.ref.clone()) }
+        if near == 2 { left = add_length(left, a.y, a.ref.clone()) }
+        if near == 3 { right = add_length(right, a.y, a.ref.clone()) }
+    }
+    Sides { top: readable(across_holes, top), left: readable(down_holes, left), bottom: readable(none.clone(), bottom), right: readable(none, right) }
+}
+
+/// Scale of the print and true when the sheet lies on its long side. The
+/// true size comes first, then 1:2, 1:5 and so on.
+fn paper_scale(w: f64, h: f64, s: Sides) -> (f64, bool) {
+    let wide = DIM_STEP * (s.left.len() + s.right.len() + 3).to_f64() + 2.0 * PAPER_EDGE
+    let high = DIM_STEP * (s.top.len() + s.bottom.len() + 3).to_f64() + 2.0 * PAPER_EDGE + TITLE_HIGH
+    for part in [1.0f64, 2.0, 5.0, 10.0, 20.0] {
+        for first in [w >= h, w < h] {
+            let (a, b) = if first { (PAPER_LONG, PAPER_SHORT) } else { (PAPER_SHORT, PAPER_LONG) }
+            if w / part + wide <= a && h / part + high <= b { return (1.0 / part, first) }
+        }
+    }
+    (0.02, w >= h)
+}
+
+fn arrow(at: geom.Pt, dx: f64, dy: f64) -> str {
+    // The tip at the place, the tail 2 mm back.
+    "<path d=\"M${pt(at)}L${num(at.x + 2.0 * dx - 0.6 * dy)} ${num(at.y + 2.0 * dy - 0.6 * dx)}L${num(at.x + 2.0 * dx + 0.6 * dy)} ${num(at.y + 2.0 * dy + 0.6 * dx)}Z\" fill=\"currentColor\" stroke=\"none\"/>"
+}
+
+/// A line with two arrows and its length; the text lies along the line.
+fn dimension(a: geom.Pt, b: geom.Pt, text: str) -> str {
+    let long = geom.dist(a, b)
+    if long < 0.001 { return "" }
+    let (ux, uy) = ((b.x - a.x) / long, (b.y - a.y) / long)
+    let words = text.len().to_f64() * 1.6
+    let out = "<path d=\"M${pt(a)}L${pt(b)}\"/>"
+    // Short: the arrows point from outside.
+    if long < 5.0 {
+        out.push("${arrow(a, -ux, -uy)}${arrow(b, ux, uy)}")
+    } else {
+        out.push("${arrow(a, ux, uy)}${arrow(b, -ux, -uy)}")
+    }
+    // Words that are too long for the line stand before it: the other lines
+    // go past its end.
+    let middle = if long < words + 5.0 { -words / 2.0 - 2.5 } else { long / 2.0 }
+    let turn = std.f64.atan2(uy, ux) * 180.0 / std.f64.PI
+    let read: f64 = if turn > 80.0 { turn - 180.0 } else if turn < -100.0 { turn + 180.0 } else { turn }
+    let c = geom.Pt { x: a.x + ux * middle, y: a.y + uy * middle }
+    out.push("<text transform=\"translate(${pt(c)}) rotate(${num(read)})\" y=\"-0.8\" text-anchor=\"middle\">${esc(text)}</text>")
+    out
+}
+
+/// The dimensions that the tests of the board ask for, in the colour of the
+/// person's own lines.
+fn own_dimensions(f: BoardFile, at: geom.Pt, k: f64) -> (str, u64) {
+    let out = ""
+    let count: u64 = 0
+    for raw in f.tests {
+        let t = json_value(raw)
+        if text_or(t, "kind", "") != "distance" || !distance_fault(t).is_empty() { continue }
+        let .Ok(mm) = measured_distance(f, t) else { continue }
+        let ends = [text_or(t, "a", ""), text_or(t, "b", "")]
+        let edges = [edge_word(ends[0]), edge_word(ends[1])]
+        // The size of the board is there already.
+        if !edges[0].is_empty() && !edges[1].is_empty() { continue }
+        let .Ok(p) = distance_point(f, if edges[0].is_empty() { ends[0] } else { ends[1] }) else { continue }
+        let e: str = if edges[0].is_empty() { edges[1].clone() } else { edges[0].clone() }
+        let q = p
+        let side = ""
+        if e == "left" || e == "right" {
+            q = geom.Pt { x: if e == "left" { 0.0 } else { f.width }, y: p.y }
+        } else if !e.is_empty() {
+            q = geom.Pt { x: p.x, y: if e == "top" { 0.0 } else { f.height } }
+        } else {
+            let .Ok(other) = distance_point(f, ends[1]) else { continue }
+            let axis = text_or(t, "axis", "straight")
+            q = if axis == "x" { geom.Pt { x: other.x, y: p.y } } else if axis == "y" { geom.Pt { x: p.x, y: other.y } } else { other }
+            if axis != "straight" { side = "<path d=\"M${num(at.x + other.x * k)} ${num(at.y + other.y * k)}L${num(at.x + q.x * k)} ${num(at.y + q.y * k)}\" stroke-dasharray=\"1 0.8\"/>" }
+        }
+        out.push("${side}${dimension(geom.Pt { x: at.x + p.x * k, y: at.y + p.y * k }, geom.Pt { x: at.x + q.x * k, y: at.y + q.y * k }, two(mm))}")
+        count += 1
+    }
+    (if count == 0 { "" } else { "<g class=\"own\" color=\"#0b57d0\" stroke=\"#0b57d0\">${out}</g>" }, count)
+}
+
+/// The page, and the scale as "1:1".
+fn drawing_html(f: BoardFile, day: str) -> (str, str) {
+    let spots = drawing_spots(f)
+    let s = drawing_sides(f, spots)
+    let (k, lying) = paper_scale(f.width, f.height, s)
+    let scale = "1:${num(std.f64.round(1.0 / k))}"
+    let (pw, ph) = if lying { (PAPER_LONG, PAPER_SHORT) } else { (PAPER_SHORT, PAPER_LONG) }
+    let (w, h) = (f.width * k, f.height * k)
+    // In the middle of the space that the lines leave.
+    let (l, r) = (DIM_STEP * (s.left.len() + 1).to_f64(), DIM_STEP * (s.right.len() + 2).to_f64())
+    let (t, b) = (DIM_STEP * (s.top.len() + 1).to_f64(), DIM_STEP * (s.bottom.len() + 2).to_f64())
+    let at = geom.Pt { x: l + (pw - l - r - w) / 2.0, y: t + (ph - TITLE_HIGH - t - b - h) / 2.0 }
+    let lines = ""
+    for side in 0..4 {
+        // The size of the whole board is the last line below and on the right.
+        let list = [s.top.clone(), s.left.clone(), s.bottom.clone(), s.right.clone()][side].clone()
+        if side == 2 { list = add_length(list, f.width, "") }
+        if side == 3 { list = add_length(list, f.height, "") }
+        for i in 0..list.len() {
+            let v = list[i].0 * k
+            let said: str = if list[i].1.is_empty() { two(list[i].0) } else { "${list[i].1}: ${two(list[i].0)}" }
+            let off = DIM_STEP * (i + 1).to_f64()
+            if side % 2 == 0 {
+                let edge = if side == 0 { at.y } else { at.y + h }
+                let y = if side == 0 { at.y - off } else { at.y + h + off }
+                let past: f64 = if side == 0 { -1.5 } else { 1.5 }
+                lines.push("<path class=\"thin\" d=\"M${num(at.x)} ${num(edge)}V${num(y + past)}M${num(at.x + v)} ${num(edge)}V${num(y + past)}\"/>")
+                lines.push(dimension(geom.Pt { x: at.x, y: y }, geom.Pt { x: at.x + v, y: y }, said))
+            } else {
+                let edge = if side == 1 { at.x } else { at.x + w }
+                let x = if side == 1 { at.x - off } else { at.x + w + off }
+                let past: f64 = if side == 1 { -1.5 } else { 1.5 }
+                lines.push("<path class=\"thin\" d=\"M${num(edge)} ${num(at.y)}H${num(x + past)}M${num(edge)} ${num(at.y + v)}H${num(x + past)}\"/>")
+                lines.push(dimension(geom.Pt { x: x, y: at.y }, geom.Pt { x: x, y: at.y + v }, said))
+            }
+        }
+    }
+    // Holes of one size need one note, not one at each hole.
+    let holes: u64 = 0
+    let size = ""
+    let one_size = true
+    for a in spots {
+        if a.hole <= 0.0 { continue }
+        one_size = one_size && (size.is_empty() || size == a.size)
+        size = a.size.clone()
+        holes += 1
+    }
+    let parts = ""
+    let rows = ""
+    let items = items_of(f)
+    for a in spots {
+        let (x, y) = (at.x + a.x * k, at.y + a.y * k)
+        if a.hole > 0.0 {
+            let radius = a.hole / 2.0 * k
+            let arm = radius + 1.5
+            parts.push("<circle cx=\"${num(x)}\" cy=\"${num(y)}\" r=\"${num(radius)}\" fill=\"#fff\"/><path class=\"thin\" d=\"M${num(x - arm)} ${num(y)}H${num(x + arm)}M${num(x)} ${num(y - arm)}V${num(y + arm)}\"/>")
+            // The words go to the inside of the board.
+            let inside = a.x < f.width / 2.0
+            if !one_size { parts.push("<text x=\"${num(if inside { x + arm } else { x - arm })}\" y=\"${num(if a.y < f.height / 2.0 { y + arm + 1.5 } else { y - arm })}\" text-anchor=\"${if inside { "start" } else { "end" }}\">${a.size}</text>") }
+        } else if item(items, a.ref) is .Some(one) {
+            let box = body_of(one.p, one.t)
+            let dash: str = if one.p.side == "back" { " stroke-dasharray=\"1.5 1\"" } else { "" }
+            parts.push("<rect x=\"${num(at.x + box.x0 * k)}\" y=\"${num(at.y + box.y0 * k)}\" width=\"${num((box.x1 - box.x0) * k)}\" height=\"${num((box.y1 - box.y0) * k)}\" fill=\"#eef1f4\"${dash}/><path class=\"thin\" d=\"M${num(x - 1.5)} ${num(y)}H${num(x + 1.5)}M${num(x)} ${num(y - 1.5)}V${num(y + 1.5)}\"/><text class=\"name\" x=\"${num(x)}\" y=\"${num(y - 2.0)}\" text-anchor=\"middle\">${esc(a.ref)}</text>")
+        }
+        rows.push("<tr><td>${esc(a.ref)}</td><td>${a.what}</td><td>${two(a.x)}</td><td>${two(a.y)}</td><td>${a.size}</td></tr>")
+    }
+    let (own, count) = own_dimensions(f, at, k)
+    let ty = ph - PAPER_EDGE - TITLE_HIGH + 4.0
+    let corner: str = if f.shape != "round" && f.outline.is_empty() && f.corner_radius > 0.0 { ", corners R${two(f.corner_radius)}" } else { "" }
+    let blue: str = if count == 0 { "" } else { " Blue: the distances that the tests of the board name." }
+    let title = "<path d=\"M${num(PAPER_EDGE)} ${num(ty)}H${num(pw - PAPER_EDGE)}\"/><text class=\"big\" x=\"${num(PAPER_EDGE)}\" y=\"${num(ty + 6.0)}\">${esc(f.name)}</text><text x=\"${num(PAPER_EDGE)}\" y=\"${num(ty + 11.0)}\">Board ${two(f.width)} x ${two(f.height)} mm${corner}.${if holes > 0 && one_size { " ${if holes == 1 { "1 hole" } else { "${holes} holes" }} ${size} mm." } else { "" }} Scale ${scale}. ${day}</text><text x=\"${num(PAPER_EDGE)}\" y=\"${num(ty + 15.5)}\">Front side, mm from the left and the top edge.${blue}</text>"
+    // This line is 50 mm at each scale: it checks the printer.
+    let line_y = ty + 11.0
+    let check = "${dimension(geom.Pt { x: pw - PAPER_EDGE - 50.0, y: line_y }, geom.Pt { x: pw - PAPER_EDGE, y: line_y }, "50 mm")}<text x=\"${num(pw - PAPER_EDGE)}\" y=\"${num(ty + 15.5)}\" text-anchor=\"end\">Measure this line on the paper</text>"
+    let outline = board.svg_path(f.width, f.height, board.corner_radii(f.shape, f.width, f.height, f.corner_radius), edges_of(f).view_of())
+    let svg = "<svg width=\"${num(pw)}mm\" height=\"${num(ph)}mm\" viewBox=\"0 0 ${num(pw)} ${num(ph)}\" fill=\"none\" stroke=\"#111\" color=\"#111\" stroke-width=\"0.2\" font-size=\"3\"><style>text{fill:currentColor;stroke:#fff;stroke-width:0.8;paint-order:stroke}.big{font-size:5px;font-weight:bold}.name{font-size:2.6px}.thin{stroke-width:0.1}</style><g transform=\"translate(${pt(at)}) scale(${num(k)})\"><path fill-rule=\"evenodd\" d=\"${outline}\" fill=\"#fbfcfb\" stroke-width=\"${num(0.5 / k)}\"/></g>${lines}${parts}${own}${title}${check}</svg>"
+    let table: str = if rows.is_empty() { "" } else { "<div class=\"sheet table\" style=\"width:${num(pw)}mm\"><h1>${esc(f.name)}: places in mm</h1><table><tr><th>Name</th><th>What</th><th>From the left edge</th><th>From the top edge</th><th>Size</th></tr>${rows}</table><p>The place of a hole, a plug, a button or a light is its middle.</p></div>" }
+    let hint = "<p class=\"hint\">Print at 100 % (actual size), without \"fit to page\", on A4. Then measure the 50 mm line.</p>"
+    ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>${esc(f.name)}: drawing</title><style>@page{size:${num(pw)}mm ${num(ph)}mm}${DRAWING_CSS}</style></head><body>${hint}<div class=\"sheet\" style=\"width:${num(pw)}mm\">${svg}</div>${table}</body></html>\n", scale)
+}
+
+/// MCP tool board_drawing (veins drawing): write the HTML file.
+pub fn board_drawing(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.Clock } {
+    let path = arg_path(args)
+    if path.is_empty() {
+        return tool_error("missing argument: file (the path of the board file)")
+    }
+    let f = try {
+        resolved(load(path)?)
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    if !has_size(f) {
+        return tool_error("the board has no width and height yet; place the parts first")
+    }
+    let base = if path.ends_with(".board.json") { path[0..path.len() - ".board.json".len()].clone() } else { stem(path) }
+    let out = arg_text(args, "out") ?? "${base}.drawing.html"
+    if !out.ends_with(".html") {
+        return tool_error("out must end in .html")
+    }
+    let made = drawing_html(f, today())
+    try {
+        std.sys.Fs.write_atomic(out, bytes_of(made.0).view_of())?
+    } catch {
+        std.sys.IoError { .. } => return tool_error("cannot write ${out}"),
+    }
+    let places = Vec.new<str>()
+    let unplaced = Vec.new<str>()
+    for a in drawing_spots(f) {
+        places.push("{\"ref\": ${std.json.encode(a.ref)}, \"what\": ${std.json.encode(a.what)}, \"x\": ${two(a.x)}, \"y\": ${two(a.y)}, \"size\": ${std.json.encode(a.size)}}")
+    }
+    for p in f.parts {
+        if !p.placed { unplaced.push(p.ref.clone()) }
+    }
+    let missing: str = if unplaced.is_empty() { "" } else { ", \"not_placed\": ${text_list(unplaced)}" }
+    ToolOut { text: "{\"html\": ${std.json.encode(out)}, \"scale\": \"${made.1}\", \"width\": ${num(f.width)}, \"height\": ${num(f.height)}, \"places\": [${std.text.join(places, ", ")}]${missing}}", is_error: false, image: "" }
+}
+
+test "the drawing has the sizes of the file, at true size when the paper is large enough" {
+    let f = new_file("box <1>", 60.0, 40.0)
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 3.5, y: 4.0, placed: true })
+    f.parts.push(Part { ref: "H2", kind: "M3", x: 56.5, y: 4.0, placed: true })
+    f.parts.push(Part { ref: "J1", kind: "PinHeader-1x3", x: 20.0, y: 36.0, placed: true })
+    f.tests.push("{\"id\":\"d1\",\"kind\":\"distance\",\"a\":\"H1\",\"b\":\"H2\",\"mm\":53}")
+    let spots = drawing_spots(f)
+    assert spots.len() == 3
+    let s = drawing_sides(f, spots)
+    // Two holes at the same height are one dimension.
+    assert s.top.len() == 2 && s.top[0].0 == 3.5 && s.top[1].0 == 56.5 && s.left.len() == 1
+    assert s.bottom.len() == 1 && s.bottom[0].1 == "J1"
+    let (page, scale) = drawing_html(f, "2026-01-02")
+    assert scale == "1:1" && page.contains("width=\"297mm\"") && page.contains("@page{size:297mm 210mm}")
+    for words in ["box &lt;1&gt;", ">56.5</text>", ">60</text>", ">40</text>", ">50 mm</text>", "2 holes Ø3.2 mm", ">53</text>", "Scale 1:1. 2026-01-02"] {
+        assert page.contains(words)
+    }
+    // Too large for the paper: half size, and the lengths stay those of the board.
+    f.width = 300.0
+    let (large, half) = drawing_html(f, "2026-01-02")
+    assert half == "1:2" && large.contains(">300</text>") && large.contains(">50 mm</text>")
+    // A board that is higher than wide turns the paper.
+    f.width = 60.0
+    f.height = 200.0
+    assert drawing_html(f, "").0.contains("@page{size:210mm 297mm}")
+}

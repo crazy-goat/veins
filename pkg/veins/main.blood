@@ -3,7 +3,7 @@ namespace veins
 // The one command of Veins. Each subcommand calls the same tool that MCP and
 // the window call; there is no second logic here.
 
-const NAMES: [str; 32] = ["test", "probe", "update", "clear", "stop", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects", "answer"]
+const NAMES: [str; 33] = ["drawing", "test", "probe", "update", "clear", "stop", "history", "finish", "lock", "unlock", "component", "note", "manual", "check", "place", "route", "bend", "optimize", "export", "show", "mcp", "open", "new", "find", "parts", "help", "version", "pick", "build", "try", "review", "projects", "answer"]
 
 const HELP: str = """
 usage: veins <command> [arguments]      veins <board file>   route with the live view
@@ -35,6 +35,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
   export <board> [--out dir] [--rules jlcpcb] [--json]   factory files
   export <board> --kicad [--out dir]   extra: a KiCad board file, to check the board in KiCad
   manual <board> [--lang en|pl] [--out file] [--open]   assembly manual (HTML)
+  drawing <board> [--out file] [--open]   the board with its sizes in mm, to print (HTML)
   note <board> <json> [<json> ...]    texts of the manual, keys: ref, text, buy, own_page, parts {"R1":{"text","buy"}}, also_buy (adds; {"text","remove":true} takes one out), first_power, first_test (steps for each light and control: [{"do","see","else"}]), program; a page: title, text, parts, after. "buy" of a plug or terminal: what the person connects there. Example: veins note a.board.json '{"ref":"J1","text":"Power, 5 V"}'
   answer <board> [--json]            all notes of the person with their answers
   answer <board> <id> <text> [--json]   answer a note of the person (other commands name the note and this line); the person reads it in the window
@@ -791,20 +792,51 @@ fn manual(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std
             std.sys.Stdio.eprintln(text(v, "first_test"))
         }
     }
-    if g.open {
-        let cmd = std.sys.command(if std.os.macos() { "/usr/bin/open" } else { "xdg-open" })
-        std.sys.arg(mut cmd, html)
-        let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
-        try {
-            let child = std.sys.spawn_io(cmd, options)?
-            match move std.sys.IoChild.detach(move child) {
-                .Ok(_) => (),
-                .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left),
-            }
-        } catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("veins: cannot open ${html}"),
+    if g.open { open_page(html) }
+    0
+}
+
+/// Open an HTML file in the browser of the person.
+fn open_page(html: str) needs { std.sys.Stdio, std.sys.Process } {
+    let cmd = std.sys.command(if std.os.macos() { "/usr/bin/open" } else { "xdg-open" })
+    std.sys.arg(mut cmd, html)
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left),
         }
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("veins: cannot open ${html}"),
     }
+}
+
+/// "veins drawing": the board with its sizes, for the printer.
+fn drawing(path: str, g: Given) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out = if g.out.is_empty() { "" } else { ",\"out\":${std.json.encode(g.out)}" }
+    let answer = tool("board_drawing", "\"file\":${std.json.encode(path)}${out}")
+    if answer.1 {
+        return refused(path, answer.0)
+    }
+    let got: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(answer.0)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = got else {
+        return refused(path, answer.0)
+    }
+    let html = text(v, "html")
+    if g.json {
+        say(answer.0)
+    } else {
+        say(html)
+        std.sys.Stdio.eprintln("Scale ${text(v, "scale")}. Print at 100 %, not \"fit to page\", and measure the 50 mm line.")
+        let left = mcp.texts(v, "not_placed")
+        if !left.is_empty() { std.sys.Stdio.eprintln("Not in the drawing, no place yet: ${std.text.join(left, ", ")}") }
+    }
+    if g.open { open_page(html) }
     0
 }
 
@@ -1700,7 +1732,7 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
             }
         }
     }
-    if name == "new" || name == "finish" || name == "place" || name == "route" || name == "bend" || name == "optimize" || name == "export" || name == "show" || name == "manual" || name == "review" {
+    if name == "new" || name == "finish" || name == "place" || name == "route" || name == "bend" || name == "optimize" || name == "export" || name == "show" || name == "manual" || name == "drawing" || name == "review" {
         if g.words.len() != 1 {
             return wrong_use(name)
         }
@@ -1714,7 +1746,7 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
             std.sys.Stdio.eprintln("veins ${name}: ${why}")
             return 2
         }
-        if name != "show" && name != "manual" && name != "review" {
+        if name != "show" && name != "manual" && name != "drawing" && name != "review" {
             let holder = held(path)
             if !holder.is_empty() {
                 return refused(path, holder)
@@ -1740,6 +1772,9 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
         }
         if name == "manual" {
             return manual(path, g)
+        }
+        if name == "drawing" {
+            return drawing(path, g)
         }
         if name == "export" {
             return export(path, g)
@@ -1882,7 +1917,7 @@ fn probe_command(args: std.Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Stdi
 }
 
 fn takes_board(name: str) -> bool {
-    ["answer", "test", "probe", "clear", "stop", "history", "finish", "lock", "unlock", "check", "review", "place", "route", "bend", "optimize", "export", "manual", "note", "show", "try", "open", "new"].to_vec().contains(name)
+    ["answer", "test", "probe", "clear", "stop", "history", "finish", "lock", "unlock", "check", "review", "place", "route", "bend", "optimize", "export", "manual", "drawing", "note", "show", "try", "open", "new"].to_vec().contains(name)
 }
 
 /// A word that means no file and no project.
