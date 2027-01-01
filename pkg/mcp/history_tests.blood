@@ -85,3 +85,34 @@ test "going back brings the straight tracks too, also with a history of before" 
     }
 }
     }
+
+test "a command during a run records its change, not the half-done tracks of the run" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/live-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let _ = history_call(path, "board_new", ",\"name\":\"a\",\"width\":20,\"height\":20")
+        assert write_whole("${dir}/a.routed.json", "{\"old\":1}")
+        assert history_record(path, "program", "Drew the tracks")
+        let before = history(path)
+        let after = before.clone()
+        match std.sys.Fs.try_lock_path("${dir}/a.route")? {
+            .Some(lock) => {
+                assert write_whole("${dir}/a.routed.json", "{\"half\":1}")
+                let _ = history_call(path, "part_add", ",\"ref\":\"R1\",\"type\":\"R-7.62\"")
+                after = history(path)
+                std.sys.Fs.Lock.release(move lock)
+            }
+            .None => assert false,
+        }
+        // One change more, of the agent, with the tracks of before.
+        assert after.len() == before.len() + 1
+        let last = after[after.len() - 1].clone()
+        assert last.who == "agent" && last.text == "Added R1" && last.tracks == before[before.len() - 1].tracks
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

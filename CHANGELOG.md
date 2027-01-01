@@ -36,6 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- The history names a person, and not the agent, when a person types `veins history <board> --back <n>` at a terminal. A command during a run does not record the half-done tracks of the run (#158).
 - Schematic: the red numbers and the names of parts stand beside the symbols, not on them (#128).
 - The window names an electrical error of the schematic, for example an LED without a resistor, before the parts that wait for a place (#135).
 - Shopping list: "Also needed" does not repeat the parts of the board, a voltage in the note of a capacitor counts as its voltage, and "5 volt charger" is not five chargers (#134).
