@@ -67,6 +67,11 @@ fn perp(a: geom.Pt) -> geom.Pt {
     pt(-a.y, a.x)
 }
 
+fn wanted(only: Option<Vec<str>>, net: str) -> bool {
+    if only is .Some(nets) { return nets.contains(net) }
+    true
+}
+
 fn track_of(b: board.Board, r: board.Route) -> Track {
     let raw = Vec.new<geom.Pt>()
     for p in r.pieces {
@@ -288,6 +293,7 @@ fn drop_route(t: Track, pieces: Vec<board.Piece>) -> board.Route {
 struct Run {
     b: board.Board
     check: verify.Checker
+    only: Option<Vec<str>>
     added: Vec<board.Route>
     counts: Counts
 }
@@ -386,6 +392,7 @@ fn pad_drops(mut run: Run, tracks: [Track]) -> u64 needs { route.Timer } {
     for disc in discs {
         shown = tell(run, done, discs.len(), shown)
         done += 1
+        if !wanted(run.only, disc.2) { continue }
         let c = disc.0
         let rad = disc.1
         let seen = Vec.new<(geom.Pt, geom.Pt, str)>()
@@ -478,7 +485,7 @@ fn join_drops(mut run: Run, tracks: [Track]) {
     for ti in 0..tracks.len() {
         let pts = tracks[ti].pts.view_of()
         let n = pts.len()
-        if n < 2 { continue }
+        if n < 2 || !wanted(run.only, tracks[ti].net) { continue }
         for go in [(0u64, 1i64), (n - 1, -1i64)] {
             for mi in 0..tracks.len() {
                 if mi == ti || tracks[mi].net != tracks[ti].net || tracks[mi].layer != tracks[ti].layer || tracks[mi].pts.len() < 2 { continue }
@@ -686,7 +693,7 @@ fn fillets(mut run: Run, tracks: [Track]) {
         for j in 0..ti {
             if tracks[j].net == net && tracks[j].layer == layer { first = false }
         }
-        if !first { continue }
+        if !first || !wanted(run.only, net) { continue }
         let shapes = Vec.new<Shape>()
         for k in ti..tracks.len() {
             if tracks[k].net != net || tracks[k].layer != layer { continue }
@@ -903,7 +910,7 @@ fn close_slits(mut run: Run) {
             pieces.push(line(gaps[from].mid, add(gaps[from].mid, pt(1.0, 0.0), 0.02)))
         }
         let r = board.Route { net: t.net.clone(), width: widest + 0.16, pieces: pieces, layer: t.layer.clone(), kind: "drop" }
-        if verify.fits(run.b, run.check, r.clone()) { run.added.push(r) }
+        if wanted(run.only, r.net) && verify.fits(run.b, run.check, r.clone()) { run.added.push(r) }
         from = to
     }
 }
@@ -1014,7 +1021,7 @@ fn fill_crumbs(mut run: Run) {
                 let a = pt(((hole[from] % nx).to_f64() + 0.5) * cell, y)
                 let c = pt(((hole[to] % nx).to_f64() + 0.5) * cell + 0.01, y)
                 let r = board.Route { net: names[owner - 1].clone(), width: cell * 2.5, pieces: [line(a, c)].to_vec(), layer: layer.clone(), kind: "drop" }
-                if verify.fits(run.b, run.check, r.clone()) { run.added.push(r) }
+                if wanted(run.only, r.net) && verify.fits(run.b, run.check, r.clone()) { run.added.push(r) }
                 from = to + 1
             }
         }
@@ -1029,17 +1036,29 @@ pub fn add_drops(mut b: board.Board) -> Counts {
 }
 
 /// add_drops that shows the drops to the watcher while it makes them.
-pub fn add_drops_watched(mut b: board.Board) -> Counts needs { route.Timer } {
+pub fn add_drops_watched(mut b: board.Board, only: Option<Vec<str>> = .None) -> Counts needs { route.Timer } {
+    // With `only`: drops are made for these nets, those of other nets stay.
     let kept = Vec.new<board.Route>()
+    let old = Vec.new<board.Route>()
     for r in b.routes {
-        if r.kind != "drop" { kept.push(r.clone()) }
+        if r.kind != "drop" {
+            kept.push(r.clone())
+        } else if only is .Some(nets) && !nets.contains(r.net) {
+            old.push(r.clone())
+        }
     }
+    b.routes = kept.clone()
+    for r in old {
+        b.routes.push(r.clone())
+    }
+    // New drops keep clear of the old ones too.
+    let check = verify.checker(b)
     b.routes = kept
     let tracks = Vec.new<Track>()
     for r in b.routes {
         tracks.push(track_of(b, r))
     }
-    let run = Run { b: b.clone(), check: verify.checker(b), added: Vec.new<board.Route>(), counts: Counts { pads: 0, joins: 0, full: 0, smaller: 0, none: 0, wide: 0, fillets: 0, mm: 0.0 } }
+    let run = Run { b: b.clone(), check: check, only: only.clone(), added: Vec.new<board.Route>(), counts: Counts { pads: 0, joins: 0, full: 0, smaller: 0, none: 0, wide: 0, fillets: 0, mm: 0.0 } }
     let pads = pad_drops(mut run, tracks.view_of())
     // Each step ends with a record of its own, so that its drops show as a group.
     let shown = tell(run, pads, pads, 0)
@@ -1051,20 +1070,23 @@ pub fn add_drops_watched(mut b: board.Board) -> Counts needs { route.Timer } {
     // A filled wedge can leave a new one at its mouth.
     close_slits(mut run)
     fill_crumbs(mut run)
-    for r in run.added {
+    for r in old {
         b.routes.push(r.clone())
     }
-    neck_steps(mut b)
+    for r in run.added {
+        if wanted(only, r.net) { b.routes.push(r.clone()) }
+    }
+    neck_steps(mut b, only)
     run.counts
 }
 
 /// Where a neck meets the wide track, the width grows in two short steps: each
 /// is a wider piece over the end of the neck, kept when no rule breaks.
-fn neck_steps(mut b: board.Board) {
+fn neck_steps(mut b: board.Board, only: Option<Vec<str>>) {
     let necks = Vec.new<board.Route>()
     for r in b.routes {
         // A long neck has its wide end elsewhere: only the short stubs count.
-        if r.kind == "neck" && r.pieces.len() == 1 && board.piece_len(r.pieces[0]) <= router.NECK_MM + 0.001 { necks.push(r.clone()) }
+        if r.kind == "neck" && wanted(only, r.net) && r.pieces.len() == 1 && board.piece_len(r.pieces[0]) <= router.NECK_MM + 0.001 { necks.push(r.clone()) }
     }
     for r in necks {
         let wide = board.net_width(b, r.net)

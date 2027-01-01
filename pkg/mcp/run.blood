@@ -506,7 +506,9 @@ fn plane_stage(stage: str, b: board.Board, auto: bool, last: bool, count: str, b
 
 /// `bend_ms`: the time that flow may take; 0: its own limit. `most`: the search
 /// nodes of each job of the route stage; 0: the limits of the router.
-fn run_stage(stage: str, mut b: board.Board, count: str, bend_ms: u64 = 0, most: u64 = 0) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+fn run_stage(stage: str, mut b: board.Board, count: str, bend_ms: u64 = 0, most: u64 = 0, only: Option<Vec<str>> = .None) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    // After a small change: no net of the step changed, so no work.
+    if only is .Some(nets) && nets.is_empty() { return b.clone() }
     if stage == "route" {
         // For this stage `bend_ms` is the end of its time.
         provide { RunTimer(count.clone(), bend_ms) } {
@@ -518,7 +520,7 @@ fn run_stage(stage: str, mut b: board.Board, count: str, bend_ms: u64 = 0, most:
         provide { RunTimer(count.clone(), 0) } {
             let limit: u64 = if many { 25000 } else { STAGE_MS }
             let until = route.Timer.now_ms() + limit
-            let out = devia.devia_board_until(b, devia.Config { max_units: 0, max_passes: 3, mm_per_via: CLEAN_VIA_MM, until_ms: until, idle_ms: if many { 10000 } else { 0 } }).board
+            let out = devia.devia_board_until(b, devia.Config { max_units: 0, max_passes: 3, mm_per_via: CLEAN_VIA_MM, until_ms: until, idle_ms: if many { 10000 } else { 0 } }, only.clone()).board
             if route.Timer.now_ms() >= until { std.sys.Stdio.eprintln("veins-mcp: devia stopped after ${limit / 1000} s; the best result so far is kept") }
             out
         }
@@ -529,19 +531,25 @@ fn run_stage(stage: str, mut b: board.Board, count: str, bend_ms: u64 = 0, most:
             let limit: u64 = if many { 20000 } else { STAGE_MS }
             let until = route.Timer.now_ms() + limit
             // First each net as one tree, then each connection alone.
-            b = router.tree_pass(b, w, until)
-            let out = relay.relay_board_priced(b, until, if many { 10000 } else { 0 }, w).board
+            b = router.tree_pass(b, w, until, only.clone())
+            let out = relay.relay_board_priced(b, until, if many { 10000 } else { 0 }, w, only.clone()).board
             if route.Timer.now_ms() >= until { std.sys.Stdio.eprintln("veins-mcp: relay stopped after ${limit / 1000} s; the best result so far is kept") }
             out
         }
     } else if stage == "drops" {
         provide { RunTimer(count.clone(), 0) } {
-            let _ = drops.add_drops_watched(mut b)
+            let _ = drops.add_drops_watched(mut b, only.clone())
         }
         b.clone()
     } else {
         provide { RunTimer(count.clone(), 0) } {
-            let _ = if bend_ms == 0 { flow.run_board_watched(mut b, BEND_TURNS, BEND_MM) } else { flow.run_board_limited(mut b, BEND_TURNS, BEND_MM, bend_ms) }
+            if only is .Some(nets) {
+                let _ = flow.run_board_nets(mut b, BEND_TURNS, BEND_MM, flow.BEND_LIMIT_MS, nets.clone())
+            } else if bend_ms == 0 {
+                let _ = flow.run_board_watched(mut b, BEND_TURNS, BEND_MM)
+            } else {
+                let _ = flow.run_board_limited(mut b, BEND_TURNS, BEND_MM, bend_ms)
+            }
         }
         b.clone()
     }
@@ -887,6 +895,10 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
     }
     let kept: Option<KeptRun> = if optimizing { keep_run(path, f) } else { .None }
     let mode = kind.clone()
+    // A small change: the steps work only on the nets that it changed.
+    let small: Option<Carried> = .None
+    // Those of them that are rounded anew.
+    let bent: Option<Vec<str>> = .None
     if kind == "partial" {
         status.stage = "partial"
         status.stage_started = now_s()
@@ -895,7 +907,8 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
         // Bends and pad drops of before come back after the steps.
         let shaped = rounded_before(routed) || drops_before(routed)
         let laid = reroute_changed(base, path, f, status.hash)
-        if laid is .Some(done) && read_routed(routed) is .Some(r) {
+        if laid is .Some((done, change)) && read_routed(routed) is .Some(r) {
+            small = change
             let seconds = ((std.time.wall_ns() - before) / 100000000).to_f64() / 10.0
             status.results.push(measure("route, ${done}", seconds, r.0))
             // The same steps as after a whole route: the line of steps has no
@@ -976,6 +989,21 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
         // The fill replaces vias at the end of the straight stages too.
         // relay ends the tracks: move and bending may follow and do not thin them.
         let last = stage == status.stages[status.stages.len() - 1] || stage == "relay"
+        let only: Option<Vec<str>> = .None
+        if small is .Some(change) {
+            if stage == "devia" || stage == "relay" {
+                only = .Some(changed_nets(change, b, false))
+            } else if stage == "flow" {
+                // The other nets get their rounded tracks and drops of before.
+                let (merged, nets) = rounded_again(change, b)
+                b = merged
+                thinned = b.vias.clone()
+                bent = .Some(nets)
+                only = bent.clone()
+            } else if stage == "drops" {
+                only = bent.clone()
+            }
+        }
         // The route stage chooses; a later stage sees the choice in the fill.
         let planar = if stage == "route" { plane_on(f) } else { plane_kept(f, b) }
         b = if planar && stage == "route" && route_until > 0 {
@@ -989,7 +1017,7 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
                 fewer_open(f, plane_stage(stage, b, f.ground_plane != "yes", last, "${base}.progress", route_until, thinned.clone()), tracks)
             }
         } else if !planar {
-            run_stage(stage, mut b, "${base}.progress", if stage == "route" { route_until } else { bend_left(end_ms) }, most)
+            run_stage(stage, mut b, "${base}.progress", if stage == "route" { route_until } else { bend_left(end_ms) }, most, only)
         } else if stage == "devia" && router.many_smd(b) {
             // On a big plane board devia cuts the plane and is rejected: 45 s lost.
             b.clone()
@@ -1848,8 +1876,9 @@ fn drops_before(routed: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// The routing of before the change, repaired: the board and what to say.
-/// Up to this many pads a new complete route takes only seconds.
+/// Up to this many pads a new complete route takes only seconds, and so do the
+/// finish steps on all nets, which give shorter tracks than the quick way on the
+/// changed nets only.
 const QUICK_PADS: u64 = 200
 
 /// True when the tracks of `a` cost more than 3 % more than those of `b`: the
@@ -1858,15 +1887,86 @@ fn much_worse(a: board.Board, b: board.Board) -> bool {
     board.total_len(a) + 10.0 * a.vias.len().to_f64() > 1.03 * (board.total_len(b) + 10.0 * b.vias.len().to_f64())
 }
 
+/// A change that was carried over to the tracks.
+struct Carried {
+    /// The tracks in the file before the change, rounded when they were.
+    shaped: board.Board
+    /// The straight tracks of before the change.
+    straight: board.Board
+    /// Nets that the change laid again, with those that gave way.
+    touched: Vec<str>
+}
+
+/// The copper of one net as text, without the drops.
+fn net_copper(b: board.Board, net: str) -> str {
+    let all = Vec.new<str>()
+    for r in b.routes {
+        if r.net == net && r.kind != "drop" { all.push(std.json.encode(r)) }
+    }
+    for v in b.vias {
+        if v.net == net { all.push(std.json.encode(v)) }
+    }
+    all.sort()
+    std.text.join(all, "\n")
+}
+
+/// The nets whose straight copper is not that of before; GND only `with_gnd`.
+fn changed_nets(c: Carried, now: board.Board, with_gnd: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    for n in now.nets {
+        if !with_gnd && n == "GND" { continue }
+        if c.touched.contains(n) || net_copper(now, n) != net_copper(c.straight, n) { out.push(n.clone()) }
+    }
+    out
+}
+
+/// The straight board `now` with the rounded copper of before for each net that
+/// did not change, and the nets that are left to round. A net whose old round
+/// track is in the way of a new one is rounded again too. `now` has the wide
+/// zones round the holes, so the old tracks must keep away from them too.
+fn rounded_again(c: Carried, now: board.Board) -> (board.Board, Vec<str>) needs { std.sys.Stdio } {
+    let nets = changed_nets(c, now, true)
+    loop {
+        let out = now.clone()
+        out.routes = []
+        out.vias = []
+        for r in now.routes {
+            if nets.contains(r.net) { out.routes.push(r.clone()) }
+        }
+        for v in now.vias {
+            if nets.contains(v.net) { out.vias.push(v.clone()) }
+        }
+        for r in c.shaped.routes {
+            if now.nets.contains(r.net) && !nets.contains(r.net) { out.routes.push(r.clone()) }
+        }
+        for v in c.shaped.vias {
+            if now.nets.contains(v.net) && !nets.contains(v.net) { out.vias.push(v.clone()) }
+        }
+        let more = false
+        for v in verify.verify_board(out).violations {
+            let parts = v.detail.split("net '")
+            for i in 1..parts.len() {
+                let name = parts[i].split("'")[0].clone()
+                if now.nets.contains(name) && !nets.contains(name) {
+                    std.sys.Stdio.eprintln("veins-mcp: ${name} is rounded again: its old track is in the way")
+                    nets.push(name)
+                    more = true
+                }
+            }
+        }
+        if !more { return (out, nets) }
+    }
+}
+
 /// Writes the straight tracks of before, repaired, and says what was done.
-/// .None: nothing was written.
-fn reroute_changed(base: str, path: str, f: BoardFile, hash: str) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// .None: nothing was written. No change is given when the later steps work on all nets.
+fn reroute_changed(base: str, path: str, f: BoardFile, hash: str) -> Option<(str, Option<Carried>)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let routed = "${base}.routed.json"
     let .Some(before) = read_routed(routed) else {
         return .None
     }
     // The tracks of before the bends, when they are of the same run.
-    let old = before
+    let old = before.clone()
     if read_routed("${base}.straight.routed.json") is .Some(s) && s.1 == old.1 {
         old = s.clone()
     }
@@ -1910,7 +2010,11 @@ fn reroute_changed(base: str, path: str, f: BoardFile, hash: str) -> Option<str>
     } else if !got.neighbours.is_empty() {
         said = "${said}; laid again to make room: ${std.text.join(got.neighbours.clone(), ", ")}"
     }
-    .Some(said)
+    // GND on the whole back: its fill and stitching vias are made anew as a
+    // whole, so such a board takes the normal way too.
+    let all_nets = anew || planar || fresh.pads.len() + fresh.nonet_pads.len() <= QUICK_PADS
+    let change: Option<Carried> = if all_nets { .None } else { .Some(Carried { shaped: before.0.clone(), straight: old.0.clone(), touched: touched }) }
+    .Some((said, change))
 }
 
 /// The pins of the small open groups of a net and their places: "M31.4 at
