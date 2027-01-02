@@ -714,7 +714,14 @@ fn buy_name(lang: str, x: Item) -> str {
     if x.kind == "CONN" || x.kind == "USB" {
         return "${if lang == "en" { "Connector" } else { "Złącze" }} ${x.p.kind.replace("_", " ")}"
     }
-    let named: str = if is_builtin(x.p.origin) { x.p.value.clone() } else { x.t.name.replace("_", " ") }
+    // A real type in "value" replaces the library type: the library is only the shape.
+    let named: str = if is_real_type(x.p.value) && x.p.value != x.t.name {
+        x.p.value.clone()
+    } else if is_builtin(x.p.origin) {
+        x.p.value.clone()
+    } else {
+        x.t.name.replace("_", " ")
+    }
     let name: str = if named.is_empty() { x.p.kind.clone() } else { named }
     let sort: str = if x.kind == "D" { if lang == "en" { "Diode" } else { "Dioda" } } else if x.kind == "Q" && !name.lower().contains("transistor") { if lang == "en" { "Transistor" } else { "Tranzystor" } } else if lang == "pl" && x.kind == "REL" { "Przekaźnik" } else if lang == "pl" && x.kind == "FUSE" { "Bezpiecznik" } else { "" }
     let plain: str = if sort == "Bezpiecznik" && name.starts_with("Fuse ") { name[5..name.len()].clone() } else { name.clone() }
@@ -767,6 +774,9 @@ fn buy_care(lang: str, x: Item) -> str {
     }
     if x.kind == "POT" || x.kind == "KNOB" {
         out.push(if en { "The value and the places of the pins must be the same." } else { "Wartość i miejsca nóżek muszą się zgadzać." })
+    }
+    if is_family(x.t.name) && !(is_real_type(x.p.value) && x.p.value != x.t.name) {
+        out.push(if en { "This name is a family: buy the type with the value above." } else { "Ta nazwa to rodzina: kup typ o podanej wartości." })
     }
     if is_flat(x.p) {
         out.push(if en { FLAT_EN.clone() } else { FLAT_PL.clone() })
@@ -869,8 +879,16 @@ fn board_rows(f: BoardFile, lang: str, items: Vec<Item>) -> Vec<BuyRow> {
         let plain = plain_kind(lang, x)
         let what: str = if plain.is_empty() { kind_what(lang, x.kind, x.p.kind.lower().contains("jack")) } else { plain }
         let library: str = if is_builtin(x.p.origin) { "" } else { clean_details(x.t.description) }
+        let overridden: bool = !is_builtin(x.p.origin) && is_real_type(x.p.value) && x.p.value != x.t.name
+        let shape: str = if !overridden {
+            ""
+        } else if lang == "en" {
+            "shape: ${x.t.name}"
+        } else {
+            "kształt: ${x.t.name}"
+        }
         // A plain name leaves the maker's number for here.
-        let details: str = if x.kind == "SW" && !is_builtin(x.p.origin) { "${x.t.name.replace("SW_", "").replace("_", " ")}: ${library}" } else if x.kind == "IC" && !is_builtin(x.p.origin) && (x.t.name.ends_with("xP") || x.t.name.ends_with("xN")) { "${x.t.name}: ${library}" } else { library }
+        let details: str = if x.kind == "SW" && !is_builtin(x.p.origin) { "${x.t.name.replace("SW_", "").replace("_", " ")}: ${library}" } else if x.kind == "IC" && !is_builtin(x.p.origin) && (x.t.name.ends_with("xP") || x.t.name.ends_with("xN")) { "${x.t.name}: ${library}" } else if shape.is_empty() { library } else if library.is_empty() { shape } else { "${shape}; ${library}" }
         let sheet: str = if x.p.datasheet.is_empty() { x.t.datasheet.clone() } else { x.p.datasheet.clone() }
         let care: str = if x.p.take_care.is_empty() { buy_care(lang, x) } else { x.p.take_care.clone() }
         if x.kind == "C" && volts_in(x.p.value).is_empty() {
@@ -884,10 +902,10 @@ fn board_rows(f: BoardFile, lang: str, items: Vec<Item>) -> Vec<BuyRow> {
                 care = volts_care(lang, supply)
             }
         }
-        let exact: bool = ["MOD", "IC", "REG", "Q", "case", "REL", "OTHER"].to_vec().contains(x.kind) && !is_builtin(x.p.origin)
+        let exact: bool = ["MOD", "IC", "REG", "Q", "case", "REL", "OTHER"].to_vec().contains(x.kind) && !is_builtin(x.p.origin) && (!is_family(x.t.name) || overridden)
         if x.kind == "D" {
             let facts = diode_facts(lang, "${x.t.description} ${x.p.value}")
-            exact = facts.is_empty()
+            exact = if overridden { true } else { facts.is_empty() && !is_family(x.t.name) }
             // The sort and the values come first in the line "Buy:".
             let all = facts
             for w in with {

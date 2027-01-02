@@ -214,3 +214,34 @@ test "a JSON answer without the library stays one object, also with notes" {
     }
     assert got
 }
+test "a real type in value is the type to buy; a family is never an exact type" {
+    let f = new_file("b", 80.0, 60.0)
+    let pad = TypePad { pin: "1", x: 0.0, y: 0.0, w: 1.0, h: 1.0, drill: 0.8, shape: "rect", name: "G", kind: "base" }
+    let d1 = TypePad { pin: "2", x: 2.0, y: 0.0, w: 1.0, h: 1.0, drill: 0.8, shape: "rect", name: "D", kind: "collector" }
+    let s1 = TypePad { pin: "3", x: 4.0, y: 0.0, w: 1.0, h: 1.0, drill: 0.8, shape: "rect", name: "S", kind: "emitter" }
+    let a = TypePad { pin: "1", x: 0.0, y: 0.0, w: 1.0, h: 1.0, drill: 0.8, shape: "rect", name: "A", kind: "anode" }
+    let k = TypePad { pin: "2", x: 2.0, y: 0.0, w: 1.0, h: 1.0, drill: 0.8, shape: "rect", name: "K", kind: "cathode" }
+    let q = Part { ref: "Q1", kind: "IRF9540N", x: 10.0, y: 10.0, origin: "lib:IRF9540N", value: "IRF9640" }
+    q.own = .Some(PartType { name: "IRF9540N", description: "-23A Id, -100V Vds, P-Channel HEXFET Power MOSFET, TO-220", pads: [pad, d1, s1].to_vec() })
+    f.parts.push(q)
+    let d = Part { ref: "D2", kind: "1.5KExxA", x: 20.0, y: 10.0, origin: "lib:1.5KExxA", value: "1.5KE68A" }
+    d.own = .Some(PartType { name: "1.5KExxA", description: "1500W unidirectional TVS diode, DO-201AE", pads: [a.clone(), k.clone()].to_vec() })
+    f.parts.push(d)
+    let z = Part { ref: "D3", kind: "1N47xxA", x: 30.0, y: 10.0, origin: "lib:1N47xxA", value: "62V" }
+    z.own = .Some(PartType { name: "1N47xxA", description: "1300mW Silicon planar power Zener diodes, DO-41", pads: [a.clone(), k.clone()].to_vec() })
+    f.parts.push(z)
+    let list = buy_list(f, "en")
+    let table = buy_table(list, "", false)
+    for r in list.rows {
+        if r.refs[0] == "Q1" {
+            assert r.name == "Transistor IRF9640" && r.exact_type && r.details.contains("shape: IRF9540N")
+        } else if r.refs[0] == "D2" {
+            assert r.name == "Diode 1.5KE68A" && r.exact_type
+        } else {
+            assert r.name == "Diode 1N47xxA (62V)" && !r.exact_type && r.take_care.contains("family")
+        }
+    }
+    assert list.rows.len() == 3
+    assert !table.contains("IRF9540N (") && !table.contains("1.5KExxA (") && !table.contains("Diode 1N47xxA (62V)\n         buy exactly this type")
+}
+

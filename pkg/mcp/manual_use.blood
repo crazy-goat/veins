@@ -4,14 +4,60 @@ namespace mcp
 // of a chip, what goes on each plug and a first test. All of it comes from the
 // board file and the library.
 
+/// True when a name stands for a family of types, not one type a shop sells:
+/// "1N47xxA", "1.5KExxA", "MCP1703Ax-330xxDB", "ICM7555xP".
+pub fn is_family(text: str) -> bool {
+    let low = text.lower()
+    low.contains("xx") || low.ends_with("xp") || low.ends_with("xn")
+}
+
+/// True when a text names one buyable type, not a value or a kind:
+/// "IRF9640", "1.5KE68A", "1N4759A"; not "62V", "NPN" or "green".
+pub fn is_real_type(text: str) -> bool {
+    let v = text.trim()
+    if v.is_empty() || is_family(v) {
+        return false
+    }
+    let letters = false
+    let digits = false
+    let digit_after_letter = false
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c >= '0' && c <= '9' {
+            digits = true
+            if letters { digit_after_letter = true }
+        } else if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+            letters = true
+        } else if c != '.' && c != '-' {
+            return false
+        }
+    }
+    if !letters || !digits {
+        return false
+    }
+    // "62V", "12V", "3A", "470uF": digits first, then letters only.
+    let first = v.byte(0)
+    if first >= '0' && first <= '9' && !digit_after_letter {
+        return false
+    }
+    true
+}
+
 /// A value that only names a kind ("NPN") hides the type of the library: the
-/// person buys by this text, so the type comes first.
+/// person buys by this text, so the type comes first. A concrete type in
+/// "value" replaces the library type: the library part is only the shape.
 pub fn real_value(p: Part) -> str {
     let code = type_word(p)
     if code.is_empty() || p.value.lower().contains(code.lower()) {
         return p.value.clone()
     }
-    if p.value.is_empty() || p.value == p.kind { code } else { "${code} (${p.value})" }
+    if p.value.is_empty() || p.value == p.kind {
+        code
+    } else if is_real_type(p.value) {
+        p.value.clone()
+    } else {
+        "${code} (${p.value})"
+    }
 }
 
 /// The type that a person asks for in a shop: of a library part that is not
