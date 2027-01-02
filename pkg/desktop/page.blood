@@ -74,6 +74,9 @@ pub struct Page {
     worker: u64 = 0
     /// The command that puts veins into the PATH, "" when it is there.
     repair: str = ""
+    /// How a shell calls this program, from `how_called`.
+    found: str = ""
+    program: str = ""
     /// The id of the project of the shown board, "" without a project.
     pid: str = ""
     /// When the line above the column copied its text, seconds; 0 says nothing.
@@ -83,23 +86,41 @@ pub struct Page {
     focused: bool = false
 }
 
+/// The word for the command in the texts for the agent, and the line under
+/// them. `found` is the answer of PATH_SCRIPT, "" before it is there; `path`
+/// is where the program is, "" when it is not known.
+pub fn veins_command(found: str, path: str) -> (str, str) {
+    let named: str = if path.contains(" ") { "\"$path\"" } else { path.clone() }
+    if path.is_empty() {
+        ("veins", "")
+    } else if found == "other" || found == "none" {
+        (named.clone(), "\nWhere a hint says \"veins\", run $named.")
+    } else {
+        ("veins", "\nIf the command \"veins\" is not found, it is here: $named")
+    }
+}
+
 /// The text for the agent. The ID is "" before the project is made.
-pub fn agent_text(name: str, id: str, words: str) -> str {
-    let first: str = if id.is_empty() { "veins help" } else { "veins help $id" }
-    let project: str = if id.is_empty() { "Project: $name" } else { "Project: $name (ID $id)\nUse the ID in every veins command, for example: veins check $id" }
+pub fn agent_text(name: str, id: str, words: str, found: str, path: str) -> str {
+    let (veins, line) = veins_command(found, path)
+    // A path in quotes goes between backticks.
+    let q: str = if veins.starts_with("\"") { "`" } else { "\"" }
+    let program: str = if veins == "veins" { "\"veins\"" } else { "$q$veins$q" }
+    let first: str = if id.is_empty() { "$veins help" } else { "$veins help $id" }
+    let project: str = if id.is_empty() { "Project: $name" } else { "Project: $name (ID $id)\nUse the ID in every veins command, for example: $veins check $id" }
     let want: str = if words.trim().is_empty() { "(ask me)" } else { words.trim().clone() }
-    "Design a circuit board for me with the command line program \"veins\".\n\n$project\n\nWhat I want: $want\n\n1. Run \"$first\" first and follow it.\n2. Do many things in one command: search all parts together, write the whole design as one file. Do not write a board size: leave it out and the program makes a small good board; write it only when I named a size or a box.\n3. Run \"veins check\" and repair until it says OK. Connect the pins with \"veins route\" and look at the picture. When you are content with the places, run \"veins finish\", then make the factory files.\nAsk me only what I alone can know: my parts, my power supply, my box."
+    "Design a circuit board for me with the command line program $program.\n\n$project\n\nWhat I want: $want\n\n1. Run $q$first$q first and follow it.\n2. Do many things in one command: search all parts together, write the whole design as one file. Do not write a board size: leave it out and the program makes a small good board; write it only when I named a size or a box.\n3. Run $q$veins check$q and repair until it says OK. Connect the pins with $q$veins route$q and look at the picture. When you are content with the places, run $q$veins finish$q, then make the factory files.\nAsk me only what I alone can know: my parts, my power supply, my box.$line"
 }
 
 /// The text to go on with a board that is there. `id` is "" for a board in no
-/// project; `veins` is the path of the program, "" when it is not known.
-pub fn continue_text(name: str, id: str, board: str, veins: str) -> str {
+/// project; `found` and `path` are as in `veins_command`.
+pub fn continue_text(name: str, id: str, board: str, found: str, path: str) -> str {
+    let (veins, line) = veins_command(found, path)
     let quoted: str = "\"$board\""
     let which: str = if id.is_empty() { "board $name" } else { "project $name (ID $id)" }
-    let check: str = if id.is_empty() { "veins check $quoted" } else { "veins check $id" }
+    let check: str = if id.is_empty() { "$veins check $quoted" } else { "$veins check $id" }
     let file: str = if id.is_empty() { "\nBoard file: $board" } else { "" }
-    let missing: str = if veins.is_empty() { "" } else { "\nIf the command \"veins\" is not found, it is here: $veins" }
-    "Go on with my Veins $which.$file\n\n1. First run: $check\n   It shows the board file, what is done and what comes next.\n2. Read the board file before you change it (how: veins help change). Do not start a new design.\n3. Ask me what I want to change, if I did not say it yet. When no step is open and there is no error, the board is ready: a \"Next\" line is then only advice.\nThe Veins window shows the board live.$missing"
+    "Go on with my Veins $which.$file\n\n1. First run: $check\n   It shows the board file, what is done and what comes next.\n2. Read the board file before you change it (how: $veins help change). Do not start a new design.\n3. Ask me what I want to change, if I did not say it yet. When no step is open and there is no error, the board is ready: a \"Next\" line is then only advice.\nThe Veins window shows the board live.$line"
 }
 
 priv fn parent_of(p: Page) -> str needs { std.sys.Env } {
@@ -303,11 +324,48 @@ priv fn answer_file(what: str) -> str needs { std.sys.Env, std.sys.Process } {
     "${mcp.state_dir()}/${what}-${std.sys.Process.pid()}"
 }
 
-/// Ask a new terminal, with the short PATH of a program from the Dock, whether
-/// it finds veins. The answer comes into a file.
+/// Asks a login shell, from the short PATH of a program from the Dock, which
+/// veins it finds. $1 gets two lines: "same", "other", "none" or "unknown",
+/// then the path to name. $2 is the veins beside this program. "same" is the
+/// same file (through links) or a copy with the same bytes.
+pub const PATH_SCRIPT: str = r#"out=$1; own=$2
+said=$(/usr/bin/env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" TERM=dumb PATH=/usr/bin:/bin:/usr/sbin:/sbin "${SHELL:-/bin/zsh}" -ilc 'echo veins-ask; command -v veins; echo veins-end' 2>/dev/null </dev/null)
+same() { [ -n "$own" ] && [ -x "$1" ] && { [ "$1" -ef "$own" ] || cmp -s "$1" "$own"; }; }
+best=$own
+for c in "$HOME/.local/bin/veins" /usr/local/bin/veins /opt/homebrew/bin/veins; do
+    if same "$c"; then best=$c; break; fi
+done
+found=$(printf '%s\n' "$said" | sed -n '/^veins-ask$/,/^veins-end$/p' | sed '1d;$d' | tail -n 1)
+if ! printf '%s\n' "$said" | grep -qx veins-end; then how=unknown
+elif [ -z "$found" ]; then how=none
+elif [ -z "$own" ]; then how=unknown
+elif same "$found"; then how=same; best=$found
+else how=other
+fi
+printf '%s\n%s\n' "$how" "$best" >"$out.tmp"; mv "$out.tmp" "$out""#
+
+/// The veins beside this program, "" when there is none.
+priv fn own_veins() -> str needs { std.sys.Fs, std.sys.Process } {
+    let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    if me.is_empty() || stamp_of("${dir_of(me)}/veins") is .None { "" } else { "${dir_of(me)}/veins" }
+}
+
+/// Starts PATH_SCRIPT; the answer comes into a file.
 pub fn check_path() needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let _ = try std.sys.Fs.make_dir_all(mcp.state_dir())
-    run_detached(r#"out=$1; if /usr/bin/env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" TERM=dumb PATH=/usr/bin:/bin:/usr/sbin:/sbin "${SHELL:-/bin/zsh}" -ilc 'command -v veins' >/dev/null 2>&1 </dev/null; then echo yes; else echo no; fi >"$out.tmp"; mv "$out.tmp" "$out""#, [answer_file("path")].to_vec())
+    run_detached(PATH_SCRIPT, [answer_file("path"), own_veins()].to_vec())
+}
+
+/// `found` and `path` for `veins_command`. The file stays: each tab reads it.
+priv fn how_called() -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text: Option<str> = try std.sys.Fs.read_text(answer_file("path"))
+    if text is .Some(t) {
+        let lines = std.text.split(t.trim().clone(), "\n")
+        if lines.len() == 2 {
+            return (lines[0].clone(), lines[1].clone())
+        }
+    }
+    ("", own_veins())
 }
 
 /// The one command that puts the directory of this program into the PATH.
@@ -355,6 +413,8 @@ priv fn taken(what: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys
 /// The window on the start page: made at its start when there is no board. It
 /// takes no board of a directory by itself.
 pub fn start_page(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // A window with a board copies a text for the agent too.
+    check_path()
     if s.good is .Some(_) || s.broken || !(s.target.is_empty() || s.dir_mode && newest_board(s.target).is_empty()) {
         return
     }
@@ -362,7 +422,6 @@ pub fn start_page(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
     s.target = ""
     s.file = ""
     new_page(mut s.page)
-    check_path()
 }
 
 /// This window now belongs to the board file, and shows it when it is there.
@@ -401,9 +460,8 @@ pub fn on_page(mut s: Viewer, act: str) needs { std.sys.Env, std.sys.Fs, std.sys
             }
         }
     } else if act == "agenttext" {
-        let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
-        let veins: str = if me.is_empty() || stamp_of("${dir_of(me)}/veins") is .None { "" } else { "${dir_of(me)}/veins" }
-        s.clip = .Some(continue_text(window_name(s), s.page.pid, mcp.full_path(s.file), veins))
+        let (found, path) = how_called()
+        s.clip = .Some(continue_text(window_name(s), s.page.pid, mcp.full_path(s.file), found, path))
         s.page.copy_failed = false
         s.page.id_copied = (std.time.wall_ns() / 1000000000).to_u64()
     } else if act == "list" {
@@ -497,10 +555,11 @@ pub fn folder_of(s: Viewer) -> str {
     if !s.page.folder.is_empty() { s.page.folder.clone() } else { dir_of(s.file) }
 }
 
-priv fn copy_text(mut s: Viewer, name: str, id: str, words: str) needs { std.sys.Clock } {
+priv fn copy_text(mut s: Viewer, name: str, id: str, words: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     s.page.later = false
     s.page.copied_at = (std.time.wall_ns() / 1000000000).to_u64()
-    s.clip = .Some(agent_text(name, id, words))
+    let (found, path) = how_called()
+    s.clip = .Some(agent_text(name, id, words, found, path))
     s.page.copy_failed = false
     s.page.notice = "Copied. Now paste it into your agent."
 }
@@ -530,6 +589,20 @@ pub fn page_tick(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process
     if s.page.id_copied != 0 && (std.time.wall_ns() / 1000000000).to_u64() >= s.page.id_copied + 6 {
         s.page.id_copied = 0
     }
+    let (found, path) = how_called()
+    s.page.found = found.clone()
+    s.page.program = path
+    // Only a shell that answered and found no veins needs the repair.
+    if found == "none" && s.page.repair.is_empty() {
+        let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+        if !me.is_empty() && stamp_of("${dir_of(me)}/veins") is .Some(_) {
+            s.page.repair = repair_command(dir_of(me), s.page.home, std.sys.Env.var("SHELL") ?? "")
+            // On Linux a new ~/.bash_profile would hide ~/.profile.
+            if std.os.linux() {
+                s.page.repair = s.page.repair.replace("~/.bash_profile", "~/.bashrc")
+            }
+        }
+    }
     if !on_start(s) {
         return
     }
@@ -540,17 +613,6 @@ pub fn page_tick(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process
             free_name(mut s.page)
         }
         card_tick(mut s.page, if s.page.list_open { s.page.projects.len() } else { 6 })
-    }
-    let answer = taken("path")
-    if answer is .Some(found) && found == "no" {
-        let me: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
-        if !me.is_empty() && stamp_of("${dir_of(me)}/veins") is .Some(_) {
-            s.page.repair = repair_command(dir_of(me), s.page.home, std.sys.Env.var("SHELL") ?? "")
-            // On Linux a new ~/.bash_profile would hide ~/.profile.
-            if std.os.linux() {
-                s.page.repair = s.page.repair.replace("~/.bash_profile", "~/.bashrc")
-            }
-        }
     }
     if s.page.asking != 0 {
         let picked = taken("ask")

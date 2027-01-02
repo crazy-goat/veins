@@ -404,6 +404,9 @@ priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors
                         block(mut v, "d", if why.is_empty() { words } else { "${words} — ${why}" }, 13.0, ui.FACE_SEMIBOLD, k.warning, 320.0)
                     }
                 }
+                if s.edit.on && m.board.shape.is_empty() && m.board.edges.is_empty() {
+                    draw_edges(mut v, s, m, f, cw, ch, k)
+                }
                 // The parts that the change touched: a frame, nothing is dimmed.
                 if !changed.is_empty() {
                     draw_part_marks(mut v, m.outline.boxes, changed, f, cw, ch, k.agent)
@@ -412,9 +415,19 @@ priv fn draw_board(mut v: ui.View<Msg>, s: Viewer, m: Model, l: Looks, k: Colors
         }
         let dragging = s.camera.dragging
         let editing = s.edit.on
+        let edges = editing && m.board.shape.is_empty() && m.board.edges.is_empty()
+        let over = s.edit.edge_over
+        // Not while something is in the hand: its moves must not be lost.
+        let held = s.edit.edge is .Some(_) || s.edit.drag is .Some(_) || s.edit.word_drag is .Some(_) || dragging
+        let size = (m.board.width, m.board.height)
+        let high = ch - strip_h(cw)
         v.on_input({ move e =>
             if editing {
-                edit_input(e, f, dragging)
+                if edges && !held && edge_input(e, f, size, over, cw, high) is .Some(said) {
+                    ui.Reply.Send(said)
+                } else {
+                    edit_input(e, f, dragging)
+                }
             } else if e.kind is .Down { clicks, .. } && clicks < 2u32 {
                 let x = e.x.to_f64()
                 let y = e.y.to_f64()

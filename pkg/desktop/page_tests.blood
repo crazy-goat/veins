@@ -117,7 +117,7 @@ test "a choice keeps the text of each choice" {
         assert mcp.name_from("A bell for my garden gate.") == "garden-gate-bell"
         assert mcp.name_from("") == "my-board"
         assert p.idea.text == "my own wish"
-        assert agent_text("x", "p-2kms00", "").contains("Run \"veins help p-2kms00\" first")
+        assert agent_text("x", "p-2kms00", "", "same", "/b/veins").contains("Run \"veins help p-2kms00\" first")
     }
 }
 
@@ -178,7 +178,7 @@ test "a long dictated text is complete in the text for the agent" {
         words = "${words}Zażółć gęślą jaźń numer $i, lampka świeci w łazience.\n"
     }
     assert words.len() > 1500
-    let text = agent_text("x", "p-1", words)
+    let text = agent_text("x", "p-1", words, "", "")
     assert text.contains(words.trim()) && text.contains("numer 29")
     provide { std.sys.Host } {
         let p = Page {}
@@ -385,9 +385,55 @@ test "one thing to buy is not called things" {
 }
 
 test "the text to go on names the project, its first command and no new design" {
-    let text = continue_text("lamp", "p-2kms00", "/x/lamp.board.json", "")
+    let text = continue_text("lamp", "p-2kms00", "/x/lamp.board.json", "", "")
     assert text.contains("project lamp (ID p-2kms00)") && text.contains("First run: veins check p-2kms00\n")
     assert text.contains("Do not start a new design") && !text.contains("Board file:")
-    let loose = continue_text("lamp", "", "/x y/lamp.board.json", "/b/veins")
+    let loose = continue_text("lamp", "", "/x y/lamp.board.json", "", "/b/veins")
     assert loose.contains("Board file: /x y/lamp.board.json") && loose.contains("veins check \"/x y/lamp.board.json\"") && loose.contains("/b/veins")
+}
+
+test "the texts call the program by the word that works in the shell" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let root = "${home}/tmp/veins-tests/path-${std.sys.Process.pid()}"
+        // The folder of the program, what the PATH holds, the answer.
+        let cases = [
+            ("in", "ln -f \"$$d/app/veins\" \"$$d/bin/veins\"", "same"),
+            ("none", ":", "none"),
+            ("copy", "printf old >\"$$d/bin/veins\"; chmod +x \"$$d/bin/veins\"", "other"),
+            ("with space", ":", "none"),
+            ("link", "ln -s \"$$d/app/veins\" \"$$d/bin/veins\"", "same"),
+        ]
+        try {
+            for (name, put, want) in cases {
+                let d = "$root/$name"
+                let make = "d=$$1; mkdir -p \"$$d/app\" \"$$d/bin\"; printf new >\"$$d/app/veins\"; chmod +x \"$$d/app/veins\"; echo \"PATH='$$d/bin:/usr/bin:/bin'\" >\"$$d/.profile\"; $put"
+                let setup = std.sys.command("/bin/sh")
+                for word in ["-c", make.clone(), "veins", d.clone()] {
+                    std.sys.arg(mut setup, word.clone())
+                }
+                let _ = std.sys.Process.run_status(setup)?
+                let ask = std.sys.command("/usr/bin/env")
+                for word in ["HOME=$d", "SHELL=/bin/sh", "/bin/sh", "-c", PATH_SCRIPT, "veins", "$d/out", "$d/app/veins"] {
+                    std.sys.arg(mut ask, word.clone())
+                }
+                let _ = std.sys.Process.run_status(ask)?
+                let said = std.text.split(std.sys.Fs.read_text("$d/out")?.trim().clone(), "\n")
+                assert said.len() == 2 && said[0] == want
+                assert said[1] == if name == "in" || name == "link" { "$d/bin/veins" } else { "$d/app/veins" }
+                let text = agent_text("x", "p-1", "", said[0], said[1])
+                let (veins, _) = veins_command(said[0], said[1])
+                if want == "same" {
+                    assert veins == "veins" && text.contains("Run \"veins help p-1\"") && text.contains("it is here: $d/bin/veins")
+                } else if name == "with space" {
+                    assert veins == "\"$d/app/veins\"" && text.contains("`\"$d/app/veins\" help p-1`")
+                } else {
+                    assert veins == "$d/app/veins" && !text.contains("\"veins help") && !text.contains("\"veins check")
+                }
+            }
+            std.sys.Fs.remove_tree(root)?
+        } catch {
+            _ => assert false,
+        }
+    }
 }

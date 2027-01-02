@@ -148,6 +148,9 @@ pub enum Msg {
     EditUndo { forward: bool }
     EditBack
     DrawAgain
+    /// An edge of the board under the pointer, and a press on one.
+    EdgeOver { side: Option<u8> }
+    EdgePress { side: u8, x: f64, y: f64, fit: Fit, cw: f64, ch: f64 }
     Unlock
     SetPlace { fixed: bool }
     /// Lock or unlock the tracks of a net.
@@ -342,6 +345,7 @@ pub struct Viewer {
     follow_state: Follow = Follow {}
     live: Live = Live {}
     live_seen: i64 = 0
+    places: Places = Places {}
     /// The side panel: "", "errors", "keys", "step:N", "net:NAME" or "part:REF".
     panel: str = ""
     /// The width of the window at the start, in points.
@@ -1616,6 +1620,7 @@ pub fn run_window(target: str, front: bool) -> u8 needs { Objc, ObjcData, EnvSet
     let shown: Option<bool> = .None
     let asked = !front
     let icon = false
+    let shaped = false
     while open {
         // The window itself has the theme: background and default text.
         if !(shown is .Some(l) && l == a.views[a.active].light) {
@@ -1636,6 +1641,12 @@ pub fn run_window(target: str, front: bool) -> u8 needs { Objc, ObjcData, EnvSet
             let _ = set_icon()
         }
         sharpen(mut r, mut a)
+        // An edge of the board under the pointer: the pointer shows which way.
+        let pointer = edge_pointer(a.views[a.active])
+        if !(pointer is .Default) || shaped {
+            shaped = !(pointer is .Default)
+            let _ = r.with_window(ui.app.MAIN, { win => let _ = ui.Window.set_cursor(mut win, pointer) })
+        }
         if a.views[a.active].want_picture {
             copy_picture(mut r, mut a)
         }
@@ -1950,7 +1961,15 @@ priv fn on_msg(mut s: Viewer, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
                 press(mut s.camera, x, y)
             }
         }
-        Msg.EditMove { x, y, mx, my, scale, shift, alt } => if s.edit.drag is .Some(_) || s.edit.word_drag is .Some(_) {
+        Msg.EdgeOver { side } => s.edit.edge_over = side,
+        Msg.EdgePress { side, x, y, fit, cw, ch } => {
+            stay(mut s)
+            s.finding = false
+            edge_press(mut s, side, x, y, fit, cw, ch)
+        }
+        Msg.EditMove { x, y, mx, my, scale, shift, alt } => if s.edit.edge is .Some(_) {
+            edge_move(mut s, x, y)
+        } else if s.edit.drag is .Some(_) || s.edit.word_drag is .Some(_) {
             edit_move(mut s, mx, my, x, y, scale, shift, alt)
         } else if s.camera.dragging {
             drag_to(mut s.camera, x, y)

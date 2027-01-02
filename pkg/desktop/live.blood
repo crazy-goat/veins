@@ -622,10 +622,70 @@ priv fn look_trial(mut s: Viewer, now_ms: i64) needs { std.sys.Fs, std.sys.Proce
     s.live.n += 1
 }
 
+/// The placement while it works, in this window or on the command line: the
+/// write time and the read time of the shown file (0: nothing is shown), and
+/// the line with the length of the connections.
+pub struct Places {
+    stamp: i64 = 0
+    ms: i64 = 0
+    line: str = ""
+}
+
+/// The parts stand at the places so far, with thin lines and no tracks, at most
+/// two pictures a second. True while they are shown.
+priv fn look_places(mut s: Viewer, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let file = live_path(s.file)
+    let made: i64 = if stamp_of(file) is .Some(st) { st.mtime_ns } else { 0i64 }
+    if made != 0 && (made == s.places.stamp || now_ms < s.places.ms + 500) {
+        return s.places.stamp != 0
+    }
+    let live: Option<mcp.LivePlaces> = if made == 0 {
+        .None
+    } else if text_of_file(file) is .Some(text) {
+        try { .Some(std.json.decode<mcp.LivePlaces>(text)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    if live is .Some(l) && alive(l.pid) {
+        let parsed: Option<mcp.BoardFile> = try { .Some(mcp.load(s.file)?) } catch { _ => .None }
+        if parsed is .Some(f) {
+            let now = mcp.live_board(f, l)
+            let routing = Routing { routed: "", status: "", components: mcp.component_files(now, s.file) }
+            let model: Option<Model> = try {
+                .Some(from_files(file_name(s.file), mcp.format(now), 0i64, routing)?)
+            } catch {
+                _ => .None,
+            }
+            if move model is .Some(m) {
+                if s.good is .Some(old) { m.stage = old.stage.clone() }
+                // A window that stands on the schematic goes to the board once.
+                if s.places.stamp == 0 { s.shown_for_sign = true }
+                s.good = .Some(m)
+                let before = mcp.airwire_mm(f)
+                let was = if before > 0.0 && mcp.all_placed(f) { ", before ${before.to_u64()} mm" } else { "" }
+                s.places = Places { stamp: made, ms: now_ms, line: "Placing the parts: connections ${mcp.airwire_mm(now).to_u64()} mm${was}" }
+                return true
+            }
+        }
+        return s.places.stamp != 0
+    }
+    // A stopped or crashed placement leaves no file.
+    if live is .Some(_) { let _ = try std.sys.Fs.remove(file) }
+    if s.places.stamp != 0 {
+        s.places = Places {}
+        s.seen_valid = false
+        s.checked = ""
+        check(mut s)
+    }
+    false
+}
+
 /// Follow the files of a run: the live file while it goes on, the result at
 /// its end. A run that was too short to be seen flashes its result.
 pub fn look_live(mut s: Viewer) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let now_ms = std.time.wall_ns() / 1000000
+    // The router writes the same file, without places.
+    if !s.run.running && look_places(mut s, now_ms) { return }
     let status = text_of_file(status_path(s.file)) ?? ""
     let parsed: Option<mcp.RunStatus> = try {
         Option<mcp.RunStatus>.Some(std.json.decode<mcp.RunStatus>(status)?)

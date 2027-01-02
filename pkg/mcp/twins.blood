@@ -202,7 +202,7 @@ fn twins_of(f: BoardFile) -> Vec<Vec<Vec<u64>>> {
 /// The arrangement of one twin by itself: its parts alone on a small board,
 /// with only the connections between them. One pose for each part, from the
 /// first part. Empty when the parts found no place.
-fn twin_cell(f: BoardFile, set: Vec<u64>) -> Vec<Pose> needs { std.tasks.Tasks } {
+fn twin_cell(f: BoardFile, set: Vec<u64>) -> Vec<Pose> needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let sub = f.clone()
     sub.parts = Vec.new<Part>()
     sub.nets = Vec.new<Net>()
@@ -233,6 +233,7 @@ fn twin_cell(f: BoardFile, set: Vec<u64>) -> Vec<Pose> needs { std.tasks.Tasks }
         }
     }
     let side = std.f64.ceil(std.f64.sqrt(TWIN_ROOM * area)) + 6.0
+    sub.live = ""
     sub.width = side
     sub.height = side
     let built = problem_of(sub, true, [])
@@ -344,7 +345,7 @@ fn twin_shift(f: BoardFile, sets: Vec<Vec<u64>>, k: u64, dx: f64, dy: f64, turn:
 
 /// The person gave no size: each file also on the other shapes with nearly the
 /// same area. A short placing of each finds the TWIN_SHORT best.
-fn twin_sizes(f: BoardFile, files: Vec<BoardFile>) -> Vec<BoardFile> needs { std.tasks.Tasks } {
+fn twin_sizes(f: BoardFile, files: Vec<BoardFile>) -> Vec<BoardFile> needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let area = f.width * f.height
     let all = files.clone()
     for s in sizes(f) {
@@ -387,7 +388,7 @@ fn twin_price(f: BoardFile) -> (u64, u64, f64) needs { std.tasks.Tasks } {
 /// connections, no more vias and at most TWIN_LONGER of the copper. Else the
 /// places as they are. A part with a set position is in no twin. The parts
 /// that the program placed get new places: only for a run that starts new.
-fn twins_equal(done: Placed) -> Placed needs { std.tasks.Tasks } {
+fn twins_equal(done: Placed) -> Placed needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     if !done.unplaced.is_empty() {
         return done.clone()
     }
@@ -421,6 +422,10 @@ fn twins_equal(done: Placed) -> Placed needs { std.tasks.Tasks } {
     }
     if tries.is_empty() { return done.clone() }
     if size_open(f) { tries = twin_sizes(f, tries) }
+    // Only one of the tries tells the window.
+    for k in 1..tries.len() {
+        tries[k].live = ""
+    }
     let made = std.tasks.par_map(tries.view_of(), { (g: BoardFile) -> Placed => place_with(g, true, PLACE_STEPS) })
     let files = [f.clone()].to_vec()
     for next in made {

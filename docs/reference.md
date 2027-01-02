@@ -133,6 +133,19 @@ The answer lists each light and buzzer, the supply current, the battery hours an
 
 Compared with ngspice on seven ready circuits with the same typical values, currents on average agree within 1.2 % and blink frequencies within 0.5 %.
 
+## Boards joined by a plug (links)
+
+`veins.set.json` beside the boards has the pin names of each link one time, and the list of the boards:
+
+```json
+{"links": {"sensor": ["5V", "GND", "SDA", "SCL"]},
+ "boards": ["main.board.json", "sensor.board.json"]}
+```
+
+A connector part names its link: `{"ref": "J1", "type": "PinHeader-1x4", "link": "sensor"}`. Its pins get the names of the link, in this order. Write `J1.SDA` in nets (`J1.3` also works). A net that uses a link pin has the name of that pin. A link pin that no net uses stays open. The names are printed beside the pins.
+
+`veins check veins.set.json` checks all boards against the links. The check does not say that a plug is safe: join the same names (5V to 5V); a pin header can be turned around. Both files complete: `veins help link`.
+
 ## Check a board file
 
 `bin/veins check` checks a board file like a compiler. It needs no LLM. It only reads files. It gives the same findings as the MCP tool `board_check`, plus the state of the routed file.

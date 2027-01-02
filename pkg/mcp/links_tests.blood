@@ -1,0 +1,33 @@
+namespace mcp
+
+const LINK_SET: str = "{\"links\": {\"sensor\": [\"5V\", \"GND\", \"SDA\", \"SCL\"]}, \"boards\": [\"sensor.board.json\"]}"
+
+fn link_board(plug: str, nets: str) -> BoardFile fails { FileError } {
+    let text = "{\"name\": \"sensor\", \"width\": 50, \"height\": 30, \"parts\": [{\"ref\": \"J1\", \"type\": \"${plug}\", \"link\": \"sensor\"}, {\"ref\": \"R1\", \"type\": \"R-7.62\", \"value\": \"1k\"}], \"nets\": [${nets}]}"
+    read_text_board(text, [(SET_FILE.clone(), LINK_SET.clone())].to_vec())?
+}
+
+const RIGHT_NETS: str = "{\"name\": \"5V\", \"pins\": [\"J1.5V\", \"R1.1\"]}, {\"name\": \"GND\", \"pins\": [\"J1.2\", \"R1.2\"]}"
+
+test "a link gives the pins their names, by name and by number the same" {
+    let f = link_board("PinHeader-1x4", RIGHT_NETS)?
+    assert link_problems(f).is_empty()
+    assert net_of(f, "J1.1") == "5V" && net_of(f, "J1.2") == "GND"
+    // Written back by name, and the field stays.
+    let text = format(f)
+    assert text.contains("\"J1.GND\"") && text.contains("\"link\": \"sensor\"")
+    // The names are printed; SDA and SCL stay open without a word.
+    assert type_of(f.parts[0]) is .Some(t) && plug_word(f, t, "J1", "3") == "SDA"
+    assert mechanical(f.parts[0], "J1.3")
+}
+
+test "swapped nets, five pins and a single link pin" {
+    let f = link_board("PinHeader-1x4", "{\"name\": \"GND\", \"pins\": [\"J1.1\", \"R1.2\"]}")?
+    assert link_problems(f)[0].reason.contains("Write J1.GND in the net GND and J1.5V in the net 5V.")
+    let g = link_board("PinHeader-1x5", RIGHT_NETS)?
+    assert link_problems(g)[0].reason.contains("Use PinHeader-1x4")
+    let one = link_board("PinHeader-1x4", "{\"name\": \"SDA\", \"pins\": [\"J1.SDA\"]}")?
+    let out = Vec.new<Problem>()
+    check_nets(one, pads_of(one.parts), mut out)
+    assert out.is_empty()
+}

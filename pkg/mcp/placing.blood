@@ -284,14 +284,14 @@ fn add_ties(f: BoardFile, now: BoardFile, mut items: Vec<place.Item>, members: V
 /// the mounting holes and the fixed parts.
 /// The parts of a group move as one. Screw terminals and parts with edge true
 /// go to a board edge.
-pub fn place_board(f: BoardFile, all: bool) -> Placed needs { std.tasks.Tasks } {
+pub fn place_board(f: BoardFile, all: bool) -> Placed needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     place_with(f, all, PLACE_STEPS)
 }
 
 /// place_board with a chosen number of annealing moves. The words that the
 /// program writes beside screw terminals are a wish: their room is kept only on
 /// a board that is half empty, and when the places are not worse for it.
-fn place_with(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks } {
+fn place_with(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let done = place_words(source, all, steps)
     if steps != PLACE_STEPS {
         return done
@@ -379,7 +379,7 @@ fn edge_gap(f: BoardFile, ref: str, side: str) -> f64 {
     -1.0
 }
 
-fn place_words(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks } {
+fn place_words(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let bare = source.clone()
     bare.bare_words = true
     let best = place_rows(bare, all, steps)
@@ -431,7 +431,7 @@ fn words_taken(f: BoardFile) -> bool {
     false
 }
 
-fn place_rows(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks } {
+fn place_rows(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let best = place_once(source, all, steps)
     if steps != PLACE_STEPS {
         return best
@@ -485,7 +485,7 @@ fn route_price(f: BoardFile) -> f64 needs { std.tasks.Tasks } {
 /// out and put back better (package place, lns). The quick price of the search
 /// is only an estimate, so the first routing of both boards decides. Parts with
 /// a set position, groups and holes stay.
-fn better_of_both(done: Placed) -> Placed needs { std.tasks.Tasks } {
+fn better_of_both(done: Placed) -> Placed needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     if !done.unplaced.is_empty() { return done.clone() }
     let f = done.file.clone()
     let free = Vec.new<u64>()
@@ -529,7 +529,7 @@ fn better_of_both(done: Placed) -> Placed needs { std.tasks.Tasks } {
     Placed { file: kept.clone(), moved: done.moved, unplaced: Vec.new<str>(), before_mm: done.before_mm, after_mm: airwire_mm(kept), spread: done.spread }
 }
 
-fn place_once(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks } {
+fn place_once(source: BoardFile, all: bool, steps: u64) -> Placed needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let built = problem_of(source, all, [])
     let problem = built.problem.clone()
     let answer = place.solve(problem, steps)
@@ -1112,7 +1112,20 @@ fn problem_of(source: BoardFile, all: bool, only: [u64]) -> Built {
         let w = net_width_of(f, n)
         wide.push(if w >= WIDE_SUPPLY && !is_ground(n.name) { w + 2.0 * SUPPLY_CLEAR } else { 0.0 })
     }
-    let problem = place.Problem { width: f.width, height: f.height, items: items, blocks: blocks, weights: weights, wide: wide }
+    let shown = Vec.new<Vec<(str, f64, f64, u64)>>()
+    if !source.live.is_empty() {
+        for k in 0..members.len() {
+            let list = Vec.new<(str, f64, f64, u64)>()
+            for m in members[k] {
+                // A part that stays where it is has its place already.
+                if items[k].movable || !now.parts[m.0].placed {
+                    list.push((f.parts[m.0].ref.clone(), m.1.dx, m.1.dy, quarter(m.1.rotation) ?? 0))
+                }
+            }
+            shown.push(list)
+        }
+    }
+    let problem = place.Problem { show: place.Show { path: source.live.clone(), parts: shown }, width: f.width, height: f.height, items: items, blocks: blocks, weights: weights, wide: wide }
     Built { locked: locked, rows: fixed_rows, f: f, problem: problem, members: members }
 }
 
@@ -1159,6 +1172,49 @@ fn spread(source: BoardFile, built: Built, spots: [place.Spot]) -> (BoardFile, u
         }
     }
     (out, moved)
+}
+
+/// One place of the file that the placement writes while it works.
+@derive(std.Json) pub struct LivePlace {
+    ref: str
+    x: f64
+    y: f64
+    turn: u64
+}
+
+@derive(std.Json) pub struct LivePlaces {
+    pid: u64
+    width: f64
+    height: f64
+    places: Vec<LivePlace>
+}
+
+/// True when each part of the file has a place.
+pub fn all_placed(f: BoardFile) -> bool {
+    for p in resolved(f).parts {
+        if !p.placed { return false }
+    }
+    true
+}
+
+/// The board with the parts at the places so far, for the picture only.
+pub fn live_board(f: BoardFile, live: LivePlaces) -> BoardFile {
+    let out = f.clone()
+    out.width = live.width
+    out.height = live.height
+    for p in live.places {
+        let rotation = if p.turn == 3 { -90.0 } else { 90.0 * p.turn.to_f64() }
+        out.overrides = without_override(out, p.ref)
+        out.overrides.push(Placement { ref: p.ref.clone(), x: p.x, y: p.y, rotation: rotation, by_hand: false })
+        for i in 0..out.parts.len() {
+            if out.parts[i].ref == p.ref && out.parts[i].placed {
+                out.parts[i].x = p.x
+                out.parts[i].y = p.y
+                out.parts[i].rotation = rotation
+            }
+        }
+    }
+    out
 }
 
 /// The mouth of a USB connector goes to the board edge: a cable must reach it,
@@ -1502,6 +1558,10 @@ pub fn board_place(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, std
         }
     }
     let steps = if !all && kept > 40 { std.num.max(20000, std.num.min(PLACE_STEPS, free * 1000)) } else { PLACE_STEPS }
+    let live = "${run_base(path)}.live.json"
+    sized.live = live.clone()
+    // The window has the places until the board is saved.
+    defer remove_file(live)
     let done = place_with(sized, all, steps)
     if steps == PLACE_STEPS {
         done = better_of_both(done)
@@ -1522,6 +1582,8 @@ pub fn board_place(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, std
             fresh = true
         }
     }
+    // What comes now only tries sizes: nothing to show.
+    done.file.live = ""
     // Parts without room do not block the others.
     let ways = Vec.new<str>()
     let then = ""

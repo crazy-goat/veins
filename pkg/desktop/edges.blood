@@ -1,0 +1,242 @@
+namespace desktop
+
+// The edges of a rectangular board while "Move parts" is on: drag one to make
+// the board smaller or larger (mcp.drag_size). A side is the one on the
+// screen: 0 left, 1 right, 2 top, 3 bottom.
+
+/// An edge is taken this near to its line, points.
+const EDGE_REACH: f64 = 5.0
+
+/// An edge of the board in the hand.
+pub struct EdgeDrag {
+    side: u8
+    /// The board size along the axis of the edge, and the least it can take.
+    from: f64
+    floor: f64
+    size: f64
+    /// Where the pointer took it, the view then, and the room of the board.
+    px: f64
+    py: f64
+    fit: Fit
+    cw: f64
+    ch: f64
+}
+
+/// The same side in the file: from the back, left and right change places.
+fn file_side(side: u8, back: bool) -> u8 {
+    if back && side < 2 { 1 - side } else { side }
+}
+
+/// The edge under the point, None for none.
+pub fn edge_at(f: Fit, w: f64, h: f64, x: f64, y: f64) -> Option<u8> {
+    let (x1, y1) = (f.ox + w * f.scale, f.oy + h * f.scale)
+    let wide = x >= f.ox - EDGE_REACH && x <= x1 + EDGE_REACH
+    let high = y >= f.oy - EDGE_REACH && y <= y1 + EDGE_REACH
+    if high && std.f64.abs(x - f.ox) <= EDGE_REACH {
+        .Some(0u8)
+    } else if high && std.f64.abs(x - x1) <= EDGE_REACH {
+        .Some(1u8)
+    } else if wide && std.f64.abs(y - f.oy) <= EDGE_REACH {
+        .Some(2u8)
+    } else if wide && std.f64.abs(y - y1) <= EDGE_REACH {
+        .Some(3u8)
+    } else {
+        .None
+    }
+}
+
+/// What the mouse says about the edges; None: the event is for the board.
+pub fn edge_input(e: ui.InputEvent, f: Fit, size: (f64, f64), over: Option<u8>, cw: f64, ch: f64) -> Option<Msg> {
+    let x = e.x.to_f64()
+    let y = e.y.to_f64()
+    let at = edge_at(f, size.0, size.1, x, y)
+    match e.kind {
+        .Down { button, .. } => match at {
+            .Some(side) => if button is .Right { .None } else { .Some(Msg.EdgePress { side: side, x: x, y: y, fit: f, cw: cw, ch: ch }) },
+            .None => .None,
+        },
+        .Move => if (at ?? 9u8) == (over ?? 9u8) { .None } else { .Some(Msg.EdgeOver { side: at }) },
+        _ => .None,
+    }
+}
+
+/// Take an edge: find how far it can go.
+pub fn edge_press(mut s: Viewer, side: u8, px: f64, py: f64, f: Fit, cw: f64, ch: f64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    text_leave(mut s)
+    let why: str = if s.live.on { "The program draws tracks now. Stop it first." } else { edit_shut(s) }
+    if !why.is_empty() {
+        s.notice = why
+        return
+    }
+    let loaded = try {
+        Option<mcp.BoardFile>.Some(mcp.load(s.file)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(file) = loaded else {
+        return
+    }
+    if !mcp.plain_rectangle(file) {
+        return
+    }
+    let from = if side < 2 { file.width } else { file.height }
+    let floor = mcp.size_floor(file, file_side(side, f.back))
+    s.notice = ""
+    s.edit.sel = ""
+    s.picked = ""
+    s.edit.edge_over = .Some(side)
+    s.edit.edge = .Some(EdgeDrag { side: side, from: from, floor: floor, size: from, px: px, py: py, fit: f, cw: cw, ch: ch })
+}
+
+pub fn edge_move(mut s: Viewer, px: f64, py: f64) {
+    let .Some(d) = s.edit.edge else {
+        return
+    }
+    let n = d
+    let moved = if n.side < 2 { px - n.px } else { py - n.py }
+    let out = if n.side == 0 || n.side == 2 { 0.0 - moved } else { moved }
+    n.size = mcp.size_within(n.from + out / n.fit.scale, n.from, n.floor)
+    s.camera.hand_x = px
+    s.camera.hand_y = py
+    s.edit.edge = .Some(n)
+}
+
+/// Write the new size, keep the other edge where it is on the screen, and draw
+/// the tracks again.
+pub fn edge_drop(mut s: Viewer) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(d) = s.edit.edge else {
+        return
+    }
+    s.edit.edge = .None
+    if d.size == d.from {
+        return
+    }
+    let why = mcp.drag_size(s.file, file_side(d.side, d.fit.back), d.size)
+    if !why.is_empty() {
+        s.notice = why
+        return
+    }
+    // The places of before are in the old origin.
+    s.edit.undo = []
+    s.edit.redo = []
+    s.edit.back = 0
+    s.edit.moved = []
+    s.live = Live {}
+    s.seen_valid = false
+    look(mut s)
+    if s.good is .Some(m) {
+        let base = fit(m.board.width, m.board.height, d.cw, d.ch, MARGIN)
+        let zoom = d.fit.scale / base.scale
+        let grown = (d.size - d.from) * d.fit.scale
+        let ox = d.fit.ox - if d.side == 0 { grown } else { 0.0 }
+        let oy = d.fit.oy - if d.side == 2 { grown } else { 0.0 }
+        s.camera = Camera { zoom: zoom, px: ox - zoom * base.ox, py: oy - zoom * base.oy }
+    }
+    if stamp_of("${run_base(s.file)}.routed.json") is .Some(_) {
+        let out = mcp.board_reroute(s.file)
+        if out.is_error {
+            s.notice = out.text.clone()
+        } else {
+            s.run = look_run(s.file)
+        }
+        look(mut s)
+    }
+}
+
+pub fn edge_pointer(s: Viewer) -> ui.PointerCursor {
+    if !s.edit.on {
+        return .Default
+    }
+    let side = match s.edit.edge {
+        .Some(d) => Option.Some(d.side),
+        .None => s.edit.edge_over,
+    }
+    match side {
+        .Some(v) => if v < 2 { .ResizeEW } else { .ResizeNS },
+        .None => .Default,
+    }
+}
+
+/// The handles in the middle of the edges; during a drag the new edges and the
+/// size.
+pub fn draw_edges(mut v: ui.View<Msg>, s: Viewer, m: Model, f: Fit, cw: f64, ch: f64, k: Colors) {
+    let (w, h) = (m.board.width, m.board.height)
+    let x0 = f.ox
+    let y0 = f.oy
+    let x1 = f.ox + w * f.scale
+    let y1 = f.oy + h * f.scale
+    let lit: u8 = s.edit.edge_over ?? 9u8
+    let held = false
+    let words = ""
+    if s.edit.edge is .Some(d) {
+        held = true
+        lit = d.side
+        let grown = (d.size - d.from) * f.scale
+        if d.side == 0 { x0 -= grown }
+        if d.side == 1 { x1 += grown }
+        if d.side == 2 { y0 -= grown }
+        if d.side == 3 { y1 += grown }
+        let wide = if d.side < 2 { d.size } else { w }
+        let tall = if d.side < 2 { h } else { d.size }
+        words = "${plain_mm(wide)} x ${plain_mm(tall)} mm"
+        if d.size <= d.floor && d.floor > 10.0 {
+            words = "${words} — stops here: something is in the way"
+        }
+    }
+    let ink = k.you
+    let rim = k.text
+    let away = k.column
+    // What the drag cuts off, as it will be gone.
+    let old = (f.ox, f.oy, f.ox + w * f.scale, f.oy + h * f.scale)
+    v.canvas_static("edges-${x0}-${y0}-${x1}-${y1}-${lit}-${held}-${ink}-${rim}", ui.Size { w: cw.to_f32(), h: ch.to_f32() }, { ctx =>
+        if held {
+            if x0 > old.0 { shade(mut ctx, old.0, old.1, x0, old.3, away) }
+            if x1 < old.2 { shade(mut ctx, x1, old.1, old.2, old.3, away) }
+            if y0 > old.1 { shade(mut ctx, old.0, old.1, old.2, y0, away) }
+            if y1 < old.3 { shade(mut ctx, old.0, y1, old.2, old.3, away) }
+            stroke_line(mut ctx, x0, y0, x1, y0, 2.0, rim)
+            stroke_line(mut ctx, x0, y1, x1, y1, 2.0, rim)
+            stroke_line(mut ctx, x0, y0, x0, y1, 2.0, rim)
+            stroke_line(mut ctx, x1, y0, x1, y1, 2.0, rim)
+        }
+        for side in 0..4u64 {
+            let on = lit == side.to_u8()
+            let cx = if side == 0 { x0 } else if side == 1 { x1 } else { (x0 + x1) / 2.0 }
+            let cy = if side == 2 { y0 } else if side == 3 { y1 } else { (y0 + y1) / 2.0 }
+            if on {
+                if side < 2 { stroke_line(mut ctx, cx, y0, cx, y1, 4.0, ink) } else { stroke_line(mut ctx, x0, cy, x1, cy, 4.0, ink) }
+            }
+            // A pill with a dark rim along the edge.
+            let ax: f64 = if side < 2 { 0.0 } else { 14.0 }
+            let ay: f64 = if side < 2 { 14.0 } else { 0.0 }
+            stroke_line(mut ctx, cx - ax, cy - ay, cx + ax, cy + ay, 11.0, rim)
+            stroke_line(mut ctx, cx - ax, cy - ay, cx + ax, cy + ay, 7.0, ink)
+        }
+    })
+    if held {
+        let left = std.f64.max(4.0, std.f64.min(s.camera.hand_x + 16.0, cw - (words.len().to_f64() * 8.0 + 30.0)))
+        let top = std.f64.max(4.0, std.f64.min(s.camera.hand_y + 12.0, ch - 70.0))
+        let tag = v.style(ui.Style.plain().with_pad_xy(10.0, 6.0).with_radius(8.0).with_font(ui.Font.sized(15.0, ui.FACE_SEMIBOLD)).with_bg(ui.Color.from_rgb(k.column, 1.0)).with_border(1.5, ui.Color.from_rgb(k.you, 1.0)).with_hover_bg(ui.Color.from_rgb(k.column, 1.0)).with_color(ui.Color.from_rgb(k.text, 1.0)))
+        v.col("size", ui.Box { w: ui.Sizing.fixed(cw.to_f32()), h: ui.Sizing.fixed(ch.to_f32()), pad: ui.Insets { left: left.to_f32(), top: top.to_f32() } }) { mut v =>
+            v.button_box("t", words.clone(), ui.Sizing.Hug, ui.Sizing.Hug, tag, Msg.Tick)
+        }
+    }
+}
+
+/// A line with round ends.
+priv fn stroke_line(mut ctx: ui.canvas.Ctx, x0: f64, y0: f64, x1: f64, y1: f64, wide: f64, rgb: u32) {
+    let style = ui.canvas.StrokeStyle { width: wide.to_f32(), ink: ui.Color.from_rgb(rgb, 1.0), dash_period: 0.0, dash_duty: 1.0, caps: 1u32 }
+    ctx.line(ui.canvas.Pt.new(x0.to_f32(), y0.to_f32()), ui.canvas.Pt.new(x1.to_f32(), y1.to_f32()), style)
+}
+
+priv fn shade(mut ctx: ui.canvas.Ctx, x0: f64, y0: f64, x1: f64, y1: f64, rgb: u32) {
+    let style = ui.canvas.StrokeStyle { width: (y1 - y0).to_f32(), ink: ui.Color.from_rgb(rgb, 0.75), dash_period: 0.0, dash_duty: 1.0, caps: 0u32 }
+    let mid = ((y0 + y1) / 2.0).to_f32()
+    ctx.line(ui.canvas.Pt.new(x0.to_f32(), mid), ui.canvas.Pt.new(x1.to_f32(), mid), style)
+}
+
+/// "62", or "62.5".
+priv fn plain_mm(v: f64) -> str {
+    let tenths = std.f64.round(v * 10.0).to_i64()
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}

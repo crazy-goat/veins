@@ -12,7 +12,7 @@ priv fn small_file() -> BoardFile {
 }
 
 test "placement is legal, repeats, and writes only the overrides" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let f = small_file()
     let a = place_board(f, false)
     assert check(a.file).is_empty()
@@ -25,7 +25,7 @@ test "placement is legal, repeats, and writes only the overrides" {
 }
 
 test "all moves the parts but not holes and fixed parts" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let f = small_file()
     f.parts[1].fixed = true
     let a = place_board(f, true)
@@ -36,7 +36,7 @@ test "all moves the parts but not holes and fixed parts" {
 }
 
 test "a group moves as one and a terminal goes to the edge, cable side out" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let f = new_file("t", 40.0, 30.0)
     f.parts.push(Part { ref: "A", kind: "PinSocket-1x4", x: 0.0, y: 0.0, placed: false })
     f.parts.push(Part { ref: "B", kind: "PinSocket-1x4", x: 0.0, y: 0.0, placed: false })
@@ -54,7 +54,7 @@ test "a group moves as one and a terminal goes to the edge, cable side out" {
 }
 
 test "a button does not go under a module" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let f = new_file("t", 50.0, 30.0)
     f.parts.push(Part { ref: "A", kind: "PinSocket-1x4", x: 10.0, y: 8.0 })
     f.parts.push(Part { ref: "B", kind: "PinSocket-1x4", x: 30.0, y: 8.0 })
@@ -105,7 +105,7 @@ test "an edge that is too short is named; a plug without a place keeps none of a
 }
 
 test "a full board is not spread, as the clock is not" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let f = new_file("t", 40.0, 30.0)
     for n in 1..19u64 {
         f.parts.push(Part { ref: "R${n}", kind: "R-7.62", x: 0.0, y: 0.0, placed: false })
@@ -125,7 +125,7 @@ test "a board too small for its parts names a size that was tried" {
 }
 
 test "a board with room gets no word about a larger one" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
     let f = new_file("t", 60.0, 40.0)
     f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 20.0, y: 20.0 })
     assert roomier(f).is_empty()
@@ -146,5 +146,26 @@ test "the own words of a screw terminal are a wish; words by hand keep their str
 test "the six light plugs of dusk-light ask for one edge" {
     for n in 1..7u64 {
         assert BLOCK_DUSK.contains("\"ref\": \"TL${n}\", \"type\": \"Terminal-3.5-1x2\", \"value\": \"LED${n} long leg +\", \"edge\": \"bottom\"")
+    }
+}
+
+test "the places for the window change nothing and a dead run leaves no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let dir = test_dir("live-places")
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let path = "$dir/t.board.json"
+    let live = "$dir/t.live.json"
+    let f = small_file()
+    save(path, f)?
+    let plain = format(place_board(f, false).file)
+    f.live = live.clone()
+    assert format(place_board(f, false).file) == plain
+    let places = std.json.decode<LivePlaces>(std.sys.Fs.read_text(live)?)?
+    assert places.places.len() == 2
+    assert all_placed(live_board(small_file(), places))
+    places.pid = 999999999
+    std.sys.Fs.write_atomic(live, std.bytes.of_str(std.json.encode(places)).view_of())?
+    let _ = settle_dead(path)
+    assert !std.sys.Fs.exists(live)?
     }
 }

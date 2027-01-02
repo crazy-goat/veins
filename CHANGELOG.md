@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- Links for boards that are joined by a plug: `veins.set.json` gives the pin names one time, a connector part has `"link"`, and `veins check veins.set.json` checks the boards (`veins help link`, issue 225).
+- In the window, while "Move parts" is on, drag an edge of a rectangular board to change its size (issue 226).
 - The cases `SOIC-8`, `SOIC-14`, `SOIC-16`, `SOT-23`, `SOT-223` and `TO-220` are in the program: a board can use them with no library and no network. `veins parts find` answers a need with a size ("10k 0603 resistor", "TO-220 transistor", "regulator SOT-223") with a part of that size (#117).
 - `veins parts buy <board> --shop lcsc --codes`: the order file gets the codes, the stock and the prices of LCSC, without an account. Only where the part is certainly the same (#20).
 - Schematic: a wire between two blocks is at most 600 units long. For a longer way the name of the net stands at both ends, so fewer wires cross the page (#38).
@@ -13,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Changed
 
+- The text for your agent says how to call Veins: if `veins` in your PATH is not this program, the commands have the full path (issue 229).
+- While the program places the parts, the window shows them moving to their places, also for `veins place` on the command line (issue 230).
 - The line with the ID at the top of the left column says "Project ID"; the ID and the copy sign stand at the right, as the values below (issue 227).
 - `veins finish` no longer leaves a short connection on a long way round after it lays a wide net again; on the block `quiz` one such track goes from 87 mm to 23 mm (issue 207).
 - A 3.5 mm screw terminal counts as 7 A again, the lowest rating in the data sheets of three usual cheap parts; for more, Veins says which mark to buy (issue 213).
