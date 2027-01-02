@@ -62,6 +62,8 @@ When a web source does not answer, the JSON of `veins find` and `part_find` has 
 
 `veins parts buy <project or board> [--all] [--json] [--csv] [--lang en|pl]` (`--lang pl`: the Polish names of the manual, `--shop lcsc|tme`: an order file for this shop, with its codes (the field `lcsc` of a part, or `tme` of an own component), the quantities and a search link for each part without a code) is the shopping list, one or two lines for each row (`--all`: every field): one row for each product, in three sections (solder on the board, connect to the board, also needed). It shows the fields `why` and `take_care` of the parts and the entries of `also_buy` (a text, or `{"text","qty","for"}`). Missing data shows as "not given". In `--json` each row also has `kind`, `smd`, `pitch` (mm), `uses` (what each connector is for) and `what` (a plain sentence); `why` is what the part does on this board; `missing_values` counts the facts that a buyer needs and that are not given.
 
+`--shop lcsc --codes` also asks the source `jlc-community` for the code, the stock and the price of one in US dollars. Veins takes a code only when the part is certainly the same: the exact type in a body of the same sort, or a resistor or capacitor with the same value, body, legs and enough voltage. All other rows keep their search link. This is community data, not data of LCSC: compare each part on the page before you pay. The board file does not change. It works without an account or a key; `veins providers off jlc-community` stops it.
+
 `check`, `place`, `route`, `finish`, `bend`, `optimize`, `show` and `build` show the notes that the person wrote in the window, each with its `veins answer` command. A note that was shown and has no answer is named again (at most the 3 newest, then "and N more"); with `--json` it has `"shown_before": true`. The MCP tools that work on the board do the same. `veins answer <board> [--json]`, without number and text, lists all notes in full.
 
 `place`, `route`, `bend` and `export` need no approval. Incomplete parts, open pins and electrical errors stop them. You can check the schematic in the window; the commands that write refuse when an agent holds the file.
@@ -254,10 +256,14 @@ Units are millimetres. The origin is the top left corner. The y axis goes down.
 | `LED-5mm` | LED, pitch 2.54 mm. Pin 1 is the cathode. | Pin 1 |
 | `TO92-Wide` | Transistor, 3 leads in one row, pitch 2.54 mm | Pin 1 |
 | `DIP-N` | N pins (even, 4 to 40), rows 7.62 mm apart. Pins go down the left row and up the right row. | Pin 1 |
+| `R-0603`, `R-0805`, `R-1206`, and the same with `C-`, `LED-`, `D-` | SMD parts with two pads. Pin 1 of an LED or a diode is the cathode. | Pin 1 |
+| `SOIC-8`, `SOIC-14`, `SOIC-16` | SMD chip case, pitch 1.27 mm, body 3.9 mm wide. Pins go down the left row and up the right row. | Pin 1 |
+| `SOT-23`, `SOT-223` | SMD case with 3 pins. The tab of `SOT-223` is pin 2. | Pin 1 |
+| `TO-220` | Upright case with 3 pins, pitch 2.54 mm | Pin 1 |
 | `Relay-SRD` | SRD relay. Pins 2 and 5 are the coil. Pin 1 is common. Pins 3 and 4 are contacts. | Pin 1 |
 | `Button-12mm` | Push button 12 x 12 mm. Pins 1 and 2 have two pads each. | Pin 1 |
 
-`part_add` takes no `pins`: the pin order comes from the library. A transistor or a chip is not a bare `TO92-Wide` or `DIP-N`: add it with `from` (for example `lib:BC547`), for a TO92 with `footprint` `TO92-Wide`. A part that no library has needs `component_create`; pins with names need a data sheet link.
+`part_add` takes no `pins`: the pin order comes from the library. A transistor or a chip is not a bare case such as `TO92-Wide`, `TO-220`, `SOT-23`, `DIP-N` or `SOIC-N`: add it with `from` (for example `lib:BC547`), for a TO92 with `footprint` `TO92-Wide`. A part that no library has needs `component_create`; pins with names need a data sheet link.
 
 The board file has an optional `track_width`: the width of each net without its own `width`.
 

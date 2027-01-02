@@ -59,6 +59,7 @@ The folder parts/ beside the board holds copies of the library parts that the bo
   parts [list | fetch <name>...] [--json]   part libraries
   parts buy <board> [--all] [--json] [--csv] [--lang en|pl]   the shopping list: what to buy
   parts buy <board> --shop lcsc|tme   an order file for this shop: codes, quantities, search links
+  parts buy <board> --shop lcsc --codes   also codes, stock and prices from community data, where the part is certain
   mcp                                 MCP server (for an agent that cannot run commands) on stdin and stdout
   help [command]                      this text
   update [--check | --back]           newest published build in place of this one (only when you ask)
@@ -273,7 +274,7 @@ fn given(args: Vec<str>) -> Option<Given> {
             i += 1
         } else if a == "--check" || a == "--back" {
             // update reads them from the arguments.
-        } else if a == "--csv" {
+        } else if a == "--csv" || a == "--codes" {
             // parts buy reads it from the arguments.
         } else if a == "--first" || a == "--add" || a == "--remove" {
             // test reads them from the arguments.
@@ -1125,7 +1126,7 @@ fn bad_option(args: Vec<str>) -> str {
             if i + 1 >= args.len() {
                 return "${a} needs a value"
             }
-        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--check" && a != "--back" && a != "--kicad" && a != "--step" && a != "--stl" && a != "--verbose" && a != "--first" && a != "--add" && a != "--remove" {
+        } else if a.starts_with("--") && a != "--json" && a != "--all" && a != "--again" && a != "--full" && a != "--fast" && a != "--open" && a != "--restore" && a != "--smallest" && a != "--no-focus" && a != "--csv" && a != "--codes" && a != "--check" && a != "--back" && a != "--kicad" && a != "--step" && a != "--stl" && a != "--verbose" && a != "--first" && a != "--add" && a != "--remove" {
             return "unknown option ${a}"
         }
     }
@@ -2015,6 +2016,18 @@ fn run_command(name: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
             if args[i] == "--shop" && i + 1 < args.len() { shop = args[i + 1].lower() }
         }
         if !shop.is_empty() && !mcp.SHOPS.to_vec().contains(shop) { return misuse("--shop is lcsc or tme, not ${shop}") }
+        if args.contains("--codes") {
+            if shop != "lcsc" { return misuse("--codes works with --shop lcsc only") }
+            try {
+                let list = mcp.buy_list(mcp.load(path)?, "en")
+                let (found, problem) = mcp.shop_offers(list)
+                say(mcp.offers_csv(list, found))
+                std.sys.Stdio.eprintln(mcp.offers_next(list, found, problem))
+                return if found.is_empty() && !problem.is_empty() { 1 } else { 0 }
+            } catch {
+                mcp.FileError { message } => return refused(path, message),
+            }
+        }
         let format = if !shop.is_empty() { shop.clone() } else if g.json { "json" } else if args.contains("--csv") { "csv" } else { "table" }
         // The project's ID is shorter than a path.
         let said: str = match mcp.project_of(path) { .Some(p) => p.id.clone(), .None => g.words[1].clone() }
