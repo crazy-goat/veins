@@ -514,7 +514,8 @@ fn run_tracks(path: str, name: str, g: Given) -> u8 needs { std.tasks.Tasks, std
 /// Route or bend: start the run and wait for its end.
 fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
     let stages: str = if name == "board_optimize" { g.tune.clone() } else { "${if g.fast { ",\"stages\":\"fast\"" } else { "" }}${g.tune}" }
-    let finished = name == "board_route" && mcp.rounding(path) == "round"
+    // Read before the run writes new tracks.
+    let grown = if name == "board_route" { mcp.grown_line(path) } else { "" }
     let started = tool(name, "\"file\":${std.json.encode(path)}${stages}")
     if started.1 {
         return refused(path, started.0)
@@ -613,8 +614,8 @@ fn tracks_run(path: str, name: str, g: Given, stop: std.sys.SignalWatcher) -> u8
         if !g.json && !open && mcp.rounding(path) == "straight" {
             say("Look at the board (veins show ${path}). Not content: move parts, veins route again. Content: veins finish ${path}")
         }
-        if !g.json && finished {
-            say("Tracks near the change are laid again; finish again at the end: veins finish ${path}")
+        if !g.json && !grown.is_empty() {
+            say(grown)
         }
         return if open { 1 } else { 0 }
     }
@@ -2182,8 +2183,12 @@ pub fn main() -> u8 {
 fn placed_said(path: str, answer: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lost = Vec.new<str>()
     let why = Vec.new<str>()
+    let moved: u64 = 1
     try {
         let v = std.json.Value.parse(answer)?
+        if v.get_view("moved").and_then({ move n => n.as_i64() }) is .Some(n) && n == 0 {
+            moved = 0
+        }
         if v.get_view("resized") is .Some(line) && line.as_str() is .Some(said) {
             say(said)
         }
@@ -2222,7 +2227,7 @@ fn placed_said(path: str, answer: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
             say("  ${x}")
         }
     }
-    say(std.text.replace(mcp.places_note(path), "board_place size ", "veins place ${path} --size "))
+    say(std.text.replace(mcp.places_note(path, moved), "board_place size ", "veins place ${path} --size "))
     say("see: veins check ${path}")
     if lost.is_empty() { 0 } else { 1 }
 }

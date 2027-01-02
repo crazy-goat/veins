@@ -1616,7 +1616,7 @@ pub fn board_place(args: std.json.Value) -> ToolOut needs { std.tasks.Tasks, std
     if !again.is_empty() {
         note.push("\"placed_again\": ${std.json.encode("${std.text.join(again, ", ")}: the old place broke its \"edge\" or the outline, placed again")}, ")
     }
-    note.push("\"places\": ${std.json.encode(places_note(path))}, ")
+    note.push("\"places\": ${std.json.encode(places_note(path, done.moved))}, ")
     let text = "{${note}\"moved\": ${done.moved}, \"no_place\": ${std.json.encode(done.unplaced)}, \"airwire_before_mm\": ${num(done.before_mm)}, \"airwire_after_mm\": ${num(done.after_mm)}, ${fields}}"
     ToolOut { text: text, is_error: false, image: "" }
 }
@@ -1729,11 +1729,16 @@ fn by_hand(f: BoardFile, ref: str) -> bool {
 }
 
 /// Where the places are, and where the parts that a person touches stand.
-pub fn places_note(path: str) -> str needs { std.sys.Fs } {
+pub fn places_note(path: str, moved: u64) -> str needs { std.sys.Fs } {
     let f = try {
         load(path)?
     } catch {
         FileError { .. } => return "",
+    }
+    let size = size_line(f)
+    let also = if size.is_empty() { "" } else { "\n${size}" }
+    if moved == 0 {
+        return "No part moved: the parts stay where they are. To spread them: board_place size ${num(f.width)}x${num(f.height)}${also}"
     }
     let set = Vec.new<str>()
     let touched = Vec.new<str>()
@@ -1752,8 +1757,6 @@ pub fn places_note(path: str) -> str needs { std.sys.Fs } {
     let here = if touched.is_empty() { "" } else { " Now: ${std.text.join(touched, "; ")}." }
     let shown: str = if set.len() > 12 { "${std.text.join(set.slice(0, 12), ", ")} and ${set.len() - 12} more" } else { std.text.join(set, ", ") }
     let own = if set.is_empty() { "" } else { " Set by you: ${shown}." }
-    let size = size_line(f)
-    let also = if size.is_empty() { "" } else { "\n${size}" }
     "written into ${path}: overrides.placement. To fix a part, write x, y in the part; this wins.${own}${here}${also}"
 }
 

@@ -137,13 +137,42 @@ fn same_kind(kind: str, known: str) -> bool {
     !a.is_empty() && !b.is_empty() && (a[0] == b[0] || a[0].len() >= 4 && distance(a[0], b[0]) <= 1)
 }
 
+/// The words of a name, small, cut also at a capital letter: DCJack is "dc jack".
+/// Units and "pin" are no words of a part.
+fn type_words_of(name: str) -> Vec<str> {
+    let spaced = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let upper = c >= 65 && c <= 90
+        let starts = upper && i > 0 && (name.byte(i - 1) >= 97 && name.byte(i - 1) <= 122 || i + 1 < name.len() && name.byte(i + 1) >= 97 && name.byte(i + 1) <= 122 && name.byte(i - 1) >= 65 && name.byte(i - 1) <= 90)
+        spaced = "${spaced}${if starts { " " } else { "" }}${name[i..i + 1]}"
+    }
+    letter_runs(spaced).filter(|w| w.len() > 1 && !["mm", "hz", "mhz", "khz", "pin", "pins"].to_vec().contains(w))
+}
+
+/// The number at the end of a name such as Header-4, or "". In 2x3 it is not
+/// the number of pins.
+fn last_number(name: str) -> str {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) >= 48 && name.byte(at - 1) <= 57 { at -= 1 }
+    if at == 0 || at == name.len() { return "" }
+    let before = name.byte(at - 1)
+    if before == '.' || (before | 32) == 'x' && !name[0..at].lower().ends_with("1x") { return "" }
+    name[at..name.len()].clone()
+}
+
 /// Real parts for a word such as R or Screw-5.08-2, or "". Each name exists.
 /// All words of the name count, so USB-Socket gets no pin socket.
 fn short_advice(kind: str) -> str {
     let said = word_advice(kind.lower())
-    if !said.is_empty() || same_kind(kind, nearest_type(kind)) { return said }
-    let words = letter_runs(kind).filter(|w| w.len() > 1 && w != "mm" && w != "pin" && w != "pins")
-    word_advice(std.text.join(words, ""))
+    if said.is_empty() {
+        // PinHeader-1xN is nearly a type: the proposal of the type is better.
+        if kind.contains("1x") && same_kind(kind, nearest_type(kind)) { return said }
+        said = word_advice(std.text.join(type_words_of(kind), ""))
+    }
+    let n = last_number(kind)
+    if !n.is_empty() && part_type("PinHeader-1x${n}") is .Some(_) { said = std.text.replace(said, "1x2", "1x${n}") }
+    said
 }
 
 /// What to write in place of an unknown type: always a name that exists. The N
@@ -154,8 +183,8 @@ fn type_advice(kind: str) -> str {
     let best = nearest_type(kind)
     let hole = kind.len() > 1 && (kind.byte(0) | 32) == 109 && kind.byte(1) >= 48 && kind.byte(1) <= 57
     if !same_kind(kind, best) || best == "M3" && !hole {
-        let runs = letter_runs(kind)
-        return "no type has a name like this: search with veins parts find ${if runs.is_empty() { kind } else { runs[0].clone() }}"
+        let words = type_words_of(kind)
+        return "no type has a name like this: search with part_search {\"words\":${std.json.encode(if words.is_empty() { kind } else { std.text.join(words, " ") })}}"
     }
     if !best.ends_with("N") { return "did you mean ${best}?" }
     let family = best[0..best.len() - 1]

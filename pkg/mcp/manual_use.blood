@@ -326,7 +326,46 @@ fn control_names(f: BoardFile, lang: str, items: Vec<Item>) -> Vec<str> {
 fn use_hint(f: BoardFile) -> str {
     let names = control_names(f, "en", items_of(f))
     let these = if names.is_empty() { "" } else { " Say what each one does: ${std.text.join(names.slice(0, std.num.min(names.len(), 8)), ", ")}." }
-    "The board file has no use text for the person. Add it (write what is true for this board).${these} For example: veins note <file> '{\"first_power\": \"Connect the battery. The red light comes on. Nothing happens: check the battery.\"}' (MCP: manual_note)"
+    let said = board_example(f, items_of(f))
+    let example: str = if said.0.is_empty() { " With: veins note <file> '{\"first_power\": \"...\"}'" } else {
+        let light = if said.2.is_empty() { "" } else { " ${said.2}" }
+        " For example: veins note <file> '{\"first_power\": \"${said.0}.${light} Nothing happens: check ${said.1}.\"}'"
+    }
+    "The board file has no use text for the person. Add it (write what is true for this board).${these}${example} (MCP: manual_note)"
+}
+
+/// "light", "button", "light and button" or "": what the board has.
+fn control_words(items: Vec<Item>) -> str {
+    let words = Vec.new<str>()
+    if items.any(|x| x.kind == "LED") { words.push("light") }
+    if items.any(|x| x.kind == "BTN") { words.push("button") }
+    if items.any(|x| ["SW", "KNOB", "POT"].to_vec().contains(x.kind)) { words.push("switch or knob") }
+    std.text.join(words, " and ")
+}
+
+/// An example from the parts of the board: how it gets power, the part to
+/// check, and what a light then does. "" where the board has no such part.
+fn board_example(f: BoardFile, items: Vec<Item>) -> (str, str, str) {
+    let power = ""
+    let at = ""
+    for x in items {
+        if x.kind == "HOLDER" {
+            power = "Put the battery into ${x.p.ref}"
+            at = x.p.ref.clone()
+            break
+        }
+        if power.is_empty() && ["TERM", "CONN", "HDR", "SOCK", "USB"].to_vec().contains(x.kind) && first_rating(x.p.value, "v") is .Some(_) {
+            power = "Connect ${x.p.value} to ${x.p.ref}"
+            at = x.p.ref.clone()
+        }
+    }
+    let light = ""
+    for x in items {
+        if light.is_empty() && x.kind == "LED" {
+            light = "The ${panel_label(f, x.p.ref)}${colour_light("en", x.p.value)} comes on."
+        }
+    }
+    (power, at, light)
 }
 
 fn net_word(f: BoardFile, lang: str, x: Item, pin: str) -> str {

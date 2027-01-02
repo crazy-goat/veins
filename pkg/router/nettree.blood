@@ -171,9 +171,13 @@ fn tree_net(base: board.Board, net: str) -> (board.Board, Vec<str>) needs { rout
     (work, lost)
 }
 
+/// A pushed net that comes back more than twice its straight tree and this much
+/// longer than before (mm) goes a long way round.
+const TREE_ROUND_MM: f64 = 10.0
+
 /// One try for one net: the net as one tree, then the nets that it pushed away
-/// laid again. A board only when it is cheaper, with nothing open and no new
-/// rule error; and one line that says what the try gave.
+/// laid again. A board only when it is cheaper, with nothing open, no new rule
+/// error and no pushed net that goes a long way round; and one line that says what the try gave.
 pub fn tree_try(cur: board.Board, cur_sc: Score, net: str, w: Weights) -> (Option<board.Board>, str) {
     provide { route.Sink.Null, route.Timer.Null } {
         let (cand, lost) = tree_net(cur, net)
@@ -187,6 +191,12 @@ pub fn tree_try(cur: board.Board, cur_sc: Score, net: str, w: Weights) -> (Optio
         cand = prune_nets(cand, lost.view_of())
         let s = score_without_drc(cand, "")
         let said = "pushed ${json_str_list(lost.view_of())}: ${cur_sc.vias} to ${s.vias} vias, ${std.f64.round(cur_sc.len)} to ${std.f64.round(s.len)} mm, open ${s.missing}, net ${std.f64.round(loose_len(cur, net))} to ${std.f64.round(loose_len(cand, net))} mm"
+        // The later steps lay one connection at a time: a net that the tree sends a
+        // long way round stays long.
+        for n in lost {
+            let len = loose_len(cand, n)
+            if len > 2.0 * net_mst(cand, n) && len > loose_len(cur, n) + TREE_ROUND_MM { return (Option.None, "$said, $n goes the long way round") }
+        }
         // The gain must come from the tree: a net that gets longer is no tree gain.
         if loose_len(cand, net) > loose_len(cur, net) - EPS { return (Option.None, said) }
         if score_if_cheaper(cand, cur_sc, w) is .Some(_) { return (Option.Some(cand), said) }

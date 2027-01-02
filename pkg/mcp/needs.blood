@@ -410,7 +410,18 @@ fn any_by_hand(hits: Vec<FindHit>) -> bool {
 
 /// The best parts for one need, at most three. Scripts and check use it too.
 pub fn find_parts(asked: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
-    let found = true_size_notes(english(asked), named_type_first(asked.trim(), honest(english(asked), matches(asked))))
+    let first = honest(english(asked), matches(asked))
+    // "slideswitch" finds nothing: try it as two words.
+    let word: str = asked.trim().clone()
+    if first.is_empty() && !word.contains(" ") && !word.contains(":") {
+        for i: u64 in 3..word.len() {
+            if first.is_empty() && i + 3 <= word.len() {
+                let two = "${word[0..i]} ${word[i..word.len()]}"
+                first = honest(english(two), matches(two))
+            }
+        }
+    }
+    let found = true_size_notes(english(asked), named_type_first(asked.trim(), first))
     if parts.source_on("kicad") {
         return found.clone()
     }
@@ -426,17 +437,19 @@ pub fn find_parts(asked: str) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } 
 
 /// The exact name of a built-in type is always the first result.
 fn named_type_first(asked: str, found: Vec<FindHit>) -> Vec<FindHit> needs { std.sys.Fs, std.sys.Env } {
-    let .Some(name) = builtin_name(asked) else {
-        return found.clone()
-    }
-    let .Some(first) = hit_of(name, "", "built-in type of this name") else {
+    // A full name with lib: or kicad: is treated the same way.
+    let full = asked.starts_with("lib:") || asked.starts_with("kicad:")
+    let name: str = builtin_name(asked) ?? (if full { asked.clone() } else { "" })
+    if name.is_empty() { return found.clone() }
+    let said = if full { "the part of this name" } else { "built-in type of this name" }
+    let .Some(first) = hit_of(name, "", said) else {
         return found.clone()
     }
     // The same part of the normal search keeps its value and notes.
     for h in found {
         if h.from == name {
             first = h.clone()
-            first.why = "built-in type of this name; ${h.why}"
+            first.why = "${said}; ${h.why}"
         }
     }
     let out = [first].to_vec()
