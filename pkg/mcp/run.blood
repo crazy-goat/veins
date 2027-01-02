@@ -91,6 +91,8 @@ const START_WAIT_MS: u64 = 10000
     back: u64 = 0
     /// The line about the first tests that the run wrote.
     wrote: str = ""
+    /// What the repair of open pins did, in plain words.
+    repair: str = ""
 }
 
 /// What a new run on the same input keeps of the status before it.
@@ -1028,31 +1030,23 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
         if stage == "route" {
             b = if route_until == 0 { if most == 0 || optimize.quick_price(with_copper(f, b)).open <= BIG_LINKS { linked_open(f, b) } else { b.clone() } } else { more_steps(path, f, b, status.hash.clone(), route_until + MORE_MS) }
         }
-        // An open net after the route: a part that the program placed may
-        // stand in its lane. Move one and route all again.
-        // Open GND alone is no reason: the next stages join it, and a part
-        // move costs a whole routing.
-        if stage == "route" && most == 0 && signal_open(f, b) {
-            let until = now_ms() + RESCUE_MS
-            for place in rescue_places(f, b) {
-                if now_ms() >= until || route_until > 0 && now_ms() >= route_until || gone(path) { break }
-                let fresh = holes_kept(path, to_board(place.0))
-                let got = if plane_on(place.0) { plane_stage(stage, fresh, place.0.ground_plane != "yes", last, "${base}.progress", route_until) } else { run_stage(stage, mut fresh, "${base}.progress", route_until) }
-                got = linked_open(place.0, got)
-                if optimize.quick_price(with_copper(place.0, got)).open > 0 { continue }
-                if !save_moved(path, f, place.0) { break }
-                std.sys.Stdio.eprintln("veins-mcp: an open net: ${place.1}, all nets routed again")
-                f = place.0.clone()
-                status.hash = input_hash(f)
-                b = got
-                break
+        // Pins that stay open: the program repairs it itself. A run that may
+        // not move parts, a trial and a very large board are left as they are.
+        if stage == "route" && most == 0 && kind != "trial" && kind != "full:still" {
+            let got = repair_open(path, f, b)
+            f = got.file.clone()
+            status.hash = input_hash(f)
+            b = got.board.clone()
+            status.repair = got.said.clone()
+            for end in [".repair.progress", ".repair.live.json", ".repair.live.try.json"] {
+                let _ = remove_file("${base}${end}")
             }
         }
         if stage == "drops" { b = clear_of_holes(b.clone(), hole_need(path)) }
         // No stage leaves a track that ends in nothing.
         b = router.trim_loose(b)
         let label = stage.clone()
-        if stage == "route" && route_until > 0 && now_ms() >= route_until { label = "route, stopped at the time limit with the best result so far" }
+        if stage == "route" && route_until > 0 && now_ms() >= route_until && status.repair.is_empty() { label = "route, stopped at the time limit with the best result so far" }
         // The measure of a board takes seconds: each board is measured once.
         let was = if status.results.is_empty() && stage == "route" {
             // Nothing is compared with the board before the route.
@@ -1146,6 +1140,7 @@ fn work(path: str, kind: str, mut status: RunStatus) needs { std.tasks.Tasks, st
         status.wrote = write_first(path, true)
         let words = run_words(status.optimize)
         let said: str = if words.is_empty() && !status.wrote.is_empty() { "Drew the tracks" } else { words }
+        if !status.repair.is_empty() { said = "${said}. ${status.repair[0..status.repair.len() - 1]}" }
         let _ = history_record(path, "program", said)
     }
     status.state = "done"
@@ -1560,6 +1555,9 @@ fn status_of(args: std.json.Value, full: bool) -> ToolOut needs { std.sys.Fs, st
             out.push(", \"connections_done\": ${count.0}, \"connections\": ${count.1}, \"progress\": \"${count.0} of ${count.1} connections\"")
         }
     }
+    if !s.repair.is_empty() {
+        out.push(", \"repair\": ${std.json.encode(s.repair)}")
+    }
     if state == "failed" {
         out.push(", \"reason\": ${std.json.encode(reason)}")
     }
@@ -1701,7 +1699,8 @@ fn said_of_state(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs,
             return "The optimization is over. All pins are connected. ${opt_words(o)}. ${if o.gains > 0 { "The factory files are old now: run board_factory and board_export again." } else { "Nothing got better; the files are unchanged." }}"
         }
         if last_open == 0 {
-            return "The run is over. All pins are connected.${change}${after_route(path, s)}"
+            let repair: str = if s.repair.is_empty() { "" } else { " ${s.repair}" }
+            return "The run is over. All pins are connected.${repair}${change}${after_route(path, s)}"
         }
         let pins = Vec.new<str>()
         let nets: Vec<Net> = match try load(path) {
@@ -1726,7 +1725,7 @@ fn said_of_state(path: str, s: RunStatus, state: str) -> str needs { std.sys.Fs,
                 }
             }
         }
-        return "The run is over. ${last_open} connections are open.${change} Open: ${std.text.join(pins, "; ")}. ${in_the_way(path, first_open)} ${places_line(path)}${if way_out.is_empty() { "" } else { " ${way_out}" }}"
+        return "The run is over. ${last_open} connections are open.${change} Open: ${std.text.join(pins, "; ")}. ${in_the_way(path, first_open)}${if s.repair.is_empty() { "" } else { " ${s.repair}" }} ${places_line(path)}${if way_out.is_empty() { "" } else { " ${way_out}" }}"
     }
     if s.stage == "optimize" && s.optimize is .Some(o) {
         return "The router works, nothing is wrong. It optimizes the board: ${opt_words(o)}. The board is complete all the time; call route_status again in about 20 s (or with wait). Do not call ${SPOILS}."
