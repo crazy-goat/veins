@@ -161,6 +161,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 - 2026-12-31 The new layout, first part: the four rows open their views (the view switch is gone, the code is in the menu "⋯", keys 1 to 4), Placement shows the tracks pale, a plain parts list, "Ground" with a gear below Tracks, "2D | 3D" top left, the ready state has "Make the factory files" and "Make the manual"; factory files are current again when the board is the same (undo).
 - 2026-12-31 `veins parts buy` is short: facts once, `--all` for everything; at a terminal one sentence about missing descriptions; "Timer chip ICM7555 (DIP-8)" instead of the library placeholder.
 
+- `veins help json nets` shows the current and the width of each track type, and how to make an own type from a current. `veins help track_types` opens the same page (#245).
 - Links for boards that are joined by a plug: `veins.set.json` gives the pin names one time, a connector part has `"link"`, and `veins check veins.set.json` checks the boards (`veins help link`, issue 225).
 - In the window, while "Move parts" is on, drag an edge of a rectangular board to change its size (issue 226).
 - The cases `SOIC-8`, `SOIC-14`, `SOIC-16`, `SOT-23`, `SOT-223` and `TO-220` are in the program: a board can use them with no library and no network. `veins parts find` answers a need with a size ("10k 0603 resistor", "TO-220 transistor", "regulator SOT-223") with a part of that size (#117).
