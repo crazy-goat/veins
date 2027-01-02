@@ -29,3 +29,35 @@ test "optimize can put back the board file and the tracks of before" {
     }
     }
 }
+
+test "every field of the help topic manual is known to check" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("manual-fields"), "")
+        let _ = told(path, "manual_note", ",\"first_power\":\"Connect 5 V.\",\"program\":\"Use USB.\"")
+        let _ = told(path, "manual_note", ",\"first_test\":[{\"do\":\"Connect power.\",\"see\":\"D1 lights.\",\"else\":\"Check J1.\"}]")
+        let _ = told(path, "manual_note", ",\"also_buy\":[{\"text\":\"wire\",\"qty\":2,\"for\":\"J1\",\"buy\":\"red wire\"}]")
+        let _ = told(path, "manual_note", ",\"ref\":\"R1\",\"text\":\"Pull-up.\",\"buy\":\"10 k\",\"own_page\":true")
+        let _ = told(path, "manual_note", ",\"title\":\"Case\",\"text\":\"Close it.\",\"parts\":[\"R1\"],\"after\":\"First\"")
+        let file = read_maybe(path) ?? ""
+        for key in ["first_power", "first_test", "program", "also_buy", "own_page", "pages", "title", "after", "qty", "for", "buy", "text", "parts", "do", "see", "else"] {
+            assert file.contains("\"${key}\"")
+        }
+        assert unknown_keys(file).is_empty()
+        assert !told(path, "board_check", "").contains("unknown_fields_lost_on_write")
+        // "remove" takes an also_buy entry out and leaves no unknown field.
+        let _ = told(path, "manual_note", ",\"also_buy\":[{\"text\":\"wire\",\"remove\":true}]")
+        let file = read_maybe(path) ?? ""
+        assert unknown_keys(file).is_empty()
+        assert !told(path, "board_check", "").contains("unknown_fields_lost_on_write")
+        // A wrong field in place of first_test still gives the warning.
+        std.sys.Fs.write(path, bytes_of(file.replace("\"first_test\"", "\"first_tets\"")))?
+        let lost = unknown_keys(read_maybe(path) ?? "")
+        assert lost.contains("first_tets") && lost.contains("do") && lost.contains("see") && lost.contains("else")
+        assert told(path, "board_check", "").contains("unknown_fields_lost_on_write") && told(path, "board_check", "").contains("first_tets")
+        // A short step key at another place is still a spelling mistake.
+        std.sys.Fs.write(path, bytes_of(file.replace("\"ref\": \"R1\"", "\"ref\": \"R1\", \"do\": \"stray\"")))?
+        assert unknown_keys(read_maybe(path) ?? "").contains("do")
+    }
+    }
+}

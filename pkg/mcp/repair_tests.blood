@@ -1,0 +1,47 @@
+namespace mcp
+
+// R1 has a set position, R2 was moved by a person, R3 has a place from the program.
+fn placed_board() -> Option<BoardFile> {
+    let text = "{\"name\": \"s\", \"parts\": [{\"ref\": \"R1\", \"type\": \"R-7.62\", \"x\": 10, \"y\": 10}, {\"ref\": \"R2\", \"type\": \"R-7.62\"}, {\"ref\": \"R3\", \"type\": \"R-7.62\"}], \"nets\": [{\"name\": \"A\", \"pins\": [\"R1.1\", \"R2.1\", \"R3.1\"]}], \"overrides\": {\"board\": {\"width\": 40, \"height\": 30}, \"placement\": [{\"ref\": \"R2\", \"x\": 30, \"y\": 20, \"rotation\": 0, \"by_hand\": true}, {\"ref\": \"R3\", \"x\": 20, \"y\": 25, \"rotation\": 0}]}}"
+    try { .Some(parse(text)?) } catch { FileError { .. } => .None }
+}
+
+test "a larger board keeps the parts of the person and the size stays the program's" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let .Some(f) = placed_board() else {
+            assert false
+            return
+        }
+        let .Some(g) = enlarged(f, 60.0, 45.0, true, true) else {
+            assert false
+            return
+        }
+        assert g.width == 60.0 && g.auto_w == 60.0 && g.height == 45.0 && g.auto_h == 45.0
+        let now = resolved(g)
+        assert now.parts[0].x == 10.0 && now.parts[0].y == 10.0
+        assert now.parts[1].x == 30.0 && now.parts[1].y == 20.0
+    }
+    }
+}
+
+test "a board with all pins connected is not repaired" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-tests/repair-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/a.board.json"
+        let file = "\"file\":${std.json.encode(path)}"
+        let _ = robot_call(path, "board_new", "{${file},\"name\":\"a\",\"width\":30,\"height\":20}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R1\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "part_add", "{${file},\"ref\":\"R2\",\"type\":\"R-7.62\"}")
+        let _ = robot_call(path, "net_add", "{${file},\"name\":\"A\",\"pins\":[\"R1.1\",\"R2.1\"]}")
+        let _ = robot_call(path, "board_place", "{${file}}")
+        assert run_worker(path, "fast") == 0
+        assert repair_line(path).is_empty()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    }
+}

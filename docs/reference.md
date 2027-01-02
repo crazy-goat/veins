@@ -316,6 +316,13 @@ The worker is the same program with the arguments `route-worker <file> <kind>`. 
 
 The routed file records a hash of the board input (`input_hash`). A change of a `value` or of the board name does not change it. When the copper input changes, `board_show` does not draw the old tracks, and `route_status` says `out_of_date`. Run `board_route` again.
 
+When pins stay open after "Connect pins", the program repairs it itself (boards up to 120 parts, not with `move_parts` false):
+
+1. It moves a part that the program placed, near an open pin, and routes all nets again.
+2. It places the parts of the program on a larger board, up to 1.5 times the sides. A size that the person gave never changes: the larger size is then only tried and named in the answer.
+
+A part with a set position, a part that a person moved and a locked track stay. Only a board with all pins connected is taken; else the board stays and the answer names the open pins. The repair takes at most 60 s and 2 s more for each part (at most 180 s; a step that runs then ends first). The field `repair` of `route_status` says what changed. Undo takes the change back in one step.
+
 A full run on a large board takes minutes. Set `BLOOD_THREADS` to limit the number of threads.
 
 Example, one message per line on stdin:
