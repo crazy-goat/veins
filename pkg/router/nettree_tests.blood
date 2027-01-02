@@ -71,3 +71,26 @@ test "a net that is a straight chain is not tried" {
     let routed = route_board(b, "")
     assert tree_nets(routed).is_empty()
 }
+
+fn nt_track(net: str, x0: f64, y0: f64, x1: f64, y1: f64) -> board.Route {
+    board.Route { net: net.clone(), pieces: [board.Piece { kind: "line", x0: x0, y0: y0, x1: x1, y1: y1 }].to_vec(), layer: "top" }
+}
+
+test "a tree that sends a pushed net the long way round is not kept" {
+    // All pads on the front: WIDE goes the long way round the straight track T.
+    let pads = Vec.new<board.Pad>()
+    for p in [("A", "WIDE", 10.0_f64, 20.0_f64), ("B", "WIDE", 26.0, 20.0), ("C", "WIDE", 48.0, 20.0), ("D", "T", 32.0, 10.0), ("E", "T", 32.0, 30.0)] {
+        pads.push(board.Pad { id: p.0.clone(), x: p.2, y: p.3, w: 1.7, h: 1.7, shape: "rect", side: "top", net: p.1.clone() })
+    }
+    let routes = Vec.new<board.Route>()
+    routes.push(nt_track("WIDE", 10.0, 20.0, 26.0, 20.0))
+    routes.push(nt_track("WIDE", 26.0, 20.0, 26.0, 38.0))
+    routes.push(nt_track("WIDE", 26.0, 38.0, 48.0, 38.0))
+    routes.push(nt_track("WIDE", 48.0, 38.0, 48.0, 20.0))
+    routes.push(nt_track("T", 32.0, 10.0, 32.0, 30.0))
+    let b = board.Board { name: "round", width: 50.0, height: 40.0, track_width: 0.3, clearance: 0.2, pads: pads, nets: ["WIDE", "T"], routes: routes, keepouts: Vec.new<Vec<geom.Pt>>() }
+    assert missing_count(b, "") == 0
+    let (got, said) = tree_try(b, score(b, ""), "WIDE", Weights { via: 20.0 })
+    assert said.ends_with("T goes the long way round")
+    assert got is .None
+}

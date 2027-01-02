@@ -1410,14 +1410,10 @@ pub fn board_route(args: std.json.Value) -> ToolOut needs { std.sys.Fs, std.sys.
         }
     }
     let full = args.get_view("full").and_then({ move v => v.as_bool() }) ?? false
-    let finished = rounding(path) == "round"
     let run = if full { "finish" } else if !again && changed_since_route(path) { "partial" } else { kind.clone() }
     let out = start_tool(args, run)
     if !out.is_error {
         let _ = write_whole("${run_base(path)}.route-program", "${kind} ${program_mark()}")
-    }
-    if !out.is_error && finished && run == "partial" && out.text.ends_with("}") {
-        out = ToolOut { text: std.text.replace(out.text, "\"message\": \"", "\"message\": \"tracks near the change are laid again, finish again at the end; "), is_error: false, image: "" }
     }
     if !out.is_error && out.text.ends_with("}") {
         match try load(path) {
@@ -1851,6 +1847,23 @@ fn in_the_way(path: str, net: str) -> str needs { std.sys.Fs } {
 }
 
 const NOT_PARTIAL: str = "the old tracks could not be kept: everything is routed again"
+
+/// For a board that is larger than at its last routing: the parts did not
+/// follow the new size. "" else.
+pub fn grown_line(path: str) -> str needs { std.sys.Fs } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { .. } => return "",
+    }
+    let .Some(old) = read_routed("${run_base(path)}.routed.json") else {
+        return ""
+    }
+    if f.width <= old.0.width + 0.5 && f.height <= old.0.height + 0.5 {
+        return ""
+    }
+    "The board is larger now, and the routing does not spread the parts. To spread them: veins place ${path} --size ${num(f.width)}x${num(f.height)}, then veins route ${path}"
+}
 
 /// True when the tracks in the file have curves.
 fn rounded_before(routed: str) -> bool needs { std.sys.Fs } {

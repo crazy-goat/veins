@@ -140,13 +140,13 @@ bin/veins check out/blinker.board.json
 ```
 
 ```
-out/blinker.board.json:24: warning: net +5V: the track width is not set, ... (width) - Do this before board_route.
 checked up to stage tracks (the last one that the file has reached)
   parts: done
   schematic: done
   placement: done
   tracks: done
-OK, 1 warnings
+OK
+The board is ready. Next: veins export out/blinker.board.json (veins review and veins finish are advice)
 ```
 
 A `hint` line is advice. It never changes the exit code. Options: `--no-hints`, `--json`, `--factory <rules.json>`, `--stage parts|schematic|placement|tracks`. The exit code is 0 when the stage has no error and nothing is missing, 1 when it has, and 2 when the file cannot be read or the use is wrong. The first run builds `out/veins`.

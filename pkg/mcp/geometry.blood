@@ -37,6 +37,24 @@ fn net_load(f: BoardFile, n: Net) -> (bool, bool) {
     (contact || switched && connector, connector)
 }
 
+/// The largest current in A that the value or label of a part on the net
+/// names, and that part. 0: Veins knows none.
+fn named_current(f: BoardFile, n: Net) -> (f64, str) {
+    let most: f64 = 0.0
+    let who = ""
+    for p in f.parts {
+        if !n.pins.any(|pin| pin.split(".")[0] == p.ref) {
+            continue
+        }
+        let amps = first_rating("${p.value} ${p.label}", "a") ?? 0.0
+        if amps > most {
+            most = amps
+            who = p.ref.clone()
+        }
+    }
+    (most, who)
+}
+
 /// The call that gives a net the width it needs.
 fn width_call(name: str, contact: bool) -> str {
     let kind = if contact { "relay_contact" } else { "power" }
@@ -66,6 +84,8 @@ fn geometry(f: BoardFile) -> (Vec<Problem>, Vec<str>) {
             continue
         }
         let load = net_load(f, n)
+        // A supply gets a warning only for a current that a part on it names.
+        let need = named_current(f, n)
         if !load.0 && !is_supply(n.name) {
             continue
         }
@@ -73,7 +93,11 @@ fn geometry(f: BoardFile) -> (Vec<Problem>, Vec<str>) {
             errors.push(Problem { location: "net ${n.name}", reason: "the track width ${num(width)} mm is too small for a supply or relay contact net; the minimum is ${num(WIDTH_ERROR)} mm", hint: width_call(n.name, load.0) })
         } else {
             let now = if width > 0.0 { "is ${num(width)} mm" } else { "is not set" }
-            warnings.push("net ${n.name}: the track width ${now}, small for a supply or relay contact net; ${width_call(n.name, load.0)}")
+            if load.0 {
+                warnings.push("net ${n.name}: the track width ${now}, small for a supply or relay contact net; ${width_call(n.name, load.0)}")
+            } else if need.0 > current_for(if width > 0.0 { width } else { 0.3 }) {
+                warnings.push("net ${n.name}: the track width ${now}, too narrow for the ${num(need.0)} A that ${need.1} names; ${width_call(n.name, load.0)}")
+            }
         }
     }
     if !has_size(f) {

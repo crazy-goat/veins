@@ -261,7 +261,7 @@ The manual needs a few words that only you know: what to connect first and what 
 
 ```sh
 veins note led.board.json '{"first_power": "Connect 5 V to J1. The red light goes on."}'
-veins note led.board.json '{"first_test": [{"do": "Press the button.", "see": "The red light comes on.", "else": "Check the battery."}]}'
+veins note led.board.json '{"first_test": [{"do": "Connect 5 V to J1.", "see": "The red light comes on.", "else": "Check J1."}]}'
 veins note led.board.json '{"also_buy": [{"text": "5 V power adapter"}]}'   # not on the board
 veins parts buy led.board.json --lang pl                                  # what to buy
 ```
