@@ -177,7 +177,7 @@ fn combine(mut q: Quick, group: Vec<u64>, cands: Vec<Vec<Cand>>, mut pick: Vec<u
 
 /// One run: `rounds` rounds from the places of p. Returns the places and the
 /// fall of the quick price (0: nothing found).
-fn lns_run(p: Problem, movable: Vec<u64>, rounds: u64, seed: u64) -> Found {
+fn lns_run(p: Problem, movable: Vec<u64>, rounds: u64, seed: u64) -> Found needs { std.sys.Process, std.sys.Fs } {
     // All nets count, also supply and ground: the parts of a whole net move.
     let q = quick_of(p, 1000000)
     let rng = std.rand.seeded(seed)
@@ -185,7 +185,14 @@ fn lns_run(p: Problem, movable: Vec<u64>, rounds: u64, seed: u64) -> Found {
     // Below 0: the board has no wide supply net with a plug.
     let supply = supply_price(q.p)
     if supply <= 0.0 { supply = -1.0 }
-    for _ in 0..rounds {
+    for round in 0..rounds {
+        if !q.p.show.path.is_empty() && round % (rounds / 8 + 1) == 0 {
+            let spots = Vec.new<Spot>()
+            for i in 0..p.items.len() {
+                spots.push(spot(q, i))
+            }
+            show(q.p, spots)
+        }
         let pivot = movable[std.rand.Rng.below(mut rng, movable.len())]
         let group = group_of(q.p, movable, pivot, mut rng)
         let box = Rect { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 }
@@ -232,7 +239,7 @@ fn lns_run(p: Problem, movable: Vec<u64>, rounds: u64, seed: u64) -> Found {
 /// Make a legal placement cheaper. `answer` must have a place for each item;
 /// the result is never dearer by the quick price and breaks no rule that the
 /// start keeps.
-pub fn lns(p: Problem, answer: Answer, rounds: u64) -> Answer needs { std.tasks.Tasks } {
+pub fn lns(p: Problem, answer: Answer, rounds: u64) -> Answer needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let all = lns_all(p, answer, rounds)
     if all.is_empty() { return answer.clone() }
     all[0].clone()
@@ -241,7 +248,7 @@ pub fn lns(p: Problem, answer: Answer, rounds: u64) -> Answer needs { std.tasks.
 /// The different cheaper placements that the runs found, cheapest first by
 /// the quick price. Empty when no run made the start cheaper. The quick price
 /// is an estimate: the caller routes some of these and keeps the best.
-pub fn lns_all(p: Problem, answer: Answer, rounds: u64) -> Vec<Answer> needs { std.tasks.Tasks } {
+pub fn lns_all(p: Problem, answer: Answer, rounds: u64) -> Vec<Answer> needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let out = Vec.new<Answer>()
     if !answer.failed.is_empty() { return out }
     let from = p.clone()
@@ -258,7 +265,11 @@ pub fn lns_all(p: Problem, answer: Answer, rounds: u64) -> Vec<Answer> needs { s
         seeds.push(SEED * 100 + k)
     }
     let runs = std.tasks.par_map(seeds.view_of(), {
-        (s: u64) -> Found => lns_run(from.clone(), movable.clone(), rounds, s)
+        (s: u64) -> Found => {
+            let own = from.clone()
+            if s != SEED * 100 { own.show.path = "" }
+            lns_run(own, movable.clone(), rounds, s)
+        }
     })
     let order = Vec.new<u64>()
     for k in 0..runs.len() {

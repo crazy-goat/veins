@@ -1,0 +1,204 @@
+namespace mcp
+
+// The size of a rectangular board, changed by hand in the window: one edge is
+// dragged. No part moves on the real board. The left or the top edge moves the
+// origin of the file, so all positions of the file shift together.
+
+/// The words of the history step start with this.
+pub const SIZED: str = "Changed the board size"
+const SIZE_MIN: f64 = 10.0
+const SIZE_MAX: f64 = 1000.0
+
+/// A board size that a person gave: no placement changes it.
+fn set_size(mut f: BoardFile, width: Option<f64>, height: Option<f64>) {
+    if width is .Some(_) { f.auto_w = 0.0 }
+    if height is .Some(_) { f.auto_h = 0.0 }
+    f.width = width ?? f.width
+    f.height = height ?? f.height
+}
+
+/// The file with all written positions moved.
+fn shifted(mut f: BoardFile, dx: f64, dy: f64) {
+    if dx == 0.0 && dy == 0.0 {
+        return
+    }
+    for i in 0..f.parts.len() {
+        if f.parts[i].placed {
+            f.parts[i].x += dx
+            f.parts[i].y += dy
+        }
+    }
+    for i in 0..f.overrides.len() {
+        f.overrides[i].x += dx
+        f.overrides[i].y += dy
+    }
+    for i in 0..f.zones.len() {
+        if !f.zones[i].group.is_empty() || !f.zones[i].of.is_empty() { continue }
+        for k in 0..f.zones[i].points.len() {
+            f.zones[i].points[k].x += dx
+            f.zones[i].points[k].y += dy
+        }
+    }
+    for i in 0..f.silk_texts.len() {
+        if f.silk_texts[i].at.is_empty() && f.silk_texts[i].of.is_empty() {
+            f.silk_texts[i].x += dx
+            f.silk_texts[i].y += dy
+        }
+    }
+    for i in 0..f.locked.len() {
+        for k in 0..f.locked[i].pieces.len() {
+            f.locked[i].pieces[k] = moved_piece(f.locked[i].pieces[k].clone(), dx, dy)
+        }
+    }
+    for i in 0..f.locked_vias.len() {
+        f.locked_vias[i].x += dx
+        f.locked_vias[i].y += dy
+    }
+    for i in 0..f.rules.len() {
+        if f.rules[i].area.len() == 4 {
+            for k in 0..4u64 { f.rules[i].area[k] += if k % 2 == 0 { dx } else { dy } }
+        }
+        if f.rules[i].not_area.len() == 4 {
+            for k in 0..4u64 { f.rules[i].not_area[k] += if k % 2 == 0 { dx } else { dy } }
+        }
+    }
+    for i in 0..f.circles.len() {
+        f.circles[i] = moved_circle(f.circles[i].clone(), dx, dy)
+    }
+}
+
+fn moved_piece(p: board.Piece, dx: f64, dy: f64) -> board.Piece {
+    let q = p.clone()
+    if q.kind == "arc" {
+        q.cx += dx
+        q.cy += dy
+    } else {
+        q.x0 += dx
+        q.y0 += dy
+        q.x1 += dx
+        q.y1 += dy
+    }
+    q
+}
+
+/// An entry of "circles" at its new centre, still marked as applied.
+fn moved_circle(text: str, dx: f64, dy: f64) -> str {
+    let c = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return text.clone() }
+    let list = arg_text(c.clone(), "refs") ?? ""
+    let turn = match c.get_view("turn") {
+        .Some(v) => v.as_bool() ?? true,
+        .None => true,
+    }
+    circle_entry(list, (arg_num(c.clone(), "cx") ?? 0.0) + dx, (arg_num(c.clone(), "cy") ?? 0.0) + dy, arg_num(c.clone(), "radius") ?? 0.0, arg_num(c.clone(), "start_angle") ?? 90.0, arg_num(c.clone(), "step_angle") ?? 0.0, turn)
+}
+
+/// The board with one side of the file at a new size. Side 0 left, 1 right,
+/// 2 top, 3 bottom.
+fn sized(f: BoardFile, side: u8, size: f64) -> BoardFile {
+    let out = f.clone()
+    if side < 2 {
+        set_size(mut out, .Some(size), .Some(f.height))
+        if side == 0 { shifted(mut out, size - f.width, 0.0) }
+    } else {
+        set_size(mut out, .Some(f.width), .Some(size))
+        if side == 2 { shifted(mut out, 0.0, size - f.height) }
+    }
+    out
+}
+
+/// How far a box stands over the edges of the board.
+fn beyond(f: BoardFile, lo: geom.Pt, hi: geom.Pt) -> f64 {
+    std.f64.max(0.0, 0.0 - lo.x) + std.f64.max(0.0, 0.0 - lo.y) + std.f64.max(0.0, hi.x - f.width) + std.f64.max(0.0, hi.y - f.height)
+}
+
+/// How far bodies and locked copper stand over the edges, mm in all.
+fn over_edges(f: BoardFile) -> f64 {
+    let r = resolved(f)
+    let sum = 0.0
+    for p in r.parts {
+        // A mounting hole has its own rule in the check.
+        let hole = type_of(p) is .Some(t) && t.pads.is_empty()
+        if !hole && p.placed && body_box(p) is .Some(b) { sum += beyond(r, b.0, b.1) }
+    }
+    for t in r.locked {
+        let m = EDGE_CLEARANCE + t.width / 2.0
+        for piece in t.pieces {
+            for q in [board.piece_start(piece), board.piece_end(piece)] {
+                sum += beyond(r, geom.Pt { x: q.x - m, y: q.y - m }, geom.Pt { x: q.x + m, y: q.y + m })
+            }
+        }
+    }
+    for v in r.locked_vias {
+        let m = EDGE_CLEARANCE + v.d / 2.0
+        sum += beyond(r, geom.Pt { x: v.x - m, y: v.y - m }, geom.Pt { x: v.x + m, y: v.y + m })
+    }
+    sum
+}
+
+/// The smallest size that this edge can take, in whole mm: the next step
+/// would add a fault. The present size when it cannot shrink.
+pub fn size_floor(f: BoardFile, side: u8) -> f64 {
+    let now = if side < 2 { f.width } else { f.height }
+    let faults = check(f).len()
+    let over = over_edges(f)
+    let best = now
+    let next = std.f64.ceil(now) - 1.0
+    while next >= SIZE_MIN {
+        let g = sized(f, side, next)
+        if over_edges(g) > over + 1e-6 || check(g).len() > faults {
+            break
+        }
+        best = next
+        next -= 1.0
+    }
+    best
+}
+
+/// The size for a wish: whole mm, not below the floor.
+pub fn size_within(wish: f64, now: f64, floor: f64) -> f64 {
+    let v = std.f64.round(wish)
+    if std.f64.abs(wish - now) < 0.5 { now } else { std.f64.min(std.f64.max(v, floor), std.f64.max(now, SIZE_MAX)) }
+}
+
+/// True for a board whose edges a person can drag.
+pub fn plain_rectangle(f: BoardFile) -> bool {
+    has_size(f) && f.shape.is_empty() && f.outline.is_empty() && f.cutouts.is_empty()
+}
+
+/// Drag one edge: one step of the history. Returns why not, or "".
+pub fn drag_size(path: str, side: u8, size: f64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(folder_of(path), std.sys.OpenHow.Read) {
+        .Ok(v) => v,
+        .Err(_) => return "cannot open the folder of the board file",
+    }
+    let held = match try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let why: str = if held { size_locked(path, side, size) } else { "cannot lock the folder of the board file" }
+    let _ = try std.sys.Fs.close(fd)
+    why
+}
+
+fn size_locked(path: str, side: u8, size: f64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return message,
+    }
+    if !plain_rectangle(f) {
+        return "only a rectangular board has edges to drag"
+    }
+    if size < size_floor(f, side) - 1e-6 {
+        return "a part, a hole, a zone or a locked track is in the way"
+    }
+    let out = sized(f, side, size)
+    let _ = history_record(path, "person", "")
+    try {
+        save(path, out)?
+    } catch {
+        FileError { message } => return message,
+    }
+    let _ = history_record(path, "person", "${SIZED} to ${num(out.width)} x ${num(out.height)} mm")
+    ""
+}

@@ -135,6 +135,7 @@ pub struct Item {
 }
 
 pub struct Problem {
+    show: Show = Show {}
     width: f64
     height: f64
     items: Vec<Item>
@@ -684,7 +685,7 @@ fn start(mut p: Problem, mut placed: Vec<bool>, nets: Vec<Vec<(u64, u64)>>) {
 /// Place the movable items with some seeds side by side and keep the cheapest
 /// result. `steps` is the number of annealing moves of each. It repeats: the
 /// seeds are fixed and a tie keeps the first one.
-pub fn solve(p: Problem, steps: u64) -> Answer needs { std.tasks.Tasks } {
+pub fn solve(p: Problem, steps: u64) -> Answer needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let answer = seeds_of(p, steps, SEED)
     // Not all parts fit: again with less room between them, then with other
     // seeds. Stop at the first run that places all.
@@ -749,7 +750,7 @@ fn nets_of(p: Problem) -> Vec<Vec<(u64, u64)>> {
     nets
 }
 
-fn seeds_of(p: Problem, steps: u64, base: u64) -> Answer needs { std.tasks.Tasks } {
+fn seeds_of(p: Problem, steps: u64, base: u64) -> Answer needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
     let seeds = Vec.new<u64>()
     for k in 0..SEEDS {
         seeds.push(base + k)
@@ -757,6 +758,8 @@ fn seeds_of(p: Problem, steps: u64, base: u64) -> Answer needs { std.tasks.Tasks
     let answers = std.tasks.par_map(seeds.view_of(), {
         (seed: u64) -> Answer => {
             let own = p.clone()
+            // One run tells the window.
+            if seed != base { own.show.path = "" }
             solve_seed(mut own, steps, seed)
         }
     })
@@ -923,7 +926,7 @@ fn pack(mut p: Problem, mut placed: Vec<bool>, nets: Vec<Vec<(u64, u64)>>, compa
     out
 }
 
-fn solve_seed(mut p: Problem, steps: u64, seed: u64) -> Answer {
+fn solve_seed(mut p: Problem, steps: u64, seed: u64) -> Answer needs { std.sys.Process, std.sys.Fs } {
     let nets = Vec.new<Vec<(u64, u64)>>()
     for _ in 0..p.weights.len() {
         nets.push(Vec.new<(u64, u64)>())
@@ -972,7 +975,7 @@ fn solve_seed(mut p: Problem, steps: u64, seed: u64) -> Answer {
     Answer { spots: spots, failed: failed, cost: cost }
 }
 
-fn anneal(mut p: Problem, placed: Vec<bool>, movable: Vec<u64>, nets: Vec<Vec<(u64, u64)>>, steps: u64, seed: u64) {
+fn anneal(mut p: Problem, placed: Vec<bool>, movable: Vec<u64>, nets: Vec<Vec<(u64, u64)>>, steps: u64, seed: u64) needs { std.sys.Process, std.sys.Fs } {
     let rng = std.rand.seeded(seed)
     let trees = Vec.new<Vec<Seg>>()
     for n in 0..nets.len() {
@@ -991,7 +994,17 @@ fn anneal(mut p: Problem, placed: Vec<bool>, movable: Vec<u64>, nets: Vec<Vec<(u
     for _ in 0..nets.len() {
         is_changed.push(false)
     }
-    for _ in 0..steps {
+    for step in 0..steps {
+        if !p.show.path.is_empty() && step % (steps / 12 + 1) == 0 {
+            let spots = Vec.new<Spot>()
+            for it in p.items {
+                spots.push(Spot { x: it.x, y: it.y, turn: it.turn })
+            }
+            for k in 0..count {
+                spots[movable[k]] = best[k]
+            }
+            show(p, spots)
+        }
         t = t * cooling
         let i = movable[std.rand.Rng.below(mut rng, count)]
         let kind = std.rand.Rng.below(mut rng, 10)

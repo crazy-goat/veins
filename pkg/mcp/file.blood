@@ -75,6 +75,11 @@ pub struct Part {
     /// name, and where it is from.
     pins: Vec<(str, str)> = []
     pins_source: str = ""
+    /// The link of a connector (veins.set.json); "": none. The names of its
+    /// pins and why they cannot be used are read by attach.
+    link: str = ""
+    link_pins: Vec<str> = []
+    link_fault: str = ""
     /// Free height under the body in mm (0: not given, below 0: nothing may
     /// be under it). Field "under": a number or false.
     under: f64 = 0.0
@@ -329,6 +334,8 @@ pub struct BoardFile {
     bare_words: bool = false
     /// Only while placing: a deeper strip for words that found no room.
     wide_words: bool = false
+    /// Only while placing: the file that shows the places so far.
+    live: str = ""
     /// Faults of the field "circles", for the check.
     circle_faults: Vec<str> = []
     name: str
@@ -640,6 +647,7 @@ fn part_from(item: std.json.Value) -> Part {
         near_max: near_of_item(item).1,
         pins: pin_order(item),
         pins_source: text_or(item, "pins_source", ""),
+        link: text_or(item, "link", ""),
         under: match item.get_view("under") {
             .Some(v) => v.as_f64() ?? if v.as_bool() ?? true { 0.0 } else { -1.0 },
             .None => 0.0,
@@ -1305,10 +1313,16 @@ fn file_circles(mut f: BoardFile, text: str) {
                 continue
             }
         }
-        let open = "{"
-        let close = "}"
-        f.circles.push("${open}\"refs\": ${std.json.encode(list)}, \"cx\": ${num(cx)}, \"cy\": ${num(cy)}, \"radius\": ${num(radius)}, \"start_angle\": ${num(start)}, \"step_angle\": ${num(step)}, \"turn\": ${turn}, \"applied\": ${std.json.encode(mark)}${close}")
+        f.circles.push(circle_entry(list, cx, cy, radius, start, step, turn))
     }
+}
+
+/// An entry of "circles" as it is written back, with its mark of "applied".
+fn circle_entry(list: str, cx: f64, cy: f64, radius: f64, start: f64, step: f64, turn: bool) -> str {
+    let mark = "${num(cx)} ${num(cy)} ${num(radius)} ${num(start)} ${num(step)} ${turn} ${list}"
+    let open = "{"
+    let close = "}"
+    "${open}\"refs\": ${std.json.encode(list)}, \"cx\": ${num(cx)}, \"cy\": ${num(cy)}, \"radius\": ${num(radius)}, \"start_angle\": ${num(start)}, \"step_angle\": ${num(step)}, \"turn\": ${turn}, \"applied\": ${std.json.encode(mark)}${close}"
 }
 
 /// The entries of a list at the top of the file.
@@ -1429,6 +1443,15 @@ fn as_written(f: BoardFile, pins: Vec<str>) -> Vec<str> {
                 break
             }
         }
+        // A pin of a link is written by its name.
+        if name == p {
+            let words = p.split(".")
+            for part in f.parts {
+                if words.len() == 2 && part.ref == words[0] && !link_name(part, words[1]).is_empty() {
+                    name = "${part.ref}.${link_name(part, words[1])}"
+                }
+            }
+        }
         out.push(std.json.encode(name))
     }
     out
@@ -1478,8 +1501,9 @@ pub fn format(f: BoardFile) -> str {
             }
             let source = if p.pins_source.is_empty() { "" } else { ", \"pins_source\": ${std.json.encode(p.pins_source)}" }
             let pins = if order.is_empty() { "" } else { ", \"pins\": {${std.text.join(order, ", ")}}${source}" }
+            let link = if p.link.is_empty() { "" } else { ", \"link\": ${std.json.encode(p.link)}" }
             let corner = if p.corner.is_empty() { "" } else { ", \"corner\": ${std.json.encode(p.corner)}${inset}" }
-            s.push("    {\"ref\": ${std.json.encode(p.ref)}, \"type\": ${std.json.encode(p.kind)}, ${from}${value}${at}\"rotation\": ${num(p.rotation)}${if p.label.is_empty() { "" } else { ", \"label\": ${std.json.encode(p.label)}" }}${printed_json(p)}, \"side\": ${std.json.encode(p.side)}${fixed}${auto}${edge}${corner}${near}${if p.height > 0.0 { ", \"height\": ${num(p.height)}" } else { "" }}${if p.find.is_empty() { "" } else { ", \"find\": ${std.json.encode(p.find)}" }}${pins}${under}${sheet}${body}${code}${note}${said}${have_json(p.have)}${solder}${limit}}${comma}\n")
+            s.push("    {\"ref\": ${std.json.encode(p.ref)}, \"type\": ${std.json.encode(p.kind)}, ${from}${value}${at}\"rotation\": ${num(p.rotation)}${if p.label.is_empty() { "" } else { ", \"label\": ${std.json.encode(p.label)}" }}${printed_json(p)}, \"side\": ${std.json.encode(p.side)}${fixed}${auto}${edge}${corner}${near}${if p.height > 0.0 { ", \"height\": ${num(p.height)}" } else { "" }}${if p.find.is_empty() { "" } else { ", \"find\": ${std.json.encode(p.find)}" }}${pins}${link}${under}${sheet}${body}${code}${note}${said}${have_json(p.have)}${solder}${limit}}${comma}\n")
             i += 1
         }
         s.push("  ]")

@@ -1,0 +1,200 @@
+namespace mcp
+
+// A link is a plug between two boards. veins.set.json beside the boards has
+// the pin names of each link one time; a connector part names its link.
+
+const SET_FILE: str = "veins.set.json"
+
+/// The small file that a person or a model has to write.
+fn set_example(link: str, board: str) -> str {
+    "{\"links\": {${std.json.encode(link)}: [\"5V\", \"GND\", \"SDA\", \"SCL\"]}, \"boards\": [${std.json.encode(board)}, \"other.board.json\"]}"
+}
+
+/// The pin names of one link, or why they cannot be used.
+fn link_names(root: std.json.Value, link: str) -> Result<Vec<str>, str> {
+    let .Some(links) = root.get_view("links") else {
+        return .Err("${SET_FILE} has no \"links\": write ${set_example(link, "main.board.json")}")
+    }
+    let all = links.to_owned()
+    if all.get_view(link) is .None {
+        return .Err("${SET_FILE} has no link ${std.json.encode(link)}: add it to \"links\" with its pin names, or correct \"link\" of the part")
+    }
+    let names = texts(all, link)
+    if names.is_empty() {
+        return .Err("the link ${std.json.encode(link)} in ${SET_FILE} needs a list of pin names, for example [\"5V\", \"GND\"]")
+    }
+    for i in 0..names.len() {
+        let n = names[i].clone()
+        if n.is_empty() || n.contains(".") || n.contains(" ") || (std.num.parse_u64(n) ?? 0) > 0 {
+            return .Err("the link ${std.json.encode(link)} in ${SET_FILE}: ${std.json.encode(n)} cannot be a pin name; use a short word such as 5V or SDA (no number alone, no space, no dot)")
+        }
+        for j in 0..i {
+            if names[j] == n {
+                return .Err("the link ${std.json.encode(link)} in ${SET_FILE} has the pin name ${n} two times; give each pin its own name")
+            }
+        }
+    }
+    .Ok(names)
+}
+
+/// Give each part with "link" the pin names of the link, or its fault.
+fn attach_links(mut f: BoardFile, files: Vec<(str, str)>) {
+    let text = ""
+    for file in files {
+        if file.0 == SET_FILE {
+            text = file.1.clone()
+        }
+    }
+    let root: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    for i in 0..f.parts.len() {
+        let link = f.parts[i].link.clone()
+        if link.is_empty() {
+            continue
+        }
+        f.parts[i].link_pins = Vec.new<str>()
+        f.parts[i].link_fault = ""
+        if text.is_empty() {
+            let board: str = if f.name.is_empty() { "main.board.json" } else { "${f.name}.board.json" }
+            f.parts[i].link_fault = "it has \"link\": ${std.json.encode(link)}, but there is no ${SET_FILE} beside the board. Write this file there, with your own pin names: ${set_example(link, board)}"
+        } else if root is .Some(v) {
+            match link_names(v.clone(), link) {
+                .Ok(names) => { f.parts[i].link_pins = names }
+                .Err(why) => { f.parts[i].link_fault = why }
+            }
+        } else {
+            f.parts[i].link_fault = "${SET_FILE} is not valid JSON; it looks like this: ${set_example(link, "main.board.json")}"
+        }
+    }
+}
+
+/// The name that the link gives the pin with this number, or "".
+fn link_name(p: Part, number: str) -> str {
+    let n = std.num.parse_u64(number) ?? 0
+    if n >= 1 && n <= p.link_pins.len() { p.link_pins[n - 1].clone() } else { "" }
+}
+
+/// True for REF.NUMBER on a connector of a link.
+fn link_pin(f: BoardFile, pin: str) -> bool {
+    let ref = pin.split(".")[0].clone()
+    for p in f.parts {
+        if p.ref == ref {
+            return !p.link.is_empty()
+        }
+    }
+    false
+}
+
+/// True for a pin of a link that has no names: its one fault is said already.
+fn link_broken(f: BoardFile, pin: str) -> bool {
+    let ref = pin.split(".")[0].clone()
+    f.parts.any(|p| p.ref == ref && !p.link_fault.is_empty())
+}
+
+/// A type of the same family with `n` pins.
+fn link_type(kind: str, n: u64) -> str {
+    for family in ["PinHeader-1x", "PinSocket-1x", "Terminal-3.5-1x"] {
+        if kind.starts_with(family) {
+            return "${family}${n}"
+        }
+    }
+    "PinHeader-1x${n}"
+}
+
+/// What is wrong between the connectors of links and the nets.
+fn link_problems(f: BoardFile) -> Vec<Problem> {
+    let out = Vec.new<Problem>()
+    for p in f.parts {
+        if p.link.is_empty() {
+            continue
+        }
+        let at = if f.name.is_empty() { p.ref.clone() } else { "${f.name}, ${p.ref}" }
+        if !p.link_fault.is_empty() {
+            out.push(Problem { location: at.clone(), reason: p.link_fault.clone(), hint: "Correct ${SET_FILE} or the part." })
+            continue
+        }
+        let pads = pins_of(p).len()
+        let n = p.link_pins.len()
+        if pads > 0 && pads != n {
+            let fit = link_type(p.kind, n)
+            out.push(Problem { location: at.clone(), reason: "${p.ref} has ${pads} pins, but the link ${std.json.encode(p.link)} has ${n}. Use ${fit}", hint: "Change the type of ${p.ref} to ${fit}." })
+        }
+        for i in 0..n {
+            let pin = "${p.ref}.${i + 1}"
+            let want = p.link_pins[i].clone()
+            let net = net_of(f, pin)
+            if net.is_empty() || net == want {
+                continue
+            }
+            let fix = if p.link_pins.contains(net) {
+                "Write ${p.ref}.${net} in the net ${net} and ${p.ref}.${want} in the net ${want}."
+            } else {
+                "Give this net the name ${want}, or take ${p.ref}.${want} out of it."
+            }
+            out.push(Problem { location: "${at} pin ${i + 1}", reason: "the link ${std.json.encode(p.link)} has ${want} here, but your net ${net} uses this pin. ${fix}", hint: "A link pin goes only in the net of its own name." })
+        }
+    }
+    out
+}
+
+/// `veins check veins.set.json`: the lines to print, and true when all fit.
+pub fn check_set(path: str) -> (str, bool) needs { std.sys.Fs } {
+    let .Some(text) = read_maybe(path) else {
+        return ("cannot read ${path}", false)
+    }
+    let root: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = root else {
+        return ("${path} is not valid JSON; it looks like this: ${set_example("sensor", "main.board.json")}", false)
+    }
+    let boards = texts(v.clone(), "boards")
+    if boards.is_empty() || v.get_view("links") is .None {
+        return ("${path} needs \"links\" and \"boards\": ${set_example("sensor", "main.board.json")}", false)
+    }
+    let lines = Vec.new<str>()
+    let ok = true
+    // Each link and the boards that have it.
+    let used = Vec.new<str>()
+    let shared = false
+    for name in boards {
+        let file = "${dir_of(path)}/${name}"
+        if read_maybe(file) is .None {
+            lines.push("${name}: error: there is no such board file beside ${SET_FILE}")
+            ok = false
+            continue
+        }
+        try {
+            let f = load(file)?
+            let wrong = link_problems(f)
+            let mine = Vec.new<str>()
+            let said = Vec.new<str>()
+            for p in f.parts {
+                if !p.link.is_empty() {
+                    said.push("${p.ref} is the link ${p.link}")
+                    if !mine.contains(p.link) {
+                        mine.push(p.link.clone())
+                    }
+                }
+            }
+            for link in mine {
+                shared = shared || used.contains(link)
+                used.push(link.clone())
+            }
+            if !wrong.is_empty() {
+                ok = false
+                lines.push("${name}: ${wrong.len()} link error${if wrong.len() == 1 { "" } else { "s" }}, first: ${wrong[0].location}: ${wrong[0].reason}")
+            } else if said.is_empty() {
+                lines.push("${name}: no part has \"link\"")
+            } else {
+                lines.push("${name}: the link names are right (${std.text.join(said, ", ")})")
+            }
+        } catch {
+            FileError { message } => {
+                ok = false
+                lines.push("${name}: error: ${message}")
+            }
+        }
+    }
+    if ok && shared {
+        lines.push("Join the same names: 5V to 5V. A pin header can be turned around.")
+    }
+    (std.text.join(lines, "\n"), ok)
+}

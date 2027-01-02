@@ -1,0 +1,49 @@
+namespace mcp
+
+/// 60 x 40 mm, a resistor in the middle, a corner hole and a zone.
+priv fn sized_file() -> BoardFile {
+    let f = new_file("sized", 60.0, 40.0)
+    f.parts.push(Part { ref: "R1", kind: "R-7.62", x: 20.0, y: 20.0, rotation: 0.0, side: "both" })
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 0.0, y: 0.0, rotation: 0.0, side: "both", placed: false, corner: "bottom-right" })
+    f.zones.push(Zone { name: "z", points: [geom.Pt { x: 30.0, y: 4.0 }, geom.Pt { x: 34.0, y: 4.0 }, geom.Pt { x: 34.0, y: 8.0 }].to_vec() })
+    f
+}
+
+test "each edge stops before a part, a zone or a hole would leave the board" {
+    let f = sized_file()
+    let had = check(f).len()
+    for side in 0..4u64 {
+        let floor = size_floor(f, side.to_u8())
+        assert floor < (if side < 2 { 60.0 } else { 40.0 })
+        let g = sized(f, side.to_u8(), floor)
+        assert check(g).len() <= had && over_edges(g) == 0.0
+        let less = sized(f, side.to_u8(), floor - 1.0)
+        assert check(less).len() > had || over_edges(less) > 0.0
+        // No part and no zone moves against the others.
+        assert g.parts[0].x - g.zones[0].points[0].x == -10.0
+    }
+    // The left edge moves the origin of the file; the corner hole follows.
+    let left = sized(f, 0, 70.0)
+    assert left.parts[0].x == 30.0 && left.zones[0].points[0].x == 40.0 && left.width == 70.0
+    assert resolved(left).parts[1].x == 66.5
+    assert size_within(44.4, 60.0, 30.0) == 44.0 && size_within(5.0, 60.0, 30.0) == 30.0 && size_within(60.2, 60.0, 30.0) == 60.0
+}
+
+test "one drag of an edge is one step of the history and can be taken back" {
+    provide { std.sys.Host } {
+        let dir = scratch_dir("edge")?
+        let path = "${dir}/sized.board.json"
+        save(path, sized_file())?
+        let before = read_maybe(path) ?? ""
+        let steps = history(path).len()
+        assert drag_size(path, 0, 20.0) != ""
+        assert read_maybe(path) == .Some(before.clone())
+        assert drag_size(path, 2, 50.0) == ""
+        let after = load(path)?
+        assert after.height == 50.0 && after.parts[0].y == 30.0 && after.auto_h == 0.0
+        let all = history(path)
+        assert all.len() == steps + 2 && all[all.len() - 1].text.starts_with(SIZED)
+        assert history_back(path, all[all.len() - 2].id, "person") == ""
+        assert read_maybe(path) == .Some(before.clone())
+    }
+}
