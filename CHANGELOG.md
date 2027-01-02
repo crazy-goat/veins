@@ -187,6 +187,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- The rules `near` and `far` take pin names, as the nets do; a wrong pin name gives an error in `check` and `place` (#248).
 - `veins check` no longer warns "unknown field" about `first_test` and the step keys `do`, `see` and `else`; a misspelt short key in another place still warns (#246).
 - The advice for an unknown part type, such as SlideSwitch or Header-4, now finds the right part.
 - 19 of the 25 ready circuits have a smaller board: together 18 % less area, with the same number of vias and about the same copper (#131).

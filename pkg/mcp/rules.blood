@@ -218,8 +218,10 @@ fn with_it(f: BoardFile, a: str, b: str) -> bool {
 }
 
 /// The pad centre of "REF.PIN", or the middle of the part "REF".
-fn rule_point(f: BoardFile, name: str) -> Option<geom.Pt> {
-    let words = name.split(".")
+/// A pin name becomes its number as in the nets. "any_place" lets an
+/// unplaced part answer, so that the pin can be checked for existence.
+fn point_of(f: BoardFile, want: str, any_place: bool) -> Option<geom.Pt> {
+    let words = want.split(".")
     let .Some(i) = rule_index(f, words[0]) else {
         return .None
     }
@@ -227,20 +229,32 @@ fn rule_point(f: BoardFile, name: str) -> Option<geom.Pt> {
     let .Some(t) = type_of(p) else {
         return .None
     }
-    if words.len() < 2 && p.placed {
+    if !any_place && !p.placed {
+        return .None
+    }
+    if words.len() < 2 {
         let m = pads_middle(p, t, p.rotation)
         return .Some(geom.Pt { x: p.x + m.x, y: p.y + m.y })
     }
     for pad in t.pads {
-        if "${p.ref}.${pad.pin}" == name && p.placed {
+        if "${p.ref}.${pad.pin}" == want {
             return .Some(geom_place(p, pad.x, pad.y))
         }
     }
     .None
 }
 
+fn rule_point(f: BoardFile, name: str) -> Option<geom.Pt> {
+    point_of(f, numbered(f, name)[0].clone(), false)
+}
+
 fn one_decimal(v: f64) -> str {
     num(std.f64.floor(v * 10.0 + 0.5) / 10.0)
+}
+
+/// True when "REF.NUMBER" names a pad of the part.
+fn rule_pin_exists(f: BoardFile, name: str) -> bool {
+    point_of(f, numbered(f, name)[0].clone(), true).is_some()
 }
 
 /// Why the rule itself cannot be read; "": it is fine.
@@ -271,8 +285,15 @@ fn rule_fault(f: BoardFile, r: Rule) -> str {
         }
     }
     for other in [r.near.clone(), r.far.clone()] {
-        if !other.is_empty() && rule_index(f, other.split(".")[0]) is .None {
+        if other.is_empty() {
+            continue
+        }
+        let words = other.split(".")
+        if rule_index(f, words[0]) is .None {
             return "there is no part ${other}"
+        }
+        if words.len() > 1 && !rule_pin_exists(f, other) {
+            return "there is no pin ${other}"
         }
     }
     if !r.far.is_empty() && !(r.min > 0.0) {
@@ -375,14 +396,17 @@ fn rule_broken(f: BoardFile, r: Rule) -> str {
         return if best > max + 0.05 { "${ref} is ${one_decimal(best)} mm from ${r.near}, more than ${num(max)} mm" } else { "" }
     }
     if !r.far.is_empty() {
-        let .Some(goal) = rule_point(f, r.far) else {
-            return ""
-        }
         let .Some(here) = rule_point(f, ref) else {
             return ""
         }
-        let d = geom.dist(here, goal)
-        return if d < r.min - 0.05 { "${ref} is ${one_decimal(d)} mm from ${r.far}, less than ${num(r.min)} mm" } else { "" }
+        let best: f64 = 1e30
+        for want in numbered(f, r.far) {
+            let .Some(goal) = point_of(f, want, false) else {
+                continue
+            }
+            best = std.f64.min(best, geom.dist(here, goal))
+        }
+        return if best < r.min - 0.05 { "${ref} is ${one_decimal(best)} mm from ${r.far}, less than ${num(r.min)} mm" } else { "" }
     }
     ""
 }
@@ -416,6 +440,11 @@ fn rules_lost(f: BoardFile, unplaced: Vec<str>) -> Vec<str> {
         }
     }
     for r in f.rules {
+        let fault = rule_fault(f, r)
+        if !fault.is_empty() {
+            let why: str = if r.why.is_empty() { "" } else { " (why: ${r.why})" }
+            out.push("rule ${rule_text_short(r)}: ${fault}${why}")
+        }
         for ref in rule_parts(r) {
             if r.hard && has_ref(unplaced, ref) {
                 let why: str = if r.why.is_empty() { "" } else { " (why: ${r.why})" }
@@ -499,23 +528,25 @@ fn add_rules(f: BoardFile, now: BoardFile, mut items: Vec<place.Item>, members: 
                 if members[k].len() != 1 {
                     continue
                 }
-                let other: str = if r.near.is_empty() { r.far.clone() } else { r.near.clone() }
-                let words = other.split(".")
-                for m in 0..members.len() {
-                    if m == k {
-                        continue
-                    }
-                    for goal in members[m] {
-                        let target = now.parts[goal.0].clone()
-                        if target.ref != words[0] {
+                let pins = if r.far.is_empty() { [numbered(f, r.near)[0].clone()].to_vec() } else { numbered(f, r.far) }
+                let max = if r.max > 0.0 { r.max } else { NEAR_MM }
+                for other in pins {
+                    let words = other.split(".")
+                    for m in 0..members.len() {
+                        if m == k {
                             continue
                         }
-                        let at = goal_points(f, target, goal.1.clone(), if words.len() > 1 { other.clone() } else { "" })
-                        if at.len() != 4 {
-                            continue
+                        for goal in members[m] {
+                            let target = now.parts[goal.0].clone()
+                            if target.ref != words[0] {
+                                continue
+                            }
+                            let at = goal_points(f, target, goal.1.clone(), if words.len() > 1 { other.clone() } else { "" })
+                            if at.len() != 4 {
+                                continue
+                            }
+                            items[k].ties.push(place.Tie { other: m, at: at, max: max, min: if r.far.is_empty() { 0.0 } else { r.min }, hard: r.hard })
                         }
-                        let max = if r.max > 0.0 { r.max } else { NEAR_MM }
-                        items[k].ties.push(place.Tie { other: m, at: at, max: max, min: if r.far.is_empty() { 0.0 } else { r.min }, hard: r.hard })
                     }
                 }
             }

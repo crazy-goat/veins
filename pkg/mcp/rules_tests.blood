@@ -48,3 +48,76 @@ test "a row of plugs with an edge stands at that edge, in the order" {
         assert now.parts[4].y > 30.0 && now.parts[5].y > 30.0
     }
 }
+
+fn named_pin_text(rules: str) -> str {
+    "{\"name\":\"r\",\"width\":80,\"height\":60,\"parts\":[{\"ref\":\"J1\",\"type\":\"Terminal-3.5-1x2\",\"value\":\"5V\",\"x\":6,\"y\":20},{\"ref\":\"R1\",\"type\":\"R-7.62\",\"value\":\"1k\",\"x\":25,\"y\":20},{\"ref\":\"D1\",\"type\":\"LED-5mm\",\"x\":25,\"y\":38},{\"ref\":\"C1\",\"type\":\"C-5.0\",\"value\":\"100n\",\"x\":68,\"y\":48}],\"nets\":[{\"name\":\"+5V\",\"pins\":[\"J1.1\",\"R1.1\",\"C1.1\"],\"track\":\"power\"},{\"name\":\"OUT\",\"pins\":[\"R1.2\",\"D1.2\"]},{\"name\":\"GND\",\"pins\":[\"J1.2\",\"D1.1\",\"C1.2\"],\"track\":\"ground\"}],\"rules\":${rules}}"
+}
+
+fn named_pin_file(rules: str) -> BoardFile {
+    parse(named_pin_text(rules)) catch { _ => new_file("broken", 1.0, 1.0) }
+}
+
+test "near and far rules take pin names, and place obeys them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = named_pin_file("[{\"part\":\"C1\",\"near\":\"D1.K\",\"max\":8}]")
+        assert check(f).len() == 1
+        assert check(f)[0].reason.contains("from D1.K")
+        let done = place_board(f, true)
+        assert done.unplaced.is_empty()
+        assert check(done.file).is_empty()
+        let far = named_pin_file("[{\"part\":\"C1\",\"far\":\"D1.K\",\"min\":60}]")
+        assert check(far).len() == 1
+        assert check(far)[0].reason.contains("from D1.K")
+    }
+}
+
+test "a rule with a wrong pin name is an error in check and place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = named_pin_file("[{\"part\":\"C1\",\"near\":\"D1.NOPE\",\"max\":8},{\"part\":\"C1\",\"far\":\"D1.NOPE\",\"min\":10}]")
+        assert check(f).len() == 2
+        assert check(f)[0].reason.contains("there is no pin D1.NOPE")
+        assert check(f)[1].reason.contains("there is no pin D1.NOPE")
+        let done = place_board(f, true)
+        assert check(done.file).len() == 2
+    }
+}
+
+test "place reports a rule with a wrong pin or part as not kept" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+        let dir = "${home}/tmp/veins-libs/tests/${std.sys.Process.pid()}/rules"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        try std.sys.Fs.make_dir_all(dir)
+        let path = "${dir}/t.board.json"
+        let rules = "[{\"part\":\"C1\",\"near\":\"D1.NOPE\",\"max\":8},{\"part\":\"C1\",\"far\":\"D1.NOPE\",\"min\":10},{\"part\":\"C1\",\"near\":\"C9.1\",\"max\":8}]"
+        let f = named_pin_file(rules)
+        assert f.rules.len() == 3
+        try std.sys.Fs.write(path, bytes_of(named_pin_text(rules)))
+        let said = call_text("board_place", "{\"file\":\"${path}\"}")
+        assert said.contains("rules_not_kept")
+        assert said.contains("there is no pin D1.NOPE")
+        assert said.contains("there is no part C9")
+    }
+    }
+}
+
+fn relay_file() -> BoardFile {
+    let text = "{\"name\":\"r\",\"width\":80,\"height\":60,\"parts\":[{\"ref\":\"K1\",\"type\":\"Relay-SRD\",\"x\":40,\"y\":30},{\"ref\":\"C1\",\"type\":\"C-5.0\",\"x\":40,\"y\":20}],\"rules\":[{\"part\":\"C1\",\"far\":\"K1.COIL\",\"min\":6}]}"
+    parse(text) catch { _ => new_file("broken", 1.0, 1.0) }
+}
+
+test "a far rule with a name on more than one pin checks every pin" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let f = relay_file()
+        assert numbered(f, "K1.COIL") == ["K1.2", "K1.5"].to_vec()
+        let bad = check(f)
+        assert bad.len() == 1
+        assert bad[0].reason.contains("from K1.COIL") && bad[0].reason.contains("less than 6 mm")
+        let done = place_board(f, true)
+        assert done.unplaced.is_empty()
+        assert check(done.file).is_empty()
+    }
+    }
+}
