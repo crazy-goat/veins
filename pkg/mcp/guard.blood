@@ -197,7 +197,10 @@ fn lost_top(root: std.json.Value) -> Option<str> {
     if wrong_either(root.clone(), ["front_names"], "a text", "true or false", "") is .Some(m) {
         return .Some(m)
     }
-    wrong_key(root, ["silk", "pin_labels", "overrides", "board_limits", "track_types"], "an object", "")
+    if wrong_key(root.clone(), ["track_types"], "an object", "") is .Some(m) {
+        return .Some("${m}. Write \"track_types\": {\"lamp\": {\"current\": 3, \"clearance\": 1.5}} at the top of the file, and \"track\": \"lamp\" in the net (veins help json nets)")
+    }
+    wrong_key(root, ["silk", "pin_labels", "overrides", "board_limits"], "an object", "")
 }
 
 /// The same for the keys of one part.
@@ -352,7 +355,7 @@ fn file_problem(f: BoardFile) -> Option<str> {
     case_twins("net names", nets)
 }
 
-const KNOWN_KEYS: str = " version rules part area not_area far min hard why have free depth height order pitch mounting about ask name parts nets nc blocks zones width height track_width name_size overrides groups accepted place_under board_limits max_width max_height aspect color silk_color silk gnd ground_plane track_types parts_side front_names clean_side shape corner_radius outline cutouts arc texts r size track current clearance ref type x y rotation side value from applied chains colour cx cy circles refs radius start_angle step_angle turn solder find edge fixed autoplace corner inset near pin max by_hand pins pins_source under points group board placement at cover rule where reason datasheet note lcsc vmax assembly title manual pages after own_page text buy also_buy qty for take_care first_power program panel label printed_name module width height shift_x shift_y pin_labels of locked pieces kind sweep via net x0 y0 x1 y1 tests id a b amps max_mv max_mohm when if_wrong volts input tol_percent a0 p1x p1y p2x p2y link "
+const KNOWN_KEYS: str = " version rules part area not_area far min hard why have free depth height order pitch mounting about ask name parts nets nc blocks zones width height track_width name_size overrides groups accepted place_under board_limits max_width max_height aspect color silk_color silk gnd ground_plane track_types parts_side front_names clean_side shape corner_radius outline cutouts arc texts r size track current clearance ref type x y rotation side value from applied chains colour cx cy circles refs radius start_angle step_angle turn solder find edge fixed autoplace corner inset near pin max by_hand pins pins_source under points group board placement at cover rule where reason datasheet note lcsc vmax assembly title manual pages after own_page text buy also_buy qty for take_care first_power first_test program panel label printed_name module width height shift_x shift_y pin_labels of locked pieces kind sweep via net x0 y0 x1 y1 tests id a b amps max_mv max_mohm when if_wrong volts input tol_percent a0 p1x p1y p2x p2y link "
 
 /// True when the word is the name of an own track type.
 fn type_key(text: str, word: str) -> bool {
@@ -369,6 +372,11 @@ fn type_key(text: str, word: str) -> bool {
     false
 }
 
+/// True for a key of one step of "first_test" at this place in the file.
+fn step_key(word: str, path: Vec<str>) -> bool {
+    (word == "do" || word == "see" || word == "else") && path.contains("first_test")
+}
+
 /// The keys of the board file that Veins does not know, each one once.
 fn unknown_keys(text: str) -> Vec<str> {
     let out = Vec.new<str>()
@@ -382,9 +390,22 @@ fn unknown_keys(text: str) -> Vec<str> {
             }
         }
     }
+    // Keys of the open objects, so that short step keys stay inside "first_test".
+    let path = Vec.new<str>()
     let i: u64 = 0
     while i < text.len() {
-        if text.byte(i) != 34 {
+        let c = text.byte(i)
+        if c == 123 || c == 91 {
+            path.push("")
+            i += 1
+            continue
+        }
+        if c == 125 || c == 93 {
+            let _ = path.pop() ?? ""
+            i += 1
+            continue
+        }
+        if c != 34 {
             i += 1
             continue
         }
@@ -402,9 +423,14 @@ fn unknown_keys(text: str) -> Vec<str> {
         while j < text.len() && (text.byte(j) == 32 || text.byte(j) == 10) {
             j += 1
         }
-        let digit = word.len() > 0 && word.byte(0) >= 48 && word.byte(0) <= 57
-        if j < text.len() && text.byte(j) == 58 && !digit && !type_key(text, word) && !KNOWN_KEYS.contains(" ${word} ") && !refs.contains(word) && !out.contains(word) {
-            out.push(word)
+        if j < text.len() && text.byte(j) == 58 {
+            if !path.is_empty() {
+                path[path.len() - 1] = word.clone()
+            }
+            let digit = word.len() > 0 && word.byte(0) >= 48 && word.byte(0) <= 57
+            if !digit && !type_key(text, word) && !step_key(word, path.clone()) && !KNOWN_KEYS.contains(" ${word} ") && !refs.contains(word) && !out.contains(word) {
+                out.push(word)
+            }
         }
     }
     out

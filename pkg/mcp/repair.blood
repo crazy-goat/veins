@@ -1,0 +1,128 @@
+namespace mcp
+
+// Pins that stay open after "Connect pins": the program repairs it itself.
+//   1. move a part that the program placed, near an open pin;
+//   2. place the parts of the program on a larger board. A size that a person
+//      gave never changes: the larger board is then only tried and said.
+// Only a board with all pins connected is taken, so a run that fails leaves
+// the board as it was. To route the same board again with the open nets
+// first was tried too; it connected no board more, so it is not a step.
+
+/// The time for the whole repair: this and this much more for each part, ms.
+const REPAIR_MS: u64 = 60000
+const REPAIR_PART_MS: u64 = 2000
+const REPAIR_MOST_MS: u64 = 180000
+/// The sides of the larger boards, as factors.
+const GROWTH: [f64; 6] = [1.05, 1.1, 1.17, 1.25, 1.35, 1.5]
+
+/// What the repair found.
+struct Repaired {
+    /// The board file and the tracks to go on with.
+    file: BoardFile
+    board: board.Board
+    /// For the answer, in plain words; empty: nothing was done.
+    said: str
+}
+
+fn open_count(f: BoardFile, b: board.Board) -> u64 {
+    optimize.quick_price(with_copper(f, b)).open
+}
+
+/// "Connect pins" of another place or size of the parts, as the run does it.
+/// GND that stays open gets the step that shortens tracks, which joins it.
+/// Its live files have their own name: the window does not show them.
+fn route_again(path: str, f: BoardFile, until: u64) -> board.Board needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let count = "${run_base(path)}.repair.progress"
+    let _ = remove_file(count)
+    let fresh = holes_kept(path, to_board(f))
+    let b = if plane_on(f) { plane_stage("route", fresh, f.ground_plane != "yes", false, count, until) } else { run_stage("route", mut fresh, count, until) }
+    // A try with many open connections is lost: no more time for it.
+    if open_count(f, b) > BIG_LINKS || now_ms() >= until { return router.trim_loose(b) }
+    b = linked_open(f, b)
+    if open_count(f, b) > 0 && !signal_open(f, b) {
+        let next = holes_kept(path, b)
+        b = if plane_kept(f, next) { plane_stage("relay", next, f.ground_plane != "yes", true, count, until) } else { run_stage("relay", mut next, count, until) }
+        b = with_copper(f, b)
+    }
+    router.trim_loose(b)
+}
+
+/// The board of `f` on a new size: the parts that the program placed are
+/// placed again. None: a part has no room there.
+fn enlarged(f: BoardFile, wide: f64, high: f64, own_w: bool, own_h: bool) -> Option<BoardFile> needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+    let g = f.clone()
+    g.width = wide
+    g.height = high
+    g.auto_w = if own_w { wide } else { 0.0 }
+    g.auto_h = if own_h { high } else { 0.0 }
+    // A part that a person moved, or that has a locked track, stays.
+    g.overrides = Vec.new<Placement>()
+    for o in f.overrides {
+        if o.by_hand || !lock_on(f, o.ref).is_empty() { g.overrides.push(o.clone()) }
+    }
+    let done = place_with(g, false, PLACE_STEPS)
+    if !done.unplaced.is_empty() || check(done.file).len() > check(f).len() { return .None }
+    .Some(done.file)
+}
+
+fn repair_open(path: str, f: BoardFile, b: board.Board) -> Repaired needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let none = Repaired { file: f.clone(), board: b.clone(), said: "" }
+    let open = open_count(f, b)
+    if open == 0 { return none }
+    let end = now_ms() + std.num.min(REPAIR_MOST_MS, REPAIR_MS + REPAIR_PART_MS * f.parts.len())
+
+    // Locked copper may break a rule already: a try must not add to it.
+    let faults = board.drc(b).len()
+
+    // 1: a part that the program placed may stand in the lane of an open net.
+    // One moved part does not close many connections: then the board grows at once.
+    let until = std.num.min(end, now_ms() + RESCUE_MS)
+    let places = if open <= BIG_LINKS { rescue_places(f, b) } else { Vec.new<(BoardFile, str)>() }
+    for place in places {
+        if now_ms() >= until || gone(path) { break }
+        let got = route_again(path, place.0, until)
+        if open_count(place.0, got) > 0 || board.drc(got).len() > faults { continue }
+        if !save_moved(path, f, place.0) { return none }
+        std.sys.Stdio.eprintln("veins-mcp: repair: ${place.1}, all nets routed again")
+        return Repaired { file: place.0.clone(), board: got, said: "To make room, ${place.1}." }
+    }
+
+    // 2: a larger board.
+    let outline = !f.outline.is_empty()
+    let own_w = !outline && f.auto_w > 0.0 && f.width == f.auto_w
+    let own_h = !outline && f.auto_h > 0.0 && f.height == f.auto_h
+    let own = own_w || own_h
+    let size = "${num(f.width)} x ${num(f.height)} mm"
+    let tried = ""
+    for k in GROWTH {
+        if now_ms() >= end || gone(path) { break }
+        // A side that the person gave stays; the other side grows for both.
+        let side = if own_w == own_h { k } else { k * k }
+        let wide = if own && !own_w { f.width } else { std.f64.ceil(f.width * side) }
+        let high = if own && !own_h { f.height } else { std.f64.ceil(f.height * side) }
+        if outline || (f.max_w > 0.0 && wide > f.max_w) || (f.max_h > 0.0 && high > f.max_h) { break }
+        let .Some(g) = enlarged(f, wide, high, own_w, own_h) else { continue }
+        tried = "${num(wide)} x ${num(high)} mm"
+        let got = route_again(path, g, std.num.min(end, now_ms() + ROUTE_MS))
+        std.sys.Stdio.eprintln("veins-mcp: repair: ${tried}: ${open_count(g, got)} open")
+        if open_count(g, got) > 0 || board.drc(got).len() > faults { continue }
+        if !own {
+            none.said = "Your size of ${size} did not change. All pins connect on ${tried} (tried)."
+            return none
+        }
+        if !save_moved(path, f, g) { return none }
+        return Repaired { file: g, board: got, said: "The board is now ${tried}, before ${size}." }
+    }
+    if !tried.is_empty() {
+        none.said = "${if own { "The board did not change" } else { "Your size of ${size} did not change" }}. Pins stay open on each tried size, up to ${tried}."
+    }
+    none
+}
+
+/// The sentence of the repair of the newest run, while its tracks are current.
+pub fn repair_line(path: str) -> str needs { std.sys.Fs } {
+    let .Some(s) = read_status(run_base(path)) else { return "" }
+    if s.repair.is_empty() { return "" }
+    let .Ok(f) = try load(path) else { return "" }
+    if input_hash(f) == s.hash { s.repair.clone() } else { "" }
+}
