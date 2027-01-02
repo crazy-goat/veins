@@ -1,0 +1,211 @@
+namespace mcp
+
+fn distance_test_board() -> BoardFile {
+    let f = new_file("t", 100.0, 60.0)
+    f.parts.push(Part { ref: "U2", kind: "DIP-8", x: 20.0, y: 10.0, placed: true })
+    f.parts.push(Part { ref: "C4", kind: "C-5.0", x: 29.5, y: 43.5, rotation: 90.0, side: "back", placed: true })
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 5.0, y: 5.0, placed: true })
+    f.parts.push(Part { ref: "R9", kind: "R-0603", x: 80.0, y: 20.0, rotation: 90.0, side: "back", placed: true })
+    f.nets.push(Net { name: "A", pins: ["U2.1", "C4.1"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["C4.2"].to_vec() })
+    f
+}
+
+test "distance of pins, turned and back parts, holes, edges and points" {
+    let f = distance_test_board()
+    let b = to_board(f)
+    // C4 is turned 90 on the back: its pads are at 29.5,43.5 and 29.5,48.5.
+    let said = distance_said(f, b, ["C4", "U2.1"])
+    // C4 is the body of the part, so the gap starts at the body, not at a pad.
+    assert said.contains("\"mm\": 34.5") && said.contains("\"from\": \"C4\"") && said.contains("\"at\": [28.3, 43.5]")
+    assert said.contains("\"to\": \"U2.1\"") && said.contains("\"near\": [20.0, 10.0]")
+    // A part on the back: its pads are on the back, the distance goes to the edge.
+    let back = distance_said(f, b, ["R9", "edge right", "R9.1", "edge right"])
+    assert back.contains("\"mm\": 19.6") && back.contains("\"side\": \"back / edge\"")
+    assert back.contains("\"mm\": 20")
+    // Hole with drilled radius 1.6 mm: 5 - 1.6 = 3.4 mm from the left edge.
+    let hole = distance_said(f, b, ["H1", "edge left", "12.5,30", "H1"])
+    assert hole.contains("\"mm\": 3.4") && hole.contains("\"side\": \"edge\"")
+    assert hole.contains("\"mm\": 24.5")
+    assert hole.contains("the copper-free radius is 3.5 mm")
+    // Two parts: body to body, and middle to middle.
+    let parts = distance_said(f, b, ["C4", "H1"])
+    assert parts.contains("\"mm\": 43.38") && parts.contains("\"middle_mm\": 47.76")
+    // The full edge and a named pin in two pairs in one call.
+    let many = distance_said(f, b, ["U2.1", "edge", "U2.1", "U2.2"])
+    assert many.contains("\"mm\": 10") && many.contains("\"mm\": 2.54")
+    // A name that does not exist names the nearest correct one.
+    let bad = distance_said(f, b, ["C44", "edge"])
+    assert bad.contains("\"result\": \"error\"") && bad.contains("Did you mean 'C4'?")
+    assert distance_said(f, b, ["net Z", "edge"]).contains("Did you mean 'net A'?") || distance_said(f, b, ["net Z", "edge"]).contains("Did you mean 'net B'?")
+}
+
+test "distance with places only in overrides, and board size in overrides" {
+    let f = read_text_board("{
+      \"name\": \"o\",
+      \"parts\": [
+        {\"ref\": \"U2\", \"type\": \"DIP-8\"},
+        {\"ref\": \"C4\", \"type\": \"C-5.0\", \"rotation\": 90, \"side\": \"back\"}
+      ],
+      \"nets\": [{\"name\": \"A\", \"pins\": [\"U2.1\", \"C4.1\"]}],
+      \"overrides\": {
+        \"board\": {\"width\": 100, \"height\": 60},
+        \"placement\": [
+          {\"ref\": \"U2\", \"x\": 20.0, \"y\": 10.0, \"rotation\": 0},
+          {\"ref\": \"C4\", \"x\": 29.5, \"y\": 43.5, \"rotation\": 90, \"side\": \"back\"}
+        ]
+      }
+    }", Vec.new<(str, str)>())?
+    let said = distance_said(f, to_board(f), ["C4", "U2.1", "U2.1", "edge left", "net A", "edge bottom"])
+    assert said.contains("\"result\": \"calculated\"")
+    assert said.contains("\"mm\": 34.5") && said.contains("\"at\": [28.3, 43.5]")
+    assert said.contains("\"mm\": 20") && said.contains("\"near\": [0.0, 10.0]")
+    assert said.contains("Ground fill is not counted")
+}
+
+test "distance of overlapping parts and a pin inside a part is zero" {
+    let f = distance_test_board()
+    f.parts.push(Part { ref: "C5", kind: "C-5.0", x: 29.5, y: 43.5, rotation: 90.0, side: "back", placed: true })
+    let b = to_board(f)
+    let parts = distance_said(f, b, ["C4", "C5"])
+    assert parts.contains("\"result\": \"calculated\"") && parts.contains("\"mm\": 0")
+    let pin = distance_said(f, b, ["C4.1", "C5"])
+    assert pin.contains("\"result\": \"calculated\"") && pin.contains("\"mm\": 0")
+}
+
+fn distance_net_board() -> (BoardFile, board.Board) {
+    let f = new_file("n", 100.0, 60.0)
+    f.nets.push(Net { name: "A", pins: ["A1", "A2"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["B1", "B2"].to_vec() })
+    let r = Vec.new<board.Route>()
+    r.push(board.Route { net: "A", width: 0.4, pieces: [board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 30.0, y1: 10.0 }].to_vec(), layer: "top", kind: "" })
+    r.push(board.Route { net: "A", width: 0.4, pieces: [board.Piece { kind: "line", x0: 10.0, y0: 10.0, x1: 20.0, y1: 10.0 }].to_vec(), layer: "bottom", kind: "" })
+    r.push(board.Route { net: "B", width: 0.4, pieces: [board.Piece { kind: "line", x0: 40.0, y0: 10.0, x1: 60.0, y1: 10.0 }].to_vec(), layer: "bottom", kind: "" })
+    r.push(board.Route { net: "B", width: 0.4, pieces: [board.Piece { kind: "line", x0: 50.0, y0: 10.0, x1: 60.0, y1: 10.0 }].to_vec(), layer: "top", kind: "" })
+    let b = board.Board { name: "n", width: 100.0, height: 60.0, nets: ["A", "B"].to_vec(), pads: [
+        board.Pad { id: "R1.1", x: 10.0, y: 10.0, w: 1.0, h: 1.0, shape: "rect", side: "top", net: "A", hole: 0.0 },
+        board.Pad { id: "R2.1", x: 40.0, y: 10.0, w: 1.0, h: 1.0, shape: "rect", side: "bottom", net: "B", hole: 0.0 },
+    ].to_vec(), routes: r, vias: [board.Via { net: "A", x: 20.0, y: 10.0, d: 0.6, drill: 0.3 }].to_vec() }
+    (f, b)
+}
+
+test "distance of two nets gives same side and between sides, and says ground fill is not counted" {
+    let pair = distance_net_board()
+    let said = distance_said(pair.0, pair.1, ["net A", "net B"])
+    // Same side: via on A at 20.3 to bottom pad 39.5 = 19.2 mm (comes first).
+    // Between sides: 9.3 mm in plane and 1.6 mm through the board = 9.44 mm.
+    assert said.contains("\"mm\": 19.2") && said.contains("\"cross_mm\": 9.44")
+    assert said.contains("between sides, through the board 9.44 mm")
+    assert said.contains("Ground fill is not counted; only tracks, pads and vias.")
+}
+
+fn distance_round_pad_board() -> (BoardFile, board.Board) {
+    let f = new_file("r", 50.0, 50.0)
+    f.nets.push(Net { name: "A", pins: ["C1.1"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["R1.1"].to_vec() })
+    let r = Vec.new<board.Route>()
+    r.push(board.Route { net: "B", width: 0.4, pieces: [board.Piece { kind: "line", x0: 18.0, y0: 24.2, x1: 24.2, y1: 18.0 }].to_vec(), layer: "top", kind: "" })
+    let b = board.Board { name: "r", width: 50.0, height: 50.0, nets: ["A", "B"].to_vec(), pads: [
+        board.Pad { id: "C1.1", x: 20.0, y: 20.0, w: 2.0, h: 2.0, shape: "round", side: "top", net: "A", hole: 0.0 },
+    ].to_vec(), routes: r, vias: [] }
+    (f, b)
+}
+
+test "distance of a round pad and a diagonal track uses the real pad shape" {
+    let pair = distance_round_pad_board()
+    let said = distance_said(pair.0, pair.1, ["net A", "net B"])
+    // The track centreline is x + y = 42.2. From the centre (20,20) the gap
+    // to the centreline is (42.2 - 40) / sqrt(2) = 1.5556 mm.
+    // Copper gap: 1.5556 - 1.0 (round pad) - 0.2 (half track) = 0.36 mm.
+    // A square pad would give 0.04 mm at its corner (21,21), a false short.
+    let hand = (42.2 - 40.0) / std.f64.sqrt(2.0) - 1.0 - 0.2
+    assert two(hand) == "0.36"
+    assert said.contains("\"mm\": 0.36") && said.contains("\"from\": \"C1.1\"")
+    assert said.contains("\"at\": [20.7, 20.7]") && said.contains("\"near\": [21.0, 21.0]")
+    // Front pad and bottom track are through the board, never 0 mm.
+    let b = pair.1
+    b.routes[0].layer = "bottom"
+    let cross = distance_said(pair.0, b, ["net A", "net B"])
+    assert cross.contains("\"mm\": 1.6") && cross.contains("\"side\": \"front / back\"")
+}
+
+fn distance_box_board(ax: f64, ay: f64, aw: f64, ah: f64, bx: f64, by: f64, bw: f64, bh: f64) -> (BoardFile, board.Board) {
+    let f = new_file("g", 100.0, 60.0)
+    f.nets.push(Net { name: "A", pins: ["A1"].to_vec() })
+    f.nets.push(Net { name: "B", pins: ["B1"].to_vec() })
+    let b = board.Board { name: "g", width: 100.0, height: 60.0, nets: ["A", "B"].to_vec(), pads: [
+        board.Pad { id: "A1", x: ax, y: ay, w: aw, h: ah, shape: "rect", side: "top", net: "A", hole: 0.0 },
+        board.Pad { id: "B1", x: bx, y: by, w: bw, h: bh, shape: "rect", side: "top", net: "B", hole: 0.0 },
+    ].to_vec(), routes: [], vias: [] }
+    (f, b)
+}
+
+test "distance of two rectangles compares the ranges on each axis" {
+    // A is x 5..15, y 5..15. B is a 4x4 rect pad.
+    let inside = distance_box_board(10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 4.0, 4.0)
+    assert distance_said(inside.0, inside.1, ["net A", "net B"]).contains("\"mm\": 0")
+    // Partial overlap: B is x 13..19, y 10..14, so it meets A.
+    let partial = distance_box_board(10.0, 10.0, 10.0, 10.0, 16.0, 12.0, 6.0, 4.0)
+    assert distance_said(partial.0, partial.1, ["net A", "net B"]).contains("\"mm\": 0")
+    // Shifted on x only: x 18..22 to x 5..15 is 3 mm; the y ranges overlap at y 10.
+    let side = distance_box_board(10.0, 10.0, 10.0, 10.0, 20.0, 10.0, 4.0, 4.0)
+    let said = distance_said(side.0, side.1, ["net A", "net B"])
+    assert said.contains("\"mm\": 3") && said.contains("\"at\": [15.0, 10.0]") && said.contains("\"near\": [18.0, 10.0]")
+    // Shifted on both axes: dx = 3 and dy = 3, so the gap is sqrt(18) = 4.24 mm.
+    // Both orders give the same number.
+    let diag = distance_box_board(10.0, 10.0, 10.0, 10.0, 20.0, 20.0, 4.0, 4.0)
+    let both = distance_said(diag.0, diag.1, ["net A", "net B", "net B", "net A"])
+    assert both.split("\"mm\": 4.24").len() == 3
+    assert both.contains("\"at\": [15.0, 15.0]") && both.contains("\"near\": [18.0, 18.0]")
+}
+
+test "distance to edge follows the real outline and the cutouts" {
+    // A round 40 mm board: from (8,8) to the circle is 20 - sqrt(12^2 + 12^2) = 3.03 mm.
+    let round = new_file("round", 40.0, 40.0)
+    round.shape = "round"
+    let said = distance_said(round, to_board(round), ["8,8", "edge"])
+    assert said.contains("\"mm\": 3.03") && said.contains("\"to\": \"edge\"")
+    // A rectangle with corner radius 10: from (2,2) to the arc is sqrt(8^2 + 8^2) - 10 = 1.31 mm.
+    let corner = new_file("corner", 40.0, 40.0)
+    corner.corner_radius = 10.0
+    assert distance_said(corner, to_board(corner), ["2,2", "edge"]).contains("\"mm\": 1.31")
+    // An outline with a cutout: from the middle of the window to its side is 4 mm.
+    let shaped = read_text_board("{\"name\":\"s\",\"width\":40,\"height\":35,\"outline\":[[0,0],[30,0],{\"arc\":[40,10],\"r\":10},[40,20],[25,20],[25,35],[0,35]],\"cutouts\":[[[14,12],[22,12],[22,20],[14,20]]]}", Vec.new<(str, str)>())?
+    assert distance_said(shaped, to_board(shaped), ["18,16", "edge"]).contains("\"mm\": 4")
+}
+
+test "distance middle of a part without a body averages the pad middles" {
+    let f = new_file("p", 50.0, 50.0)
+    f.parts.push(Part { ref: "X1", kind: "T", x: 10.0, y: 10.0, origin: "file:parts/t.part.json", own: .Some(PartType { name: "T", pads: [
+        TypePad { pin: "1", x: 0.0, y: 0.0, w: 4.0, h: 2.0, drill: 0.0, shape: "rect" },
+        TypePad { pin: "2", x: 10.0, y: 0.0, w: 4.0, h: 2.0, drill: 0.0, shape: "rect" },
+    ].to_vec() }), placed: true })
+    f.parts.push(Part { ref: "H1", kind: "M3", x: 15.0, y: 30.0, placed: true })
+    // Pad middles are (10,10) and (20,10), so the part middle is (15,10).
+    // From (15,10) to H1 at (15,30) is 20 mm.
+    let said = distance_said(f, to_board(f), ["X1", "H1"])
+    assert said.contains("\"middle_mm\": 20") && said.contains("middle to middle 20 mm")
+}
+
+fn distance_tool(path: str, pairs: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    lock_call("board_distance", "\"file\":${std.json.encode(path)},\"pairs\":${pairs}")
+}
+
+test "board_distance reads a board file, many pairs, format json and an unknown name" {
+    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
+        let path = lock_board(test_dir("distance"), "")
+        let plain = distance_tool(path, "[\"R1\",\"edge left\",\"R1.2\",\"R2.1\"]")
+        assert !plain.contains("\"isError\":true") && plain.contains("R1 - edge left:") && plain.contains("R1.2 - R2.1:")
+        let json = distance_tool(path, "[\"R1\",\"edge left\"],\"format\":\"json\"")
+        assert json.contains("calculated") && json.contains("pairs")
+        let one = lock_call("board_distance", "\"file\":${std.json.encode(path)},\"from\":\"R1\",\"to\":\"R2\"")
+        assert !one.contains("\"isError\":true") && one.contains("R1 - R2:")
+        let bad = distance_tool(path, "[\"R12\",\"edge\"]")
+        assert bad.contains("\"isError\":true") && bad.contains("Did you mean 'R1'?")
+        let bad2 = distance_tool(path, "[\"R1\"]")
+        assert bad2.contains("give pairs of names")
+        assert !file_there("${run_base(path)}.activity.json")
+    }
+    }
+}

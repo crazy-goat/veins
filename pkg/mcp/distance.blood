@@ -1,0 +1,579 @@
+namespace mcp
+
+// Distance between two things on a board: pins, parts, holes, the edge,
+// a point, or the copper of a net. Only reads and only calculates.
+
+/// Assumed board thickness in mm, as in board_probe.
+const THROUGH: f64 = 1.6
+
+/// One piece of a distance end: a point, a line, a rectangle or a circle.
+/// side is front, back, both (through) or edge.
+struct DistShape {
+    kind: str
+    a: geom.Pt
+    b: geom.Pt
+    r: f64 = 0.0
+    side: str
+    label: str
+}
+
+/// What a name on the board means for a distance.
+struct DistEnd {
+    name: str
+    kind: str
+    shapes: Vec<DistShape>
+    mid: Option<geom.Pt> = .None
+    /// Copper-free radius of a mounting hole, for the note.
+    keepout: f64 = 0.0
+}
+
+/// Smallest distance with the two closest points.
+struct DistNear {
+    mm: f64
+    at: geom.Pt
+    near: geom.Pt
+    la: str
+    lb: str
+    side: str
+}
+
+priv fn dot(a: geom.Pt, b: geom.Pt) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+priv fn mix(a: geom.Pt, b: geom.Pt, t: f64) -> geom.Pt {
+    geom.Pt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+priv fn clamp01(t: f64) -> f64 {
+    std.f64.max(0.0, std.f64.min(1.0, t))
+}
+
+/// Closest points of two line segments; a point has both ends equal.
+priv fn seg_seg(a0: geom.Pt, a1: geom.Pt, b0: geom.Pt, b1: geom.Pt) -> (f64, geom.Pt, geom.Pt) {
+    let d1 = geom.Pt { x: a1.x - a0.x, y: a1.y - a0.y }
+    let d2 = geom.Pt { x: b1.x - b0.x, y: b1.y - b0.y }
+    let r = geom.Pt { x: a0.x - b0.x, y: a0.y - b0.y }
+    let a = dot(d1, d1)
+    let e = dot(d2, d2)
+    let f = dot(d2, r)
+    let s = 0.0
+    let t = 0.0
+    if a <= 1e-12 && e <= 1e-12 {
+        return (geom.dist(a0, b0), a0.clone(), b0.clone())
+    } else if a <= 1e-12 {
+        t = clamp01(f / e)
+    } else {
+        let c = dot(d1, r)
+        if e <= 1e-12 {
+            s = clamp01(-c / a)
+        } else {
+            let b = dot(d1, d2)
+            let denom = a * e - b * b
+            if denom != 0.0 {
+                s = clamp01((b * f - c * e) / denom)
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = clamp01(-c / a)
+            } else if t > 1.0 {
+                t = 1.0
+                s = clamp01((b - c) / a)
+            }
+        }
+    }
+    let p = mix(a0, a1, s)
+    let q = mix(b0, b1, t)
+    (geom.dist(p, q), p, q)
+}
+
+/// True when s has a rectangular core (a part body or a rounded pad).
+priv fn core_box(s: DistShape) -> bool {
+    s.kind == "rect"
+}
+
+/// Low and high corners, and the middle, of the core of s.
+priv fn core_lo(s: DistShape) -> geom.Pt {
+    geom.Pt { x: std.f64.min(s.a.x, s.b.x), y: std.f64.min(s.a.y, s.b.y) }
+}
+
+priv fn core_hi(s: DistShape) -> geom.Pt {
+    geom.Pt { x: std.f64.max(s.a.x, s.b.x), y: std.f64.max(s.a.y, s.b.y) }
+}
+
+priv fn core_mid(s: DistShape) -> geom.Pt {
+    geom.Pt { x: (s.a.x + s.b.x) / 2.0, y: (s.a.y + s.b.y) / 2.0 }
+}
+
+/// Closest coordinates on one axis of two ranges, with their gap.
+priv fn axis_gap(a0: f64, a1: f64, b0: f64, b1: f64) -> (f64, f64, f64) {
+    let lo = std.f64.max(a0, b0)
+    let hi = std.f64.min(a1, b1)
+    if lo <= hi {
+        let c = (lo + hi) / 2.0
+        (c, c, 0.0)
+    } else if a1 < b0 {
+        (a1, b0, b0 - a1)
+    } else {
+        (a0, b1, a0 - b1)
+    }
+}
+
+/// True when p is inside the core of s.
+priv fn core_has(s: DistShape, p: geom.Pt) -> bool {
+    if core_box(s) {
+        let lo = core_lo(s)
+        let hi = core_hi(s)
+        p.x >= lo.x - 1e-9 && p.x <= hi.x + 1e-9 && p.y >= lo.y - 1e-9 && p.y <= hi.y + 1e-9
+    } else {
+        geom.pt_seg_dist(p, s.a, s.b) <= 1e-9
+    }
+}
+
+/// The line pieces of a core: four sides for a rectangle, else one piece.
+priv fn core_lines(s: DistShape) -> Vec<(geom.Pt, geom.Pt)> {
+    let out = Vec.new<(geom.Pt, geom.Pt)>()
+    if core_box(s) {
+        let a = core_lo(s)
+        let b = core_hi(s)
+        let c = geom.Pt { x: b.x, y: a.y }
+        let d = geom.Pt { x: a.x, y: b.y }
+        out.push((a.clone(), c.clone()))
+        out.push((c.clone(), b.clone()))
+        out.push((b.clone(), d.clone()))
+        out.push((d.clone(), a.clone()))
+    } else {
+        out.push((s.a.clone(), s.b.clone()))
+    }
+    out
+}
+
+/// Closest points of the cores of two shapes. A rounded pad is a core
+/// rectangle with corner radius r, the same as check.rbox; a track is a core
+/// line with radius half its width.
+priv fn core_dist(x: DistShape, y: DistShape) -> (f64, geom.Pt, geom.Pt) {
+    if core_box(x) && core_box(y) {
+        // The ranges on each axis give the closest points, as in check.gap.
+        // When the ranges overlap, both points take one common coordinate.
+        let alo = core_lo(x)
+        let ahi = core_hi(x)
+        let blo = core_lo(y)
+        let bhi = core_hi(y)
+        let (px, qx, dx) = axis_gap(alo.x, ahi.x, blo.x, bhi.x)
+        let (py, qy, dy) = axis_gap(alo.y, ahi.y, blo.y, bhi.y)
+        let p = geom.Pt { x: px, y: py }
+        let q = geom.Pt { x: qx, y: qy }
+        return (std.f64.hypot(dx, dy), p, q)
+    }
+    if core_has(y, x.a) {
+        return (0.0, x.a.clone(), x.a.clone())
+    }
+    if core_has(y, x.b) {
+        return (0.0, x.b.clone(), x.b.clone())
+    }
+    if core_has(x, y.a) {
+        return (0.0, y.a.clone(), y.a.clone())
+    }
+    if core_has(x, y.b) {
+        return (0.0, y.b.clone(), y.b.clone())
+    }
+    let best = 1e30
+    let ap = x.a.clone()
+    let bp = y.a.clone()
+    let xs = core_lines(x)
+    let ys = core_lines(y)
+    for i in 0..xs.len() {
+        for j in 0..ys.len() {
+            let r = seg_seg(xs[i].0, xs[i].1, ys[j].0, ys[j].1)
+            if r.0 < best {
+                best = r.0
+                ap = r.1.clone()
+                bp = r.2.clone()
+            }
+        }
+    }
+    (best, ap, bp)
+}
+
+/// Smallest gap between the copper of two shapes, and the closest points.
+/// Zero when the copper overlaps.
+priv fn shape_dist(x: DistShape, y: DistShape) -> (f64, geom.Pt, geom.Pt) {
+    let (d, p, q) = core_dist(x, y)
+    let sum = x.r + y.r
+    let gap = std.f64.max(0.0, d - sum)
+    let at = if d <= sum { mix(p, q, 0.5) } else { mix(p, q, x.r / d) }
+    let near = if d <= sum { at.clone() } else { mix(q, p, y.r / d) }
+    (gap, at, near)
+}
+
+fn side_face(s: str) -> str {
+    if s == "top" { "front" } else if s == "bottom" { "back" } else if s == "through" { "both" } else { s.clone() }
+}
+
+fn side_pair(x: str, y: str) -> str {
+    let a = side_face(x)
+    let b = side_face(y)
+    if a == b { return a.clone() }
+    if a == "both" { return b.clone() }
+    if b == "both" { return a.clone() }
+    "${a} / ${b}"
+}
+
+fn near_side(side: str) -> str {
+    if side == "front / back" || side == "back / front" { "cross" } else { "same" }
+}
+
+/// The nearest known name to a word, to add to an error, or "".
+fn distance_near_name(word: str, names: Vec<str>) -> str {
+    let near = ""
+    let far = 1000u64
+    for n in names {
+        let d = edit_distance(word, n)
+        if d < far {
+            far = d
+            near = n.clone()
+        }
+    }
+    if near.is_empty() { "" } else { " Did you mean '${near}'?" }
+}
+
+fn distance_names(f: BoardFile) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in f.parts { out.push(p.ref.clone()) }
+    for q in placed_pads(f) {
+        out.push(q.pin.clone())
+        if q.id != q.pin { out.push(q.id.clone()) }
+    }
+    for n in f.nets { out.push("net ${n.name}") }
+    out.push("edge")
+    for e in ["left", "right", "top", "bottom"].to_vec() { out.push("edge ${e}") }
+    out
+}
+
+/// The real outline and the cutouts for "edge"; the rectangle sides for a named side.
+fn edge_shapes(f: BoardFile, edge: str) -> Vec<DistShape> {
+    let out = Vec.new<DistShape>()
+    if edge.is_empty() {
+        let loops = edges_of(f)
+        let rings = if loops.is_empty() {
+            [board.outline_points(f.width, f.height, radii_of(f))].to_vec()
+        } else { loops }
+        for ring in rings {
+            for i in 0..ring.len() {
+                out.push(DistShape { kind: "line", a: ring[i], b: ring[(i + 1) % ring.len()], r: 0.0, side: "edge", label: "edge" })
+            }
+        }
+        return out
+    }
+    if edge == "left" {
+        out.push(DistShape { kind: "line", a: geom.Pt { x: 0.0, y: 0.0 }, b: geom.Pt { x: 0.0, y: f.height }, r: 0.0, side: "edge", label: "edge left" })
+    }
+    if edge == "right" {
+        out.push(DistShape { kind: "line", a: geom.Pt { x: f.width, y: 0.0 }, b: geom.Pt { x: f.width, y: f.height }, r: 0.0, side: "edge", label: "edge right" })
+    }
+    if edge == "top" {
+        out.push(DistShape { kind: "line", a: geom.Pt { x: 0.0, y: 0.0 }, b: geom.Pt { x: f.width, y: 0.0 }, r: 0.0, side: "edge", label: "edge top" })
+    }
+    if edge == "bottom" {
+        out.push(DistShape { kind: "line", a: geom.Pt { x: 0.0, y: f.height }, b: geom.Pt { x: f.width, y: f.height }, r: 0.0, side: "edge", label: "edge bottom" })
+    }
+    out
+}
+
+/// Core rectangle and corner radius of a pad, the same as check.rbox.
+/// Exact for rect, round and oval pads.
+priv fn pad_core(x: f64, y: f64, w: f64, h: f64, shape: str) -> (geom.Pt, geom.Pt, f64) {
+    let hw = w / 2.0
+    let hh = h / 2.0
+    let r = if shape == "rect" { 0.0 } else { std.f64.min(hw, hh) }
+    (geom.Pt { x: x - hw + r, y: y - hh + r }, geom.Pt { x: x + hw - r, y: y + hh - r }, r)
+}
+
+/// Copper of one net: pads, tracks and vias. No ground fill.
+fn net_shapes(b: board.Board, net: str) -> Vec<DistShape> {
+    let out = Vec.new<DistShape>()
+    for p in b.pads {
+        if p.net != net { continue }
+        let (a, c, r) = pad_core(p.x, p.y, p.w, p.h, p.shape)
+        out.push(DistShape { kind: "rect", a: a, b: c, r: r, side: side_face(p.side), label: p.id.clone() })
+    }
+    for r in b.routes {
+        if r.net != net { continue }
+        let layer = if r.layer == "bottom" { "back" } else { "front" }
+        for piece in r.pieces {
+            if piece.kind == "line" {
+                out.push(DistShape { kind: "line", a: geom.Pt { x: piece.x0, y: piece.y0 }, b: geom.Pt { x: piece.x1, y: piece.y1 }, r: r.width / 2.0, side: layer.clone(), label: "net ${net}" })
+            } else if piece.kind == "arc" {
+                let prev = geom.arc_pt(piece.cx, piece.cy, piece.r, piece.a0)
+                for k in 1..=8 {
+                    let q = geom.arc_pt(piece.cx, piece.cy, piece.r, piece.a0 + piece.sweep * k.to_f64() / 8.0)
+                    out.push(DistShape { kind: "line", a: prev.clone(), b: q.clone(), r: r.width / 2.0, side: layer.clone(), label: "net ${net}" })
+                    prev = q
+                }
+            } else if piece.kind == "bezier" {
+                let p0 = geom.Pt { x: piece.x0, y: piece.y0 }
+                let p1 = geom.Pt { x: piece.p1x, y: piece.p1y }
+                let p2 = geom.Pt { x: piece.p2x, y: piece.p2y }
+                let p3 = geom.Pt { x: piece.x1, y: piece.y1 }
+                let prev = p0.clone()
+                for k in 1..=8 {
+                    let q = geom.bez_pt(p0, p1, p2, p3, k.to_f64() / 8.0)
+                    out.push(DistShape { kind: "line", a: prev.clone(), b: q.clone(), r: r.width / 2.0, side: layer.clone(), label: "net ${net}" })
+                    prev = q
+                }
+            }
+        }
+    }
+    for v in b.vias {
+        if v.net != net { continue }
+        let c = geom.Pt { x: v.x, y: v.y }
+        out.push(DistShape { kind: "circle", a: c.clone(), b: c.clone(), r: v.d / 2.0, side: "both", label: "net ${net} via" })
+    }
+    out
+}
+
+/// Resolve one name of a distance pair, or why it does not exist.
+fn distance_end(f: BoardFile, b: board.Board, word: str) -> Result<DistEnd, str> {
+    let w = word.trim().clone()
+    let pads = placed_pads(f)
+    if w.starts_with("net ") {
+        let net = w[4..w.len()].trim().clone()
+        let found = false
+        for n in f.nets {
+            if n.name == net { found = true }
+        }
+        if !found {
+            let nets = Vec.new<str>()
+            for n in f.nets { nets.push("net ${n.name}") }
+            return .Err("there is no net ${net}.${distance_near_name("net ${net}", nets)}")
+        }
+        let shapes = net_shapes(b, net)
+        if shapes.is_empty() { return .Err("net ${net} has no copper yet") }
+        return .Ok(DistEnd { name: "net ${net}", kind: "net", shapes: shapes, mid: .None, keepout: 0.0 })
+    }
+    if w == "edge" || w.starts_with("edge ") {
+        let e = if w == "edge" { "" } else { w[5..w.len()].trim().clone() }
+        if !e.is_empty() && !["left", "right", "top", "bottom"].to_vec().contains(e) {
+            return .Err("there is no edge '${e}'.${distance_near_name(e, ["left", "right", "top", "bottom"].to_vec())}")
+        }
+        if f.width <= 0.0 || f.height <= 0.0 { return .Err("the board has no size yet") }
+        return .Ok(DistEnd { name: w.clone(), kind: "edge", shapes: edge_shapes(f, e), mid: .None, keepout: 0.0 })
+    }
+    if w.contains(",") {
+        let bits = w.split(",")
+        let pt = if bits.len() == 2 {
+            try {
+                let x = std.num.parse_f64(bits[0].trim())?
+                let y = std.num.parse_f64(bits[1].trim())?
+                Option<geom.Pt>.Some(geom.Pt { x: x, y: y })
+            } catch {
+                std.Malformed { .. } => Option<geom.Pt>.None,
+            }
+        } else { Option<geom.Pt>.None }
+        if pt is .Some(a) {
+            return .Ok(DistEnd { name: w.clone(), kind: "point", shapes: [DistShape { kind: "point", a: a.clone(), b: a.clone(), r: 0.0, side: "both", label: w.clone() }].to_vec(), mid: .Some(a), keepout: 0.0 })
+        }
+        return .Err("a point is x,y in mm, for example 12.5,30.${distance_near_name(w, distance_names(f))}")
+    }
+    let id = w.split("#")[0].clone()
+    if w.contains(".") {
+        let pin = numbered(f, id)[0].clone()
+        if !pin_exists(f, pin) {
+            return .Err("${missing_pin(f, id)}${distance_near_name(id, distance_names(f))}")
+        }
+        let want = if w.contains("#") { "${pin}#${w.split("#")[1]}" } else { pin.clone() }
+        let shapes = Vec.new<DistShape>()
+        for q in pads {
+            if q.id == want || !w.contains("#") && q.pin == pin {
+                shapes.push(DistShape { kind: "point", a: q.at.clone(), b: q.at.clone(), r: 0.0, side: q.side.clone(), label: q.id.clone() })
+            }
+        }
+        if shapes.is_empty() { return .Err("${want} has no place yet") }
+        return .Ok(DistEnd { name: want.clone(), kind: "pin", shapes: shapes, mid: .None, keepout: 0.0 })
+    }
+    for p in f.parts {
+        if p.ref != w { continue }
+        if !p.placed { return .Err("${w} has no place yet") }
+        let shapes = Vec.new<DistShape>()
+        let mid = Option<geom.Pt>.None
+        let t = type_of(p)
+        if t is .Some(ty) && ty.drill > 0.0 {
+            let r = ty.drill / 2.0
+            let keepout = if ty.keepout > 0.0 { ty.keepout } else { r }
+            let c = geom.Pt { x: p.x, y: p.y }
+            shapes.push(DistShape { kind: "circle", a: c.clone(), b: c.clone(), r: r, side: "both", label: p.ref.clone() })
+            return .Ok(DistEnd { name: p.ref.clone(), kind: "hole", shapes: shapes, mid: .Some(c), keepout: keepout })
+        }
+        let body = body_box(p)
+        if body is .Some(box) {
+            // The body of the part is the name: measure from body to body.
+            mid = .Some(geom.Pt { x: (box.0.x + box.1.x) / 2.0, y: (box.0.y + box.1.y) / 2.0 })
+            shapes.push(DistShape { kind: "rect", a: box.0, b: box.1, r: 0.0, side: if p.side == "back" { "back" } else { "front" }, label: p.ref.clone() })
+        } else {
+            // Without a known body, measure from the real copper of the pads.
+            for q in pads {
+                if q.part != p.ref { continue }
+                let (a, c, r) = pad_core(q.at.x, q.at.y, q.w, q.h, q.shape)
+                shapes.push(DistShape { kind: "rect", a: a, b: c, r: r, side: side_face(q.side), label: q.id.clone() })
+            }
+            if shapes.is_empty() {
+                let c = geom.Pt { x: p.x, y: p.y }
+                shapes.push(DistShape { kind: "point", a: c.clone(), b: c.clone(), r: 0.0, side: "both", label: p.ref.clone() })
+                mid = .Some(c)
+            } else {
+                let x = 0.0
+                let y = 0.0
+                for s in shapes {
+                    let m = core_mid(s)
+                    x += m.x
+                    y += m.y
+                }
+                mid = .Some(geom.Pt { x: x / shapes.len().to_f64(), y: y / shapes.len().to_f64() })
+            }
+        }
+        return .Ok(DistEnd { name: p.ref.clone(), kind: "part", shapes: shapes, mid: mid, keepout: 0.0 })
+    }
+    .Err("there is no part or pin '${w}'.${distance_near_name(w, distance_names(f))}")
+}
+
+/// Smallest distance between two ends. mode is any, same or cross.
+fn distance_best(a: DistEnd, z: DistEnd, mode: str) -> Option<DistNear> {
+    let best = 1e30
+    let got = .None
+    for s in a.shapes {
+        for t in z.shapes {
+            let side = side_pair(s.side, t.side)
+            if mode == "same" && near_side(side) != "same" { continue }
+            if mode == "cross" && near_side(side) != "cross" { continue }
+            let r = shape_dist(s, t)
+            // Copper on opposite sides is separated by the board, not by the
+            // sum of the track half widths in the same plane.
+            let mm = if near_side(side) == "cross" { std.f64.hypot(THROUGH, r.0) } else { r.0 }
+            if mm < best - 1e-9 {
+                best = mm
+                got = .Some(DistNear { mm: best, at: r.1, near: r.2, la: s.label.clone(), lb: t.label.clone(), side: side })
+            }
+        }
+    }
+    got
+}
+
+fn round2(v: f64) -> f64 {
+    std.f64.round(v * 100.0) / 100.0
+}
+
+/// One pair as text and as a JSON object.
+fn distance_pair(a: DistEnd, z: DistEnd, n: DistNear, mid: f64, through: f64) -> (str, str) {
+    let more = Vec.new<str>()
+    let line = "${a.name} - ${z.name}: ${two(n.mm)} mm (${n.la} at ${tenth(n.at.x)},${tenth(n.at.y)}; ${n.lb} at ${tenth(n.near.x)},${tenth(n.near.y)}; ${n.side})"
+    if mid > -0.5 {
+        line.push("; middle to middle ${two(mid)} mm")
+        more.push(", \"middle_mm\": ${num(round2(mid))}")
+    }
+    if through > -0.5 {
+        line.push("; between sides, through the board ${two(through)} mm")
+        more.push(", \"cross_mm\": ${num(round2(through))}")
+    }
+    let obj = "{\"a\": ${std.json.encode(a.name)}, \"b\": ${std.json.encode(z.name)}, \"mm\": ${num(round2(n.mm))}, \"from\": ${std.json.encode(n.la)}, \"at\": [${tenth(n.at.x)}, ${tenth(n.at.y)}], \"to\": ${std.json.encode(n.lb)}, \"near\": [${tenth(n.near.x)}, ${tenth(n.near.y)}], \"side\": ${std.json.encode(n.side)}${std.text.join(more, "")}}"
+    (line, obj)
+}
+
+/// Answer many pairs at once: text and JSON with the same numbers.
+pub fn distance_said(f: BoardFile, b: board.Board, names: Vec<str>) -> str {
+    let r = resolved(f)
+    let lines = Vec.new<str>()
+    let rows = Vec.new<str>()
+    let ground_note = false
+    let hole_keepout = 0.0
+    let i: u64 = 0
+    while i + 1 < names.len() {
+        let a = match distance_end(r, b, names[i]) {
+            .Ok(x) => x,
+            .Err(why) => return "{\"result\": \"error\", \"text\": ${std.json.encode("${names[i]} - ${names[i + 1]}: ${why}")}}",
+        }
+        let z = match distance_end(r, b, names[i + 1]) {
+            .Ok(x) => x,
+            .Err(why) => return "{\"result\": \"error\", \"text\": ${std.json.encode("${names[i]} - ${names[i + 1]}: ${why}")}}",
+        }
+        if a.kind == "net" || z.kind == "net" { ground_note = true }
+        if a.kind == "hole" { hole_keepout = std.f64.max(hole_keepout, a.keepout) }
+        if z.kind == "hole" { hole_keepout = std.f64.max(hole_keepout, z.keepout) }
+        let n = Option<DistNear>.None
+        let through = -1.0
+        if a.kind == "net" && z.kind == "net" {
+            // The same-side gap comes first: it is the one that a clearance
+            // rule tests. The other number is through the board.
+            if distance_best(a, z, "same") is .Some(s) {
+                n = .Some(s)
+                if distance_best(a, z, "cross") is .Some(c) { through = c.mm }
+            } else {
+                n = distance_best(a, z, "cross")
+            }
+        } else {
+            n = distance_best(a, z, "any")
+        }
+        let .Some(near) = n else {
+            return "{\"result\": \"error\", \"text\": ${std.json.encode("${a.name} - ${z.name}: no distance can be calculated")}}"
+        }
+        let mid = -1.0
+        if (a.kind == "part" || a.kind == "hole") && (z.kind == "part" || z.kind == "hole") {
+            if a.mid is .Some(p) && z.mid is .Some(q) { mid = geom.dist(p, q) }
+        }
+        let pair = distance_pair(a, z, near, mid, through)
+        lines.push(pair.0)
+        rows.push(pair.1)
+        i += 2
+    }
+    let text = std.text.join(lines, "\n")
+    if ground_note {
+        text.push("\nGround fill is not counted; only tracks, pads and vias.")
+    }
+    if hole_keepout > 0.0 {
+        text.push("\nA mounting hole is measured at the edge of the drilled hole; the copper-free radius is ${num(hole_keepout)} mm; the screw head is not known.")
+    }
+    "{\"result\": \"calculated\", \"pairs\": [${std.text.join(rows, ", ")}], \"text\": ${std.json.encode(text)}}"
+}
+
+/// The board with the tracks of a fresh routing, or the locked tracks only.
+fn distance_board(f: BoardFile, path: str) -> board.Board needs { std.sys.Fs } {
+    let b = to_board(f)
+    if !run_active(run_base(path)) {
+        let routed = read_routed("${run_base(path)}.routed.json")
+        if routed is .Some(r) && r.1 == input_hash(f) {
+            b.routes = r.0.routes.clone()
+            b.vias = r.0.vias.clone()
+        }
+    }
+    keep_locked(f, b)
+}
+
+/// The tool board_distance: text, or JSON with format "json".
+pub fn board_distance(args: std.json.Value) -> ToolOut needs { std.sys.Fs } {
+    let path = match arg_text(args, "file") {
+        .Some(v) => v,
+        .None => return tool_error("missing argument: file (the path of the board file)"),
+    }
+    let names = Vec.new<str>()
+    for v in list_of(args, "pairs") {
+        if v.as_str() is .Some(w) { names.push(w.clone()) }
+    }
+    if names.is_empty() && arg_text(args, "from") is .Some(a) && arg_text(args, "to") is .Some(b) {
+        names.push(a.clone())
+        names.push(b.clone())
+    }
+    if names.len() < 2 || names.len() % 2 != 0 {
+        return tool_error("give pairs of names, for example \"pairs\": [\"C4\",\"U2.3V3\",\"R1\",\"edge left\"]")
+    }
+    let f = try {
+        load(path)?
+    } catch {
+        FileError { message } => return tool_error(message),
+    }
+    let r = resolved(f)
+    let said = distance_said(r, distance_board(r, path), names)
+    if text_or(json_value(said), "result", "") == "error" {
+        return tool_error(text_or(json_value(said), "text", said))
+    }
+    ToolOut { text: if text_or(args, "format", "") == "json" { said } else { text_or(json_value(said), "text", "") }, is_error: false, image: "" }
+}

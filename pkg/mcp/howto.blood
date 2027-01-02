@@ -85,7 +85,8 @@ const HOWTO_ROUTE: str = r#"Use when all parts have a place. Order:
 board_route connects the pins: that is enough to make the board. board_finish removes vias,
 shortens and rounds. Not content with the picture: move parts, board_route again.
 board_route and board_finish run in the background. Call route_status until state is not running.
-Open connections: move parts apart with part_move or board_place, then route again.
+Open pins: board_route repairs them itself (moves parts, or a larger board if you gave no size).
+Still open: the answer names a size that connects all. Ask the person, then board_place size.
 Mistake 1: you call the next tool while a run is active.
 Mistake 2: you make a power net narrow to close it. Ask the person first."#
 
@@ -132,9 +133,18 @@ const HOWTO_ERRORS: str = r#"Each error has a place, a reason and a hint. Do the
   board_check {"file":"led.board.json"}
 "not done: ..." means that the call changed nothing. Read the reason, correct the arguments.
 unconnected pin: net_add or pin_nc. No legal place: a larger board (board_set).
-Open connection: move parts apart, then board_route. A run is active: route_status or route_stop.
+Open connection: board_route repairs it itself; else read its answer. A run is active: route_status or route_stop.
 Mistake 1: you send the same call again without a change.
 Mistake 2: you edit the board file by hand. Always use the tools."#
+
+const HOWTO_DISTANCE: str = r#"Use when you need a number in mm: is a capacitor near enough, is there room for a screw head. It only reads; it does not say good or bad.
+  board_distance {"file":"led.board.json","pairs":["J1.1","R1.1","J1.1","edge left","net VCC","net GND"]}
+(shell: veins distance led.board.json J1.1 R1.1 J1.1 "edge left" "net VCC" "net GND" --json)
+A name is a pin (J1.1, U1.VCC), a part (C4), a mounting hole (H1), "edge", "edge left/right/top/bottom", a point ("12.5,30"), or "net NAME".
+For each pair: the smallest distance in mm, the two closest points and the board side. A part is its body, or its pads when no body is known; pins stay pins. "edge" follows the real outline and the cutouts; "edge left/right/top/bottom" measures to the side of the rectangle around the board. For two parts or holes also middle to middle; for two nets the same-side distance comes first, then between sides, through the board.
+A rule near measures from the middle of the nearest pad of the part: for the same number ask for each pin (C4.1, C4.2) and take the smallest.
+Ground fill is not counted; only tracks, pads and vias. A mounting hole is measured at the edge of the drilled hole; the note gives the copper-free radius. A screw head is not known.
+An unknown name is an error with the nearest correct name. Read help topic probe for copper resistance."#
 
 const HOWTO_PROBE: str = r#"Use when you want to know what the copper between two points does. It only reads.
   board_probe {"file":"led.board.json","from":"J1.1","to":"R1.1","amps":2}
@@ -203,7 +213,7 @@ The connector pins have the names of the link, in this order: write J2.SDA (J2.3
 Tell the person: "Join the same names: 5V to 5V. A pin header can be turned around."
 A part from part_add or part_set takes "link" too."#
 
-const HOWTO_TOPICS: [str; 14] = ["schematic", "find a part", "new part", "board", "place", "route", "check", "factory", "notes", "change a finished board", "probe", "simulate", "tests", "errors"]
+const HOWTO_TOPICS: [str; 15] = ["schematic", "find a part", "new part", "board", "place", "route", "check", "factory", "notes", "change a finished board", "probe", "distance", "simulate", "tests", "errors"]
 
 /// The text of a topic; "" is the six stages. None: no such topic.
 pub fn howto(topic: str) -> Option<str> {
@@ -226,6 +236,7 @@ pub fn howto(topic: str) -> Option<str> {
     else if t == "notes" { HOWTO_NOTES }
     else if t == "change a finished board" { HOWTO_CHANGE }
     else if t == "probe" { HOWTO_PROBE }
+    else if t == "distance" { HOWTO_DISTANCE }
     else if t == "link" { HOWTO_LINK }
     else if t == "simulate" { HOWTO_SIMULATE }
     else if t == "tests" { HOWTO_TESTS }
@@ -233,6 +244,7 @@ pub fn howto(topic: str) -> Option<str> {
     else if t == "repair" { HOWTO_REPAIR }
     else if t == "own part" { HOWTO_OWN_PART }
     else if t == "change" { HOWTO_CHANGE_PROJECT }
+    else if t == "track types" || t == "current" || t == "width" { JSON_NETS }
     else { return .None }
     .Some(text.clone())
 }

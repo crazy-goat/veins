@@ -6,11 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Added
 
+- `veins distance <board> <A> <B> [<A> <B> ...] [--json]` and MCP tool `board_distance` give the smallest distance in mm between pins, parts, holes, edges, points and net copper, with the two closest points and the board side; parts measure from their bodies or pads, holes from the drilled edge, `edge` follows the real outline and cutouts, two parts or holes also middle to middle, and two nets give the same-side gap first then through the board (#250).
+- `veins help json nets` shows the current and the width of each track type, and how to make an own type from a current. `veins help track_types` opens the same page (#245).
 - Links for boards that are joined by a plug: `veins.set.json` gives the pin names one time, a connector part has `"link"`, and `veins check veins.set.json` checks the boards (`veins help link`, issue 225).
 - In the window, while "Move parts" is on, drag an edge of a rectangular board to change its size (issue 226).
 - The cases `SOIC-8`, `SOIC-14`, `SOIC-16`, `SOT-23`, `SOT-223` and `TO-220` are in the program: a board can use them with no library and no network. `veins parts find` answers a need with a size ("10k 0603 resistor", "TO-220 transistor", "regulator SOT-223") with a part of that size (#117).
 - `veins parts buy <board> --shop lcsc --codes`: the order file gets the codes, the stock and the prices of LCSC, without an account. Only where the part is certainly the same (#20).
 - Schematic: a wire between two blocks is at most 600 units long. For a longer way the name of the net stands at both ends, so fewer wires cross the page (#38).
+- When pins stay open after "Connect pins", the program repairs it itself: it moves a part that it placed, or makes the board larger when you gave no size; else it says which size connects all pins (issue 231).
 - The window shows the ID of the project above the row "Parts"; one click (or the menu "...") copies a text for your agent to go on with this project (issue 209).
 
 ### Changed
@@ -30,6 +33,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versions fol
 
 ### Fixed
 
+- The rules `near` and `far` take pin names, as the nets do; a wrong pin name gives an error in `check` and `place` (#248).
+- `veins check` no longer warns "unknown field" about `first_test` and the step keys `do`, `see` and `else`; a misspelt short key in another place still warns (#246).
 - The advice for an unknown part type, such as SlideSwitch or Header-4, now finds the right part.
 - 19 of the 25 ready circuits have a smaller board: together 18 % less area, with the same number of vias and about the same copper (#131).
 - An unknown type such as Screw-5.08-2 or Header-4 gets a part of the same kind, or the search to run; never a part of another kind for similar letters (issue 215).
