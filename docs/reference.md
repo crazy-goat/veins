@@ -43,6 +43,7 @@ bin/veins export mine.board.json --out gerber
 bin/veins answer mine.board.json        # all notes from the window, with their answers
 bin/veins answer mine.board.json 1 "Done: the LED is at the edge now."   # answer a note from the window
 bin/veins probe mine.board.json J1.1 R1.1 --amps 2   # the copper between two pins
+bin/veins distance mine.board.json C4 U2.1 R1 'edge left' --json  # smallest distances in mm
 bin/veins simulate mine.board.json --scenario dry.json   # what lights up, the current, volts at points
 bin/veins show mine.board.json --view 3d
 bin/veins open mine.board.json          # the board window
@@ -224,6 +225,7 @@ Run `out/veins-mcp` or `bin/veins mcp`. It reads one JSON-RPC message per line f
 | `test_remove` | `file`, `id`, `reason` | Removes a test; the reason goes into the history. |
 | `board_probe` | `file`, `from`, `to`, optional `amps`, `format` | Two probes on the copper. `from` and `to` are pins (`J1.1`, `U1.VCC`) or whole nets (`net GND`). Two pins of one net: connected or open, the resistance of tracks, vias and ground area, the lost voltage at `amps`. Two nets: not connected or a short. Assumed: copper 35 um, wall of a via 18 um, board 1.6 mm, 20 degrees. GND has the same fill as the factory files. With a fill the value comes from a grid of 0.2 mm squares (larger ones on a very large board); it is within about 5 % of a calculation by hand. |
 | `board_simulate` | `file`, optional `sources`, `set`, `join`, `pins`, `probe`, `time_ms`, `samples`, `format` | The circuit on the computer, see [Simulate the circuit](#simulate-the-circuit). |
+| `board_distance` | `file`, `pairs` (or `from`, `to`), optional `format` | Smallest distance in mm for each pair, with the two closest points and the board side. A name is a pin (`U2.3V3`, `U2.1`), a part (`C4`), a hole (`H1`), `edge`, `edge left/right/top/bottom`, a point (`12.5,30`), or `net NAME` (tracks, pads and vias; ground fill is not counted). A part is its body, or its pads when no body is known; pins stay pins. A mounting hole uses the edge of the drilled hole, and the note gives the copper-free radius. For two parts or holes also middle to middle; for two nets the same-side distance comes first, then between sides, through the board. An unknown name gives the nearest correct name. It only reads. |
 | `board_measure` | `file` | Numbers: placed parts, airwires, open connections, vias, copper, errors per rule, change since the last different call, stage and `next`. |
 | `board_place` | `file`, optional `all` | Places the parts that have no position (with `all`: all but mounting holes and parts with `"fixed": true`). Screw terminals and parts with `"edge": true` go to a board edge. Writes only `overrides.placement`. |
 | `part_remove` | `file`, `ref` | Removes a part. Its pins stay in the nets. Returns the error list. |
